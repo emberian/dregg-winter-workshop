@@ -1,0 +1,2 @@
+swap-receipts	solana-squared-runtime	lib	-	net::swap::tests:: net::flow_collection::tests::swap_ upstream::tests::swap_ core::sequencer::flow_recovery::tests::resting_answer front::tests::swap_ journey::swap_	light	-	-
+swap-receipts	solana-squared-web	lib	-	front::tests::swap_	light	-	-

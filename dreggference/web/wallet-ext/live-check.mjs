@@ -7,6 +7,7 @@
 //   cargo build -p solana-squared-node --bin solana-squared; cargo build -p dreggference-node --bin dreggference-node
 //   dsig-v2/crates/solana-squared-sbf (cargo build-sbf), and scripts/emit-all panzk/crossing-counter-sbf for the program whose account crosses.
 import assert from "node:assert/strict";
+import { swapAnswer } from "../scripts/swap-observer.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -78,7 +79,13 @@ const dapp = (await build({ stdin: { contents: `import { getWallets } from "@wal
   resolveDir: here }, bundle: true, write: false, format: "iife", target: "es2022" })).outputFiles[0].text;
 const site = createServer((q, s) => q.url === "/dapp.js" ? s.setHeader("content-type", "text/javascript").end(dapp) : s.setHeader("content-type", "text/html").end("<!doctype html><title>dApp</title><link rel=icon href=data:,><script src=/dapp.js></script>"));
 /** Between the wallet and its node. `lie` changes an answer, and `sent` a request, on the way. */
-let to, lie, sent;
+let to, lie, sent, swapResponse;
+// The local test proxy observes the bytes it actually forwarded. The
+// extension must never turn a local queue response into a payout.
+const observeOrder = (url, path, body, status, reply) => ({
+  status: () => status, json: async () => JSON.parse(reply),
+  request: () => ({ url: () => url + path, postDataBuffer: () => Buffer.from(body), postDataJSON: () => JSON.parse(body) }),
+});
 const open = new Map();
 const between = createServer(async (q, s) => {
   open.set(q, `${q.method} ${q.url} since ${((Date.now() - began) / 1000).toFixed(1)} s`); s.on("close", () => open.delete(q));
@@ -88,6 +95,8 @@ const between = createServer(async (q, s) => {
   const r = httpRequest({ host: u.hostname, port: u.port, path: q.url, method: q.method, headers: { ...headers, "content-length": Buffer.byteLength(body) } }, async a => {
     let b = Buffer.concat(await Array.fromAsync(a)).toString();
     if (lie && q.method === "GET") b = lie(q.url, b);
+    if (q.method === "POST" && ["/swap", "/swap/keeper"].includes(q.url))
+      swapResponse = observeOrder(to, q.url, body, a.statusCode, b);
     const { "content-length": _, "transfer-encoding": __, ...h } = a.headers;
     s.writeHead(a.statusCode, h).end(b);
   });
@@ -174,7 +183,7 @@ try {
   await facts.getByText("On Solana").waitFor();
   assert.match(await fact("On Solana"), /^10 SOL/);
   assert.equal(await fact("Public account"), "none at your address");
-  await wallet.locator("summary", { hasText: "Shielded:" }).click();
+  await wallet.locator("summary", { hasText: "Private notes:" }).click();
   await wallet.locator("summary", { hasText: "In the open" }).click();
   await wallet.locator("summary", { hasText: "Accounts that cross" }).click();
   // By its heading, seen or not: a form hides when what it is for is done.
@@ -202,18 +211,33 @@ try {
   await act("Test notes", "Get test notes", /Two notes were paid/);
   await noted("5 SOL");
   assert.match(await fact("Last batch"), /checked here: \d of the committee signed it/);
-  await form("Swap a shielded note").locator("input[name=amount]").fill("2");
+  await form("Swap a private note").locator("input[name=amount]").fill("2");
   const before = await ask("/state");
-  const [swap] = await act("Swap a shielded note", "Swap", /Proved on this device in \d+ bytes, and paid \d+ units/, ["Submit a shielded flow order", "Approve"]);
+  const { vault: swapVault } = await ask("/network");
+  const submitted = /Proved on this device in \d+ bytes, and paid \d+ units|No confirmed batch|Check settled notes in Activity|Waiting for clearing|lists the order for clearing/;
+  const orderResult = async () => {
+    const response = swapResponse;
+    swapResponse = undefined;
+    const { ok } = await swapAnswer(response, to, swapVault, 240_000, true);
+    const packet = response.request().postDataJSON();
+    assert.ok(packet.flowAdmit && packet.spend && ok.money && ok.goods && ok.money !== ok.goods);
+    return until("the exact nullifier and both outputs", async () => {
+      const state = await ask("/state");
+      return state.of.spent.includes(packet.spend.slice(64, 128)) &&
+        [ok.money, ok.goods].every(cm => state.of.leaves.includes(cm)) && state;
+    });
+  };
+  if (before.of.exit?.legs) await form("Swap a private note").locator("input[name=useKeeper]").check();
+  const [swap] = await act("Swap a private note", "Swap", submitted, ["Submit a shielded flow order", "Approve"]);
   assert.match(swap, /Gives at most\s+2 SOL, of a shielded note/); assert.match(swap, /a note of 5 SOL; 3 SOL comes back/);
-  const after = await ask("/state");
+  const after = await orderResult();
   assert(BigInt(after.pool.lamports) > BigInt(before.pool.lamports) && BigInt(after.pool.tokens) < BigInt(before.pool.tokens) && after.of.spent.length > before.of.spent.length, "the node's pool traded, and a nullifier is spent");
   assert(!(await noted("3 SOL")).includes("5 SOL"), "the note that was given is gone");
   const other = b58(fill(0x47));
   await rpc("requestAirdrop", other, 1_000_000_000);
-  await form("Take a shielded note out").locator("input[name=exitAmount]").fill("0.5");
-  await form("Take a shielded note out").locator("input[name=exitTo]").fill(other);
-  const [exit] = await act("Take a shielded note out", "Exit to Solana", /^Done\.$/, ["Take a shielded note out", "Approve"]);
+  await form("Take a private note out").locator("input[name=exitAmount]").fill("0.5");
+  await form("Take a private note out").locator("input[name=exitTo]").fill(other);
+  const [exit] = await act("Take a private note out", "Exit to Solana", /^Done\.$/, ["Take a private note out", "Approve"]);
   assert.match(exit, new RegExp(`Leaves to L1\\s+0\\.5 SOL to ${other}`));
   assert.match(await claim(), new RegExp(`Claim an exit\\s+0\\.5 SOL to ${other}`));
   assert.equal(await balance(other), 1_500_000_000n, "Solana paid the exit");
@@ -245,7 +269,7 @@ try {
   // --- A node, or somebody on the way, that lies ---
   lie = (path, b) => path === "/state" ? b.replace(/"commitment":"../, m => m.slice(0, -2) + (m.endsWith("00") ? "01" : "00")) : b;
   await until("a refusal", async () => /another state than the committee signed/.test(await facts.innerText()));
-  assert.equal(await wallet.locator(".notes li").innerText(), "No shielded notes of yours.", "nothing is said of a state nobody signed");
+  assert.equal(await wallet.locator(".notes li").innerText(), "No private notes of yours.", "nothing is said of a state nobody signed");
   // The account's lamports, in the record that opens under the header.
   const at = 2 * (1 + 96 + 5 * 32 + 8), richer = h => h && h.slice(0, at) + (h.slice(at, at + 2) === "ff" ? "fe" : "ff") + h.slice(at + 2);
   lie = (path, b) => { if (!path.startsWith("/light/account/")) return b; const v = JSON.parse(b); for (const k in v.ok?.escape) v.ok.escape[k] = richer(v.ok.escape[k]); return JSON.stringify(v); };
@@ -253,14 +277,33 @@ try {
   lie = undefined;
   await until("the truth", async () => /^\d/.test(await fact("Public account")));
   const { batches } = await ask("/state");
-  sent = (path, b) => { if (path !== "/swap") return b; const v = JSON.parse(b), at = v.spend.length - 40; v.spend = v.spend.slice(0, at) + (v.spend[at] === "0" ? "1" : "0") + v.spend.slice(at + 1); return JSON.stringify(v); };
-  await form("Swap a shielded note").locator("input[name=amount]").fill("1");
-  await act("Swap a shielded note", "Swap", /The node: /, ["Submit a shielded flow order", "Approve"]);
+  let sentOrders = 0, selectors = 0;
+  sent = (path, b) => {
+    if (path === "/swap/status") selectors++;
+    if (path !== "/swap") return b;
+    sentOrders++;
+    const v = JSON.parse(b), at = v.spend.length - 40;
+    v.spend = v.spend.slice(0, at) + (v.spend[at] === "0" ? "1" : "0") + v.spend.slice(at + 1);
+    return JSON.stringify(v);
+  };
+  await form("Swap a private note").locator("input[name=amount]").fill("1");
+  await act("Swap a private note", "Swap", /The node: |No confirmed batch|Submission unconfirmed/, ["Submit a shielded flow order", "Approve"]);
+  await assert.rejects(swapAnswer(swapResponse, to, swapVault, 240_000), /Order refused with HTTP 400/);
+  swapResponse = undefined;
   assert.equal((await ask("/state")).batches, batches, "no batch was made of a proof with a changed byte");
+  // The refusal belongs to the *altered* bytes. The wallet still has
+  // no answer for its own packet. Only a read may follow that ambiguity.
+  const unresolved = wallet.locator(".activity li.unconfirmed").filter({ hasText: "Private swap" }).first();
+  await unresolved.waitFor();
+  const prompts = first.opened.length;
+  await unresolved.getByRole("button", { name: "Check settled notes" }).click();
+  await until("the wallet's read-only reconciliation", async () =>
+    /inputs were unspent|evidence did not match|No fresh receipt/.test(await wallet.locator("body").innerText()));
+  assert.match(await unresolved.innerText(), /Private swap unconfirmed/);
+  assert.equal(first.opened.length, prompts, "reconciliation asked for another approval");
+  assert.deepEqual([sentOrders, selectors], [1, 0], "the wallet must not repeat a spend or send a selector");
   sent = undefined;
-  await act("Swap a shielded note", "Swap", /Proved on this device/, ["Submit a shielded flow order", "Approve"]);
-  assert.match(await wallet.locator(".activity").innerText(), /Private swap not done/);
-  step("a changed state, a changed account and a changed proof are refused, and the wallet goes on");
+  step("the altered proof was refused and the original packet remains unconfirmed after a read");
   await shot("end");
   // The browser itself writes down each refusal of the node.
   const quiet = [...errors];

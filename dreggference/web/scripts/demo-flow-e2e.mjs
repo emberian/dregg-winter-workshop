@@ -20,7 +20,7 @@
 import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, checkClearing, swapAnswer, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -476,13 +476,13 @@ try {
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const text = await receipt.innerText();
-    assert.doesNotMatch(text, /Unconfirmed|expired/i);
+    assert.doesNotMatch(text, /expired/i);
     return text;
   })(), /Submit a shielded flow order/i);
 
   let settledResponse = await swapResponse();
-  const firstBody = await settledResponse.json();
-  if (settledResponse.ok() && firstBody?.ok?.waits) {
+  const firstBody = await swapAnswer(settledResponse, nodeUrl, net.vault, TIMEOUT_MS);
+  if (firstBody.ok.waits) {
     // K = 3 non-public orders (standing maker not counted): wait runs out, then owner explicitly signs trade_now.
     const tradeNowBtn = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
     await tradeNowBtn.waitFor();
@@ -494,7 +494,7 @@ try {
     settledResponse = await retryResponse(TIMEOUT_MS);
   }
 
-  await checkClearing(settledResponse, nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
+  await checkClearing(settledResponse, nodeUrl, beforeSwap, net, TIMEOUT_MS, owner);
   if (SHOTS) await page.screenshot({ path: join(SHOTS, "02-after-flow-swap.png"), fullPage: true });
   step(`confidential FlowCurveOrder proved in browser & accepted in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${swapOutcomeText.replace(/\s+/g, " ").trim()}`);
 

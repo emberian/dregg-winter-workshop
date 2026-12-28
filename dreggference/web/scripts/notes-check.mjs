@@ -77,7 +77,7 @@ try {
   await ana.press("Approve");
   await until("the private order receipt", async () => {
     await ana.well();
-    return trade.locator(".outcome[data-is=done]").count();
+    return trade.locator(".outcome[data-is=done], .outcome[data-is=unconfirmed]").count();
   });
   await ana.go("notes");
   const collect = ana.page.getByRole("button", { name: "Collect payout", exact: true });

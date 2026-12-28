@@ -130,7 +130,13 @@ A confirmed enqueue alone says nothing about the action's execution.
 Private `/swap` orders carry a FlowCurve ciphertext, spend proof and admission. The ledger
 excludes these orders from forced L1 window tickets.
 
-## Check a private swap after losing the reply
+## Check a private swap after a pending or lost reply
+
+HTTP 202 means the order is unconfirmed. An order can already have run when the
+node loses its reply. The wallet keeps the original packet encrypted and checks
+receipt metadata locally. It sends no order identifier to a status service.
+Keep the original keeper and vault pinned. Do not sign again to find out what
+happened.
 
 Reopen the same wallet on the original site and vault. Keep the encrypted browser storage.
 Under **Activity**, find the order and choose **Check settled notes**. The corresponding

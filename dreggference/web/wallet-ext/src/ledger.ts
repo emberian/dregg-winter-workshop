@@ -141,7 +141,7 @@ export type Entry = {
   /** What the signing wallet established at this particular finalized root. */
   flowOutcome?: FlowOutcome;
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
-  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; useKeeper?: boolean; recursiveSpend?: boolean; tradeNow?: boolean; waitUntilMs?: number; gone?: boolean };
+  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; useKeeper?: boolean; recursiveSpend?: boolean; tradeNow?: boolean; waitUntilMs?: number; recovery?: "pending" | "listed"; gone?: boolean };
   /** The name that was paid or taken, and of one that was paid the key that it went by. */
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
@@ -572,7 +572,7 @@ export class Ledger {
       }
       // The list may let go of an offer that no batch fills any more.
       for (const a of current) if (s.of && a.offer && !a.offer.gone && !a.flowOutcome && a.status === "done" && !waiting.some(w => w.id === a.id)) {
-        if (a.keeperPin) {
+        if (a.keeperPin || a.offer.recovery) {
           // A spent input can belong to another order. Neither that nor
           // disappearance from the window identifies this order's payout.
           a.status = "unconfirmed";
@@ -689,8 +689,12 @@ export class Ledger {
     const seen = new Set<string>(), nowMs = Date.now();
     return activity.flatMap(({ id, at, offer: o, status, keeperPin }) => {
       if (!o || o.gone || seen.has(o.intent)) return [];
-      const cleared = !keeperPin && pending.has(o.intent), live = there.get(o.intent);
-      if (keeperPin && (!s.light || live?.until !== o.until)) return [];
+      const cleared = !keeperPin && pending.has(o.intent), row = there.get(o.intent);
+      const live = row?.until === o.until ? row : undefined;
+      // A stale listing cannot identify this approval. A pending escrow
+      // can still be collected independently of its former listing.
+      if (keeperPin && (!s.light || !live)) return [];
+      if (!cleared && !live && (o.recovery || row)) return [];
       const opened = !keeperPin && !cleared && (inSum.has(o.nullifier) || (!!o.secondNullifier && inSum.has(o.secondNullifier)));
       const over = !cleared && (opened || !!live?.shut || BigInt(live?.until ?? o.until) < BigInt(s.slot));
       const unknown = !cleared && !over && !live;
@@ -883,7 +887,7 @@ export class Ledger {
       const hash = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
       if (!hash(r.intent) || !hash(r.nullifier) || (r.secondNullifier !== undefined && !hash(r.secondNullifier)) ||
         typeof r.until !== "string" || !/^\d{1,20}$/.test(r.until)) continue;
-      a.offer = { ...a.draft, intent: r.intent, nullifier: r.nullifier, until: r.until,
+      a.offer = { ...a.draft, recovery: "pending", intent: r.intent, nullifier: r.nullifier, until: r.until,
         ...(r.secondNullifier ? { secondNullifier: r.secondNullifier } : {}) };
       a.status = "unconfirmed";
       a.detail = "Recovered the signed order. Its outcome is unconfirmed.";
@@ -940,26 +944,33 @@ export class Ledger {
     const submit = () => this.#swap(sell, amount, least, to, useKeeper, opts);
     // A click while the first submission is in flight cannot authorize a
     // retry of a timeout the user has not seen yet.
-    if (!useKeeper || !globalThis.navigator?.locks) return submit();
+    if (!globalThis.navigator?.locks) return submit();
     return await navigator.locks.request("solana2-keeper-swap", { ifAvailable: true }, lock => {
-      if (!lock) throw new Unconfirmed("A keeper order is already in progress.");
+      if (!lock) throw new Unconfirmed("A private order is already in progress.");
       return submit();
     });
   }
 
   async #swap(sell: boolean, amount: bigint, least: bigint, to: string | undefined, useKeeper: boolean, opts?: { tradeNow?: boolean; replaceId?: string; recursiveSpend?: boolean }): Promise<Entry> {
     const tradeNow = opts?.tradeNow === true, replaceId = opts?.replaceId, recursiveSpend = opts?.recursiveSpend === true;
-    const prior = useKeeper && !replaceId ? (await this.activity()).find(a => {
+    // Match the encrypted wallet journal before selecting or merging any
+    // new inputs. All three collection modes can lose their first reply.
+    const prior = !replaceId ? (await this.activity()).find(a => {
       const o = a.offer ?? a.draft;
-      return a.keeperPin && !a.offer?.gone && o && o.sell === sell && o.amount === String(amount) && o.least === String(least) && o.to === to && !!o.tradeNow === tradeNow;
+      return o && !a.offer?.gone && !!(a.keeperPin || o.delegated || o.useKeeper) === useKeeper &&
+        o.sell === sell && o.amount === String(amount) && o.least === String(least) && o.to === to && !!o.tradeNow === tradeNow;
     }) : undefined;
     let retry: Entry | undefined;
     if (prior) {
-      if (prior.keeperPin !== await this.#keeperPin()) throw new Unconfirmed("Return to the original network, keeper and epoch to check this order.");
+      if (prior.keeperPin && prior.keeperPin !== await this.#keeperPin()) throw new Unconfirmed("Return to the original network, keeper and epoch to check this order.");
       const previous = (await this.#orders()).find(a => a.id === prior.id);
       if (!previous || (previous.draft && !previous.offer)) throw new Unconfirmed("Check the original order in Activity.");
       if (previous.offer) {
-        if (previous.status === "done") return previous;
+        if (!!previous.offer.recursiveSpend !== recursiveSpend) throw new Unconfirmed("Different spend proof for this order.");
+        // A listing observed on recovery can retire the bulky packet.
+        // Its disappearance cannot authorize another spend. Keep using
+        // the same compact receipt, including after expiry or a restart.
+        if (previous.status === "done" || previous.offer.recovery === "listed") return previous;
         retry = previous;
       }
     }
@@ -993,7 +1004,8 @@ export class Ledger {
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(recursiveSpend ? { recursiveSpend } : {}), ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       await this.#note(id, { draft, ...(keeperPin ? { keeperPin } : {}) });
-      if (keeperPin && !(await this.activity()).some(a => a.id === id && a.keeperPin === keeperPin && a.draft)) {
+      if (!(await this.activity()).some(a => a.id === id && a.keeperPin === keeperPin &&
+          a.draft && JSON.stringify(a.draft) === JSON.stringify(draft))) {
         throw new Error("The wallet could not save the order before submission.");
       }
       let p!: Record<string, unknown>;
@@ -1013,12 +1025,15 @@ export class Ledger {
           s0 = next;
         }
       }
-      const offer = { ...draft, intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
+      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
+      const offer = { ...draft,
+        ...(result?.unanswered ? { recovery: "pending" as const } : retry ? { recovery: "listed" as const } : {}),
+        intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until),
         ...(!tradeNow ? { waitUntilMs: Date.now() + FLOW_WAIT_ASK_MS } : {}) };
-      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
-      if (keeperPin && (!result || result.pendingSelfSettle || (retry && retry.offer?.intent !== offer.intent))) {
-        throw new Unconfirmed("The keeper did not return a matching order receipt.");
+      if (!result || (keeperPin && result.pendingSelfSettle) || (retry && (retry.offer?.intent !== offer.intent ||
+          retry.offer.until !== offer.until || retry.offer.nullifier !== offer.nullifier || retry.offer.secondNullifier !== offer.secondNullifier))) {
+        throw new Unconfirmed("The wallet did not return a matching order receipt.");
       }
       if (replaceId && replaced && !result.unanswered && String(p.nullifier) === replaced.nullifier) {
         await this.#note(replaceId, { offer: { ...replaced, gone: true } });
@@ -1028,7 +1043,7 @@ export class Ledger {
       // An acknowledgement can put an order in the window. It cannot
       // identify a credit or place this transaction in the current tip.
       const outcome = (): Partial<Entry> => {
-        if (result.unanswered) return { status: "unconfirmed", offer, detail: "The node did not acknowledge the order. Check settled notes in Activity. Do not submit the order again." };
+        if (result.unanswered) return { status: "unconfirmed", offer, detail: "No confirmed batch for this order yet. Check settled notes in Activity. Do not submit the order again." };
         if (result.shut || result.closed || unmet) return { offer, status: "unconfirmed", detail: "The node reports the order closed. Check settled notes before placing another order." };
         if (delegated && (result.waits || result.pendingSelfSettle)) return { offer, detail: "The keeper can collect both notes after clearing. You can also collect them yourself." };
         if (result.pendingSelfSettle) return { offer, detail: "The node lists this order for collection." };

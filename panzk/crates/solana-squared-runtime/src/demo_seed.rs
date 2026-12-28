@@ -1206,7 +1206,15 @@ impl Seeder {
             payout: wallet_rec(&payout_rec),
         });
         kept.save(dir)?;
-        let reply = self.ask("/swap", Some(&body))?;
+        let mut packet = crate::net::swap::Packet::new(&self.m.vault_address()?, &body);
+        let reply = self.until("a certified answer to the maker order", || {
+            use crate::net::swap::Observation;
+            Ok(match packet.advance(&self.node) {
+                Observation::Included { result, .. } => Some(Ok(result)),
+                Observation::Rejected(e) => Some(Err(e)),
+                Observation::Busy | Observation::Received | Observation::Unknown => None,
+            })
+        })??;
         let mut order = kept.order.clone().expect("it was put there");
         let placed = if reply["waits"] == false && reply["met"] == false {
             // Somebody waited, and on the same side.

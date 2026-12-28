@@ -99,6 +99,27 @@ impl Replies {
         Self { seq, answers }
     }
 
+    // A batch can certify a resting order without opening a sum. Keep
+    // those answers separate: the last opened sum still occupies exactly
+    // the same WAL suffix and still answers public retries after restart.
+    pub(super) fn resting(vault: &Hash, seq: u64, p: &PublicPart, results: &[Result<Value, String>]) -> Self {
+        let answers = p.items.iter().enumerate().filter_map(|(item, it)| {
+            let escrow = intent_of(&it.action)?;
+            let result = results.get(item)?.as_ref().ok()?;
+            if result["waits"] != true { return None; }
+            Some(Answer { escrow, request: request(vault, &it.action)?, item, result: Ok(result.clone()) })
+        }).collect();
+        Self { seq, answers }
+    }
+
+    pub(super) fn publish(&self, desk: &crate::net::swap::Desk) {
+        for a in &self.answers {
+            if let Ok(result) = &a.result {
+                desk.included(a.request, self.seq, result);
+            }
+        }
+    }
+
     pub(super) fn any(&self) -> bool {
         !self.answers.is_empty()
     }
@@ -149,6 +170,21 @@ impl Replies {
         self.answers
             .iter()
             .find(|r| r.escrow == escrow && r.request == digest)
+    }
+}
+
+impl crate::core::NodeCore {
+    pub(crate) fn attach_swap_receipts(&mut self, desk: crate::net::swap::Desk) {
+        if let crate::core::Role::Sequencer(s) = &mut self.of {
+            if s.previous_sum.seq < s.head.seq {
+                s.previous_sum.publish(&desk);
+            }
+            s.swap_receipts = desk;
+        }
+    }
+
+    pub(crate) fn swap_fingerprint(vault: &Hash, action: &MempoolAction) -> Option<Hash> {
+        request(vault, action)
     }
 }
 
@@ -215,6 +251,27 @@ mod tests {
             keeper_cap_hex: None,
             crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow,
         }
+    }
+
+    #[test]
+    fn resting_answer_is_not_a_sum_and_becomes_visible_only_on_publication() {
+        let vault = [4; 32];
+        let a = order([3; 32]);
+        let p = PublicPart { items: vec![a.clone().into()], ..PublicPart::default() };
+        let v = json!({"waits":true, "until":"12", "met":false});
+        let results = [Ok(v.clone())];
+        assert!(!Replies::of(&vault, 5, &p, &results).any());
+        let resting = Replies::resting(&vault, 5, &p, &results);
+        assert_eq!(resting.answers.len(), 1);
+        assert_eq!(resting.answers[0].request, request(&vault, &a).unwrap());
+        let desk = crate::net::swap::Desk::default();
+        let key = request(&vault, &a).unwrap();
+        assert_eq!(desk.reported(key), None);
+        resting.publish(&desk);
+        assert_eq!(desk.reported(key), Some((5, v)));
+        let mut other = a;
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut other { *until += 1; }
+        assert_eq!(desk.reported(request(&vault, &other).unwrap()), None);
     }
 
     #[test]

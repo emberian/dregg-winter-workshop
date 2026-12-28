@@ -220,7 +220,9 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         );
         let quote = json!({ "sell": true, "amount": "1000000" });
         let rpc_health = json!({ "method": "health" });
-        let asked: [(&str, Option<&Value>); 9] = [
+        let receipt = solana_squared_node::net::swap::receipt(&net.manifest.vault_address().unwrap(), "/swap", swap.to_string().as_bytes());
+        let lookup = json!({"receipt":receipt});
+        let asked: [(&str, Option<&Value>); 10] = [
             ("/health", None),
             ("/network", None),
             ("/ticket-keys?seq=0&round=none", None),
@@ -230,11 +232,22 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             ("/swap", Some(&swap)),
             ("/exit", Some(&exit)),
             ("/no-such-thing", None),
+            ("/swap/status", Some(&lookup)),
         ];
+        let finish = |target: &str, mut answer: (u16, Value)| {
+            let start = std::time::Instant::now();
+            while target == "/swap" && answer.0 == 202 {
+                assert_eq!(answer.1, json!({"pending":{"state":"received","receipt":receipt}}));
+                assert!(start.elapsed() < Duration::from_secs(60), "missing swap refusal");
+                std::thread::sleep(Duration::from_millis(100));
+                answer = http(&direct, "/swap/status", Some(&lookup));
+            }
+            answer
+        };
         for (target, body) in asked {
-            let want = http(&direct, target, body);
-            assert_eq!(through(&wallet, target, body).unwrap(), want, "{target}");
-            assert_eq!(http(&local, target, body), want, "{target} by the gateway");
+            let want = finish(target, http(&direct, target, body));
+            assert_eq!(finish(target, through(&wallet, target, body).unwrap()), want, "{target}");
+            assert_eq!(finish(target, http(&local, target, body)), want, "{target} by the gateway");
             if target == "/network" {
                 assert_eq!(want.1["ok"]["relays"]["hops"], 2);
                 assert!(want.1["ok"]["relays"]["first"]["key"].as_str().is_some());
@@ -266,8 +279,8 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
                     .starts_with(solana_squared_node::health::LACKS),
             "without L1 or a certified batch, ledger state queries wait: {quote_refused}"
         );
-        let (status, refused) = http(&direct, "/swap", Some(&swap));
-        assert_eq!((status, refused), (400, json!({ "error": "a spend under a root the account does not keep" })));
+        let (status, refused) = finish("/swap", http(&direct, "/swap", Some(&swap)));
+        assert_eq!((status, refused), (400, json!({ "error": "a spend under a root the account does not keep", "receipt": receipt, "state":"rejected" })));
         let (exit_status, exit_refused) = http(&direct, "/exit", Some(&exit));
         assert_eq!((exit_status, exit_refused), (400, json!({ "error": "a spend under a root the account does not keep" })));
         // Peers' messages have a token, and no way in here.
@@ -275,7 +288,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
 
         // The egress relay sees one 1 MiB length for lookups, send, swap and exit alike, and none of their words.
         let seen = std::mem::take(&mut *sent.lock().unwrap());
-        assert_eq!(seen.len(), 22);
+        assert_eq!(seen.len(), 24);
         let (send_wire, swap_wire, exit_wire) = (&seen[10], &seen[12], &seen[14]);
         assert_eq!(
             (send_wire.len(), swap_wire.len(), exit_wire.len()),
@@ -290,7 +303,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         let exit_proof = exit["spend"].as_str().unwrap().as_bytes();
         for wire in &seen {
             assert_eq!(wire.len(), REQUEST_HEADER + (1 << 20) + WORKER_E2E_OVERHEAD);
-            for word in [&b"swap"[..], b"exit", b"transfer_or_exit", b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16], &exit_proof[..16]] {
+            for word in [&b"swap"[..], b"exit", b"transfer_or_exit", b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16], &exit_proof[..16], &receipt.as_bytes()[..16]] {
                 assert!(!wire.windows(word.len()).any(|w| w == word));
             }
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Numbers, addresses and pins as the wallet hands them to a node. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Node, NotTaken, RetryTicket, U64, Unconfirmed, actionJson, baseUrl, unconfirmed, words } from "../src/node.ts";
 import { backupOf } from "../src/vault.ts";
@@ -173,6 +174,59 @@ test("an action that may have run is not one that was refused", async () => {
     assert.ok(open instanceof Unanswered); assert.match(open.message, /it may have run/);
     const no = await says("the signature is of another slot"); assert.ok(no instanceof Error && !(no instanceof Unanswered));
   } finally { globalThis.fetch = real; }
+});
+
+test("swap arrival is unconfirmed even when its envelope also looks final", async t => {
+  const node = new Node("https://node.example/node");
+  const vault = "ab".repeat(32);
+  const order = { until: 7n, memo: "snow 雪" };
+  const text = '{"until":"7","memo":"snow 雪"}';
+  const id = (path, body) => createHash("sha256").update("SSQSWAP1").update(vault, "hex")
+    .update(path).update(Buffer.from([0])).update(body).digest("hex");
+  let response;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([new URL(url).pathname, init.method, init.body]);
+    return response;
+  });
+  for (const path of ["/swap", "/swap/keeper"]) {
+    const receipt = id(path, text);
+    const pending = { receipt, state: "received" };
+    const included = { receipt, state: "included", seq: "11", ok: { waits: true } };
+    for (const [status, value] of [
+      [202, { pending }], [202, { pending: { receipt, state: "unknown" } }],
+      [202, { ok: { waits: true } }], [202, { error: "refused" }],
+      [202, { pending, ok: { money: "01", goods: "02" } }],
+      [200, { pending, ok: { waits: false } }], [502, { error: "it may have run" }],
+      ...[null, {}, [], { goods: "ac".repeat(32) }, { waits: false }, { waits: true, pendingSelfSettle: true },
+        { money: vault, goods: vault }, { waits: true, pending: {} }, { pendingSelfSettle: true, taken: true }]
+        .flatMap(ok => [[200, { ok }], [200, { ...included, ok }]]),
+      [200, { ...included, receipt: id(path, text + " ") }],
+      [200, { ...included, receipt: id(path === "/swap" ? "/swap/keeper" : "/swap", text) }],
+      [200, { ...included, seq: "18446744073709551616" }],
+      [200, { ...included, state: "received" }], [200, { ok: {}, state: "included" }],
+      [400, { error: "declined", state: "rejected", receipt: "00".repeat(32) }],
+    ]) {
+      response = Response.json(value, { status });
+      await assert.rejects(node.desk(path, order, vault), Unconfirmed);
+      assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+    }
+    response = Response.json(included);
+    await assert.rejects(node.desk(path, order, "ac".repeat(32)), Unconfirmed);
+    assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+    response = Response.json({ error: "declined", state: "rejected", receipt }, { status: 400 });
+    await assert.rejects(node.desk(path, order, vault), /^Error: The node: declined$/);
+    assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+    for (const ok of [
+      { waits: true, until: "99", met: false }, { waits: false, met: false, again: "already opened" },
+      { pendingSelfSettle: true, escrowCm: "aa".repeat(32) },
+      { money: "ab".repeat(32), goods: "bc".repeat(32) },
+    ]) for (const body of [{ ok }, { ok, state: "included", seq: "11", receipt }]) {
+      response = Response.json(body);
+      assert.deepEqual(await node.desk(path, order, vault), ok);
+      assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+    }
+  }
 });
 
 test("an ambiguous submission never becomes a refusal or an automatic retry", async t => {

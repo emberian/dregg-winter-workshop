@@ -50,6 +50,38 @@ include!("server.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn swap_front_preserves_body_pending_and_private_status() {
+        use http_body_util::BodyExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let id = "ab".repeat(32);
+        let pending = format!(r#"{{"pending":{{"receipt":"{id}","state":"received"}}}}"#);
+        let response = pending.clone();
+        tokio::spawn(listen(listener, 8, move |_, req| {
+            let (seen, response) = (seen.clone(), response.clone());
+            async move {
+                let path = req.uri().path().to_owned();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                seen.lock().unwrap().push((path, body));
+                passed(StatusCode::ACCEPTED, response.into())
+            }
+        }));
+        let (_tx, stop) = watch::channel(false);
+        let config = serde_json::from_value(serde_json::json!({"at":"", "node":node})).unwrap();
+        let front = Front::new(&config, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop);
+        let raw = Bytes::from_static(br#"{ "spend" : "01" }"#);
+        let q: Bytes = format!(r#"{{"receipt":"{id}"}}"#).into();
+        for (path, b) in [("/swap",raw.clone()),("/swap/status",q.clone())] {
+            let (s, r) = front.ask(Method::POST, path, b, ACT).await;
+            assert_eq!(s, 202);
+            assert_eq!(r.as_ref(), pending.as_bytes());
+        }
+        assert_eq!(*calls.lock().unwrap(), vec![("/swap".to_string(),raw),("/swap/status".to_string(),q)]);
+    }
+
     #[test]
     fn a_test_build_serves_its_own_machine_alone() {
         for (bind, here) in [("127.0.0.1:47931", true), ("[::1]:80", true), ("localhost:80", true), ("0.0.0.0:80", false), ("100.64.0.7:47931", false), ("example.org:80", false)] {

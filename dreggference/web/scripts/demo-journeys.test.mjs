@@ -25,7 +25,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { address32, base58 } from "../wallet-ext/src/wire.ts";
-import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, swapAnswer, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -1065,13 +1065,13 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await until("private order review", async () => { await v.noFailure(); return dialog.isVisible(); });
   const minimum = reviewPrivateBuy(await dialog.innerText(), minimumLine, before.of.asset);
   await page.getByRole("button", { name: "Approve", exact: true }).click();
-  await until("private order receipt", async () => { await v.noFailure(); return trade.locator(".outcome[data-is=done]").count(); });
+  await until("private order receipt", async () => { await v.noFailure(); return trade.locator(".outcome[data-is=done], .outcome[data-is=unconfirmed]").count(); });
   let response = await swap();
-  const firstBody = await response.json();
+  const firstBody = await swapAnswer(response, NODE, net.vault, T);
   await v.go("you/notes");
   const collect = page.getByRole("button", { name: "Collect payout", exact: true });
   const tradeNow = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
-  if (response.ok() && firstBody?.ok?.waits) {
+  if (firstBody.ok.waits) {
     const next = await until("private payout, collection, or wait-expired owner choice", async () =>
       (await balance()).token > had.token ? "paid" : await collect.isVisible() ? "collect" : await tradeNow.isVisible() ? "tradeNow" : undefined);
     if (next === "tradeNow") {
@@ -1086,7 +1086,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   }
   await until("private payout or collection", async () => (await balance()).token > had.token || await collect.isVisible());
   if (await collect.isVisible()) await collect.click();
-  await checkClearing(response, NODE, before, net.flow.epochKey, T, owner);
+  await checkClearing(response, NODE, before, net, T, owner);
   const has = await until("the wallet shows the private payout and SOL change", async () => {
     const b = await balance();
     return b.token > had.token && b.sol < had.sol && b.sol >= had.sol - 5_000_000n && b;

@@ -88,7 +88,7 @@ try {
     const panel = name => page.getByRole("region", { name, exact: true }), press = (name, at = page) => at.getByRole("button", { name, exact: true }).click();
     const said = async (button, says) => {
       const go = page.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }), out = go.locator(".outcome");
-      const text = await until(`${who}: ${button}`, async () => { const is = await out.getAttribute("data-is"); return is === "done" || is === "failed" ? out.innerText() : undefined; });
+      const text = await until(`${who}: ${button}`, async () => { const is = await out.getAttribute("data-is"); return is === "done" || is === "failed" || button === "Swap" && is === "unconfirmed" ? out.innerText() : undefined; });
       assert.match(text, says);
       return text;
     };
@@ -194,8 +194,8 @@ try {
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Submit a shielded flow order", "Approve", new RegExp(`Gives at most\\s+${give} SOL, of a shielded note`));
-    await u.said("Swap", /The order cleared|The keeper reports two payout notes at price|You got [\d.,]+ tUSD for/);
-    await checkClearing(await swap(), NODE, before, (await ask("/network")).flow.epochKey, 240_000, owner);
+    await u.said("Swap", /Submission unconfirmed|The order cleared|The keeper reports two payout notes at price|You got [\d.,]+ tUSD for/);
+    await checkClearing(await swap(), url, before, await ask("/network"), 240_000, owner);
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }
   /** Offer `give` SOL for more than the pool pays: it waits, its note stays, and its owner takes it back. */

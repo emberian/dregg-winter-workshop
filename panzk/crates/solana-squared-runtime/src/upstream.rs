@@ -65,6 +65,8 @@ pub struct Nodes {
     seen: Mutex<Vec<Seen>>,
     /// The most batches that an answer had which was passed on.
     shown: AtomicU64,
+    // A hint for read-only polling. Never changes where a keeper packet goes.
+    swap_routes: Mutex<std::collections::BTreeMap<[u8; 32], (usize, std::time::Instant)>>,
 }
 
 /// Whether the ledger takes these bytes once, whichever node has them and however many do. Each producer passes these on to all the others by itself, so that two of them have one is nothing new.
@@ -141,11 +143,20 @@ fn batches_in(path: &str, b: &[u8]) -> Option<u64> {
     if account { number(&of.seq?)?.checked_add(1) } else { number(&of.batches?) }
 }
 
+fn swap_id(body: &[u8]) -> Option<[u8; 32]> {
+    if body.len() > 4096 { return None; }
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let id = v.get("pending").unwrap_or(&v).get("receipt")?.as_str()?;
+    let mut key = [0; 32];
+    hex::decode_to_slice(id, &mut key).ok()?;
+    Some(key)
+}
+
 impl Nodes {
     /// `urls`: in the order that they are asked in.
     pub fn new(urls: Vec<String>, http: reqwest::Client, most: usize) -> Arc<Self> {
         let seen = Mutex::new(vec![Seen::default(); urls.len()]);
-        Arc::new(Nodes { urls, http, most, seen, shown: AtomicU64::new(0) })
+        Arc::new(Nodes { urls, http, most, seen, shown: AtomicU64::new(0), swap_routes: Default::default() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -323,6 +334,67 @@ impl Nodes {
         older.map(|(_, status, b)| (status, b)).or(trouble).unwrap_or_else(|| failure(&why))
     }
 
+    /// Stop at the first node that may have seen the packet. A second
+    /// producer rejecting it would say nothing about the first. Only a
+    /// definite non-delivery of an unopened packet allows another attempt.
+    pub async fn submit_swap(&self, path: &str, body: Bytes, pinned: bool) -> (StatusCode, Bytes) {
+        let send = async {
+            let order = if pinned { vec![0] } else { self.order(ABREAST) };
+            for i in order {
+                if i >= self.urls.len() { break; }
+                match self.one(i, Method::POST, path, body.clone(), Duration::from_secs(3)).await {
+                    Came::Never(_) => continue,
+                    Came::Lost(e) => return failure(&lost(e)),
+                    Came::Answer(status, b) => {
+                        if let Some(id) = swap_id(&b) {
+                            let mut routes = self.swap_routes.lock().unwrap_or_else(|e| e.into_inner());
+                            routes.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
+                            if routes.len() >= 2048 {
+                                if let Some(k) = routes.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
+                                    routes.remove(&k);
+                                }
+                            }
+                            routes.insert(id, (i, std::time::Instant::now()));
+                        }
+                        return (status, b);
+                    }
+                }
+            }
+            failure(NOBODY)
+        };
+        tokio::time::timeout(Duration::from_secs(4), send).await.unwrap_or_else(|_| failure(&lost("no swap receipt in time")))
+    }
+
+    /// This can send only a 32-byte digest, never an order. Look first
+    /// where it went. A lost first response or a restarted gateway has no
+    /// route hint, so continue past unknowns within a single time budget.
+    pub async fn swap_status(&self, body: Bytes) -> (StatusCode, Bytes) {
+        let Some(id) = crate::net::swap::lookup(&body) else {
+            return (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"error":"expected a swap receipt"}"#));
+        };
+        let pinned = self.swap_routes.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(3600)).map(|(i, _)| *i);
+        let mut order = self.order(ABREAST);
+        order.sort_by_key(|i| Some(*i) != pinned);
+        let ask = async {
+            for i in order {
+                let Came::Answer(status, b) = self.one(i, Method::POST, crate::net::swap::STATUS, body.clone(), Duration::from_secs(1)).await else { continue };
+                if swap_id(&b) != Some(id) { continue; }
+                let Ok(v) = serde_json::from_slice::<Value>(&b) else { continue };
+                if status == StatusCode::OK && v["state"] == "included" && crate::net::swap::order_result(&v["ok"])
+                    || status == StatusCode::ACCEPTED && v["pending"]["state"] == "received"
+                    || status == StatusCode::BAD_REQUEST && v["state"] == "rejected" && pinned == Some(i)
+                {
+                    return Some((status, b));
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(2), ask).await.ok().flatten().unwrap_or_else(|| {
+            (StatusCode::ACCEPTED, json!({"pending":{"receipt":hex::encode(id),"state":"unknown"}}).to_string().into())
+        })
+    }
+
     /// Hand in an action. `again`: whether the ledger takes these bytes once ([`once`]), which is asked only when an answer is lost.
     pub async fn act(&self, path: &str, body: Bytes, wait: Duration, again: impl Fn() -> bool) -> (StatusCode, Bytes) {
         let (mut nobody, mut gone) = (NOBODY.to_string(), None);
@@ -390,6 +462,41 @@ mod tests {
             }
         }));
         (at, had)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn swap_loss_does_not_repeat_a_packet_or_turn_into_another_producers_refusal() {
+        let (a, had_a) = node(1, None).await;
+        let (b, had_b) = node(1, NO).await;
+        let nodes = Nodes::new(vec![a, b], http(), 4096);
+        for pinned in [false, true] {
+            let body = Bytes::from_static(b"one signed packet");
+            let (s, r) = nodes.submit_swap("/swap", body, pinned).await;
+            assert_eq!(s, 502);
+            assert!(said(&r).starts_with(MAY_HAVE_RUN));
+        }
+        assert_eq!(had_a.lock().unwrap().len(), 2);
+        assert!(had_b.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn swap_status_follows_exact_bytes_after_route_change() {
+        const PENDING: &str = r#"{"pending":{"receipt":"abababababababababababababababababababababababababababababababab","state":"received"}}"#;
+        let (a, had_a) = node(1, NO).await;
+        let (b, had_b) = node(2, Some((202, PENDING))).await;
+        let nodes = Nodes::new(vec![a,b], http(), 4096);
+        nodes.seen()[0].away = true;
+        let packet = Bytes::from_static(b"{  \"spend\":\"01\" }");
+        let (s, r) = nodes.submit_swap("/swap", packet.clone(), false).await;
+        assert_eq!(s, 202);
+        assert_eq!(r.as_ref(), PENDING.as_bytes());
+        nodes.seen()[0].away = false;
+        let query: Bytes = json!({"receipt":"ab".repeat(32)}).to_string().into();
+        assert_eq!(nodes.swap_status(query.clone()).await, (s,r));
+        assert!(had_a.lock().unwrap().is_empty());
+        assert_eq!(*had_b.lock().unwrap(), vec![packet, query]);
+        assert_eq!(nodes.swap_status(Bytes::from_static(b"{}")).await.0, 400);
+        assert_eq!(had_b.lock().unwrap().len(), 2);
     }
 
     /// An address where nobody listens.

@@ -909,6 +909,7 @@ struct Sequenced {
     /// Escrows of the original sum, even when the replay script has only receipts for its orders.
     summed: Vec<[u8; 32]>,
     replies: Replies,
+    resting: Replies,
     retries: Vec<(u64, usize)>,
     var: u64,
     waiting: Vec<Waiting>,
@@ -1123,6 +1124,7 @@ pub(super) struct Sequencer {
     summed: BTreeSet<[u8; 32]>,
     /// Earlier RPC replies from the most recent sum in our settled log.
     previous_sum: Replies,
+    swap_receipts: crate::net::swap::Desk,
     flow_evidence: Option<flow_evidence::Journal>,
     opened_tickets: BTreeSet<Ticket>,
     /// The tickets that it gives, the members' keys of those asked for, and who asked when.
@@ -1411,6 +1413,7 @@ impl Sequencer {
             opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().copied()).collect(),
             summed: replay.flow_opened,
             previous_sum,
+            swap_receipts: Default::default(),
             columns: BTreeMap::new(),
             unsure: BTreeMap::new(),
             signs: vec![],
@@ -4381,6 +4384,7 @@ impl Sequencer {
         let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes().into() } else { f.p.public };
         let sums = public.summed();
         let replies = Replies::of(&c.env.instance, seq, &public, &a.results);
+        let resting = Replies::resting(&c.env.instance, seq, &public, &a.results);
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
             std::mem::take(&mut self.window).into_iter().chain(public.items.into_iter().map(|i| i.action)),
@@ -4493,6 +4497,7 @@ impl Sequencer {
             how: Arc::new(how),
             summed: sums,
             replies,
+            resting,
             retries: vec![],
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
@@ -5043,6 +5048,8 @@ impl Sequencer {
         }
         q.cert = Some(cert.clone());
         c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: Arc::new(q.a.after.clone()) });
+        q.replies.publish(&self.swap_receipts);
+        q.resting.publish(&self.swap_receipts);
         let mut out = q.tell_all();
         out.push(NodeEffect::WsBroadcast(WsEvent::BatchCertified {
             seq,
@@ -5355,6 +5362,11 @@ impl Sequencer {
                 self.custody_prefix = (s.statement.consumed_to, s.statement.consumed_inbox_chain);
             }
             out.extend(Self::let_go(c, seq, &mut q)?);
+            // L1 can settle before this producer receives the certificate.
+            if q.cert.is_none() {
+                q.replies.publish(&self.swap_receipts);
+                q.resting.publish(&self.swap_receipts);
+            }
             if q.replies.any() {
                 self.previous_sum = q.replies;
             }

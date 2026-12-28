@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Browser checks shared by the extension and the embedded wallet.
 import assert from "node:assert/strict";
+import { swapAnswer } from "./swap-observer.mjs";
+export { swapAnswer };
 import { generateKeyPairSync, sign } from "node:crypto";
 import { base58, units } from "../wallet-ext/src/wire.ts";
 import { statSync } from "node:fs";
@@ -242,10 +244,9 @@ export function flowEvidence(packet, receipt, epochKey, collection) {
   return { input: packet.spend.slice(64, 128), money: receipt.money, goods: receipt.goods };
 }
 
-export async function checkClearing(response, url, before, epochKey, timeout, owner) {
-  assert.ok(response, "did not observe a POST /swap response from the selected node");
-  const body = await response.json();
-  if (!response.ok() || !body.ok) throw new Error("POST /swap: " + (body.error ?? response.status()));
+export async function checkClearing(response, url, before, network, timeout, owner) {
+  const body = await swapAnswer(response, url, network.vault, timeout, true);
+  const epochKey = network.flow.epochKey;
   let collection;
   if (body.ok.pendingSelfSettle && owner) {
     const reply = await owner();
@@ -303,7 +304,7 @@ export function observeSwap(context, nodeUrl) {
     for (const end = Date.now() + wait; !request && Date.now() < end;) await delay(250);
     context.off("request", start);
     if (!request) throw new Error("The wallet did not submit to " + nodeUrl + "/swap" + (wait ? ` in ${wait / 1000} s` : ""));
-    return request.response();
+    return (await request.response()) ?? { request: () => request, status: () => 0, json: async () => null };
   };
 }
 

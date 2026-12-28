@@ -345,7 +345,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/messages/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | DEPLOY_CHECK | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | crate::net::swap::STATUS | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/messages/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | DEPLOY_CHECK | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -521,9 +521,9 @@ pub fn opened(body: &[u8]) -> bool {
                     let (mut snake, mut camel) = (false, false);
                     while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                         if k == "keeper_cap" {
-                            snake = map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                            snake |= map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
                         } else if k == "keeperCap" {
-                            camel = map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
+                            camel |= map.next_value::<Option<serde::de::IgnoredAny>>()?.is_some();
                         } else {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -559,6 +559,7 @@ pub fn post_limit(path: &str) -> usize {
     match path {
         "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT => MOST_IMPROVEMENT,
         DEPLOY | DEPLOY_CHECK => MOST_DEPLOYMENT,
+        crate::net::swap::STATUS => crate::net::swap::LOOKUP_BYTES,
         _ if improves(path) => BODY_SHARE,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
         p if is_v2_ask(p) => crate::names_desk::MOST_ASK,
@@ -571,6 +572,12 @@ pub fn post_limit(path: &str) -> usize {
 pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Result<(What, Option<OwnedSemaphorePermit>), Reply> {
     let improves = improves(path);
     let what = match path {
+        crate::net::swap::STATUS => {
+            if crate::net::swap::lookup(body).is_none() {
+                return Err(refuse(StatusCode::BAD_REQUEST, "expected a swap receipt"));
+            }
+            What::Look
+        }
         "/quote" | "/markets/quote" => What::Look,
         // It costs the network nothing: the two networks of a swap are the demonstration's own.
         p if p.starts_with("/layers/swaps") => What::Look,
@@ -941,6 +948,23 @@ mod tests {
     use super::*;
 
     use crate::onion::OnionRequest;
+
+    #[test]
+    fn swap_receipts_are_small_read_only_posts_on_both_transports() {
+        let p = crate::net::swap::STATUS;
+        let limits = RelayLimits::default();
+        let who = "127.0.0.1".parse().unwrap();
+        assert!(takes(p) && !looks(p) && !looks("/swap/status/1"));
+        let q = |body| OnionRequest { post: true, target: p.into(), body };
+        let id = "ab".repeat(32);
+        let valid = format!(r#"{{"receipt":"{id}"}}"#).into_bytes();
+        assert!(matches!(checked_post(p, &valid, &limits.improving), Ok((What::Look, None))));
+        assert!(limits.admit(who, &q(valid)).is_ok());
+        for invalid in [vec![0; 129], b"{}".to_vec(), format!(r#"{{"receipt":"{id}","keeperCap":"secret"}}"#).into_bytes()] {
+            assert!(limits.admit(who, &q(invalid)).is_err());
+        }
+        assert!(!elsewhere("/swap", br#"{"keeperCap":"secret","keeperCap":null}"#));
+    }
 
     #[test]
     fn program_routes_only_forward_exact_receipt_queries() {

@@ -72,6 +72,7 @@ mod frame;
 pub use frame::Receiver;
 #[path = "flow_collection.rs"]
 mod flow_collection;
+pub mod swap;
 
 /// The largest request body: a `.zolean` certificate or a batch's proofs, in hex.
 pub const MAX_BODY: usize = 16 << 20;
@@ -124,6 +125,24 @@ enum CoreCmd {
     Stop,
 }
 
+struct Listener {
+    tx: oneshot::Sender<RpcResponse>,
+    gossiped: bool,
+}
+
+impl Listener {
+    fn answer(self, response: RpcResponse) {
+        // Even a plain later refusal from this producer says nothing
+        // about another producer that already received the same order.
+        let response = match response {
+            RpcResponse::Err(e) if self.gossiped && !e.starts_with(crate::core::MAY_HAVE_RUN) =>
+                RpcResponse::Err(format!("{}: other producers have this order", crate::core::MAY_HAVE_RUN)),
+            other => other,
+        };
+        let _ = self.tx.send(response);
+    }
+}
+
 /// What [`NodeEffect`]s are carried out with. Proofs wait for local storage.
 struct Effects {
     role: RoleKind,
@@ -148,7 +167,7 @@ struct Effects {
     till: Option<Box<dyn Fn(crate::prover_market::Event<u32>, Option<crate::prove::Asker>) -> Result<(), String> + Send + Sync>>,
     /// Peers that wait for the answer to a message whose proofs are being checked, by the number of the checks.
     unchecked: HashMap<u64, (PeerId, PeerReply)>,
-    pending: HashMap<u64, oneshot::Sender<RpcResponse>>,
+    pending: HashMap<u64, Listener>,
 }
 
 /// A message to one peer or to several, which share it. The first that sends it writes it, and from then on only what was written is kept. One
@@ -388,7 +407,7 @@ impl Effects {
                 NodeEffect::RpcReply { req_id, resp } => {
                     if let Some(reply) = self.pending.remove(&req_id) {
                         // Whoever asked may have gone.
-                        let _ = reply.send(resp);
+                        reply.answer(resp);
                     }
                 }
                 NodeEffect::WsBroadcast(ev) => {
@@ -537,10 +556,17 @@ fn core_loop(
                     _ => None,
                 };
                 next_id += 1;
-                fx.pending.retain(|_, r| !r.is_closed());
-                fx.pending.insert(next_id, reply);
+                fx.pending.retain(|_, r| !r.tx.is_closed());
+                let swap = matches!(&req, RpcRequest::SubmitAction { action: MempoolAction::FlowCurveOrder { .. } });
+                fx.pending.insert(next_id, Listener { tx: reply, gossiped: false });
                 match core.handle(NodeIn::ClientRpc { req_id: next_id, req }) {
                     Ok(effects) => {
+                        if swap && effects.iter().any(|effect| matches!(effect, NodeEffect::Broadcast {
+                            target: BroadcastTarget::AllProducers,
+                            msg: WireMsg::GossipAction { action: MempoolAction::FlowCurveOrder { .. }, signed: None }
+                        })) {
+                            if let Some(listener) = fx.pending.get_mut(&next_id) { listener.gossiped = true; }
+                        }
                         if let Some(order) = prime
                             && !effects.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id, resp: RpcResponse::Err(_) } if *req_id == next_id))
                             && let Ok(bytes) = frame::prime(fx.me, &order)
@@ -555,7 +581,10 @@ fn core_loop(
                     }
                     Err(e) => {
                         if let Some(reply) = fx.pending.remove(&next_id) {
-                            let _ = reply.send(RpcResponse::Err(e));
+                            // Internal core failure is different from a normal
+                            // refusal effect. It may follow a partial mutation.
+                            let why = if swap { format!("{}: the producer stopped before replying", crate::core::MAY_HAVE_RUN) } else { e };
+                            reply.answer(RpcResponse::Err(why));
                         }
                     }
                 }
@@ -1267,6 +1296,8 @@ pub(crate) struct Server {
     /// The ledger's instance, which a turn of a wallet's port is signed for.
     inst: panzk_zkvm::solana_squared::step::Root,
     collection: Option<Arc<flow_collection::Collection>>,
+    swaps: swap::Desk,
+    swap_pool: Option<Arc<crate::book::PoolEnv>>,
     role: RoleKind,
     me: PeerId,
     vault: [u8; 32],
@@ -2271,7 +2302,11 @@ impl Server {
             },
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap/keeper" => self.delegate_flow(body).await.unwrap_or_else(|r| r),
-            "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
+            "/swap" => match parse(&body).map(swap_action) {
+                Ok(action) => self.swap(body, action, None).await,
+                Err(_) => bad("invalid swap request".into()),
+            },
+            swap::STATUS => self.swap_status(&body).await,
             "/flow-settle" | "/swap/settle" => self.act(path, body, flow_self_settle_action).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
             "/payword-open" => self.act(path, body, |b| parse(b).map(payword_open_action)).await,
@@ -2407,6 +2442,8 @@ impl Server {
                 Ok(most) => outside_body_limit(most, self.role, &req),
                 Err(why) => return refuse(StatusCode::TOO_MANY_REQUESTS, why),
             }
+        } else if path == swap::STATUS {
+            swap::LOOKUP_BYTES
         } else if path == "/peer" || prover {
             MAX_PEER_BODY
         } else if let Some(limit) = blind_names::limit(&path) {
@@ -2426,6 +2463,15 @@ impl Server {
         if length.is_some_and(|n| n > most as u64) {
             return too_large();
         }
+        // A private gateway can also be reached without the web front.
+        // Bound large swap uploads before reading or decoding any proofs.
+        let _swap_upload = if matches!(path.as_str(), "/swap" | "/swap/keeper") {
+            static UPLOADS: Semaphore = Semaphore::const_new(128 << 20);
+            let Ok(permit) = UPLOADS.try_acquire_many(length.unwrap_or(most as u64).max(1) as u32) else {
+                return refuse(StatusCode::TOO_MANY_REQUESTS, "swap queue busy");
+            };
+            Some(permit)
+        } else { None };
         // Limit in-flight uploads before collecting bodies. The member also
         // limits evaluation separately in note_sync::sync_request.
         let upload = if self.outside && most == WITNESS_BODY && length.is_none_or(|n| n > QUESTION as u64) {
@@ -2764,6 +2810,8 @@ pub async fn start_daemon(
         None => None,
     };
     let (core_tx, mut core_rx) = mpsc::channel(CORE_QUEUE);
+    let swaps = swap::Desk::open(&cfg.wal_dir, manifest.vault_address()?);
+    let core_swaps = swaps.clone();
     let (ws, _) = broadcast::channel(4_096);
     let (stop, stopping) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
@@ -2814,6 +2862,7 @@ pub async fn start_daemon(
             Ok(c) => c,
             Err(e) => return drop(ready_tx.send(Err(e))),
         };
+        core.attach_swap_receipts(core_swaps);
         core.check_beside();
         let (studio_tx, studio_rx) = watch::channel(core.studio_snapshot());
         let _ = ready_tx.send(Ok((core.peer_id, studio_rx)));
@@ -3001,7 +3050,9 @@ pub async fn start_daemon(
         Some(p) => p.list.iter().map(|e| base_url(&e.endpoint)).collect(),
         None => vec![base_url(&manifest.sequencer_url)],
     };
-    let sequencers = upstream::Nodes::new(sequencers, http.clone(), MAX_REPLY);
+    let forwarding = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let sequencers = upstream::Nodes::new(sequencers, forwarding, MAX_REPLY);
     if role == RoleKind::LightClient {
         sequencers.watch();
     }
@@ -3012,13 +3063,17 @@ pub async fn start_daemon(
         _ => None,
     };
     let shown = Bytes::from(serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?);
-    let collection = if matches!(role, RoleKind::LightClient | RoleKind::Sequencer) {
-        flow_collection::Collection::open(&manifest, &cfg.wal_dir)?
+    let swap_pool = if matches!(role, RoleKind::LightClient | RoleKind::Sequencer) {
+        tasks.spawn(swaps.clone().save(cfg.wal_dir.clone(), manifest.vault_address()?, stopping.clone()));
+        crate::book::PoolEnv::of(&manifest)?.map(Arc::new)
+    } else { None };
+    let collection = if let Some(pool) = &swap_pool {
+        flow_collection::Collection::open(&manifest, pool.clone(), &cfg.wal_dir)?
     } else {
         None
     };
     let blind_gateway = blind_names::Gateway::load_dir(&names_v2_dir)?.map(Arc::new);
-    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), inst: manifest.step_chain()?.instance(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), v2_mirror: Arc::default(), local_names, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { swaps, swap_pool, blind_gateway, program_calls: manifest.execution.program_calls(), inst: manifest.step_chain()?.instance(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), v2_mirror: Arc::default(), local_names, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }

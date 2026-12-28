@@ -48,11 +48,11 @@ fn five_producers_lock_flow_over_tcp() {
         let (side, asset, give, limit) = if i % 2 == 0 { (FlowSide::Buy, NATIVE, 1_000_000_000, 80) } else { (FlowSide::Sell, usd, 200_000_000, 50) };
         let input = notes.iter().find(|m| m.1.note.asset_id == amm::note_asset(asset)).unwrap();
         let (body, _, _) = order(&n, &network, &wallet, &state, input, &tree, side, give, limit, [2, 3]);
-        let url = format!("{}/swap", n.gateway);
+        let (url, vault) = (n.gateway.clone(), n.m().vault_address().unwrap());
         let ciphertext = text(&body["flowCiphertext"]).to_owned();
         let start = Instant::now();
         let (elapsed, root) = std::thread::scope(|scope| {
-            let http = scope.spawn(move || ask("POST", &url, Some(&body)));
+            let http = scope.spawn(move || await_swap(&url, vault, &body));
             let lock = || events.iter().find_map(|e| e.seen.lock().unwrap().iter().find_map(|v| match v {
                 WsEvent::BlindBatchLocked { seq: s, blind_root_hex, .. } if *s == seq => Some(blind_root_hex.clone()),
                 _ => None,

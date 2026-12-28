@@ -878,24 +878,21 @@ export class Wallet {
       }
       const waiting = state.window.find(w => w.intent === escrowCm);
       if (waiting) {
-        if (order.pin && waiting.until !== order.until) return receipt({ unanswered: true });
+        if (waiting.until !== order.until) return receipt({ unanswered: true });
         await store.set(key, null);
         return receipt(waiting.shut ? { shut: true } : { waits: true });
       }
-      // A missing window entry is never permission to send a keeper packet again.
-      if (order.pin) return receipt({ unanswered: true });
-      if (state.of?.spent.includes(order.nullifier) || BigInt(state.slot) > BigInt(order.until)) {
-        await store.set(key, null);
-        return receipt({ closed: true });
-      }
+      // Expiry only rules out a fresh offer. A spend or a missing
+      // listing cannot establish the fate of this particular packet.
+      // An empty window cannot tell us whether the node still has the
+      // first request. Recovery is read-only for every collection mode.
+      return receipt({ unanswered: true });
     }
-    if (!recovering) {
-      // The compact evidence was written separately before the first POST.
-      const { saved, ...packet } = order;
-      await store.set(key, packet);
-    }
+    // The compact evidence was written separately before the first POST.
+    const { saved, ...packet } = order;
+    await store.set(key, packet);
     try {
-      const settled = await node.desk(order.delegated ? "/swap/keeper" : "/swap", order.body);
+      const settled = await node.desk(order.delegated ? "/swap/keeper" : "/swap", order.body, net.vault);
       await store.set(key, null);
       return receipt(settled);
     } catch (e) {

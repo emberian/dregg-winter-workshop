@@ -2,7 +2,7 @@
 
 What a node answers. A wallet asks a light client, which answers reads itself and passes on to the sequencer what changes the ledger.
 
-* Every answer is `{"ok": …}` or `{"error": "…"}`. `/metrics` is text, and `/rpc` has its own shape.
+* Most answers carry `ok` or `error`. A pending swap returns HTTP 202 with only `pending`. `/metrics` is text, and `/rpc` has its own shape.
 * Bytes are lower-case hex without `0x`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
 * On a public network put `/node` in front of each path: `https://<host>/node/state`. The column **Front** says what `solana-squared front` lets through.
 * [A follower](following.md), which anybody runs, answers `/network`, `/manifest`, `/status`, `/ready`, `/health`, `/light/batch` and `/light/account` in the same way.
@@ -127,6 +127,37 @@ One JSON object a message, by its `event`:
 
 ## Act
 
+### Following an encrypted order
+
+Send the signed packet once. For both swap routes, HTTP 202 with
+`{"pending":{"state":"received","receipt":"…"}}` means the producer queued
+it locally. It promises no batch, admission, proof or payment. The same
+response with state `unknown` means the order may have run. Losing the
+response leaves the same uncertainty. Keep the exact packet and signing
+history. Never sign again on the strength of a timeout or a missing order.
+
+For a direct client, compute the receipt before sending. Concatenate ASCII
+`SSQSWAP1`, the 32 bytes of the pinned vault address, ASCII `/swap` or
+`/swap/keeper` without a front prefix, one zero byte and the original JSON
+bytes. Encode the SHA-256 digest as 64 lower-case hex digits. To poll, send
+only `{"receipt":"…"}` in the body of `POST /swap/status` to the same
+endpoint through the same transport. Keep the digest out of URLs and logs.
+This lookup links requests. Restricted wallets instead use the full public
+state, account opening and independently read vault, without a selector.
+
+HTTP 200 preserves the order result in `ok`. Alongside it are the matching
+`receipt`, `state` of `included` and decimal batch number `seq`. A resting
+order may have a later clearing answer. HTTP 400 with state `rejected`
+and a matching receipt describes a local refusal. A late refusal cannot
+rule out earlier delivery elsewhere. HTTP 429 from a busy front before
+submission allows another attempt with the same bytes.
+
+The receipt is a lookup hint. Anyone who knows the signed packet can
+compute it. An index holds at most 2,048 recent answers for up to an hour
+and can lose entries during a restart. Check the certified notes and
+nullifiers and the L1 vault before counting payouts. A pending owner
+collection, full refund and renewed unspent input are different outcomes.
+
 | Request | Front | |
 |---|---|---|
 | `POST /focil` | no | Send a signed public action to a committee member. The response names its digest and the first batch and slot for which the member lists it. Where one sequencer makes the batches, a fresh proposal must execute a valid demand unless higher-ranked work excludes it. Where there are several producers, each takes into its next batch what it has heard of, and no vote hangs on it. |
@@ -134,6 +165,7 @@ One JSON object a message, by its `event`:
 | `POST /faucet` | yes | `{"address", "to"}`: test lamports for the account `address`, and for the Solana address `to`, both in hex. `{"address"}` alone, a payment address of private notes: notes of the network's own faucet. The faucet's process, where there is one, pays the first and has the node answer the second |
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
+| `POST /swap/status` | yes | Read the [order response](#following-an-encrypted-order) with the exact receipt. No spend or keeper opening is sent. |
 | `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer is `{pendingSelfSettle: true, escrowCm, clearing_tick, price, size, k_buy, k_sell}`: its owner settles it by `POST /flow-settle`, whenever it likes. `{waits: false, met: false}`: the sum was opened and the venue did not pay for the grains that were left over. Its note is not spent. No note is in [two opened sums](consensus.md#what-a-sum-of-orders-tells), so an order of it is refused until `POST /renew` has made a new note of it: `again` says so, and `openedNotes` of `GET /state` has the nullifiers of all such notes. An error with `in a sum that was opened` says the same of an order whose sum was sealed and not opened in time, and the order that waited beside it has `shut` in the `window` of `/state`. With many producers, whoever takes the order passes it to all the others, for any of them may make the next batch. What opens it (`keeperCap`) is dropped first, except where Solana follows every leg of the private account and a keeper pays the orders |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /swap/keeper` | yes | Optional on a deferred network. The receiving node keeps the `keeperCap` opening, forwards the rest as `/swap` and submits the payout later. This discloses the terms. For owner collection send `/swap` without the opening. |

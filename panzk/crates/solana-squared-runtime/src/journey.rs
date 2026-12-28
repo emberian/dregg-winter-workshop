@@ -5,13 +5,14 @@
 //! numbers are.
 
 mod flow_outcome;
+use crate::net::swap::{Observation, Packet};
 use flow_outcome::{Report as FlowReport, Returned, WalletCheck};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_pk_prf};
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_nullifier, pool5_pk_prf};
 use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HEADER_BYTES, Handoff, Header, V_LAST_BATCH, V_SEQ, V_STATE, cert_message};
@@ -73,6 +74,48 @@ const GONE: Duration = Duration::from_secs(30);
 const ALONE: Duration = Duration::from_secs(120);
 /// An order that went out: its change and its nullifier, what opens it, and the record of what it is paid.
 type Offered = ([u8; 32], [u8; 32], KeeperFillCap, Value);
+/// The exact last offer of one input. An HTTP reply can help identify a
+/// result, but the wallet must still find its change and verify both outputs.
+struct FollowSwap {
+    packet: Packet,
+    refusal: Option<String>,
+    reply: Value,
+    until: u64,
+}
+
+impl FollowSwap {
+    fn observe(&mut self, answer: Observation) {
+        match answer {
+            Observation::Included { seq, mut result }
+                if result["pendingSelfSettle"] == true || result["money"].is_string() && result["goods"].is_string() => {
+                    result["seq"] = json!(seq);
+                    self.reply = result;
+                }
+            Observation::Rejected(e) => self.refusal = Some(e),
+            // This includes resting and unmatched orders. Neither is a
+            // reason to build another spend of the same input.
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn swap_only_an_exact_fill_attaches_a_reported_sequence_to_the_offer() {
+    let mut f = FollowSwap { packet: Packet::new(&[0; 32], &json!({})), refusal: None, reply: Value::Null, until: 1 };
+    for obs in [Observation::Received, Observation::Unknown, Observation::Busy,
+        Observation::Included { seq: 8, result: json!({"waits":true}) },
+        Observation::Included { seq: 9, result: json!({"waits":false,"met":false}) }] {
+        f.observe(obs);
+        assert!(f.reply.is_null());
+    }
+    f.observe(Observation::Rejected("bad order".into()));
+    assert_eq!(f.refusal.as_deref(), Some("bad order"));
+    assert!(f.reply.is_null());
+    f.observe(Observation::Included { seq: 10, result: json!({"pendingSelfSettle":true}) });
+    assert_eq!(f.reply, json!({"seq":10,"pendingSelfSettle":true}));
+}
+
 /// For how many slots after the next one a payment's signature is good. A batch is a slot, and batches follow one another where somebody always waits: what took a while to sign, or
 /// waited at the door, is still taken, and with the one-time key that signed it.
 const GOOD_FOR: u64 = 64;
@@ -808,6 +851,12 @@ impl Journey {
         // The change and the nullifier of each order that went out, bought and sold: the node may have met one and been gone before it said so. Then the change is among the notes, and the order is not offered
         // again.
         let mut offered: [Vec<Offered>; 2] = [vec![], vec![]];
+        let mut following: [Option<FollowSwap>; 2] = [None, None];
+        // A renewal also spends a note. Remember its exact output before
+        // I/O, so loss of its answer cannot trigger another proof.
+        let mut renewing: Option<(usize, Returned, bool)> = None;
+        let vault = self.m.vault_address()?;
+        let url = self.m.light_client_url.as_str();
         // Since when one of the two is met and the other is not, and the note that its owner took back then.
         let (mut alone, mut back): (_, Option<Returned>) = (None, None);
         // An exhausted deal is a terminal result of the wait. Transport
@@ -818,18 +867,52 @@ impl Journey {
             let seen = num(&state["batches"])?;
             if seen < next { return Ok(None); }
             let leaves = state["of"]["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
-            for (went, done) in offered.iter().zip([&mut bought, &mut sold]) {
-                if done.is_none() {
-                    *done = went.iter().find(|x| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(x.0)))).map(|x| (Value::Null, x.0, x.1));
+            for ((went, active), done) in offered.iter().zip(&mut following).zip([&mut bought, &mut sold]) {
+                if done.is_some() { continue; }
+                if let Some(f) = active.as_mut().filter(|f| f.packet.sent() && f.reply.is_null() && f.refusal.is_none()) {
+                    let observation = f.packet.advance(url);
+                    f.observe(observation);
+                }
+                if let Some(x) = went.iter().find(|x| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(x.0)))) {
+                    // An older change may arrive out of order. Never give it
+                    // a batch number or payout from the most recent packet.
+                    let v = active.take().filter(|_| went.last().is_some_and(|last| last.0 == x.0 && last.1 == x.1))
+                        .map_or(Value::Null, |f| f.reply);
+                    *done = Some((v, x.0, x.1));
                 }
             }
-            if bought.is_some() && sold.is_some() || back.as_ref().is_some_and(|r| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(r.cm)))) {
-                return Ok(Some(Ok(())));
+            if bought.is_some() && sold.is_some() { return Ok(Some(Ok(()))); }
+            if let Some((i, note, last)) = renewing.take() {
+                if !leaves.iter().any(|l| l.as_str() == Some(&hex::encode(note.cm))) {
+                    renewing = Some((i, note, last));
+                    return Ok(None);
+                }
+                following[i] = None;
+                if last {
+                    back = Some(note);
+                    return Ok(Some(Ok(())));
+                }
+                if i == 0 { buyer_note_cm = note.cm; }
             }
-            let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
+            let slot = num(&state["slot"])?;
+            let refused = following.iter().flatten().find_map(|f| f.refusal.as_deref());
+            if let Some(e) = refused && bought.is_none() && sold.is_none() {
+                // One refusal cannot abandon another leg that may have run.
+                if following.iter().flatten().any(|f| f.refusal.is_none() && f.packet.sent() && slot <= f.until) {
+                    return Ok(None);
+                }
+                return Ok(Some(Err(format!("local order refusal: {e}. Check both wallets before signing again"))));
+            }
+            let gives_up = bought.is_some() != sold.is_some()
+                && (refused.is_some() || alone.get_or_insert_with(Instant::now).elapsed() >= ALONE);
             // A late reply can still leave change to find or a payout to
             // collect. One leg already met may take back the other as usual.
             if let Err(why) = fresh_flow_offer(pool_env, seen) {
+                if following.iter().flatten().any(|f| f.packet.sent() && slot <= f.until) && !gives_up {
+                    // A prior submission can still be answered. Never turn a
+                    // busy front into a new POST outside the proof window.
+                    return Ok(None);
+                }
                 if bought.is_none() && sold.is_none() {
                     let earlier = if offered.iter().all(Vec::is_empty) { "" } else {
                         ". A previous submission may have run. Check its notes before signing again"
@@ -838,7 +921,6 @@ impl Journey {
                 }
                 if !gives_up { return Ok(None); }
             }
-            let slot = num(&state["slot"])?;
             let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
             let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
             // A matched side already spent its input. Only an outstanding
@@ -849,47 +931,58 @@ impl Journey {
             let sell_owned = sold.is_none().then(|| seller_notes.iter()
                 .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= seller_gives)
                 .ok_or("seller USD note from /faucet not found or too small for 1 lot")).transpose()?;
-            let mut made_new = false;
-            for (who, input, asset) in [(&mut *buyer, buy_owned, NATIVE), (&mut seller, sell_owned, pool_env.amm.asset)] {
+            for (i, (who, input, asset)) in [(&mut *buyer, buy_owned, NATIVE), (&mut seller, sell_owned, pool_env.amm.asset)].into_iter().enumerate() {
+                let active = &following[i];
                 let Some((at, owned)) = input else { continue };
-                if gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at) {
+                if gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at)
+                    || active.as_ref().is_some_and(|f| slot > f.until) {
+                    // A late spend can outrun a gateway's state. Check this
+                    // exact input against certified history before renewal.
+                    let nf = pool5_nullifier(&owned.key, &owned.note.commitment(), u64::from(*at), &scope);
+                    let (sync, _, _, _) = self.verify_pool_buckets(pool_env, Some((seen.saturating_sub(1), tree.root())))?;
+                    if !sync.has_history_for_key(&nf) { return Ok(None); }
                     let (spending, [record, rest]) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
                     let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
+                    let note = Returned { cm: record.cm, nf: spend.nullifiers[0], amount: owned.note.amount };
+                    renewing = Some((i, note, gives_up));
                     self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record), "rest": wallet_record_json(&rest) })))?;
-                    if asset == NATIVE {
-                        buyer_note_cm = record.cm;
-                    }
-                    if gives_up {
-                        back = Some(Returned { cm: record.cm, nf: spend.nullifiers[0], amount: owned.note.amount });
-                    }
-                    made_new = true;
+                    return Ok(None);
                 }
             }
-            if made_new {
-                return Ok(None);
-            }
-            let buy = buy_owned.map(|input| self.build_flow_order(pool_env, flow_key, &ladder, buyer, input, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
-            let sell = sell_owned.map(|input| self.build_flow_order(pool_env, flow_key, &ladder, &mut seller, input, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
-            for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
-                went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
-            }
-            // Together, so that one batch may have both.
-            let [b, a] = std::thread::scope(|s| {
-                [&buy, &sell].map(|o| o.as_ref().map(|(body, ..)| s.spawn(move || self.ask("/swap", Some(body))))).map(|t| t.map(|t| t.join().unwrap_or_else(|_| Err("a thread that offered an order panicked".into()))))
-            });
-            let met = |v: &Value| v["pendingSelfSettle"] == true || v["money"].is_string() && v["goods"].is_string();
-            let mut wrong = None;
-            for (order, answer, done) in [(buy, b, &mut bought), (sell, a, &mut sold)] {
-                match (order, answer) {
-                    (Some((_, change, nf, _)), Some(Ok(v))) if met(&v) => *done = Some((v, change, nf)),
-                    (_, Some(Err(e))) => wrong = Some(e),
-                    _ => {}
+            let buy = buy_owned.filter(|_| following[0].is_none()).map(|input| self.build_flow_order(pool_env, flow_key, &ladder, buyer, input, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
+            let sell = sell_owned.filter(|_| following[1].is_none()).map(|input| self.build_flow_order(pool_env, flow_key, &ladder, &mut seller, input, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
+            for ((went, active), order) in offered.iter_mut().zip(&mut following).zip([buy, sell]) {
+                if let Some((body, change, nf, cap)) = order {
+                    *active = Some(FollowSwap { packet: Packet::new(&vault, &body), refusal: None, reply: Value::Null, until: num(&body["until"])? });
+                    went.push((change, nf, cap, body["payout"].clone()));
                 }
             }
-            match wrong {
-                Some(e) => Err(e),
-                None => Ok((bought.is_some() && sold.is_some()).then_some(Ok(()))),
-            }
+            // Together, so that one batch may have both. After 429 use
+            // exactly these bytes. After uncertainty only poll and scan.
+            let [buy, sell] = &mut following;
+            std::thread::scope(|s| {
+                let threads = [buy, sell].map(|side| side.as_mut().filter(|f| !f.packet.sent()).map(|f| s.spawn(move || {
+                    let answer = f.packet.advance(url);
+                    let note = match &answer {
+                        Observation::Busy => None,
+                        Observation::Received => Some("reached the producer queue. Inclusion is unconfirmed."),
+                        Observation::Unknown => Some("may have reached a producer. Checking the original order."),
+                        Observation::Rejected(_) => Some("was refused here. Checking for an earlier spend."),
+                        Observation::Included { result, .. } if result["waits"] == true =>
+                            Some("was reported resting. Waiting for clearing."),
+                        Observation::Included { .. } => Some("has a batch response. Checking the wallet notes."),
+                    };
+                    f.observe(answer);
+                    note
+                })));
+                for (side, worker) in ["Buy", "Sell"].into_iter().zip(threads) {
+                    if let Some(worker) = worker && let Some(note) = worker.join().map_err(|_| "order worker stopped")? {
+                        self.say(format_args!("{side} order {note}"));
+                    }
+                }
+                Ok::<_, String>(())
+            })?;
+            Ok(None)
         })??;
         self.certified()?;
         let clearing = self.ask("/state", None)?;

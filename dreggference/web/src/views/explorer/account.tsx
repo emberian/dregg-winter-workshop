@@ -169,7 +169,7 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
 // transaction template: roots and u64s must survive the wallet's own serializer.
 type Request = [path: string, instructions: string, guide: string, file?: string];
 const order = "Use act = order with venue, owner_key, an empty signer_pubkey_hex, sell, amount, least, fee, until and signature_hex, which the account’s one-time key makes. The optional limit is a decimal string.";
-const NOTES: Request = ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"];
+const NOTES: Request = ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms. HTTP 202 leaves the outcome open. Keep the signed packet and check settled notes before placing another order.", "trading/a-private-order", "flow-order"];
 const REQUESTS: Record<Thing["kind"], Request> = {
   // The pool trades with the orders of private notes alone.
   pool: NOTES,

@@ -19,7 +19,7 @@ import assert from "node:assert/strict";
 import { observeClaim } from "./credential-credit.mjs";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, checkClearing, swapAnswer, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { agentProof } from "../src/lib/agent_proof.ts";
 import { address32, base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
@@ -355,10 +355,10 @@ try {
     await receipt.or(failed).first().waitFor();
     if (await failed.count()) throw new Error(await failed.innerText());
     const result = await receipt.innerText();
-    assert.doesNotMatch(result, /Unconfirmed|expired/i);
+    assert.doesNotMatch(result, /expired/i);
     let settledResponse = await swapResponse();
-    const firstBody = await settledResponse.json();
-    if (settledResponse.ok() && firstBody?.ok?.waits) {
+    const firstBody = await swapAnswer(settledResponse, nodeUrl, net.vault, TIMEOUT_MS);
+    if (firstBody.ok.waits) {
       // K = 3 non-public orders (standing maker not counted): wait runs out, then owner explicitly signs trade_now.
       const tradeNowBtn = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
       await tradeNowBtn.waitFor();
@@ -370,7 +370,7 @@ try {
       await approve.click();
       settledResponse = await retryResponse(TIMEOUT_MS);
     }
-    await checkClearing(settledResponse, nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
+    await checkClearing(settledResponse, nodeUrl, beforeSwap, net, TIMEOUT_MS, owner);
     await shot("05-flow-order-done");
     step(`submitted confidential FlowCurveOrder from incognito embedded wallet in ${((Date.now() - swapStart) / 1000).toFixed(1)} s: ${result}`);
   } else {

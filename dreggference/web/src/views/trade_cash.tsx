@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Actions for one resolved object. A changed identity always starts a new draft.
 import { For, type JSX, Show, batch, createMemo, createSignal } from "solid-js";
-import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
+import { Unconfirmed, unconfirmed, type Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
 import { FlowSettlement } from "./flow_settlement";
@@ -225,11 +225,12 @@ function FlowCurveInstrument(p: Desk & { stop?: string | undefined; pool: { lamp
         const terms = `Give ${sell ? token(t.amountAtoms) : sol(t.amountAtoms)}, minimum ${sell ? sol(t.leastAtoms) : token(t.leastAtoms)}`;
         setReceipts(prev => [...prev, `${terms} · ${entry.status === "unconfirmed" ? "Unconfirmed. " : ""}${plainly(entry.detail, asset)}`]);
         if (entry.status === "unconfirmed") {
-          throw new Error("Check this order in Activity before retrying just its terms.");
+          throw new Unconfirmed("Check this order in Activity. Do not submit it again.");
         }
       } catch (e) {
         if (!receipts().length) throw e;
         setPaused(true);
+        if (unconfirmed(e)) throw e;
         throw new Error(`Stopped after ${receipts().length} of ${tranches.length} orders. ${said(e)}`);
       }
     }

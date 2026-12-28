@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
+import { swapId, swapAnswer } from "./swap-observer.mjs";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -79,7 +80,8 @@ test("the recorded proof network opens in the wallet with its own bridge, member
   assert.notEqual(pin.relays.first.seat, pin.relays.second.seat);
   assert.match(pin.tickets, /^[0-9a-f]{64}$/);
   assert.equal(pin.flow.keeper, pin.sequencer);
-  assert.deepEqual(recorded.flow.proofWindow, { first: "0", endExclusive: "1" });
+  assert.deepEqual(recorded.flow.proofWindow, { first: "0", endExclusive: "1", required: false });
+  assert.deepEqual(pin.flow.proofWindow, recorded.flow.proofWindow, "the wallet pins the complete coverage declaration");
   assert.match(recorded.agentShape, /^[0-9a-f]{64}$/);
   assert.ok(recorded.agentBeacon.roots.length && recorded.agentBeacon.holders.length);
 
@@ -140,7 +142,11 @@ test("only the selected request and a matching settled batch pass the gate", asy
   await assert.rejects(readyNode(site, undefined, 100), /first settled batch/);
   l1 = 1;
   const context = new EventEmitter();
-  const reply = { ok: () => true, json: async () => ({ ok: receipt }), request: () => ({ postDataJSON: () => packet }) };
+  const network = { vault: "07".repeat(32), flow: { epochKey: "test" } };
+  const wire = Buffer.from(JSON.stringify(packet));
+  const reply = { status: () => 200,
+    json: async () => ({ ok: receipt, receipt: swapId(network.vault, "/swap", wire), seq: "2", state: "included" }),
+    request: () => ({ url: () => url + "/swap", postDataBuffer: () => wire, postDataJSON: () => packet }) };
   const capture = observeSwap(context, url);
   context.emit("response", reply);
   context.emit("request", { method: () => "POST", url: () => site + "/swap" });
@@ -156,14 +162,47 @@ test("only the selected request and a matching settled batch pass the gate", asy
   setTimeout(() => context.emit("request", { method: () => "POST", url: () => url + "/swap", response: () => reply }), 300);
   await assert.rejects(observeSwap(context, url)(), /did not submit/);
   assert.equal(await late(5_000), reply);
-  const check = () => checkClearing(reply, url, before, "test", 100);
+  const check = () => checkClearing(reply, url, before, network, 100);
   state = { batches: "3", of: { spent: [input], leaves: [receipt.money, "other"] }, cleared: { seq: "2", amount: "1", filled: 2 } };
   await assert.rejects(check(), /nullifier/);
   state.of.leaves.push(receipt.goods);
   await assert.rejects(check(), /L1 to settle/);
   l1 = 3;
   await check();
-  await assert.rejects(checkClearing(reply, url, state, "test", 100), /replayed/);
+  await assert.rejects(checkClearing(reply, url, state, network, 100), /replayed/);
+});
+
+test("the demo waits through arrival and a resting order without reposting the packet", async t => {
+  const vault = "07".repeat(32), bytes = Buffer.from('{ "spend": "ab" }');
+  const id = swapId(vault, "/swap/keeper", bytes);
+  const utf8 = Buffer.from('{"until":"7","memo":"snow 雪"}');
+  assert.equal(swapId("ab".repeat(32), "/swap", utf8), "dabcdd0de9f6f14d0a2aaea420cccdcd7221ba1051739980688053968da37308");
+  assert.equal(swapId("ab".repeat(32), "/swap/keeper", utf8), "c8a94e522560a32cbb77df35e75533f2722404778f04eef1fe1ed2760dc7a831");
+  assert.notEqual(id, swapId(vault, "/swap", bytes));
+  assert.notEqual(id, swapId(vault, "/swap/keeper", Buffer.from('{"spend":"ab"}')));
+  const asked = [];
+  const server = createServer(async (q, r) => {
+    asked.push([q.method, q.url, JSON.parse(Buffer.concat(await Array.fromAsync(q)).toString())]);
+    const ok = asked.length === 1 ? { waits: true } : receipt;
+    r.end(JSON.stringify({ ok, receipt: id, state: "included", seq: String(asked.length) }));
+  }).listen(0, "127.0.0.1");
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  await once(server, "listening");
+  const url = "http://127.0.0.1:" + server.address().port;
+  const pending = { receipt: id, state: "received" };
+  const response = { status: () => 202, request: () => ({ url: () => url + "/swap/keeper", postDataBuffer: () => bytes }),
+    json: async () => ({ pending }) };
+  for (const bad of [{ pending, ok: receipt }, { pending: { ...pending, receipt: "ab".repeat(32) } }]) {
+    await assert.rejects(swapAnswer({ ...response, json: async () => bad }, url, vault, 100), /invalid pending/);
+  }
+  for (const ok of [{}, { money: "01", goods: "02" }, { waits: true, met: "false" }, { pendingSelfSettle: true, escrowCm: "ab" }]) {
+    const bad = { ...response, status: () => 200, json: async () => ({ receipt: id, state: "included", seq: "2", ok }) };
+    await assert.rejects(swapAnswer(bad, url, vault, 100), /exact order/);
+  }
+  const answer = await swapAnswer(response, url, vault, 5000, true);
+  assert.deepEqual(answer.ok, receipt);
+  assert.equal(answer.seq, "2");
+  assert.deepEqual(asked, Array(2).fill(["POST", "/swap/status", { receipt: id }]));
 });
 
 test("a 503 reading the next batch needs a later successful read of that URL", () => {

@@ -4,7 +4,7 @@
 import type { NodeDesk, NodeTree } from "./credentials.ts";
 import type { Published } from "./tape.ts";
 import { readState } from "./record-history.ts";
-import { encode, hex } from "./wire.ts";
+import { concat, encode, hex, unhex } from "./wire.ts";
 
 /** For how many slots after the next one a one-time key signs. A batch is a slot. Whichever batch up to the last of them takes the action, one key signed it once: so what waited at the
  *  door, or missed its batch, is sent again as it is (`GOOD_FOR` in the node's journey.rs). */
@@ -51,7 +51,44 @@ function refusal(why: string): Error {
 /** What a node says of the ledger while it has not yet taken in the batch that L1 has just settled (`core.rs`, `lacks_state`). A moment later it answers. */
 const NOT_YET = /the state of this ledger yet: ask again$/;
 
-async function asked(url: string, what: string, body: string | undefined, wait: number): Promise<Record<string, unknown>> {
+type SwapRoute = { path: "/swap" | "/swap/keeper"; vault: string | undefined };
+
+// Only the four results emitted by the Flow order path can finish
+// submission. A transport success without a result leaves the packet live.
+export function swapResult(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  if (["pending", "error", "taken", "receipt"].some(k => k in r)) return false;
+  const commitment = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  if ("waits" in r) return !("money" in r || "goods" in r || "pendingSelfSettle" in r) &&
+    (r.waits === true && (r.met === undefined || r.met === false) || r.waits === false && r.met === false);
+  if ("pendingSelfSettle" in r) return r.pendingSelfSettle === true && !("money" in r || "goods" in r) &&
+    (r.escrowCm === undefined || commitment(r.escrowCm));
+  return commitment(r.money) && commitment(r.goods) && r.money !== r.goods;
+}
+
+/** Match the producer's SSQSWAP1 framing locally. The wallet never
+ * transmits a receipt, even when a gateway has lost its reply. */
+async function checkSwapReply(route: SwapRoute, body: string, status: number, v: Record<string, unknown>) {
+  if ((status >= 200 && status < 300 && status !== 200) || "pending" in v)
+    throw new Unanswered("The order has no confirmed reply yet.");
+  if (status === 200 && ("error" in v || !swapResult(v.ok)))
+    throw new Unanswered("The node did not return a complete order result.");
+  // Older nodes return the result alone. A partial new envelope cannot
+  // fall back to this case.
+  if (!("receipt" in v || "state" in v || "seq" in v)) return;
+  const included = status === 200 && v.state === "included" &&
+    typeof v.seq === "string" && /^(0|[1-9][0-9]{0,19})$/.test(v.seq) && BigInt(v.seq) < (1n << 64n);
+  const rejected = status === 400 && v.state === "rejected" && typeof v.error === "string" && !("ok" in v);
+  const mismatch = new Unanswered("The receipt does not match the submitted order.");
+  if ((!included && !rejected) || !route.vault || !/^[0-9a-f]{64}$/.test(route.vault)) throw mismatch;
+  const enc = new TextEncoder();
+  const bytes = concat([enc.encode("SSQSWAP1"), unhex(route.vault), enc.encode(route.path), Uint8Array.of(0), enc.encode(body)]);
+  const digest = await crypto.subtle.digest("SHA-256", bytes).catch(() => { throw mismatch; });
+  if (v.receipt !== hex(new Uint8Array(digest))) throw mismatch;
+}
+
+async function asked(url: string, what: string, body: string | undefined, wait: number, swap?: SwapRoute): Promise<Record<string, unknown>> {
   for (let asks = 1; ; asks++) {
     let r: Response;
     try {
@@ -60,6 +97,7 @@ async function asked(url: string, what: string, body: string | undefined, wait: 
     } catch (e) { throw new Unanswered(what + (e instanceof DOMException && e.name === "TimeoutError" ? " did not answer in time." : " does not answer.")); }
     const v: unknown = await r.json().catch(() => undefined);
     if (!v || typeof v !== "object") throw new Unanswered(`${what} answered ${r.status} and nothing that can be read.`);
+    if (swap && body !== undefined) await checkSwapReply(swap, body, r.status, v as Record<string, unknown>);
     const error = (v as { error?: unknown }).error;
     // The node asks to be asked again, so a reading is: a page that showed this as an error would drop what it shows, and a form with it. What is sent is not sent twice.
     if (body === undefined && asks < 8 && typeof error === "string" && NOT_YET.test(error)) { await new Promise(done => setTimeout(done, 250)); continue; }
@@ -476,10 +514,10 @@ export type ProgramQuote = { address_hex: string; account: (number | string)[]; 
 export class Node {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "node's address"); }
-  async #ask<T>(path: string, body?: string, wait = body === undefined ? LOOK : ACT): Promise<T> {
+  async #ask<T>(path: string, body?: string, wait = body === undefined ? LOOK : ACT, vault?: string): Promise<T> {
     // A look can be made again. What is handed in cannot: who hands it in says what to do when nobody answers.
     const again = async (left: readonly number[]): Promise<Record<string, unknown>> => {
-      try { return await asked(this.url + path, "The node", body, wait); } catch (e) {
+      try { return await asked(this.url + path, "The node", body, wait, path === "/swap" || path === "/swap/keeper" ? { path, vault } : undefined); } catch (e) {
         if (body !== undefined || !(e instanceof Unanswered) || left[0] === undefined) throw e;
         await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
       }
@@ -577,14 +615,14 @@ export class Node {
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */
-  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/exit", body: Record<string, unknown>): Promise<T> {
+  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/exit", body: Record<string, unknown>, vault?: string): Promise<T> {
     // The public faucet accepts a diversified address. Keep the optional
     // directory key local. Faucet records use the legacy recovery path.
     const base = 2 * (16 + 4 * 384 + 32);
     if (path === "/faucet" && typeof body.address === "string" && body.address.slice(base, base + 16) === "535351464d443031") {
       body = { ...body, address: body.address.slice(0, base) };
     }
-    return this.#ask(path, JSON.stringify(encode(body)));
+    return this.#ask(path, JSON.stringify(encode(body)), ACT, vault);
   }
   /** Lamports of the network's faucet: into the account at `address` here, and to the address `to` on Solana. */
   lamports(address: string, to: string): Promise<{ signature: string; lamports: string; above: string }> { return this.#ask("/faucet", JSON.stringify({ address, to })); }

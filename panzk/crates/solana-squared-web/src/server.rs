@@ -193,12 +193,18 @@ impl Front {
         if method == Method::GET {
             return self.nodes.look(path, wait).await;
         }
+        if path == crate::net::swap::STATUS {
+            return self.nodes.swap_status(body).await;
+        }
+        if matches!(path, "/swap" | "/swap/keeper") {
+            let pinned = !elsewhere(path, &body);
+            return self.nodes.submit_swap(path, body, pinned).await;
+        }
         if !elsewhere(path, &body) {
             return self.nodes.only(method, path, body, wait).await;
         }
-        // For `/swap`, `elsewhere` already verified `!opened(&body)`; avoid reparsing multi-MB proofs.
         let same = body.clone();
-        self.nodes.act(path, body, wait, || path == "/swap" || runs_once(path, &same)).await
+        self.nodes.act(path, body, wait, || runs_once(path, &same)).await
     }
 
     /// Forward the live recovery file (`SSQEND01`, `application/octet-stream`) directly from the configured follower without JSON wrapping or stale caching.

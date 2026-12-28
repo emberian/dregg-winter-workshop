@@ -9,7 +9,7 @@ import { actionMethod, flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Entry } from "../../wallet-ext/src/ledger";
-import type { Cleared, ClearedFlow } from "../../wallet-ext/src/node";
+import { Unconfirmed, type Cleared, type ClearedFlow } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
@@ -266,7 +266,7 @@ export function CheckOrder(p: { session: Session; entry: Entry }) {
 export function Activity(p: { session: Session }) {
   return <Show when={p.session.view()?.activity.length}><Panel title="Activity">
     <ul class="log"><For each={p.session.view()!.activity.filter((e, i) => i < 10 || e.offer || e.draft)}>{e => <li data-is={e.status}>
-      <strong>{e.title}</strong><span>{e.status === "working" ? "under way" : <>{e.seq !== undefined && <a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>} {ago(e.at)}</>}</span><p>{plainly(e.detail, p.session.asset())}</p>
+      <strong>{e.title}</strong><span>{e.status === "working" ? "under way" : <>{e.status === "unconfirmed" && (e.offer || e.draft) && "Unconfirmed · "}{e.seq !== undefined && <a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>} {ago(e.at)}</>}</span><p>{plainly(e.detail, p.session.asset())}</p>
       <CheckOrder session={p.session} entry={e} />
     </li>}</For></ul>
   </Panel></Show>;
@@ -318,7 +318,10 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
     if (error || !n || !l) throw new Error(error ?? "Check the order.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
-    return p.session.act(x => x.swap(sell(), n, l, other || undefined, keeper()));
+    const entry = await p.session.actEntry(x => x.swap(sell(), n, l, other || undefined, keeper()));
+    const detail = plainly(entry.detail, p.session.asset());
+    if (entry.status === "unconfirmed") throw new Unconfirmed(detail);
+    return detail;
   });
   const has = () => p.hand.held(!sell());
   const short = () => { const n = give(), h = has(); return n !== undefined && h !== undefined && n > h; };

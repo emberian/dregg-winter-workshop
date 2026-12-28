@@ -84,6 +84,23 @@ fn ask(method: &str, url: &str, body: Option<&Value>) -> Result<Value, String> {
     }
 }
 
+/// Preserve the assertions on the actual batch result. A 202 cannot
+/// satisfy any of them, even when a proxy attaches an ok field.
+fn await_swap(base: &str, vault: [u8; 32], body: &Value) -> Result<Value, String> {
+    use solana_squared_node::net::swap::{Packet, Observation};
+    let mut packet = Packet::new(&vault, body);
+    let begun = Instant::now();
+    loop {
+        match packet.advance(base) {
+            Observation::Included { result, .. } => return Ok(result),
+            Observation::Rejected(e) => return Err(e),
+            Observation::Busy | Observation::Received | Observation::Unknown => {}
+        }
+        assert!(begun.elapsed() < PATIENCE, "no exact swap result");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 // --- The network ---
 
 /// The processes of a network, and who watches it from its start to its end ([`solana_squared_node::watch`]). It is told what a test does to a node.
@@ -275,6 +292,7 @@ impl Net {
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
+        if path == "/swap" { return await_swap(&self.gateway, self.m().vault_address()?, body); }
         ask("POST", &format!("{}{path}", self.gateway), Some(body))
     }
 

@@ -31,7 +31,7 @@ const url = "http://127.0.0.1:" + (base + 2), node = new Node(url);
 const rpc = new Solana("http://127.0.0.1:" + base);
 const bytes = await readFile(join(modules, "wallet.wasm"));
 const load = () => readFile(join(modules, "prover.wasm"));
-const openings = [], sent = [], times = [];
+const openings = [], sent = [], times = [], replies = new Map();
 const magic = Buffer.from("FLOWCAP1").toString("hex");
 
 async function trader() {
@@ -177,6 +177,13 @@ function inspect(input, init) {
       assert.ok(body.proof);
     }
     sent.push(body);
+    if (pathname === "/swap" || pathname === "/swap/keeper") {
+      return fetchReal(input, init).then(async r => {
+        const answer = await r.clone().json();
+        replies.set(body.payout.commitment, { status: r.status, answer });
+        return r;
+      });
+    }
   } else {
     assert.ok(["/status", "/credentials", "/state", "/network", "/pool/buckets", "/next", "/relays"].includes(pathname)
       || /^\/light\/batch\/\d+$/.test(pathname), "unexpected read " + pathname);
@@ -239,11 +246,47 @@ async function run() {
   const sell = party => party.ledger.swap(true, goods, cost(46n), undefined, false, { recursiveSpend: true });
   globalThis.fetch = watched;
   assert.ok(BigInt(await a.ledger.quote(false, budget)) > 0n);
+  // Wait on the full public state only. A local receipt alone cannot
+  // establish the window entry needed by either interruption control.
+  const arrived = async (response, order) => {
+    const v = await response.clone().json();
+    if (response.status === 202) {
+      assert.equal(v.pending?.state, "received");
+      assert.equal(v.ok, undefined);
+    } else {
+      assert.equal(response.status, 200);
+      assert.equal(v.ok?.waits, true);
+    }
+    await until("this exact order in the waiting window", async () =>
+      (await node.state()).window.some(w => !w.shut && w.intent === order.payout.commitment && w.until === order.until));
+  };
+  const included = async (entry, order) => {
+    assert.equal(entry.offer.intent, order.payout.commitment);
+    assert.equal(entry.offer.until, order.until);
+    assert.equal(entry.offer.nullifier, order.spend.slice(64, 128));
+    const { status, answer } = replies.get(entry.offer.intent);
+    if (status === 202) {
+      assert.equal(entry.status, "unconfirmed");
+      assert.equal(answer.pending?.state, "received");
+      assert.equal(answer.ok, undefined);
+    } else {
+      assert.equal(status, 200);
+      assert.equal(entry.status, "done");
+    }
+    await until("this offer waiting or spent", async () => {
+      const s = await node.state();
+      return s.window.some(w => !w.shut && w.intent === entry.offer.intent && w.until === entry.offer.until)
+        || s.of.spent.includes(entry.offer.nullifier) && s.of.leaves.includes(order.change.commitment);
+    });
+  };
   // Lose the activity write *after* the node acknowledged the order. This
   // is a different failure from dropping the HTTP reply itself.
   globalThis.fetch = async (...args) => {
     const r = await watched(...args);
-    if (new URL(args[0]).pathname === "/swap" && r.ok) a.interrupt();
+    if (new URL(args[0]).pathname === "/swap") {
+      await arrived(r, sent[0]);
+      a.interrupt();
+    }
     return r;
   };
   await assert.rejects(buy(a), /interrupted after \/swap/);
@@ -261,7 +304,8 @@ async function run() {
   // no second proof and no second spend.
   globalThis.fetch = async (...args) => {
     const r = await watched(...args);
-    if (new URL(args[0]).pathname === "/swap" && r.ok) {
+    if (new URL(args[0]).pathname === "/swap") {
+      await arrived(r, sent[1]);
       await r.arrayBuffer();
       throw new Error("lost seller reply");
     }
@@ -277,7 +321,7 @@ async function run() {
   // Two non-public Private orders must still wait (K = 3 non-public orders required).
   assert.equal((await node.state()).pendingFlowSettles?.length ?? 0, 0, "two non-public private orders must not clear");
   const third = await sell(c);
-  assert.equal(third.status, "done");
+  await included(third, sent[2]);
   assert.equal(sent.length, 3);
   const state = await until("clearing", async () => {
     const s = await node.state();
@@ -331,14 +375,14 @@ async function run() {
   // the light client for b while back and c stay owner-collected (3 non-public orders).
   delegated = true;
   const second = await buy(b, true);
-  assert.equal(second.status, "done");
+  await included(second, sent[4]);
   assert.ok(second.offer.delegated && !delegated);
   await b.wallet.lock();
   const other = await sell(back);
-  assert.equal(other.status, "done");
+  await included(other, sent[5]);
   await back.wallet.lock();
   const companion = await buy(c);
-  assert.equal(companion.status, "done");
+  await included(companion, sent[6]);
   await c.wallet.lock();
   const paid = await until("unattended payout", async () => {
     const s = await node.state();
