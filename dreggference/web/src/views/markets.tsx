@@ -150,8 +150,8 @@ export function Markets(p: {
         </section></Show>
         <For each={publicHalls(x())}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
         <Show when={closed()}><p class="notice" role="status">
-          <Show when={kind === "claims" && x().claims.some(c => c.of.address === address &&
-            marketReady(chain, x(), "scoringDealer", c.dealer?.address, c.dealer))}
+          <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer &&
+            marketReady(chain, x(), "scoringDealer", c.dealer.address, c.dealer))}
             fallback={<>{kind === "claims" ? "Private claim orders are unavailable here." : kind === "new" ?
               "Opening a private claim market is unavailable here." : "Trading needs current proof support for this account."} <a href="#/markets/notes">Trade where you can</a></>}>
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
