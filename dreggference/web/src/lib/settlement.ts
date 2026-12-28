@@ -2,7 +2,7 @@
 import type { Markets, NodeState, ProofMode, VenueStatus } from "../../wallet-ext/src/node";
 import type { Thing } from "../objects";
 import type { Chain } from "../chain";
-import { actionReadiness, type Method, settlementMethod, snapshotMethod, venueMode } from "../../wallet-ext/src/readiness.ts";
+import { actionReadiness, type Method, type Readiness, settlementMethod, snapshotMethod, venueMode } from "../../wallet-ext/src/readiness.ts";
 
 export const methodLabel = {
   proof: "Proof settlement",
@@ -32,11 +32,11 @@ export function marketReady(chain: Chain, markets: Markets, venue: string, addre
 
 /** Flow shares the notes account with other operations. A pool or a different
  * venue at the same address cannot vouch for this order. */
-export function flowProof(state: Pick<NodeState, "of" | "venueProofs" | "l1Proved"> | undefined) {
+export function flowReadiness(state: Pick<NodeState, "of" | "venueProofs" | "l1Proved"> | undefined): Readiness {
   const of = state?.of;
-  if (!of || !state) return false;
-  return actionReadiness("proof", "flowCurve", of.account, of, state) === "available";
+  return of && state ? actionReadiness("proof", "flowCurve", of.account, of, state) : "unknown";
 }
+export const flowProof = (state: Parameters<typeof flowReadiness>[0]) => flowReadiness(state) === "available";
 
 /** A network without positive proof evidence offers no trading fallback. */
 export function takesActs(proved: boolean, mode: unknown): boolean {

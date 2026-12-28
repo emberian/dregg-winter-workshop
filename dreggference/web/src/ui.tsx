@@ -517,8 +517,9 @@ export const Outcome = (p: { of: Doing }) => {
   );
 };
 /** Whether `open` has held since this was shown. After each batch nothing counts as ready for a moment, until the light client has the batch too. A form that stood under that condition was
- * made anew then, and lost what was typed in it or what came of it. It stays by this one, and asks for the condition itself before it does anything. */
-export const onceOpen = (open: () => boolean) => createMemo<boolean>(was => was || open(), false);
+ * made anew then, and lost what was typed in it or what came of it. It stays by this one, and asks for the condition itself before it does anything.
+ * `shut` is a refusal that is no matter of a moment: it closes the form, until `open` holds again. */
+export const onceOpen = (open: () => boolean, shut: () => boolean = () => false) => createMemo<boolean>(was => !shut() && (was || open()), false);
 
 export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean; children?: JSX.Element }) {
   // Solid reads `of={doing(...)}` anew at every use: each would be another action, and what this one says would be in none of them.

@@ -33,7 +33,7 @@ import {
   onceOpen,
 } from "../ui";
 import { watchProposal } from "../lib/next_proposal";
-import { Cash, privateOrders } from "./cash";
+import { Cash, privateOrders, privateOrdersRefused } from "./cash";
 import { Markets } from "./markets";
 
 type Desk = { chain: Chain; session: Session };
@@ -72,7 +72,7 @@ function Actions(p: ObjectActions) {
       return of && (kind === "balance" || address === of.account);
     };
     const proposal = watchProposal(chain, () => kind === "notes" && !!current() && privateOrders(chain));
-    const stop = proposal.stop, split = onceOpen(() => privateOrders(chain));
+    const stop = proposal.stop, split = onceOpen(() => privateOrders(chain), () => privateOrdersRefused(chain));
     const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>
       <Show when={kind === "balance"}><h1>Private notes</h1></Show>

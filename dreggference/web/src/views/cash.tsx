@@ -5,7 +5,7 @@ import { FlowSettlement } from "./flow_settlement";
 import { StreamingTabs } from "./streaming_tabs";
 import { WayOut } from "./way_out";
 import type { Chain } from "../chain";
-import { actionMethod, flowProof } from "../lib/settlement";
+import { actionMethod, flowProof, flowReadiness } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Entry } from "../../wallet-ext/src/ledger";
@@ -29,6 +29,11 @@ const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to S
 
 export function privateOrders(chain: Chain) {
   return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && actionMethod(chain) === "proof" && flowProof(chain.state());
+}
+/** Whether they are refused, and not only unknown until the light client has the newest batch. */
+export function privateOrdersRefused(chain: Chain) {
+  const method = actionMethod(chain);
+  return method === "unsupported" || (method === "proof" && flowReadiness(chain.state()) === "unsupported");
 }
 
 export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string; stop?: string | undefined; check?: (() => void) | undefined }) {
@@ -83,7 +88,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
       else location.hash = "#/you/notes";
     },
   };
-  const trade = () => privateOrders(chain), orders = onceOpen(trade);
+  const trade = () => privateOrders(chain), orders = onceOpen(trade, () => privateOrdersRefused(chain));
   const notesURL = () => "#/markets/notes/" + base58(chain.state()!.of!.account);
   return <div class="stage">
     <div class="stage-head">

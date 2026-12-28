@@ -84,11 +84,16 @@ try {
       swap: async (...args) => { calls.push(args); return reply(); },
       goods: async () => [], basket: record("public"), sealedBasket: record("sealed"),
     };
-    const editor = () => render(() => FlowCurveInstrument({ chain, session, pool: { lamports: 64n, tokens: 1n } }), root);
+    // Solana checks the proofs of this account of notes. Without that the form sends nothing.
+    const verified = { ...chain, state: () => ({ ...chain.state(), of: { account: "cc".repeat(32), asset: "1", proofMode: "l1_proof" } }) };
+    const editor = (chain = verified) => render(() => FlowCurveInstrument({ chain, session, pool: { lamports: 64n, tokens: 1n } }), root);
     const submit = () => el('[aria-label="Order breakdown"] .go button');
     const amount = () => el('[aria-label="Price limits"] input');
     const direction = () => el('[aria-label="Direction"] button:last-child');
-    let dispose = editor();
+    let dispose = editor(chain);
+    input(amount(), "1.5"); submit().click(); await tick();
+    check("an account without a proof takes no order", submit().disabled && !calls.length);
+    dispose(); dispose = editor();
     for (const value of ["", "1,500", "1.0000000001"]) {
       input(amount(), value); submit().click();
       check("invalid SOL: " + JSON.stringify(value), submit().disabled && !calls.length);

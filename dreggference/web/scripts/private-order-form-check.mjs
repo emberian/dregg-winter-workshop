@@ -18,7 +18,7 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
         if (source === "../flow-order") return "\0quotes";
       },
       load(id) {
-        if (id === "\0readiness") return 'export const actionMethod = () => window.verified() ? "proof" : "unknown", flowProof = () => true;';
+        if (id === "\0readiness") return 'export const actionMethod = () => window.verified() ? "proof" : "unknown", flowProof = () => !window.refused(), flowReadiness = () => window.refused() ? "unsupported" : "available";';
         if (id === "\0quotes") return "export const lotSize = () => 1n, flowQuote = (_, sell, n) => ({ pays: n * 2n }), flowLot = () => ({ cost: 1n }), flowLimit = () => ({ fee: 5000n });";
       },
       transform(code, id) {
@@ -44,7 +44,8 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
     // Whatever the form asks that this test says nothing of is an empty answer.
     const answers = of => new Proxy(of, { get: (x, k) => k in x ? x[k] : () => undefined });
     const [verified, setVerified] = createSignal(true);
-    window.verified = verified;
+    const [refused, setRefused] = createSignal(false);
+    window.verified = verified; window.refused = refused;
     const account = "11".repeat(32), state = { batches: "7", commitment: "c", light: "l", pool: { lamports: "1000000000000", tokens: "1000000000000" }, of: { account, asset: "5", recordsWhole: true, records: [] } };
     const network = { name: "Test", vault: "v", instance: "i", anchor: "a", flow: {} }, link = { is: "up" };
     const chain = answers({ url: () => "http://node", network: () => network, state: () => state, status: () => ({}), link: () => link, light: () => undefined, runs: () => ({}) });
@@ -86,6 +87,8 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
     check("also when the wallet's list is read again", [...root.querySelectorAll("li button")].some(b => b.disabled && b.innerText.startsWith("Proving")));
     acted.reject(Error("The node does not answer.")); await tick();
     check("and why it did not go", root.querySelector('li .outcome[data-is="failed"]')?.innerText.includes("The node does not answer."));
+    setRefused(true); await tick();
+    check("the form closes when Solana no longer checks this account's proofs", !give() && !go() && root.innerText.includes("Private orders are unavailable"));
     drop();
     return passed;
   });
