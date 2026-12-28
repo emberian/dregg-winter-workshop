@@ -816,6 +816,145 @@ theorem wiring_spec (x u : Nat → Lin) (β : Lin) (hx : ∀ i, Own (x i)) (hu :
   dsimp only
   rw [(vlanes b hb).2, vt _ (piSrc_lt b hb)]
 
+/-! ## The powers of `s` -/
+
+omit hd in
+/-- A fold over `0, …, n - 1` whose step `k` takes an invariant at `k` to one at `k + 1`. -/
+theorem Spec.foldlM_range {β : Type} {f : β → Nat → B β} (I : Nat → β → Prop)
+    (h : ∀ k acc, Spec d w lane (f acc k) fun b => I k acc → I (k + 1) b) :
+    ∀ n init, Spec d w lane ((List.range n).foldlM f init) fun b => I 0 init → I n b
+  | 0, init => by simp only [List.range_zero, List.foldlM_nil]; exact .pure id
+  | n + 1, init => by
+    rw [List.range_succ, List.foldlM_append]
+    refine .bind (Spec.foldlM_range I h n init) fun acc => ?_
+    simp only [List.foldlM_cons, List.foldlM_nil, bind_pure]
+    exact (h n acc).weaken fun b hb h0 hi => hb (h0 hi)
+
+omit hd in
+theorem at'_snoc (a : List Lin) (v : Lin) (j : Nat) :
+    at' (a ++ [v]) j = if j < a.length then at' a j else if j = a.length then v else zero := by
+  unfold at'
+  by_cases h1 : j < a.length
+  · rw [if_pos h1, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left h1]
+  · rw [if_neg h1, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega)]
+    by_cases h2 : j = a.length
+    · subst h2; simp
+    · rw [if_neg h2, List.getElem?_eq_none (by simp; omega)]; rfl
+
+omit hd in
+theorem Own.frob {a : Lin} (h : Own a) (k : Nat) : Own (frob k a) := Own.canon fun t ht => by
+  obtain ⟨t0, h0, rfl⟩ := List.mem_map.1 ht
+  exact h t0 h0
+
+omit hd in
+theorem pow_double (x : F) (m n : Nat) (h : n = m + m) : (x ^ m) ^ 2 ^ 1 = x ^ n := by
+  subst h
+  rw [TraceRows.pow_add' x m m, Nat.pow_one, Semiring.pow_succ, Semiring.pow_succ, Semiring.pow_zero]
+  grind
+
+/-- What the table of powers holds after `k` steps. -/
+def PowInv (d : Decode F) (w : Seg) (lane : Nat) (s : Lin) (k : Nat) (pw : List Lin) : Prop :=
+  pw.length = k + 2 ∧ at' pw 0 = unit ∧ ∀ b, 1 ≤ b → b < k + 2 →
+    Own (at' pw b) ∧ (at' pw b).const = {} ∧ ∀ l, On lane l → E d w l (at' pw b) = E d w l s ^ b
+
+/-- **The powers** `s ^ b`, `b < 24`. -/
+theorem powers_spec (s : Lin) (hs : Own s) (hc : s.const = {}) :
+    Spec d w lane (powers s) fun pw => pw.length = 24 ∧ at' pw 0 = unit ∧ ∀ b, 1 ≤ b → b < 24 →
+      Own (at' pw b) ∧ (at' pw b).const = {} ∧ ∀ l, On lane l → E d w l (at' pw b) = E d w l s ^ b := by
+  unfold powers
+  refine (Spec.foldlM_range (PowInv d w lane s) (fun k pw => ?_) 22 [unit, s]).weaken fun pw h => h ⟨rfl, rfl, fun b h1 h2 => ?_⟩
+  · dsimp only
+    have snoc : ∀ v : Lin, PowInv d w lane s k pw → (Own v ∧ v.const = {} ∧ ∀ l, On lane l → E d w l v = E d w l s ^ (k + 2)) →
+        PowInv d w lane s (k + 1) (pw ++ [v]) := by
+      intro v hI hv
+      obtain ⟨hlen, h0, hpw⟩ := hI
+      refine ⟨by rw [List.length_append, hlen]; rfl, by rw [at'_snoc, if_pos (by omega)]; exact h0, fun b h1 h2 => ?_⟩
+      rw [at'_snoc]
+      by_cases e : b < pw.length
+      · rw [if_pos e]; exact hpw b h1 (by omega)
+      · rw [if_neg e, if_pos (by omega)]
+        obtain rfl : b = k + 2 := by omega
+        exact hv
+    split
+    · next hodd =>
+      refine .bind (mul_spec hd _ _) fun v => .pure fun hv hI => snoc v hI ⟨hv.1, hv.2.1, fun l hl => ?_⟩
+      have e1 := hv.2.2 l hl
+      dsimp only at e1
+      rw [e1, (hI.2.2 (k + 2 - 1) (by omega) (by omega)).2.2 l hl, show k + 2 = (k + 2 - 1) + 1 by omega,
+        Semiring.pow_succ]
+      grind
+    · next heven =>
+      have hh : 1 ≤ (k + 2) / 2 ∧ (k + 2) / 2 < k + 2 := by omega
+      have fin : ∀ base : Lin, PowInv d w lane s k pw → Own base → base.const = {} →
+          (∀ l, On lane l → E d w l base = E d w l s ^ ((k + 2) / 2)) → PowInv d w lane s (k + 1) (pw ++ [frob 1 base]) :=
+        fun base hI o c e => snoc _ hI ⟨o.frob 1, c, fun l hl => by
+          rw [E_frob hd l 1 base c, e l hl]
+          exact pow_double _ _ _ (by omega)⟩
+      split
+      · exact .bind (copy_spec hd _) fun base => .pure fun hv hI => fin base hI hv.1 hv.2.1 fun l hl =>
+          (hv.2.2 l hl).trans ((hI.2.2 _ hh.1 hh.2).2.2 l hl)
+      · simp only [pure_bind]
+        exact .pure fun hI => fin _ hI (hI.2.2 _ hh.1 hh.2).1 (hI.2.2 _ hh.1 hh.2).2.1 (hI.2.2 _ hh.1 hh.2).2.2
+  · obtain rfl : b = 1 := by omega
+    refine ⟨hs, hc, fun l _ => ?_⟩
+    show E d w l s = E d w l s ^ 1
+    rw [Semiring.pow_succ, Semiring.pow_zero]
+    grind
+
+/-! ## The product polynomial at `s`, and the packing weights -/
+
+omit hd in
+theorem S_succ_left (f : Nat → F) : ∀ n, S (n + 1) f = f 0 + S n fun j => f (j + 1)
+  | 0 => by simp only [S]; grind
+  | n + 1 => by rw [S, S_succ_left f n, S]; grind
+
+/-- What Horner's rule holds after `k` steps from the top coefficient. -/
+def HornerInv (d : Decode F) (w : Seg) (lane : Nat) (s : Lin) (u : Nat → Lin) (k : Nat) (h : Lin) : Prop :=
+  k ≤ 46 → ∀ l, On lane l → E d w l h = S (k + 1) fun j => E d w l (u (46 - k + j)) * E d w l s ^ j
+
+/-- **The product polynomial at `s`** by Horner's rule over its 47 coefficients. -/
+theorem horner_spec (s : Lin) (u : Nat → Lin) :
+    Spec d w lane ((List.range 46).foldlM (init := u 46) fun h i => do return (← mul h s) + u (45 - i))
+      fun h => ∀ l, On lane l → E d w l h = S 47 fun c => E d w l (u c) * E d w l s ^ c := by
+  refine (Spec.foldlM_range (HornerInv d w lane s u) (fun k h => ?_) 46 (u 46)).weaken fun h hh l hl => ?_
+  · refine .bind (mul_spec hd _ _) fun p => .pure fun hp hI hk l hl => ?_
+    have e := hp.2.2 l hl
+    dsimp only at e
+    rw [E_add hd, e, hI (by omega) l hl, S_succ_left _ (k + 1)]
+    have : (S (k + 1) fun j => E d w l (u (46 - (k + 1) + (j + 1))) * E d w l s ^ (j + 1)) =
+        E d w l s * S (k + 1) fun j => E d w l (u (46 - k + j)) * E d w l s ^ j := by
+      rw [S_mul]
+      exact S_congr fun j _ => by rw [show 46 - (k + 1) + (j + 1) = 46 - k + j by omega, Semiring.pow_succ]; grind
+    rw [this, show 46 - (k + 1) + 0 = 45 - k by omega, Semiring.pow_zero]
+    grind
+  · have e := hh (fun _ l hl => by simp only [S, Nat.sub_self, Nat.zero_add, Semiring.pow_zero]; grind) (by omega) l hl
+    exact e.trans (S_congr fun j _ => by rw [show 46 - 46 + j = j by omega])
+
+omit hd in
+theorem sum_filter (p : Nat → Bool) (g : Nat → F) :
+    ∀ n, (((List.range n).filter p).map g).foldl (· + ·) 0 = S n fun c => if p c then g c else 0
+  | 0 => by simp [S]
+  | n + 1 => by
+    rw [List.range_succ, List.filter_append, List.map_append, List.foldl_append, sum_filter p g n, S]
+    by_cases h : p n
+    · simp [List.filter, h]
+    · simp [List.filter, h]; grind
+
+/-- The sum of the powers that a mask's bits choose. -/
+theorem embed_val (pw : List Lin) (s : Lin) (h0 : at' pw 0 = unit)
+    (hp : ∀ b, 1 ≤ b → b < 24 → ∀ l, On lane l → E d w l (at' pw b) = E d w l s ^ b) (mask : Nat) (l : Nat) (hl : On lane l) :
+    E d w l (embedAt pw mask) = S 24 fun c => if mask.testBit c then E d w l s ^ c else 0 := by
+  unfold embedAt
+  rw [E_sum hd, List.map_map, sum_filter]
+  refine S_congr fun c hc => ?_
+  by_cases e : mask.testBit c
+  · rw [if_pos e, if_pos e]
+    by_cases c0 : c = 0
+    · subst c0; rw [Function.comp_apply, h0, E_unit hd, Semiring.pow_zero]
+    · exact hp c (by omega) hc l hl
+  · rw [if_neg e, if_neg e]
+
 #assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
+  powers_spec horner_spec embed_val
 
 end Dsig.Sheetpan.KeccakRowsSound
