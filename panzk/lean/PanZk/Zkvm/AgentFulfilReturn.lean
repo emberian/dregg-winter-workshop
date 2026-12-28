@@ -176,6 +176,49 @@ theorem returned_of_run {mem : Heap} {r : SRec} (hs : IsComp H Q sp)
   rw [hr] at result
   exact result
 
+/-- Keep the executing heap fixed, so the deletion and payment can be
+combined with facts about other calls made by the same entry. -/
+theorem closing_of_run {T : Terms} {s : Agent Reflex}
+    (nb : ¬ SolanaSquared.Book.Broken H Q)
+    (kt : TermsIn H Q T) (ft : FitsTerms T)
+    (ks : AgentIn H Q s) (fit : Fits T s) (good : Good T s)
+    {mem : Heap} {r : SRec} {post tx key inst : Dg} {gain amount nonce slot : Word}
+    (hs : IsComp H Q sp) (hd : BookSem book mem sp r)
+    (he : r.region = 0#64) (ok : r.status = 0#64)
+    (g : Closing.Gains (statement mem r) (s.dg H) post (T.dg H) gain amount)
+    (where_ : Closing.Where (statement mem r) tx key inst nonce slot) :
+    ∃ d ask, RequestOpening H Q mem ∧
+      s.dues[(cellD mem cArg).c.toNat]? = some d ∧ d.way = .call ask ∧
+      nar d.to = chain H (requestCells mem) ∧ hi d.to = Dg.zero ∧
+      gain = BitVec.ofInt 64 (-((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
+      amount = 0#64 ∧ tx = cellD mem cTx ∧ key = cellD mem cMe ∧
+      key ≠ cellD mem cKeeper ∧ inst = cellD mem cInst ∧
+      nonce = (cellD mem cAt).a ∧ slot = (cellD mem cAt).b ∧
+      ChainIn H Q Dg.zero (newCells mem) ∧ post = chain H (newCells mem) ∧
+      newD mem 7 = duesD H (s.dues.eraseIdx (cellD mem cArg).c.toNat) := by
+  obtain ⟨before, after, terms, hg, ha, ht, hn, hslt, hk, hi⟩ := statement_fields g where_
+  obtain ⟨d, ask, atDue, way, opened, request, narrow, pay, root, _, _⟩ :=
+    fulfil_of_entry nb kt ft terms.symm ks fit good before.symm hs hd he ok
+  obtain ⟨known, postEq, outputs⟩ := returned_of_run hs hd he ok
+  let out := spineWord mem (mem r.ret).2
+  have words : [out 0, out 1, out 2, out 3, out 4, out 5, out 6, out 7, out 8,
+      out 9, out 10, out 11, out 12, out 13, out 14, out 15, out 16] =
+      [(cellD mem cAt).c, (cellD mem cAt).d, 0#64,
+       (cellD mem cTx).a, (cellD mem cTx).b, (cellD mem cTx).c, (cellD mem cTx).d,
+       (cellD mem cAt).a, (cellD mem cAt).b,
+       (cellD mem cMe).a, (cellD mem cMe).b, (cellD mem cMe).c, (cellD mem cMe).d,
+       (cellD mem cInst).a, (cellD mem cInst).b, (cellD mem cInst).c, (cellD mem cInst).d] :=
+    outputs
+  simp only [List.cons.injEq, out] at words
+  obtain ⟨_, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, _⟩ := words
+  have me : key = cellD mem cMe := hk.symm.trans (by rw [o9, o10, o11, o12])
+  refine ⟨d, ask, opened, atDue, way, request, narrow, hg.symm.trans (o1.trans pay),
+    ha.symm.trans o2, ht.symm.trans ?_, me, ?_, hi.symm.trans ?_,
+    hn.symm.trans o7, hslt.symm.trans o8, known, after.symm.trans postEq, root⟩
+  · rw [o3, o4, o5, o6]
+  · rw [me]; exact opened.different
+  · rw [o13, o14, o15, o16]
+
 /-- What the ledger learns for the fulfilment descriptor. The post digest
 commits to the opened blocks. Relating the inbox block to authenticated
 HTTP response bytes requires the reader proofs. -/
@@ -196,29 +239,8 @@ theorem closing_of_fulfil {T : Terms} {s : Agent Reflex}
       nonce = (cellD mem cAt).a ∧ slot = (cellD mem cAt).b ∧
       ChainIn H Q Dg.zero (newCells mem) ∧ post = chain H (newCells mem) ∧
       newD mem 7 = duesD H (s.dues.eraseIdx (cellD mem cArg).c.toNat) := by
-  obtain ⟨mem, sp, r, _, hs, hd, he, ok, _, before, after, terms,
-    hg, ha, ht, hn, hslt, hk, hi⟩ := fulfil_fields run g where_
-  obtain ⟨d, ask, atDue, way, opened, request, narrow, pay, root, _, _⟩ :=
-    fulfil_of_entry nb kt ft terms.symm ks fit good before.symm hs hd he ok
-  obtain ⟨known, postEq, outputs⟩ := returned_of_run hs hd he ok
-  let out := spineWord mem (mem r.ret).2
-  have words : [out 0, out 1, out 2, out 3, out 4, out 5, out 6, out 7, out 8,
-      out 9, out 10, out 11, out 12, out 13, out 14, out 15, out 16] =
-      [(cellD mem cAt).c, (cellD mem cAt).d, 0#64,
-       (cellD mem cTx).a, (cellD mem cTx).b, (cellD mem cTx).c, (cellD mem cTx).d,
-       (cellD mem cAt).a, (cellD mem cAt).b,
-       (cellD mem cMe).a, (cellD mem cMe).b, (cellD mem cMe).c, (cellD mem cMe).d,
-       (cellD mem cInst).a, (cellD mem cInst).b, (cellD mem cInst).c, (cellD mem cInst).d] :=
-    outputs
-  simp only [List.cons.injEq, out] at words
-  obtain ⟨_, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, _⟩ := words
-  have me : key = cellD mem cMe := hk.symm.trans (by rw [o9, o10, o11, o12])
-  refine ⟨mem, d, ask, opened, atDue, way, request, narrow, hg.symm.trans (o1.trans pay),
-    ha.symm.trans o2, ht.symm.trans ?_, me, ?_, hi.symm.trans ?_,
-    hn.symm.trans o7, hslt.symm.trans o8, known, after.symm.trans postEq, root⟩
-  · rw [o3, o4, o5, o6]
-  · rw [me]; exact opened.different
-  · rw [o13, o14, o15, o16]
+  obtain ⟨mem, sp, r, _, hs, hd, he, ok, rfl⟩ := run
+  exact ⟨mem, closing_of_run nb kt ft ks fit good hs hd he ok g where_⟩
 
-#assert_std_axioms returned_region returned_of_run closing_of_fulfil
+#assert_std_axioms returned_region returned_of_run closing_of_run closing_of_fulfil
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
