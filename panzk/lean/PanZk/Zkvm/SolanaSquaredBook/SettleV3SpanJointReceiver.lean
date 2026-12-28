@@ -33,6 +33,9 @@ theorem split_frame {s : Settled} {x : Opening} {ws : List Word}
   rw [checkFrame_iff.mp h, frame, ← s.words_length, List.take_left, List.drop_left]
   exact ⟨rfl, rfl⟩
 
+private theorem digest_eq {x y : Dg} (h : x.words = y.words) : x = y :=
+  congrArg (fun ws : List Word => dgAt ws 0) h
+
 /-- When the receiver and the producer agree on the 36 public words
 the two openings agree, or there is an explicit Keccak collision. -/
 theorem compared {s t : Settled} {x y : Opening} (h : checkFrame t y (frame s x) = true) :
@@ -41,7 +44,7 @@ theorem compared {s t : Settled} {x y : Opening} (h : checkFrame t y (frame s x)
   refine ⟨a, ?_⟩
   by_cases same : jointBytes s x = jointBytes t y
   · exact .inl (same_bytes same)
-  · exact .inr ⟨same, congrArg (fun ws => dgAt ws 0) b⟩
+  · exact .inr ⟨same, digest_eq b⟩
 
 /-- The range comparison uses the child instance, physical parts and
 rows supplied by the history checker. A zero proved committee selects
