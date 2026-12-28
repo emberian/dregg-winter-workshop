@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { collection, offerReturns, requireCollection } from "../wallet-ext/src/book-receipt.ts";
-import { bookTransfer, checkBook, checkJourney } from "./shared-book-check.mjs";
+import { bookTransfer, checkBook, checkClosingBalances, checkJourney } from "./shared-book-check.mjs";
 
 const book = "fe".repeat(32), owner = "12".repeat(32), other = "34".repeat(32), asset = "97";
 const nonce = 34n, digest = "65".repeat(32), position = 6n;
@@ -96,4 +96,21 @@ test("three grants, deposits, the inventory trade and all exits belong to the sa
     change(tape);
     assert.throws(() => read(tape), assert.AssertionError);
   }
+});
+
+test("a settled balance needs the closing header, its asset, and every last atom", () => {
+  const users = [
+    { deposit: 300_000_000n, cash: 94_975_000n, tokens: 25_000_000n, amount: 100_000_000n },
+    { deposit: 300_000_000n, cash: 44_975_000n, tokens: 37_500_001n, amount: 62_499_995n },
+    { deposit: 500_000_000n, cash: 119_985_000n, tokens: 27_404_318n, amount: 337_162_504n },
+  ].map(u => ({ ...u, grant: 20_000_000n }));
+  const accounts = users.map(u => ({ seq: "22", asset, lamports: String(u.cash), tokens: String(u.tokens) }));
+  const reserves = { lamports: "0", tokens: "0", fees: "337501", withheld: "0" };
+  const check = (a, r = reserves, u = users) => checkClosingBalances({ seq: "22" }, asset, u, a, r, 89_904_319n);
+  check(accounts);
+  for (const change of [{ tokens: "25000001" }, { seq: "21" }, { lamports: "94975001" }, { asset: "1" }]) {
+    assert.throws(() => check([{ ...accounts[0], ...change }, ...accounts.slice(1)]));
+  }
+  assert.throws(() => check(accounts, { ...reserves, fees: "337500" }));
+  assert.throws(() => check(accounts, reserves, [{ ...users[0], amount: users[0].amount + 1n }, ...users.slice(1)]));
 });

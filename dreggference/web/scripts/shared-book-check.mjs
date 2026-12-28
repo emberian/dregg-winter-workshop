@@ -104,9 +104,29 @@ export function checkJourney(tape, { users, clmm, asset, bought, transfers }) {
   }
 }
 
+// All three openings must still show the expected balances at the same
+// final header. A valid opening from before the last exit is insufficient.
+export function checkClosingBalances(head, asset, users, accounts, reserves, bought) {
+  assert.equal(users.length, 3);
+  assert.equal(accounts.length, users.length);
+  assert.deepEqual(reserves, { lamports: "0", tokens: "0", fees: String(TOLL), withheld: "0" });
+  let funding = 0n, returned = 0n, tokens = 0n;
+  for (const [i, u] of users.entries()) {
+    assert.equal(u.grant, 20_000_000n);
+    const a = accounts[i];
+    assert.deepEqual([a.seq, a.asset, a.lamports, a.tokens], [head.seq, asset, String(u.cash), String(u.tokens)]);
+    funding += u.grant + u.deposit;
+    returned += BigInt(a.lamports) + u.amount;
+    tokens += BigInt(a.tokens);
+  }
+  assert.equal(tokens, bought);
+  // Pool order, nine book actions and three withdrawals.
+  assert.equal(funding, returned + 400_000_000n + BigInt(reserves.fees) + 13n * FEE);
+}
+
 export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop, lamportsOnSolana, solanaKey, base58, settle }) {
   const { publicQuotes } = await import("../src/lib/public_quotes.ts");
-  const { settledBatches, settledBook, signedAction } = await import("./settled-action.mjs");
+  const { settledBatches, settledBook, settledKey, signedAction } = await import("./settled-action.mjs");
   const market = () => ask("/markets"), m = await market();
   assert.deepEqual([m.l1Proved, m.feeParts, m.clmm.proofMode, m.clmm.l1Proved, m.openSharedBook?.proofMode],
     [true, "10", "l1_proof", true, "l1_proof"]);
@@ -331,7 +351,6 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     const w = wallets[i], to = solanaKey().address;
     await reopen(w);
     assert.equal(await lamportsOnSolana(to), 0);
-    users.push({ owner: owners[i], grant: w.grant, deposit: w.deposit, to: address32(to), amount });
     await w.go("you/pay");
     await button(w.page, "Withdraw").first().click();
     await w.page.getByLabel("Amount").first().fill(decimal(amount));
@@ -343,12 +362,24 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     });
     await settle();
     w.cash -= amount + FEE;
+    users.push({ owner: owners[i], grant: w.grant, deposit: w.deposit, to: address32(to), amount, cash: w.cash, tokens: w.tokens });
     await reopen(w);
     await w.end();
     t.diagnostic(w.who + " withdrew " + sol(amount) + " to " + to);
   }
   const history = [];
-  for await (const { tape } of settledBatches(ask, net, start)) history.push(tape);
+  let tip;
+  for await (const { head, tape } of settledBatches(ask, net, start)) {
+    tip ??= head;
+    history.push(tape);
+  }
   checkJourney(history.reverse().flat(), { users, clmm: m.clmm.address, asset: m.asset, bought, transfers: [...digests] });
+  const finalBook = await settledBook(net, tip, await market(), book, await ask(openingPath));
+  const accounts = [];
+  for (const u of users) {
+    accounts.push(await settledKey(net, u.owner, await ask("/light/account/" + u.owner)));
+    assert.equal(BigInt(await lamportsOnSolana(base58(u.to))), u.amount);
+  }
+  checkClosingBalances(tip, m.asset, users, accounts, finalBook.reserves, bought);
   t.diagnostic(history.length + " settled batches after setup, 9 book updates, 8 pre-submit openings and 3 paid exits");
 }
