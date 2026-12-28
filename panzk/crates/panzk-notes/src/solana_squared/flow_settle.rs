@@ -119,11 +119,25 @@ pub type Settled = [Hash; 3];
 /// the per-leg Solana verifier. The receiver chooses independently from
 /// the account key and supplies the clearing from its own pending table.
 pub fn prove_self_job(job: &[u8]) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+    run_self_job(job, false)
+}
+
+/// A separate selector for the Common128 child. It cannot be combined
+/// with the per-leg bit or accepted by the ordinary wallet worker.
+pub const MACHINE_SELF_PROFILE: u8 = 0x40;
+
+/// Produce and check the recursive child for the closing book only.
+pub fn prove_machine_self_job(job: &[u8]) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+    run_self_job(job, true)
+}
+
+fn run_self_job(job: &[u8], machine: bool) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
     let bytes = job.strip_prefix(super::flow_keeper::FLOW_SELF_SETTLE_JOB).ok_or("Expected SSQSELF1.")?;
     let mut r = crate::wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
     let [prof_idx] = r.arr::<1>().map_err(|e| e.to_string())?;
-    let on_l1 = prof_idx & 0x80 != 0;
-    let profile = *super::shielded_note::PROFILES.get((prof_idx & 0x7f) as usize).ok_or("Unknown proof profile.")?;
+    if machine != (prof_idx == MACHINE_SELF_PROFILE) {
+        return Err("Wrong self-settlement proof selector.".into());
+    }
     let seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
     if *seed == [0; 32] { return Err("Missing self-settlement randomness.".into()); }
     let scope: Hash = r.arr().map_err(|e| e.to_string())?;
@@ -137,6 +151,13 @@ pub fn prove_self_job(job: &[u8]) -> Result<(Settled, [[u8; 24]; 2], Proven), St
 
     let terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
     let binding = super::shielded_note::flow_self_settle_binding(&scope);
+    if machine {
+        let (settled, amounts, proof) = terms.prove_machine(&cap, &binding, *seed)?;
+        terms.check_machine(&settled, &binding, &proof)?;
+        return Ok((settled, amounts, proof));
+    }
+    let on_l1 = prof_idx & 0x80 != 0;
+    let profile = *super::shielded_note::PROFILES.get((prof_idx & 0x7f) as usize).ok_or("Unknown proof profile.")?;
     let (settled, amounts, proof) = terms.prove_for(&cap, &binding, profile, *seed, on_l1)?;
     terms.check_for(&settled, &binding, profile, &proof, on_l1)?;
     Ok((settled, amounts, proof))

@@ -5290,6 +5290,25 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
 /// this check before publication. Admission still needs the matching
 /// ledger predecessor, nonce, transaction and claim proof in the draft.
 pub(crate) fn checked_payment(env: &Env, notes: &Shielded, action: &MempoolAction, nonce: u64) -> Result<FlowSelfSettle, String> {
+    read_payment(env, notes, action, nonce, CollectionProof::Account)
+}
+
+enum CollectionProof {
+    Account,
+    #[cfg(test)]
+    Machine,
+}
+
+/// A candidate for the recursive closing book, outside draft admission.
+#[cfg(test)]
+pub(crate) fn checked_machine_payment(env: &Env, notes: &Shielded, action: &MempoolAction, nonce: u64) -> Result<FlowSelfSettle, String> {
+    if notes.key.on_l1() || notes.key.is_masp() || notes.key.out.is_none() {
+        return Err("expected deferred two-asset notes".into());
+    }
+    read_payment(env, notes, action, nonce, CollectionProof::Machine)
+}
+
+fn read_payment(env: &Env, notes: &Shielded, action: &MempoolAction, nonce: u64, expected: CollectionProof) -> Result<FlowSelfSettle, String> {
     let MempoolAction::FlowSelfSettle { escrow_cm_hex, money_record, goods_record, proof_hex } = action else {
         return Err("expected an owner collection".into());
     };
@@ -5327,7 +5346,13 @@ pub(crate) fn checked_payment(env: &Env, notes: &Shielded, action: &MempoolActio
         goods: amm::note_asset(p.shielded.asset),
         clear,
     };
-    env.checked(|| terms.check_for(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof, p.shielded.on_l1()))?;
+    let binding = flow_self_settle_binding(&notes.scope());
+    let inputs = [escrow_cm, money_cm, goods_cm];
+    match expected {
+        CollectionProof::Account => env.checked(|| terms.check_for(&inputs, &binding, env.profile(), &proof, p.shielded.on_l1()))?,
+        #[cfg(test)]
+        CollectionProof::Machine => terms.check_machine(&inputs, &binding, &proof)?,
+    }
     let salt = [nonce, SELF_SETTLE_SALT, 0, 0];
     Ok(FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], amounts, proof, salt })
 }
