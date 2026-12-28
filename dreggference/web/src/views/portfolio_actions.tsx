@@ -84,7 +84,8 @@ function Review(p: Here & { intent: PortfolioIntent | undefined; reason: string 
       throw e;
     } finally { p.desk.refresh(); }
   });
-  const fund = () => p.intent?.kind === "fund";
+  // Only the funding form has an empty intent while the claimant is unconfirmed.
+  const fund = () => p.intent?.kind !== "release";
   return <>
     <Show when={!hold() && submit.state().is !== "busy"}>
       <Show when={!p.reason} fallback={<p role="status" class="notice">{p.reason}</p>}>
