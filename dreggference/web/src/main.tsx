@@ -234,6 +234,7 @@ function AppDeck(p: { chain: Chain }) {
   const listing = () => dir.all().find(t => t.kind === "directory");
   const agents = () => chain.state()?.agents;
   const bounties = createMemo(() => dir.all().filter(t => t.kind === "contract" || t.kind === "kernel"));
+  const pots = createMemo(() => chain.state()?.provenContracts?.filter(c => c.treasury && BigInt(c.bounty) > 0n) ?? []);
   // Compare the same bounty at two observations. New and removed bounties are not improvements.
   const firstCost = new Map<string, bigint>();
   const costs = createMemo(() => {
@@ -261,9 +262,16 @@ function AppDeck(p: { chain: Chain }) {
     <header><h2>Apps and infrastructure</h2><a href="#/apps">All apps →</a></header>
     <div class="app-grid">
       <Show when={appEnabled(chain, "contracts")}>
-        <Destination mark="bounty" title="PrAOD bounties" href={chain.runs().provenTreasuries ? "#/apps/optimize" : bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
-        value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
-        note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
+        <Show when={chain.runs().provenTreasuries} fallback={
+          <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
+          value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
+          note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
+        }>
+          {/* Where contracts move by proofs, the bounty is a treasury's: it pays whoever proves a cheaper circuit for its payments (views/bounty.tsx). */}
+          <Destination mark="bounty" title="Make a contract cheaper" href={pots().length === 1 ? "#/apps/optimize/" + pots()[0]!.address : "#/apps/optimize"}
+          value={pots().length ? sol(pots().reduce((n, c) => n + BigInt(c.bounty), 0n)) + " in the pot" : chain.state() ? "No open bounties" : "Loading…"}
+          note="Paid to whoever proves the same payments in fewer rows" />
+        </Show>
       </Show>
       <Show when={appEnabled(chain, "agents")}>
         <Destination mark="agent" title="Autonomous agents" href={agents()?.length ? "#/apps/agent" : "#/apps/agent/new"}

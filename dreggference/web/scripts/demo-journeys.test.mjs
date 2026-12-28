@@ -349,8 +349,11 @@ row("bounty: a new network pays whoever proves a cheaper circuit for its payment
   const initial = await v.account();
   // The faucet draws a payment of the treasury for the coins it gave, which moves the contract: an improvement proved before that move would be of a state gone.
   await until("the faucet draws the treasury's payment for the finder's coins", async () => BigInt((await treasury()).released) > BigInt(open.released));
-  await v.go("apps/optimize");
-  await page.getByRole("link", { name: open.address.slice(0, 12) + "…" }).click();
+  // From the overview, where the tile says what is in the pot and leads to the treasury.
+  await v.go("");
+  const tile = page.getByRole("link", { name: /^Make a contract cheaper/ });
+  await tile.getByText(sol(BigInt(open.bounty)) + " in the pot").waitFor();
+  await tile.click();
   await page.getByText("multiply 1,000,000 by 5, and add it to what was paid out so far").first().waitFor();
   const tries = v.panel("Try it"), offer = title => tries.locator("li").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
   // Half the passes: fewer rows, and half of each payment, which the browser shows before anything is sent. The network takes no proof of it.
