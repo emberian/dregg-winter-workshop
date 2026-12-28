@@ -57,6 +57,8 @@ pub(super) struct Pace {
     pub away_until: u64,
     /// Nothing that is to be checked early gets to L1: so it is where nobody asks for it.
     pub never_early: bool,
+    /// How much longer than [`SETTLES_MS`] L1 takes for a check.
+    pub slower_ms: u64,
     /// Use the one-tick proof room, where an early check cannot cut a direct run short.
     pub one_tick: bool,
     /// Producers that say that they settle, and whose settlements come to nothing.
@@ -126,7 +128,7 @@ impl Sim {
                     if r.is_ok_and(|units| units > 0) {
                         h.checked = Some(header.digest(&dsig_solana_wire::keccak::HostKeccak256));
                         x.begun.push((p, header.seq - between.len() as u64, header.seq, now, true));
-                        SETTLES_MS - LAST_MS
+                        SETTLES_MS + x.slower_ms - LAST_MS
                     } else {
                         LAST_MS
                     }
@@ -138,7 +140,7 @@ impl Sim {
                     } else {
                         let (first, last) = of(&a).unwrap();
                         x.begun.push((p, first, last, now, false));
-                        SETTLES_MS
+                        SETTLES_MS + x.slower_ms
                     }
                 }
                 L1Action::Tidy => {

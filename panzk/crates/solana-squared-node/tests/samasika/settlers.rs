@@ -30,6 +30,15 @@ fn a_settlement_is_begun_once() {
     assert!(mean <= 250, "L1 has nothing to do for {mean} ms between two settlements: {:?}", r.idle_ms);
 }
 
+/// L1 takes longer for each settlement than a producer has that says nothing more. Whoever has begun is still at it and says so, and nobody sends the same beside it.
+#[test]
+fn a_slow_settlement_is_begun_once() {
+    let mut pace = Pace::default();
+    pace.slower_ms = 12_000;
+    let r = paced("slow settlements", 6, 4_000, pace, |_| {});
+    assert!(r.begun <= r.needed + 1, "{} begun for {}", r.begun, r.needed);
+}
+
 /// One says that it settles four batches together, and another has settled the first of them alone. The other three are not left to that word, though it goes on past them.
 #[test]
 fn an_overtaken_word_holds_nothing_back() {

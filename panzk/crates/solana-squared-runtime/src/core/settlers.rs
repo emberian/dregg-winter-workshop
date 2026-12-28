@@ -5,6 +5,9 @@
 //! While L1 is at one settlement, whoever has given its word for a later one has that one checked there already ([`Settlers::ahead`]), so that one transaction of it is left when its turn comes. A producer has one check at a
 //! time on L1, so among several that could settle a batch it goes to one that is not at an earlier one. Whoever has begun says so, and from then on it is that one's, whoever comes later with the same proof.
 //!
+//! **Slow is not gone.** Whoever has begun says so again every [`AGAIN_MS`] for as long as it is at it, and as long as that is heard the batch is left to it for longer: a second one that sends the same takes L1's room from the
+//! first, and both end later. When it is heard no more the next one begins, and also when it says it for longer than any settlement takes.
+//!
 //! A word forbids nothing, and nobody needs one. Of whoever gives it and does not settle the others wait for a time, once, and then go by its words no more for many batches. So with every word a lie, or none, each batch is
 //! settled as if there were none: whoever has its proof settles it.
 
@@ -16,6 +19,11 @@ use dsig_solana_wire::bridge_vault::MOST_AT_ONCE;
 /// The time that a settlement has here at the least and at the most, by whether L1 is shown proofs about private notes, which it checks one after another.
 /// Most take less than half of the least, so all producers reckon with the same, and whoever comes after one that did not keep its word has its time from the same moment everywhere.
 const TIMES_MS: [(u64, u64); 2] = [(12_000, 30_000), (30_000, 60_000)];
+/// The time that one has which says that it is at it, by the same: more than any took that was seen where one producer sent it.
+const AT_IT_MS: [u64; 2] = [40_000, 80_000];
+/// How often it says so, and after how long without that it is thought to have stopped.
+const AGAIN_MS: u64 = 3_000;
+const SILENT_MS: u64 = 3 * AGAIN_MS;
 /// What one is thought to take before one was seen.
 const FIRST_MS: [u64; 2] = [6_000, 15_000];
 /// Settled batches for which nobody goes by the words of a producer that did not keep one. Each time it is twice as many, up to the last.
@@ -63,11 +71,13 @@ pub(super) struct Settlers {
     took: [u64; 2],
     /// Up to where each has said last that it settled.
     done: BTreeMap<u32, u64>,
+    /// The batch from which on each has said last that it is at a settlement, and when that was.
+    at_it: BTreeMap<u32, (u64, u64)>,
 }
 
 impl Settlers {
     pub fn new(place: (u32, u32)) -> Self {
-        Settlers { place, words: BTreeMap::new(), void: BTreeMap::new(), next: 0, left: BTreeMap::new(), looked: None, took: FIRST_MS, done: BTreeMap::new() }
+        Settlers { place, words: BTreeMap::new(), void: BTreeMap::new(), next: 0, left: BTreeMap::new(), looked: None, took: FIRST_MS, done: BTreeMap::new(), at_it: BTreeMap::new() }
     }
 
     /// Producer `by` says that it settles the batches `first` to `last`, and whether it has `begun`.
@@ -76,6 +86,27 @@ impl Settlers {
             return;
         }
         self.gives(by, first, last, begun);
+    }
+
+    /// Producer `by` says at `now_ms` that it is at the settlement from the batch `first` on, for the first time or again.
+    pub fn hears_at_it(&mut self, by: u32, first: u64, now_ms: u64) {
+        if by < self.place.1 && first >= self.next {
+            self.at_it.insert(by, (first, now_ms));
+        }
+    }
+
+    /// Whether this producer, which is at the settlement from the batch `first` on, is to say so again.
+    pub fn says_again(&mut self, first: u64, now_ms: u64) -> bool {
+        let due = self.at_it.get(&self.place.0).is_none_or(|(of, at)| *of != first || now_ms.saturating_sub(*at) >= AGAIN_MS);
+        if due {
+            self.at_it.insert(self.place.0, (first, now_ms));
+        }
+        due
+    }
+
+    /// Whether `by` was heard of late to be at the settlement from the batch `first` on.
+    fn is_at_it(&self, by: u32, first: u64, now_ms: u64) -> bool {
+        self.words.get(&(first, by)).is_some_and(|w| w.begun) && self.at_it.get(&by).is_some_and(|(of, at)| *of == first && now_ms.saturating_sub(*at) < SILENT_MS)
     }
 
     /// Whether this producer is still to say that it settles those, or that it has begun.
@@ -136,6 +167,7 @@ impl Settlers {
             *self.left.entry(turn.by).or_default() += now_ms.saturating_sub(turn.at_ms);
         }
         while let Some((by, last)) = self.best(first, maker, &[]).filter(|b| b.0 != self.place.0) {
+            let time = if self.is_at_it(by, first, now_ms) { AT_IT_MS[usize::from(long)] } else { time };
             if *self.left.entry(by).or_default() < time {
                 let since_ms = self.words[&(first, by)].begun.then(|| {
                     previous.filter(|t| t.by == by).and_then(|t| t.since_ms).unwrap_or(now_ms)
@@ -251,6 +283,36 @@ mod tests {
         assert_eq!(s.leaves(15, 0, false, 2 * limit), None);
         assert_eq!(s.for_direct(waiting, 2 * limit).busy_ms, 4_625);
         assert!(!s.have(15, 16));
+    }
+
+    /// One that says that it is at it has the time that a slow settlement takes. One that says it no more is taken over from, and one that says it for ever as well.
+    #[test]
+    fn whoever_is_at_it_is_not_overtaken_and_whoever_stops_is() {
+        // For how long the batch is left to a producer that says it until `until`.
+        let left = |until: u64| {
+            let mut s = Settlers::new((2, 5));
+            s.hear(0, 7, 7, true);
+            (0..).map(|n| n * 100).find(|now| {
+                if *now < until && now % AGAIN_MS == 0 {
+                    s.hears_at_it(0, 7, *now);
+                }
+                s.leaves(7, 0, false, *now).is_none()
+            }).unwrap()
+        };
+        let time = Settlers::new((2, 5)).time(false);
+        assert_eq!(left(0), time, "it says once that it begins");
+        assert!(left(33_000) > 33_000, "a slow one is not overtaken");
+        assert!(left(20_000) <= 20_000 + SILENT_MS, "one that stops is");
+        assert_eq!(left(u64::MAX), AT_IT_MS[0]);
+        // Of another batch it says nothing by that.
+        let mut s = Settlers::new((2, 5));
+        s.hear(0, 7, 7, true);
+        (0..=time).step_by(100).for_each(|now| {
+            s.hears_at_it(0, 8, now);
+            s.leaves(7, 0, false, now);
+        });
+        assert_eq!(s.leaves(7, 0, false, time), None);
+        assert!(s.says_again(7, 0) && !s.says_again(7, AGAIN_MS - 1) && s.says_again(7, AGAIN_MS) && s.says_again(8, AGAIN_MS));
     }
 
     /// Liars, however many, cost each batch no more than their one time each, and none of the batches after it.

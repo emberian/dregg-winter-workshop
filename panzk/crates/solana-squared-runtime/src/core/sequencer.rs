@@ -5218,6 +5218,9 @@ impl Sequencer {
         // It has what was sent, or it will soon.
         let first = l1.seq;
         let again = self.sent.filter(|s| s.first == first);
+        if let Some(s) = again.filter(|s| s.refused == 0) {
+            out.extend(self.says_it_goes_on(c, first, s.last));
+        }
         if again.is_some_and(|s| c.now_ms.saturating_sub(s.at_ms) < 4 * c.round_ms) {
             return Ok(out);
         }
@@ -5278,6 +5281,12 @@ impl Sequencer {
     /// Tell the other producers that L1 begins to check this one's proof of those batches.
     fn says_it_begins(&mut self, c: &Common, first: u64, last: u64) -> Effects {
         let says = self.turn.is_some() && !c.manifest.execution.custody_room() && self.settlers.says(first, last, true);
+        says.then(|| to_all(BroadcastTarget::AllProducers, WireMsg::Settles { first, last, begun: true })).into_iter().collect()
+    }
+
+    /// Tell them so again, every while: whoever hears it leaves the batch to this one for longer. Not after L1 has refused it, for then another may try.
+    fn says_it_goes_on(&mut self, c: &Common, first: u64, last: u64) -> Effects {
+        let says = self.turn.is_some() && !c.manifest.execution.custody_room() && self.settlers.says_again(first, c.now_ms);
         says.then(|| to_all(BroadcastTarget::AllProducers, WireMsg::Settles { first, last, begun: true })).into_iter().collect()
     }
 
@@ -5627,6 +5636,9 @@ impl Sequencer {
             WireMsg::Settles { first, last, begun } => match from {
                 PeerId::Producer(by) if self.turn.is_some() => {
                     self.settlers.hear(by, first, last, begun);
+                    if begun {
+                        self.settlers.hears_at_it(by, first, c.now_ms);
+                    }
                     Ok(vec![])
                 }
                 _ => Err("a word about settling from somebody who makes no batches".into()),
