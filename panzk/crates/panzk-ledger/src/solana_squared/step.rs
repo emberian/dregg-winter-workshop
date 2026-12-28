@@ -52,6 +52,8 @@ pub mod l1_wallet;
 pub mod last_wire;
 pub use panzk_orders::solana_squared::step::{DEPTH, KEY_DEPTH, LIMIT, Moves, Root, StepError, ZERO, chain, h, orders, wide};
 use panzk_orders::solana_squared::step::{FUEL, chain_from, encoding, keys};
+#[cfg(feature = "sbpf-loader")]
+pub mod program_witness;
 mod replay;
 mod room;
 pub mod rights;
