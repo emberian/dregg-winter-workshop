@@ -40,6 +40,9 @@ export type Operation =
   | { kind: "save"; label: string; reviewed: Reviewed }
   | { kind: "remove"; owner: string }
   | { kind: "lookup"; text: LookupTarget }
+  /** A guest repeats a public receipt's exact query. Keep the owner's own path
+   * apart from mounts, and keep a checked absence even for a bare handle. */
+  | { kind: "walk"; what: Asked }
   | { kind: "check"; header: string; receipt: Uint8Array };
 /** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
 export type Request = { op: Operation; storage?: StorageInput; seen?: string };
@@ -156,7 +159,8 @@ export class NamingBook {
   async handle({ op, storage, seen }: Request): Promise<Response> {
     const { desk, custody } = this;
     if (op.kind === "check") return { result: { kind: "receipt", checked: await desk.check(op.header, op.receipt) } };
-    if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
+    if (op.kind === "walk" && custody) throw new Error("Use a separate directory reader.");
+    if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "walk" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;
     let imports: string[] = [], witness: Anchor | undefined;
     try {
@@ -217,9 +221,9 @@ export class NamingBook {
       if (!this.living) throw new Error("No v2 reader is available.");
       return finish(await this.living.exchange(op.input, pins));
     }
-    if (op.kind === "lookup") {
+    if (op.kind === "lookup" || op.kind === "walk") {
       this.last = undefined;
-      const route = lookupRoute(op.text, pins, edges);
+      const route = op.kind === "walk" ? op : lookupRoute(op.text, pins, edges);
       switch (route.kind) {
         case "ScopedSecret": return finish({ kind: route.kind, depth: route.path.length });
         case "Direct": case "WebAttested": case "PhishingShadowRefusal": return finish(route);

@@ -24,10 +24,15 @@ export type Asked = { root: { handle: string } | { owner: string; path: string }
 /** A look-up that somebody can be shown: under the state after `batch`. */
 export type Shown = { batch: string; bytes: Uint8Array };
 
+export type CheckedMount = Pick<Place, "owner" | "key" | "sequence" | "expiry" | "authority"> &
+  Pick<Extract<Slot, { slot: "mount" }>, "segment" | "child" | "path" | "operations">;
+
 export type CheckedReceipt = {
   instance: string; batch: string; header: string; state: string; directorySlot: string;
   name: { key: string } | { owner: string; path: string } | { handle: string } | { origin: string; handle: string };
   path: string[]; slot: string;
+  /** Only on a completed path. Older readers return just the effective final authority. */
+  mounts?: CheckedMount[];
   place?: Place; end?: Slot | null; ended?: Ended;
   /** Of a key alone: its entry, or that it has none. */
   entry?: { owner: string; sequence: string; expiry: string; sealed: string } | null;

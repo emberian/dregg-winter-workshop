@@ -7,10 +7,11 @@ import type { Shown } from "../../wallet-ext/src/name-tree";
 import type { Chain } from "../chain";
 import { settledBy } from "../explorer";
 import { base58, count, said } from "../format";
+import { type Reading, checkNameReceipt, compareNames, current, destinations, lookAgain, publicQuestion } from "../lib/name_comparison";
 import type { Person } from "../lib/naming_book";
 import { type Saved, drop, keep, receipts } from "../lib/receipts";
 import type { Session } from "../session";
-import { Copy, type Fact, Facts, Field, Go, Outcome, Panel, doing } from "../ui";
+import { Copy, type Fact, Facts, Field, Go, Panel, doing } from "../ui";
 
 const LETS: [Right, string][] = [["pay", "Private payments"], ["chain", "Addresses on Solana and here"], ["agent", "Agents"], ["custody", "Custody"], ["mount", "Names below"], ["guard", "Guardians"]];
 const lets = (m: string) => LETS.filter(([r]) => rightsOf(m).includes(r)).map(([, name]) => name.toLowerCase()).join(", ") || "nothing";
@@ -161,44 +162,130 @@ function save(name: string, bytes: Uint8Array) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-type Read = { of: CheckedReceipt; settled: "solana" | "vault" | "waits"; signature?: string };
+type Read = Reading & { transaction: boolean };
 
-/** What a receipt shows. The header is the batch's as this browser checks it, and Solana is asked for the transaction that settled it. */
-export function ReceiptView(p: { chain: Chain; session: Session; bytes: Uint8Array }) {
-  const [read, { refetch }] = createResource(() => p.bytes, async (bytes): Promise<Read> => {
-    // The batch that it is of is not taken from it before it checks: the module refuses a header of another batch.
-    if (bytes.length < 48) throw new Error("This is not a receipt of a look-up.");
-    const seq = Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(40, true));
-    if (!Number.isSafeInteger(seq)) throw new Error("This is not a receipt of a look-up.");
-    const b = await p.chain.batch(seq), of = await p.session.checkReceipt(b.raw.header_hex, bytes);
-    if (of.header !== b.digest || of.instance !== p.chain.network()?.instance) throw new Error("The receipt is of another network.");
-    const at = await fetch(p.chain.url() + "/explore/batch/" + seq, { cache: "no-store" }).then(r => r.json()).then(r => r.ok ?? r).catch(() => undefined), signature: string | undefined = at?.settled?.signature;
-    if (signature && await settledBy(p.chain, signature, b.raw.header_hex, b.digest).catch(() => false) === true) return { of, settled: "solana", signature };
-    return { of, settled: p.chain.settles(seq).done ? "vault" : "waits" };
+/** Only the site's configured node and RPC can supply settlement evidence.
+ * A vault cursor is weaker than having read the actual transaction. */
+async function settlement(chain: Chain, r: Reading): Promise<Read> {
+  const at = await fetch(r.url + "/explore/batch/" + r.seq, { cache: "no-store" })
+    .then(res => res.json()).then(value => value.ok ?? value).catch(() => undefined);
+  const signature = at?.settled?.signature;
+  const transaction = r.valid() && typeof signature === "string" &&
+    await settledBy(chain, signature, r.header, r.of.header).catch(() => false);
+  if (!r.valid()) throw new Error("The network changed. Open the receipt again.");
+  return { ...r, transaction };
+}
+
+const settled = (chain: Chain, r: Read) => r.transaction ? "solana" : chain.settles(r.seq).done ? "vault" : "waits";
+const settlementFact = (chain: Chain, r: Read): Fact => ["Settlement", r.transaction ? "Your browser read the settlement from Solana, and it names this batch"
+  : chain.settles(r.seq).done ? "The vault has gone past this batch. The transaction was not read" : "Pending or unconfirmed · " + chain.settles(r.seq).progress];
+const batchLink = (r: Read) => <a href={"#/network/batch/" + r.of.batch}>batch {count(BigInt(r.of.batch))}</a>;
+const copied = (name: string, value: string): Fact => [name, <Copy text={value} what={name.toLowerCase()} />];
+
+function slotFacts(s: Slot): Fact[] {
+  switch (s.slot) {
+    case "agent": return [copied("Agent", base58(s.agent)), copied("Agent verifier", s.verifier), ["Agent operations", s.operations], ["Allowed operations", s.allowed]];
+    case "chain": return [copied(s.chain === "501" && s.scheme === "1" ? "Solana" : s.chain === "501" && s.scheme === "2" ? "Solana²" : "Chain " + s.chain + " · scheme " + s.scheme,
+      s.chain === "501" ? base58(s.address) : s.address), copied("Address verifier", s.verifier)];
+    case "pay": return [copied("Payment address", s.address), copied("Detection tag", s.detectionTag), copied("Pool", s.pool)];
+    case "custody": return [copied("Custody", base58(s.charter)), copied("Charter digest", s.digest)];
+    case "guard": return [copied("Guardian commitment", s.commitment)];
+    case "mount": return [copied("/" + s.segment, "@" + s.child + "/" + s.path), ["Granted rights", lets(s.operations) + " (" + s.operations + ")"]];
+  }
+}
+
+/** Show the selected endpoint only. A denied /agent must never be illustrated
+ * by the (possibly still present) agent in the record or another allowed slot. */
+function evidence(r: CheckedReceipt): Fact[] {
+  const facts: Fact[] = [], names = named(r);
+  if (r.place) {
+    const p = r.place;
+    facts.push(copied("Owner", p.owner), ["Record", "number " + p.sequence], copied("Record key", p.key), ["Lease expiry", p.expiry]);
+    if (r.path.length) facts.push(["Path rights", lets(p.authority) + " (" + p.authority + ")"]);
+    const shown = destinations(r);
+    if (!shown.length) facts.push([r.slot ? "At /" + r.slot : "Destinations", "Missing or not permitted through this path"]);
+    facts.push(...shown.flatMap(slotFacts));
+    if (r.mounts?.length) facts.push(["Path", <details><summary>Checked delegations</summary>
+      <For each={r.mounts}>{m => <div><strong>/{m.segment}</strong>
+        <Facts of={[copied("Parent owner", m.owner), ["Parent record", m.sequence], copied("Parent key", m.key), ["Parent expiry", m.expiry],
+          copied("Child", "@" + m.child + "/" + m.path), ["Parent rights", m.authority], ["Granted rights", lets(m.operations) + " (" + m.operations + ")"]]} />
+      </div>}</For></details>]);
+  }
+  if (r.entry) facts.push(copied("Owner", r.entry.owner), ["Record", "number " + r.entry.sequence]);
+  if (r.entry === null) facts.push(["Result", "No entry had this key"]);
+  if (r.ended) facts.push(["Result", why(names, r.ended)]);
+  return facts;
+}
+
+const verdict = {
+  same: "Same destination and effective rights.",
+  changed: "The name or its permissions changed.",
+  lost: "This path no longer leads to the old destination.",
+  absent: "No destination at either check.",
+  found: "The name now leads to a destination.",
+};
+
+function Compare(p: { chain: Chain; session: Session; then: Read }) {
+  const { chain, session, then } = p;
+  const [answer, setAnswer] = createSignal<Read>();
+  const life = new AbortController();
+  onCleanup(() => life.abort());
+  const lookup = doing(async () => {
+    setAnswer(undefined);
+    const wallet = session.me();
+    const now = await settlement(chain, await lookAgain(chain, session, then, life.signal));
+    current(chain, then, now);
+    if (wallet !== session.me()) throw new Error("The wallet changed. Look up the name again.");
+    setAnswer(now);
   });
-  const said_ = (r: CheckedReceipt): Fact[] => {
-    const names = named(r), slot = r.slot ? "/" + r.slot : "", facts: Fact[] = [];
-    facts.push(names.length ? ["Name", "@" + names.join("/") + slot] : ["Key of a secret name", <Copy text={"key" in r.name ? r.name.key : ""} what="the key" />]);
-    if (r.place) {
-      facts.push(["Owner", <Copy text={r.place.owner} what="the owner" />], ["Record", "number " + r.place.sequence]);
-      if (r.place.solana) facts.push(["Solana", <Copy text={base58(r.place.solana)} what="the Solana address" />]);
-      if (r.place.account) facts.push(["Solana²", <Copy text={base58(r.place.account)} what="the Solana² account" />]);
-      if (r.slot && !r.end) facts.push(["At " + slot, "Nothing that this path leads to"]);
-    }
-    if (r.entry) facts.push(["Owner", <Copy text={r.entry.owner} what="the owner" />], ["Record", "number " + r.entry.sequence]);
-    if (r.entry === null) facts.push(["Result", "No entry had this key"]);
-    if (r.ended) facts.push(["Result", why(names, r.ended)]);
-    return facts;
+  const fresh = (r: Read) => {
+    try { current(chain, then, r); return true; } catch { return false; }
   };
+  return <div class="chapter">
+    <h3>Where does this name lead now?</h3>
+    <p class="fine">A new directory lookup ignores saved contacts. The node can see when you look. This sends no payment and saves no contact.</p>
+    <Go of={lookup} name="Look up now" busy="Checking the current directory…" />
+    <Show when={answer()} keyed>{now => {
+      const diff = compareNames(then.of, now.of);
+      return <Show when={fresh(now)} fallback={<p role="status">The ledger moved since {batchLink(now)}. Look up the name again.</p>}>
+        <div data-comparison={diff.kind} data-mounts={diff.mounts} data-settled={settled(chain, now)}>
+          <p role="status"><strong>{verdict[diff.kind]}</strong> Checked after {batchLink(now)}.</p>
+          <Show when={settled(chain, now) === "waits"}><p role="status">Pending settlement. Solana has not confirmed this result here.</p></Show>
+          <Show when={diff.mounts === "unavailable"}><p>Only the effective path rights are available. Individual delegations could not be compared.</p></Show>
+          <For each={diff.changes}>{change => <p>{change}</p>}</For>
+          <Facts of={[...evidence(now.of), settlementFact(chain, now)]} />
+          <Show when={diff.kind === "same" && diff.mounts !== "unavailable" && now.of.end?.slot === "agent" && settled(chain, now) !== "waits"}>
+            <a href="#/apps/named-agent">Enter the name again to review the agent</a>
+          </Show>
+        </div>
+      </Show>;
+    }}</Show>
+  </div>;
+}
+
+/** A historical check never issues a directory query, even for a public name. */
+export function ReceiptView(p: { chain: Chain; session: Session; bytes: Uint8Array }) {
+  let active = true;
+  onCleanup(() => { active = false; });
+  const [read, { refetch }] = createResource(() => p.bytes, async bytes =>
+    settlement(p.chain, await checkNameReceipt(p.chain, p.session, bytes, () => active && bytes === p.bytes)));
   return <Switch>
     <Match when={read.error}><p class="outcome" data-is="failed" role="alert">{said(read.error)} <button type="button" class="text" onClick={() => void refetch()}>Try again</button></p></Match>
     <Match when={read.loading}><p>Checking the receipt under its batch…</p></Match>
-    <Match when={read()}>{r => <div class="receipt" data-settled={r().settled}>
-      <p><strong>{r().settled === "waits" ? "So it was in a batch that Solana has not settled yet." : "So it was."}</strong> After <a href={"#/network/batch/" + r().of.batch}>batch {count(BigInt(r().of.batch))}</a>, in the ledger’s own directory.</p>
-      <Facts of={[...said_(r().of), ["Settled", r().settled === "solana" ? "Your browser read the settlement from Solana, and it names this batch"
-        : r().settled === "vault" ? "The vault has gone past this batch. The transaction was not read" : "Not yet"]]} />
-      <p class="fine">It says nothing of any other time. The name may have another owner, or none, by now. <a href="#/docs/privacy">What a receipt proves</a></p>
-    </div>}</Match>
+    <Match when={read()} keyed>{r => {
+      const names = named(r.of), slot = r.of.slot ? "/" + r.of.slot : "";
+      const name: Fact = names.length ? ["Name", "@" + names.join("/") + slot] : copied("Key of a secret name", "key" in r.of.name ? r.of.name.key : "");
+      return <Show when={r.valid()} fallback={<p role="alert">The network changed. Check the receipt again.</p>}>
+        <div class="receipt" data-settled={settled(p.chain, r)}>
+          <p><strong>{settled(p.chain, r) === "waits" ? "Pending settlement." : "So it was."}</strong> After {batchLink(r)}, in the ledger’s own directory.</p>
+          <Facts of={[name, ...evidence(r.of), settlementFact(p.chain, r)]} />
+          <p class="fine">This receipt describes one batch. <a href="#/docs/privacy">What a receipt proves</a></p>
+          <Show when={publicQuestion(r.of)} fallback={<p>Only public handles and owner paths can be looked up here. No name was queried.</p>}>
+            <Compare chain={p.chain} session={p.session} then={r} />
+          </Show>
+        </div>
+      </Show>;
+    }}</Match>
   </Switch>;
 }
 
@@ -206,21 +293,34 @@ export function ReceiptView(p: { chain: Chain; session: Session; bytes: Uint8Arr
 export function Receipts(p: { chain: Chain; session: Session }) {
   const [mine, { refetch }] = createResource(() => p.chain.network()?.instance, receipts);
   const [shown, setShown] = createSignal<Uint8Array>();
-  let picker: HTMLInputElement | undefined;
-  const open = doing(async () => {
-    const f = picker?.files?.[0];
-    if (!f?.size || f.size > 24 << 20) throw new Error("Choose a receipt file.");
-    setShown(new Uint8Array(await f.arrayBuffer()));
-  });
+  const [fileError, setFileError] = createSignal("");
+  let selection = 0;
+  onCleanup(() => { ++selection; });
+  const choose = (bytes?: Uint8Array) => {
+    setShown(bytes);
+    setFileError("");
+    return ++selection;
+  };
+  const open = async (f?: File) => {
+    const mine = choose(), network = p.chain.network();
+    if (!f?.size || f.size > 24 << 20) { setFileError("Choose a receipt file."); return; }
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      if (mine !== selection) return;
+      if (network !== p.chain.network()) throw new Error("The network changed. Choose the receipt again.");
+      setShown(bytes);
+    } catch (e) { if (mine === selection) setFileError(said(e)); }
+  };
   const row = (r: Saved) => <li><strong>{r.name.startsWith("@") ? r.name : "@" + r.name}</strong><div><span>{r.use}</span><small>Looked up after batch {r.batch}{r.seq ? <>, used in <a href={"#/network/batch/" + r.seq}>batch {r.seq}</a></> : ""}</small>
-    <div class="actions"><button type="button" onClick={() => setShown(r.bytes)}>Check</button><button type="button" onClick={() => save(r.name, r.bytes)}>Save file</button>
+    <div class="actions"><button type="button" onClick={() => choose(r.bytes.slice())}>Check</button><button type="button" onClick={() => save(r.name, r.bytes)}>Save file</button>
       <button type="button" class="text" onClick={() => void drop(r.id).then(() => refetch())}>Delete</button></div></div></li>;
   return <>
     <h1>Name receipts</h1>
     <p>A receipt shows whom a name was of after one batch, or that it was nobody’s. Anybody checks it with that batch’s header.</p>
     <div class="columns">
       <Panel title="Check a receipt">
-        <div class="form"><label class="field"><span>Receipt file</span><input type="file" ref={picker} onChange={() => void open.start()} /></label><Outcome of={open} /></div>
+        <div class="form"><label class="field"><span>Receipt file</span><input type="file" onChange={e => { void open(e.currentTarget.files?.[0]); e.currentTarget.value = ""; }} /></label>
+          <Show when={fileError()}><p role="alert">{fileError()}</p></Show></div>
         <Show when={shown()} keyed>{b => <ReceiptView chain={p.chain} session={p.session} bytes={b} />}</Show>
       </Panel>
       <Panel title="Your receipts" note="Kept in this browser with the payments they were for. Each has the name in it.">

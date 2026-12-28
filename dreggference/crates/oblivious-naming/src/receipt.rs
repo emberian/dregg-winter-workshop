@@ -97,6 +97,9 @@ pub struct Checked {
     pub state: [u8; 32],
     /// The directory's slot.
     pub slot: u64,
+    /// On a completed walk, the verified parent of each segment in path order.
+    /// No extra openings or claims are taken from the receipt.
+    pub parents: Vec<Place>,
     pub answer: Answer,
 }
 
@@ -229,6 +232,7 @@ impl Receipt {
             let p = places.next().ok_or(refused("the receipt ends before the path does"))?;
             Ok(opened(&self.preimage, key, p)?.map(<[u8]>::to_vec))
         };
+        let mut parents = Vec::new();
         let answer = if let Named::Key { mode, key } = &self.named {
             if !self.path.is_empty() || !self.slot.is_empty() {
                 return Err(BAD);
@@ -254,6 +258,7 @@ impl Receipt {
                 Err(s) => Answer::Ended(s),
                 Ok(mut l) => {
                     let place = l.pop().expect("the first one");
+                    parents = l;
                     let slot = if self.slot.is_empty() { None } else { place.slot(&self.slot).map(|(s, a)| (s.clone(), a)) };
                     Answer::Record { place, slot }
                 }
@@ -262,7 +267,7 @@ impl Receipt {
         if places.next().is_some() {
             return Err(BAD);
         }
-        Ok(Checked { batch: h.seq, header: h.digest(&HostKeccak256), state: h.post_state[..32].try_into().expect("32 bytes"), slot: self.slot_of_state(), answer })
+        Ok(Checked { batch: h.seq, header: h.digest(&HostKeccak256), state: h.post_state[..32].try_into().expect("32 bytes"), slot: self.slot_of_state(), parents, answer })
     }
 
     fn slot_of_state(&self) -> u64 {
@@ -388,6 +393,10 @@ mod tests {
         let bytes = r.to_bytes();
         let c = Receipt::from_bytes(&bytes).unwrap().check(&w.header).unwrap();
         assert_eq!((c.batch, &c.state[..]), (40, &Header::from_bytes(&w.header).post_state[..32]));
+        assert_eq!(c.parents.iter().map(|p| p.key).collect::<Vec<_>>(), keys[..2]);
+        assert_eq!(c.parents[0].record.find_mount("team").unwrap().child, [2; 32]);
+        assert_eq!(c.parents[1].record.find_mount("alice").unwrap().child, [3; 32]);
+        assert_eq!(c.parents[1].authority, Route::Chain.right() | Route::Mount.right());
         let Answer::Record { place, slot } = c.answer else { panic!("a record") };
         assert_eq!((place.owner, slot), ([3; 32], Some((SOL, Route::Chain.right()))));
         // The mounts let nobody through to her payment address.
@@ -416,6 +425,7 @@ mod tests {
     fn a_receipt_shows_that_nobody_was_there() {
         let w = world(true);
         let gone = w.receipt(w.handle("org"), &["team", "alice"], "sol", &[w.org(), own(2, "team")]).check(&w.header).unwrap();
+        assert!(gone.parents.is_empty());
         assert_eq!(gone.answer, Answer::Ended(Stopped { at: 2, why: End::NoMount }));
         // A key that nobody has, and one that somebody has, by themselves.
         let key = |owner, path| Named::Key { mode: 1, key: own(owner, path) };

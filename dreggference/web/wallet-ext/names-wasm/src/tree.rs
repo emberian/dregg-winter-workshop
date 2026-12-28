@@ -166,6 +166,17 @@ pub(super) fn check(header: &[u8; dsig_solana_wire::bridge_vault::HEADER_BYTES],
     });
     match &c.answer {
         Answer::Record { place: p, slot: s } => {
+            // Show only the particular delegation used at each parent, never its other slots.
+            let mut mounts = Vec::with_capacity(c.parents.len());
+            for (parent, segment) in c.parents.iter().zip(&r.path) {
+                let m = parent.record.find_mount(segment).ok_or(LIES)?;
+                mounts.push(json!({
+                    "segment": segment, "owner": hex::encode(parent.owner), "key": hex::encode(parent.key),
+                    "sequence": parent.seq.to_string(), "expiry": parent.expiry.to_string(), "authority": parent.authority.to_string(),
+                    "child": hex::encode(m.child), "path": m.path, "operations": m.mask.to_string(),
+                }));
+            }
+            v["mounts"] = json!(mounts);
             v["place"] = place(p);
             v["end"] = json!(s.as_ref().map(|(s, _)| slot(p, s)));
         }

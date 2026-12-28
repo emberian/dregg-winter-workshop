@@ -123,6 +123,14 @@ cargo run --release -p oblivious-naming --bin check-name-receipt -- header alice
 
 A receipt has the name in it, and for a handle the blinding of that look-up. Hand it only to those who may know that you looked.
 
+### Where the name leads now
+
+In the explorer, open **Name receipts**. Choose **Check** beside a saved receipt or select a **Receipt file**. The browser asks for the old batch and checks the file locally. Opening it makes no new name lookup.
+
+For a public handle or owner path, choose **Look up now** to check the same path and slot against a fresh directory snapshot. The node can see when you look. The browser ignores saved contacts for this comparison. It never follows a site named in the file, queries a secret name, saves a contact or sends a payment.
+
+Read both batch numbers and their settlement status. For example, if the owner of `@org` removes `team`, an old receipt for `@org/team/alice/pay` can still check even though the new path stops at `team`. An agent can keep its address and lose permission to act. Confirm any change with the person before using the name again. A failed lookup leaves the current destination unknown.
+
 ## Credentials
 
 A presentation reveals the requested attributes. The generated pool uses a zero trade tag. A faucet claim or a vote has a tag specific to its scope. Tags of one credential in two scopes cannot be matched by a venue. The issuer of a blinded credential cannot match them either, since it has only a hash of the blinding factor. The issuer of an SD-JWT or a driving licence can: it wrote the salt that the tag is made of. See [Credentials](credentials.md).
