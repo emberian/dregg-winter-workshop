@@ -4,6 +4,7 @@ import { unconfirmed } from "../../wallet-ext/src/node";
 import { address32, hex } from "../../wallet-ext/src/wire";
 import { isKey, isPortfolioMarket, LIMIT, type PortfolioPlan } from "../../wallet-ext/src/portfolio";
 import { cutoff, portfolioFee, termsOf, type PortfolioIntent, type PortfolioSnapshot, type Position } from "../../wallet-ext/src/portfolio-order";
+import type { Share } from "../../wallet-ext/src/portfolio-proof";
 import type { PortfolioReview } from "../../wallet-ext/src/portfolio-payment";
 import { base58, count, said, short, sol } from "../format";
 import { marketReady } from "../lib/settlement";
@@ -101,6 +102,7 @@ function Review(p: Here & { intent: PortfolioIntent | undefined; reason: string 
               ["Valid through slot", q().until],
             ]} />
             <p class="fine">The node accepted this request for proof. Signing can still fail if the account or proof capacity changes.</p>
+            <p class="fine">A restored wallet may need to change its signing key first. A key change moves no funds. Review again after each change.</p>
             <Go of={submit} name={fund() ? "Approve and lock " + sol(q().posted) : "Approve receipt of " + sol(q().lamports)} />
           </div>;
         }}</Show>
@@ -174,7 +176,7 @@ const positionLink = (home: string) => "#/markets/portfolio/" + base58(home);
 
 function PositionRow(p: Here & { position: Position }) {
   const pos = () => p.position;
-  const side = () => p.owner === pos().claimant ? "claim" : p.owner === pos().payer ? "refund" : undefined;
+  const side = (): Share | undefined => p.owner === pos().claimant ? "claim" : p.owner === pos().payer ? "refund" : undefined;
   const link = () => positionLink(pos().address);
   const issuers = createMemo(() => pos().markets.map(key => {
     const matches = p.desk.all.bearerPartitions?.filter(v => v.address === key);
