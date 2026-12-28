@@ -250,7 +250,8 @@ private theorem sources (s : SemSrc) (hs : s ∈ book.srcs) :
     (region_id 32 2 "position" positionForMessage) (region_id 45 4 "run_pair" runPair)
     (region_id 46 2 "invoke" invoke) s hs
 
-private theorem provides {bk : SemBook} {rid nc : Nat} {name : String} {prog : SemM Wire} {P : RegionPost}
+/-- Induction on actual child calls for a uniquely identified region of a book. -/
+theorem provides {bk : SemBook} {rid nc : Nat} {name : String} {prog : SemM Wire} {P : RegionPost}
     (unique : ∀ s ∈ bk.srcs, w64 s.regionId = w64 rid → s = SemM.regionC rid name 1 nc prog)
     (body : ∀ {Sub : SRec → Prop}, (∀ c, Sub c → BookSem bk mem sponge c) →
       Provides Sub rid nc P → RegionBWP mem sponge Sub nc prog P) :
@@ -284,7 +285,7 @@ private theorem distinctIds {s a b : SemSrc} (aId : a.regionId = 47) (bId : b.re
     simp only [w64,BitVec.toNat_ofNat] at hh <;> rcases cases_ with low | rfl | rfl <;>
       first | rfl | omega
 
-private theorem pairIds (s : SemSrc) (hs : s ∈ book.srcs) :
+theorem pairIds (s : SemSrc) (hs : s ∈ book.srcs) :
     (w64 s.regionId = w64 47 → s = SemM.regionC 47 "join_accounts" 1 8 joinAccounts) ∧
     (w64 s.regionId = w64 48 → s = SemM.regionC 48 "join_data" 1 7 dataWords) :=
   distinctIds (region_id 47 8 "join_accounts" joinAccounts) (region_id 48 7 "join_data" dataWords)
@@ -323,7 +324,7 @@ theorem ReadData.check {ca cb cn : Word} {out : Dg}
   have j : Joined mem a b net program := ⟨h,valid⟩
   exact ⟨j,counts.trans (j.counts ca cb cn)⟩
 
-/-- Facts still required from the individual region-47 lanes. The last lane checks
+/-- Checks performed by each region-47 lane. The last lane checks
 the final accumulator values. For each nonempty
 account the child has to execute in the *pair* book at this exact carry. -/
 inductive Checked (mem : Heap) (sponge : SpongeRel) : RegionPost where
@@ -351,6 +352,6 @@ theorem Checked.walk {i n cs ret} (c : Checked mem sponge i n cs ret) : Walk mem
     · exact .more row more (ih more)
     · exact .last row more (stop more)
 
-#assert_std_axioms data_provides fixed_bwp Joined.counts ReadData.check Checked.walk
+#assert_std_axioms provides pairIds data_provides fixed_bwp Joined.counts ReadData.check Checked.walk
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence.PairBook
