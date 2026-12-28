@@ -378,6 +378,11 @@ fn trades_in_the_open(n: &Net) {
 
 /// Two wallets cross at the gateway: the first order waits, for nobody opens the sum of one, and the second clears both.
 fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl Fn() -> Value) -> u64 {
+    // The independent operator test also exercises a cold producer.
+    cross_and_retry(n, network, w, state, true)
+}
+
+fn cross_and_retry(n: &Net, network: &Value, w: &Notes, state: &impl Fn() -> Value, restart: bool) -> u64 {
     let usd = PoolEnv::of(n.m()).unwrap().expect("a pool").amm.asset;
     let sk = [0x43; 32];
     let other = Notes { sk, wallet: Wallet::from_seed(&[0x94; 32], &pool5_pk_prf(&sk)) };
@@ -419,9 +424,29 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
         let next = num(&n.status()["l1_seq"]);
         (next > seq).then_some((seq, next))
     });
-    let why = n.post("/swap", &buy).unwrap_err();
+    // Ask only for the result of the original public order. Its first
+    // reply was "waits". After the crossing the result names the fill.
+    let mut public = buy.clone();
+    public.as_object_mut().unwrap().remove("keeperCap");
+    let before = state();
+    let answer = n.post("/swap", &public).unwrap();
+    assert_eq!(num(&answer["clearing_tick"]), num(&before["cleared"]["flow"]["tick"]));
+    if restart {
+        let (head, _) = n.still();
+        until("the producer to record the settled step", || (n.status()["unsettled"] == 0).then_some(()));
+        n.of.stop("sequencer").unwrap();
+        n.of.start("sequencer").unwrap();
+        assert_eq!(n.still().0, head);
+        assert_eq!(n.post("/swap", &public).unwrap(), answer);
+    }
+    // Same escrow, different request. It must get neither that reply
+    // nor another chance to spend. Check the ledger separately below.
+    let why = n.post("/swap", &bent).unwrap_err();
     assert!(why.contains("this order was in a sum that was opened"), "{why}");
-    println!("  refused: the same note again after batch {seq} settled (L1 next {next}): {why}");
+    println!("  refused: altered order after batch {seq} settled (L1 next {next}): {why}");
+    let after = state();
+    assert_eq!(after["of"]["spent"], before["of"]["spent"]);
+    assert_eq!(after["of"]["leaves"], before["of"]["leaves"]);
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let mut sold = sold;
     if !env.shielded.on_l1() {
@@ -496,7 +521,7 @@ fn notes_trade_and_leave(n: &Net) {
     let pays = num(&n.post("/quote", &json!({ "sell": false, "amount": give.to_string() })).unwrap()["pays"]);
     assert_eq!(num(&n.post("/quote", &json!({ "sell": false, "amount": give })).unwrap()["pays"]), pays, "a number is as good as a string");
     assert!(!network["flow"].is_null());
-    orders_cross_by_their_sum(n, &network, &w, &state);
+    cross_and_retry(n, &network, &w, &state, false);
     if !network["tickets"].is_null() {
         an_envelope_is_opened(n, &network);
     }

@@ -281,6 +281,10 @@ fn leased_payment_funds_a_dark_flow_crossing() {
             assert!(notes.iter().any(|(_, o)| o.note == expected));
         }
     }
-    let why = n.post("/swap", &buy).unwrap_err();
+    // Only the exact public order can recover its original clearing.
+    let mut public = buy;
+    public.as_object_mut().unwrap().remove("keeperCap");
+    assert_eq!(num(&n.post("/swap", &public).unwrap()["clearing_tick"]), 63);
+    let why = n.post("/swap", &wrong).unwrap_err();
     assert!(why.contains("this order was in a sum that was opened") || why.contains("a note spent before"), "{why}");
 }
