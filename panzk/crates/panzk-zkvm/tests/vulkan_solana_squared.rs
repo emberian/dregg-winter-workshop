@@ -73,25 +73,59 @@ fn on_the_device(s: &GpuScopeStats) {
     assert!(s.zerocheck_regions >= 1, "the rows' zero-check: {s:?}");
 }
 
-fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1) {
-    let room = ROOMS.iter().find(|r| r.0 == name).expect("a room of ROOMS").1;
-    let counts = room.counts().unwrap();
-    let prove = || {
-        let (_, b) = filled(&room);
-        let t = Instant::now();
-        (b.prove_l1(opening, &counts, [5; 32]).unwrap().0, t.elapsed())
-    };
-    let (cpu, cpu_time): (L1Proof, _) = prove();
-    let ((first, cold), stats) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
-    let ((again, warm), _) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
-    on_the_device(&stats);
-    if name == "huge" {
-        assert!(stats.pointer_link_batch_sessions >= 1 && stats.pointer_link_row_sessions >= 1, "the lookups' sum-checks: {stats:?}");
+/// The parts of a proof for L1 that differ between `a` and `b`, in the order the prover sends them, but for the opening, which is last; of
+/// the wiring, its first block that differs and in what.
+fn l1_parts_that_differ(a: &L1Proof, b: &L1Proof) -> Vec<String> {
+    let (x, y) = (&a.proof.inner, &b.proof.inner);
+    let mut differ: Vec<String> = [
+        ("shape", format!("{:?}", a.proof.trace_shape), format!("{:?}", b.proof.trace_shape)),
+        ("regions", format!("{:?}", x.regions), format!("{:?}", y.regions)),
+        ("fields", format!("{:?}", x.fields), format!("{:?}", y.fields)),
+        ("arena link", format!("{:?}", x.arena_link), format!("{:?}", y.arena_link)),
+        ("keccak", format!("{:?}", x.keccak), format!("{:?}", y.keccak)),
+        ("hash link", format!("{:?}", x.hash_link), format!("{:?}", y.hash_link)),
+        ("intmul", format!("{:?}", x.intmul), format!("{:?}", y.intmul)),
+        ("exec links", format!("{:?}", x.exec_links), format!("{:?}", y.exec_links)),
+        ("adjacent", format!("{:?}", x.adjacent), format!("{:?}", y.adjacent)),
+        ("perm", format!("{:?}", x.perm), format!("{:?}", y.perm)),
+        ("companions", format!("{:?}", x.companions), format!("{:?}", y.companions)),
+        ("aligned", format!("{:?}", x.aligned), format!("{:?}", y.aligned)),
+        ("wiring", format!("{:?}", x.wiring), format!("{:?}", y.wiring)),
+        ("channels", format!("{:?}", x.channels), format!("{:?}", y.channels)),
+        ("twists", format!("{:?}", x.twists), format!("{:?}", y.twists)),
+        ("opening", format!("{:?}", a.proof.opening.to_bytes()), format!("{:?}", b.proof.opening.to_bytes())),
+    ]
+    .into_iter()
+    .filter(|(_, p, q)| p != q)
+    .map(|(what, _, _)| what.to_string())
+    .collect();
+    let (pa, pb) = (&x.wiring.parts, &y.wiring.parts);
+    if let Some(j) = (0..pa.len().min(pb.len())).find(|&j| pa[j] != pb[j]) {
+        let what = match (0..pa[j].rounds.len().min(pb[j].rounds.len())).find(|&k| pa[j].rounds[k] != pb[j].rounds[k]) {
+            _ if pa[j].sum != pb[j].sum => "sum".to_string(),
+            Some(k) => format!("round {k}"),
+            None => "value".to_string(),
+        };
+        differ.push(format!("wiring block {j} of {} ({} rounds): its {what}", pa.len(), pa[j].rounds.len()));
     }
+    differ
+}
+
+/// The proof `prove` makes on the CPU, and twice in a GPU scope: the same bytes, taken by the receiver. What the first GPU scope did.
+fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1, prove: &dyn Fn() -> L1Proof) -> GpuScopeStats {
+    let timed = || {
+        let t = Instant::now();
+        (prove(), t.elapsed())
+    };
+    let (cpu, cpu_time) = timed();
+    let ((first, cold), stats) = try_with_gpu(&gpu.client(), timed).expect("a GPU scope");
+    let ((again, warm), _) = try_with_gpu(&gpu.client(), timed).expect("a GPU scope");
+    cpu.verify().expect("the receiver takes the CPU's proof");
     let words = cpu.words().unwrap();
     for p in [&first, &again] {
         assert_eq!(p.statement, cpu.statement);
-        assert!(p.proof.to_bytes() == cpu.proof.to_bytes(), "{name}, {opening:?}: the GPU's proof bytes differ");
+        let differ = l1_parts_that_differ(&cpu, p);
+        assert!(differ.is_empty() && p.proof.to_bytes() == cpu.proof.to_bytes(), "{name}, {opening:?}: the GPU's proof differs from the CPU's in {differ:?} ({:?})", p.verify());
         assert!(p.words().unwrap() == words, "what L1 is given");
         p.verify().expect("the receiver takes the GPU's proof");
     }
@@ -101,14 +135,22 @@ fn l1_proofs_agree(gpu: &GpuService, name: &str, opening: Opening1) {
     let mut bad = first.clone();
     bad.statement.settled_root[0] ^= 1;
     assert!(bad.verify().is_err(), "another ledger's root is refused");
-    eprintln!("[{name}, {} actions, {:?}] {} B, the CPU's bytes | CPU {cpu_time:.2?} | GPU {cold:.2?}, then {warm:.2?} | {stats:?}", room.transactions + 1, opening.target, 8 * words.len());
+    eprintln!("[{name}, {:?}] {} B, the CPU's bytes | CPU {cpu_time:.2?} | GPU {cold:.2?}, then {warm:.2?} | {stats:?}", opening.target, 8 * words.len());
+    stats
+}
+
+/// A batch of two accounts that fills the room `name` of ROOMS with transfers.
+fn a_room_agrees(gpu: &GpuService, name: &str, opening: Opening1) -> GpuScopeStats {
+    let room = ROOMS.iter().find(|r| r.0 == name).expect("a room of ROOMS").1;
+    let counts = room.counts().unwrap();
+    l1_proofs_agree(gpu, name, opening, &|| filled(&room).1.prove_l1(opening, &counts, [5; 32]).unwrap().0)
 }
 
 #[test]
 fn a_small_batch_for_l1_has_the_cpu_bytes() {
     let Some(gpu) = gpu("a_small_batch_for_l1") else { return };
     for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-        l1_proofs_agree(&gpu, "small", opening);
+        on_the_device(&a_room_agrees(&gpu, "small", opening));
     }
 }
 
@@ -116,7 +158,39 @@ fn a_small_batch_for_l1_has_the_cpu_bytes() {
 fn a_batch_of_a_hundred_for_l1_has_the_cpu_bytes() {
     let Some(gpu) = gpu("a_batch_of_a_hundred_for_l1") else { return };
     for opening in [Opening1::EVERYDAY, Opening1::COMMON] {
-        l1_proofs_agree(&gpu, "huge", opening);
+        let stats = a_room_agrees(&gpu, "huge", opening);
+        on_the_device(&stats);
+        assert!(stats.pointer_link_batch_sessions >= 1 && stats.pointer_link_row_sessions >= 1, "the lookups' sum-checks: {stats:?}");
+    }
+}
+
+/// The other rooms of ROOMS, each at the opening a network of the standard profile proves it at. The table of `span` has 2^32 bits,
+/// which the host makes where the card is too small for it.
+#[test]
+fn every_other_room_for_l1_has_the_cpu_bytes() {
+    let Some(gpu) = gpu("every_other_room_for_l1") else { return };
+    for (name, _) in ROOMS.iter().filter(|r| !matches!(r.0, "small" | "huge")) {
+        let stats = a_room_agrees(&gpu, name, Opening1::of_room(name));
+        if stats.proofs_on_the_host == 0 {
+            on_the_device(&stats);
+        } else {
+            assert_eq!(*name, "span", "only the room of 2^32 bits is too large for the card: {stats:?}");
+        }
+    }
+}
+
+/// The room of every network with markets: the venue book over a full open step, as `prove-bench --room venues` proves it, at the opening
+/// a network of either profile asks for.
+#[test]
+fn a_batch_with_markets_for_l1_has_the_cpu_bytes() {
+    use panzk_zkvm::solana_squared::step::closed::mosaic;
+    let Some(gpu) = gpu("a_batch_with_markets_for_l1") else { return };
+    let book = mosaic::node_book(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/solana_squared_l1"))).unwrap();
+    for opening in [Opening1::EVERYDAY, Opening1::of_room(mosaic::ROOM)] {
+        on_the_device(&l1_proofs_agree(&gpu, mosaic::ROOM, opening, &|| {
+            let tape = mosaic::sizing_tape().unwrap();
+            mosaic::prove(book, &tape.inst, tape.pre, tape.arena(), opening, [5; 32]).unwrap()
+        }));
     }
 }
 

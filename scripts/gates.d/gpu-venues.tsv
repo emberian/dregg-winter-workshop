@@ -1,0 +1,1 @@
+gpu-venues	panzk-zkvm	test:vulkan_solana_squared	vulkan	a_batch_with_markets every_other_room	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1 --nocapture

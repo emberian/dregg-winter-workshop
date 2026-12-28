@@ -17,7 +17,8 @@
 //!    affine runs, mode 3, and row terms, mode 4), uploads the block's words and returns each
 //!    block's cross sums (`slab_claim_weights.comp` mode 3).
 //! 3. [`WiringBlocks::sumcheck`] builds a block's weights at its group scales (mode 2) and its
-//!    words at a bit point, and starts its `[c0, 0, c2]` sum-check on them.
+//!    words at a bit point, and starts its `[c0, 0, c2]` sum-check on them; [`WiringBlocks::weights`]
+//!    builds the weights alone and gives them to the host, for a sum-check the host runs.
 //!
 //! Raw groups: a bit `0..64`; `64 + 65 o + len` for a run of `len` bits at offset `o` of its word
 //! weighed by `eq(r[..6], .)`; from [`RAW_OTHER`] on, run shapes the host numbers itself.
@@ -513,37 +514,19 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
     /// eq6[b]`, both built in VRAM; only the scales and `eq6` cross the bus. The block leaves
     /// the device's keeping.
     pub fn sumcheck<E: ChallengeField>(&mut self, slot: usize, scales: &[E], eq6: &[E; 64], tail_threshold: usize) -> Result<GpuDenseSumcheck<D, E>, Error> {
-        if self.width != E::WORDS {
-            return Err(Error::Shape(format!("wiring blocks placed at {} words an element, summed at {}", self.width, E::WORDS)));
-        }
-        let block = self.blocks.get_mut(slot).and_then(Option::take).ok_or_else(|| Error::Shape(format!("wiring block {slot} is not on the device")))?;
-        let (Some(prods), Some(tables)) = (&self.prods, &self.tables) else {
-            return Err(Error::Shape("wiring blocks not placed".into()));
-        };
-        if scales.len() != block.groups {
-            return Err(Error::Shape(format!("a wiring block of {} groups takes as many scales, got {}", block.groups, scales.len())));
-        }
+        let block = self.take_block(slot, scales)?;
         let n = block.words;
         let bytes = (n as u64) * (E::BYTES as u64);
         let w_cur = self.dev.buffer(bytes)?;
         let m_cur = self.dev.buffer(bytes)?;
         let eq_buf = self.dev.buffer(64 * E::BYTES as u64)?;
-        let offsets_at = 2 * n;
-        let mut steps = vec![
-            Step::UploadAt(&block.routes, ((offsets_at + block.groups + 1) * 4) as u64, exts_as_bytes(scales)),
+        let (mut steps, weights) = self.weight_steps(&block, scales, &w_cur)?;
+        steps.extend([
             Step::Upload(&eq_buf, exts_as_bytes(eq6)),
-            Step::Zero(&w_cur, bytes),
             Step::TimerStart,
             Step::Dispatch(Wide::SlabWordValues.at::<E>(), vec![&block.routes, &eq_buf, &m_cur], [to_u32(n, "words")?, 0, 0, 0], n.div_ceil(256).min(4096) as u32),
-        ];
-        if block.entries > 0 {
-            steps.push(Step::Dispatch(
-                Wide::SlabClaimWeights.at::<E>(),
-                vec![prods, &block.routes, tables, &w_cur],
-                [to_u32(block.entries, "entries")?, to_u32(block.groups, "groups")?, to_u32(offsets_at, "offsets")?, 2],
-                block.entries.div_ceil(128).min(4096) as u32,
-            ));
-        }
+        ]);
+        steps.extend(weights);
         steps.push(Step::TimerStop);
         let threshold = tail_threshold.max(2);
         if n <= threshold {
@@ -559,6 +542,63 @@ impl<D: Deref<Target = Device> + Clone> WiringBlocks<D> {
         let kernel_ms = self.dev.last_kernel_ms().unwrap_or(0.0);
         self.release_if_done();
         GpuDenseSumcheck::on_device(self.dev.clone(), w_cur, m_cur, n, threshold, kernel_ms)
+    }
+
+    /// Block `slot`'s weights `w` as [`Self::sumcheck`] builds them, brought back to the host: for
+    /// a sum-check whose challenges the device cannot draw (an EVM transcript's), whose rounds the
+    /// host sends. The entries the device wrote from the copy lists are in no host record. The
+    /// block leaves the device's keeping.
+    pub fn weights<E: ChallengeField>(&mut self, slot: usize, scales: &[E]) -> Result<Vec<E>, Error> {
+        let block = self.take_block(slot, scales)?;
+        let bytes = (block.words as u64) * (E::BYTES as u64);
+        let w_cur = self.dev.buffer(bytes)?;
+        let (mut steps, weights) = self.weight_steps(&block, scales, &w_cur)?;
+        steps.push(Step::TimerStart);
+        steps.extend(weights);
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&w_cur, 0, bytes));
+        let w = self.dev.run_with(&steps, |slices| copy_bytes_to_exts(slices[0]))?;
+        drop(steps);
+        self.release_if_done();
+        Ok(w)
+    }
+
+    /// Block `slot`, out of the device's keeping, placed at the field `E` and with a scale for
+    /// each of its groups.
+    fn take_block<E: ChallengeField>(&mut self, slot: usize, scales: &[E]) -> Result<Resident, Error> {
+        if self.width != E::WORDS {
+            return Err(Error::Shape(format!("wiring blocks placed at {} words an element, summed at {}", self.width, E::WORDS)));
+        }
+        let block = self.blocks.get_mut(slot).and_then(Option::take).ok_or_else(|| Error::Shape(format!("wiring block {slot} is not on the device")))?;
+        if self.prods.is_none() || self.tables.is_none() {
+            return Err(Error::Shape("wiring blocks not placed".into()));
+        }
+        if scales.len() != block.groups {
+            return Err(Error::Shape(format!("a wiring block of {} groups takes as many scales, got {}", block.groups, scales.len())));
+        }
+        Ok(block)
+    }
+
+    /// The steps that write `block`'s group `scales` and zero `w`, and the dispatch that then adds
+    /// its entries into `w` (`slab_claim_weights.comp` mode 2), none for a block without entries.
+    fn weight_steps<'a, E: ChallengeField>(&'a self, block: &'a Resident, scales: &'a [E], w: &'a Buffer) -> Result<(Vec<Step<'a>>, Option<Step<'a>>), Error> {
+        let (Some(prods), Some(tables)) = (&self.prods, &self.tables) else {
+            return Err(Error::Shape("wiring blocks not placed".into()));
+        };
+        let offsets_at = 2 * block.words;
+        let bytes = (block.words as u64) * (E::BYTES as u64);
+        let writes = vec![Step::UploadAt(&block.routes, ((offsets_at + block.groups + 1) * 4) as u64, exts_as_bytes(scales)), Step::Zero(w, bytes)];
+        let dispatch = (block.entries > 0)
+            .then(|| -> Result<Step<'a>, Error> {
+                Ok(Step::Dispatch(
+                    Wide::SlabClaimWeights.at::<E>(),
+                    vec![prods, &block.routes, tables, w],
+                    [to_u32(block.entries, "entries")?, to_u32(block.groups, "groups")?, to_u32(offsets_at, "offsets")?, 2],
+                    block.entries.div_ceil(128).min(4096) as u32,
+                ))
+            })
+            .transpose()?;
+        Ok((writes, dispatch))
     }
 
     /// The shared entries and tables go back to the pool with the last block.

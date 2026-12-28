@@ -516,6 +516,19 @@ pub(crate) fn maybe_start_wiring_sumcheck<E: ChallengeField>(gpu: &WiringGpu, sl
     Some((session, gpu.auto))
 }
 
+/// Packed block `slot`'s weights at its group `scales`, built on the device that holds the block
+/// and brought back ([`ServiceWiringBlocks::weights`]); `None` after an automatic session's error.
+pub(crate) fn wiring_weights<E: ChallengeField>(gpu: &WiringGpu, slot: usize, scales: &[E]) -> Option<Vec<E>> {
+    match gpu.blocks.weights(slot, scales) {
+        Ok(w) => Some(w),
+        Err(_) if gpu.auto => {
+            record_cpu_fallback();
+            None
+        }
+        Err(e) => panic!("Vulkan wiring block weights failed inside try_with_gpu scope: {e}"),
+    }
+}
+
 /// [`maybe_start_dense_gpu`] with `m` the 64-bit `words` at a bound point `eq6` of their bit
 /// variables, expanded on the device.
 pub(crate) fn maybe_start_dense_gpu_on_words<E: ChallengeField>(

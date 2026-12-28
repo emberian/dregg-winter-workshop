@@ -1278,6 +1278,12 @@ impl ServiceWiringBlocks {
         })?;
         Ok(ServiceDenseSumcheck { client: self.client.clone(), id, field: core::marker::PhantomData })
     }
+
+    /// [`WiringBlocks::weights`] on the service's device.
+    pub fn weights<E: ChallengeField>(&self, slot: usize, scales: &[E]) -> Result<Vec<E>, Error> {
+        let (blocks, scales) = (self.id, scales.to_vec());
+        self.client.call(false, move |s| s.wiring.get_mut(&blocks).expect("wiring blocks live").weights(slot, &scales))
+    }
 }
 
 impl Drop for ServiceWiringBlocks {

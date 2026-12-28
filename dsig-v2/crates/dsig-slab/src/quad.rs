@@ -317,7 +317,8 @@ pub(crate) fn gpu_rounds_on_streams<E: ChallengeField>(
 /// The rounds of packed wiring block `slot`'s sum-check on the device that holds it
 /// ([`crate::gpu::maybe_wiring_count`]): `w` built there from its entries at the group `scales`,
 /// `m` its words at `eq6`, each message sent on `tx` under `label` and its challenge appended to
-/// `rounds` and `point`. `w` gives the weights on the host for an automatic session's CPU finish.
+/// `rounds` and `point`. Where the device cannot draw the challenges, it builds `w` alone and the
+/// host sends the rounds. `w` gives the weights on the host for an automatic session's CPU finish.
 /// Returns `m` at the point, or `None` (nothing sent) when the session could not start.
 #[cfg(feature = "vulkan")]
 #[allow(clippy::too_many_arguments)]
@@ -334,7 +335,12 @@ pub(crate) fn prove_c02_rounds_on_wiring_block<E: ChallengeField>(
     point: &mut Vec<E>,
 ) -> Option<E> {
     let vars = words.len().trailing_zeros() as usize;
-    let start = tx.round_start(vars)?;
+    let Some(start) = tx.round_start(vars) else {
+        // The device cannot draw these challenges (an EVM transcript's): it builds the weights,
+        // whose copy runs only it may hold, and the host sends the rounds.
+        let w = crate::gpu::wiring_weights(gpu, slot, scales).unwrap_or_else(w);
+        return Some(prove_c02_rounds_on_words(w, words, eq6, label, tx, rounds, point));
+    };
     let session = crate::gpu::maybe_start_wiring_sumcheck(gpu, slot, scales, eq6)?;
     let mut round = |msg| {
         rounds.push(tx.send_pair(label, msg));
