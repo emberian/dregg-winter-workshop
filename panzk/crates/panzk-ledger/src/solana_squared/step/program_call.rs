@@ -82,11 +82,8 @@ impl Pinned {
 }
 
 impl ProvenLeg {
-    /// Encode a program proof. Multi-shape registries require the bound ABI. Works for
-    /// both unbound `<4, 3>` (`ProvenKey::vk`) and bound `<4, 17>` (`ProvenKey::bound_vk`)
-    /// registrations. The descriptor name and terms are recovered from the checked out record;
-    /// the asset comes from the account's leg.
-    pub fn node_bytes(&self) -> Result<Vec<u8>, StepError> {
+    /// The shapes that its key names where they are several, and the verifier's block of its proof.
+    fn registered_block(&self) -> Result<(&[Root], Vec<u64>), StepError> {
         let name = self.shape.digest();
         let single = self.key.shapes == [name];
         let rights = self.key.shapes == [name, RIGHTS_MARK] && self.proof.statement.outs.len() == BOUND_OUTS;
@@ -96,7 +93,16 @@ impl ProvenLeg {
         {
             return Err(StepError::Shape("program registration"));
         }
-        let block = self.shape.main_block(&self.proof.streams()?)?;
+        Ok((shapes, self.shape.main_block(&self.proof.streams()?)?))
+    }
+
+    /// Encode a program proof. Multi-shape registries require the bound ABI. Works for
+    /// both unbound `<4, 3>` (`ProvenKey::vk`) and bound `<4, 17>` (`ProvenKey::bound_vk`)
+    /// registrations. The descriptor name and terms are recovered from the checked out record;
+    /// the asset comes from the account's leg.
+    pub fn node_bytes(&self) -> Result<Vec<u8>, StepError> {
+        let name = self.shape.digest();
+        let (shapes, block) = self.registered_block()?;
         let known = shapes.iter().position(|s| *s == name).and_then(|at| Pinned::at(shapes, at));
         if let Some(pinned) = known.or((block.len() > root_room().arena_words).then_some(Pinned::Action)) {
             let desc = pinned.descriptor(shapes).map_err(|_| StepError::Shape("unregistered large program"))?;
@@ -487,6 +493,17 @@ impl ProgramCall {
         } else {
             return Err("program proof format".into());
         };
+        Self::of_block(block, shapes, pinned, wire_bytes)
+    }
+
+    /// The proof of a leg on the machine that made it and closes over it: what [`Self::from_node_bytes`] has of [`ProvenLeg::node_bytes`], but no wire
+    /// has to hold it.
+    pub(super) fn here(leg: &ProvenLeg) -> Result<Self, String> {
+        let (shapes, block) = leg.registered_block().map_err(|e| format!("{e:?}"))?;
+        Self::of_block(block.into(), shapes.into(), None, 0)
+    }
+
+    fn of_block(block: Arc<[u64]>, shapes: Arc<[Root]>, pinned: Option<Pinned>, wire_bytes: usize) -> Result<Self, String> {
         // Descriptor.head STOP, in cells. No trailing arena, including zeros.
         if block[17] != (block.len() / 2) as u64 {
             return Err("program proof block length".into());

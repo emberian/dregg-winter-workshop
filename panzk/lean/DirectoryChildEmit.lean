@@ -5,6 +5,7 @@ import PanZk.Zkvm.DirectoryWebAttestedChild.Program
 import PanZk.Zkvm.SolanaSquaredGiftLeg
 import PanZk.Zkvm.SolanaSquaredDirectoryWebLeg
 import PanZk.Zkvm.SolanaSquaredDirectoryClock
+import PanZk.Zkvm.SolanaSquaredDirectoryEditDirect
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemBookWP
 open PanZk.Zkvm.SemVmState PanZk.Zkvm.SolanaSquared
@@ -21,12 +22,16 @@ def main (args : List String) : IO UInt32 := do
     IO.FS.createDirAll dir
     emitVariant dir "directory_seal_clock" DirectoryClock.book 0 17
     return 0
+  if let ["--name", dir] := args then
+    IO.FS.createDirAll dir
+    emitVariant dir "directory_name" DirectoryEditDirect.book DirectoryEditDirect.entryId 17
+    return 0
   if let ["--web-edit", dir] := args then
     IO.FS.createDirAll dir
     emitVariant dir "directory_web_edit_child" DirectoryEditChild.webEditChildBook 0 0
     emitVariant dir "directory_web_edit" DirectoryFrame.webEditBook 9 17
     return 0
-  let [dir] := args | do IO.eprintln "usage: directory-child-emit [--web-edit|--clock] DIR"; return 2
+  let [dir] := args | do IO.eprintln "usage: directory-child-emit [--web-edit|--clock|--name] DIR"; return 2
   IO.FS.createDirAll dir
   PanZk.Zkvm.SolanaSquared.CredentialGateChild.emit dir
   PanZk.Zkvm.SolanaSquared.DirectoryEditChild.emit dir

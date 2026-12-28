@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Compare two proofs of precisely the same paid registration, including
-//! the clock transaction preceding it.
+//! The proofs of a paid registration and of the clock transaction before it, and which of them the directory's key takes.
 
 use super::*;
 use panzk_zkvm::solana_squared::step::closing::directory::{
@@ -56,15 +55,15 @@ fn signed_lease(t: &mut Two, keys_dir: &std::path::Path) -> (Setup, Root, [u8; 5
 fn ordinary_paid_edit_positions_and_refusals() {
     use crate::core::{SPAN_ROOM, directory_proofs::next_edit, inside, plan, tree_keys};
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions {
+    // A network of before, whose key takes an edit as two proofs.
+    let made = crate::cli::generate_with_edit_clock(&KeygenOptions {
         max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
         pool: false, tickets: 8, seats: 20, producers: vec![30, 25, 20, 15, 10],
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let mut t = Two::proof(&made.manifest, dir.path());
-    // The key takes the general edit for a clock too.
-    assert!(std::mem::take(&mut t.sequencer.bound_names.direct_clock));
+    assert!(!t.sequencer.bound_names.direct_clock);
     let (setup, _, key, name) = signed_lease(&mut t, &made.keys_dir);
     let a = t.batch(&[], vec![name], &[]);
     assert!(a.results[0].is_ok(), "{:?}", a.results);
@@ -92,78 +91,62 @@ fn ordinary_paid_edit_positions_and_refusals() {
     assert!(plan::preflight(inside(&shown).unwrap(), &a.tape.inst, &a.tape.claims, SPAN_ROOM, &keys).is_err());
 }
 
+/// The whole of a paid name as a new network proves it: the clock and the edit are one proof each and one closing takes both.
 #[test]
-#[ignore = "private directory key, two recursive paid proofs; see directory-clock.tsv"]
-fn paid_name_same_claims_and_roots() {
+#[ignore = "a recursive proof of a minute or more; see directory-clock.tsv"]
+fn paid_name_is_two_proofs_and_one_closing() {
     let dir = tempfile::tempdir().unwrap();
-    let opts = KeygenOptions {
+    let made = generate_cluster_configs(&KeygenOptions {
         max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
         pool: false, tickets: 8, seats: 20, producers: vec![30, 25, 20, 15, 10],
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
-    };
-    let made = generate_cluster_configs(&opts).unwrap();
+    }).unwrap();
     let m = &made.manifest;
     let mut t = Two::proof(m, dir.path());
     let (setup, payer, key, name) = signed_lease(&mut t, &made.keys_dir);
     let lease = setup.lease.as_ref().unwrap();
-    let before = t.state.clone();
-    assert_eq!(before.names.v2.machine.queue_indices(), (0, 0));
-    assert!(before.names.v2.bound_meta_slot < before.names.v2.machine.slot());
+    assert_eq!(t.state.names.v2.machine.queue_indices(), (0, 0));
+    let a = t.batch(&[], vec![name], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
+    assert_eq!((a.exits.len(), a.exits[0].recipient, a.exits[0].amount), (1, lease.treasury, lease.lamports));
+    assert_eq!(net(&a.after.ledger.get(&payer).unwrap().holds(), NATIVE), 10_000_000 - i128::from(lease.lamports));
+    let names = &a.after.names.v2;
+    let entry = names.machine.entry(&key).unwrap();
+    assert_eq!(entry.seq, 1);
+    // The clock brought the directory to the batch's slot, so no seal follows, and a restart reads the same state.
+    assert_eq!((names.machine.slot(), names.bound_meta_slot), (a.after.ledger.slot, a.after.ledger.slot));
+    assert!(DeskState::from_bytes(&t.member, &a.after.to_bytes()).unwrap().to_bytes() == a.after.to_bytes());
+    assert!(!names.expires(entry.lease_expiry - 1));
+    assert!(names.expires(entry.lease_expiry));
+    let expired = names.closed(&Names::scope(&t.member.inst), entry.lease_expiry).unwrap();
+    assert!(expired.machine.entry(&key).is_none());
+    assert!(expired.machine.entry_raw(&key).is_some());
 
-    // The same payer signature, tape and installed six shapes. Only the
-    // sequencer's choice of proof for the first leg can differ.
-    assert!(t.sequencer.bound_names.direct_clock);
-    let direct = t.batch(&[], vec![name.clone()], &[]);
-    t.state = before;
-    t.sequencer.bound_names.direct_clock = false;
-    let general = t.batch(&[], vec![name], &[]);
-    for a in [&general, &direct] {
-        assert!(a.results[0].is_ok(), "{:?}", a.results);
-        assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
-        assert_eq!((a.exits.len(), a.exits[0].recipient, a.exits[0].amount), (1, lease.treasury, lease.lamports));
-        assert_eq!(net(&a.after.ledger.get(&payer).unwrap().holds(), NATIVE), 10_000_000 - i128::from(lease.lamports));
-        let names = &a.after.names.v2;
-        let entry = names.machine.entry(&key).unwrap();
-        assert_eq!(entry.seq, 1);
-        assert_eq!(names.bound_meta_slot, a.after.ledger.slot);
-        assert!(!names.expires(entry.lease_expiry - 1));
-        assert!(names.expires(entry.lease_expiry));
-        let expired = names.closed(&Names::scope(&t.member.inst), entry.lease_expiry).unwrap();
-        assert!(expired.machine.entry(&key).is_none());
-        assert!(expired.machine.entry_raw(&key).is_some());
-        assert_eq!(expired.bound_meta(), names.bound_meta());
+    let shown = legs(&a);
+    assert_eq!(shown.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Clock, Kind::Name]);
+    let claims = a.batch.claims();
+    for (n, (i, w)) in shown.iter().enumerate() {
+        let other = shown[1 - n].0;
+        assert!(w.check(&a.tape.inst, &claims[other]).is_err());
+        let bytes = w.to_bytes();
+        // Behind the tag, the nonce, the slot, twelve digests and the length of the heap: of a clock the dispatch, the edit's
+        // operation, deadline, digest, queue, states, metadata, home, price and roster; of an edit also the transaction, the
+        // cell of its fact and that fact, a sibling of each climb, the name's key and a word of the owner's signature.
+        let len = u64::from_le_bytes(bytes[8 * 51..8 * 52].try_into().unwrap()) as usize;
+        let words: &[usize] = match w.kind() {
+            Kind::Clock => &[11, 64, 77, 80, 105, 134, 236, 244, 348, 370, 384],
+            _ => &[0, 10, 60, 64, 80, 105, 134, 184, 216, 248, 348, 370, 384, 432, 656, 880, 1552, 1808, 2064, 2320, 2840, len - 1],
+        };
+        for &word in words {
+            let mut bad = bytes.clone();
+            bad[8 * (52 + word)] ^= 1;
+            let changed = DirectoryWork::from_bytes(&bad).unwrap();
+            assert!(changed.check(&a.tape.inst, &claims[*i]).is_err(), "accepted {:?} with another word {word}", w.kind());
+        }
     }
-    assert_eq!(general.header, direct.header);
-    assert_eq!(general.batch.claims(), direct.batch.claims());
-    assert_eq!(general.after.names.v2.bound_meta(), direct.after.names.v2.bound_meta());
-    assert!(general.after.to_bytes() == direct.after.to_bytes());
-    assert!(encode_proving_tape(&general.tape) == encode_proving_tape(&direct.tape));
-    let (old, new) = (legs(&general), legs(&direct));
-    assert_eq!(old.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Edit, Kind::Edit]);
-    assert_eq!(new.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Clock, Kind::Edit]);
-    for ((i, a), (j, b)) in old.iter().zip(&new) {
-        assert_eq!((i, a.place(), a.shapes()), (j, b.place(), b.shapes()));
-        if b.kind() != Kind::Clock { assert!(a.to_bytes() == b.to_bytes()); }
-    }
-    let (i, tick) = new[0];
-    let bytes = tick.to_bytes();
-    let original = old[0].1.to_bytes().len();
-    eprintln!("directory-clock deferred bytes general={original} direct={}", bytes.len());
-    assert!(bytes.len() < original);
-    let claim = &direct.batch.claims()[i];
-    assert!(tick.check(&direct.tape.inst, &direct.batch.claims()[new[1].0]).is_err());
-    // Wire prefix: tag, nonce, slot, twelve digests, arena length. Change
-    // dispatch, edit op, deadline, history digest, queue, postimage, metadata,
-    // home, price, roster. Each decoded job must be refused by the worker.
-    for word in [11, 64, 77, 80, 105, 134, 236, 244, 348, 370, 384] {
-        let mut bad = bytes.clone();
-        bad[8 * (52 + word)] ^= 1;
-        let changed = DirectoryWork::from_bytes(&bad).unwrap();
-        assert!(changed.check(&direct.tape.inst, claim).is_err(), "accepted altered clock word {word}");
-    }
-    prove_and_check(m, &direct, "direct");
-    prove_and_check(m, &general, "general");
+    prove_and_check(m, &a, "name");
 }
 
 /// Use the same receiver and target slot on either side of a real enqueue.
@@ -174,7 +157,7 @@ fn queued_clock_keeps_the_edit_receiver() {
     use od::{Action, Forced, Mode, NotarylessJudge, ReceiptRoster, Registration};
 
     let inst = [7; 4];
-    let env = test_env_for(inst, Profile::SealClock);
+    let env = test_env_for(inst, Profile::Direct);
     let judge = NotarylessJudge::new(env.home);
     let mut dir = env.genesis_directory();
     let studio = names::studio();
@@ -212,7 +195,7 @@ fn queued_clock_keeps_the_edit_receiver() {
     let forced = Forced { enqueued_slot: 0, of: reg, payload_digest: Forced::digest(&cert) };
     dir.step(&judge, &Action::EnqueueForced(forced, cert, false)).unwrap();
     assert_eq!(dir.last_clock(), slot);
-    assert_eq!(tick(&dir), Kind::Edit);
+    assert_eq!(tick(&dir), Kind::Name);
     assert!(Replay::new(&dir, &judge, &Action::AdvanceClock(slot + 1)).is_err());
 }
 
@@ -249,7 +232,8 @@ fn genesis_pins_each_network_across_restarts() {
     let standard = open(&ordinary, false);
     let selected = open(&joint, true);
     assert_ne!(standard[0], selected[0]);
-    assert_eq!(standard[1..], selected[1..]);
+    assert_ne!(standard[1], selected[1]);
+    assert_eq!(standard[2..], selected[2..]);
     assert_eq!(open(&ordinary, false), standard);
     assert_eq!(open(&joint, true), selected);
     let mut wrong = joint.manifest.clone();

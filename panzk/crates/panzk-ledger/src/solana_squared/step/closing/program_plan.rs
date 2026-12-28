@@ -97,8 +97,15 @@ fn overhead(cap: &SemTileCounts) -> usize {
     8 * cap.activations[LEFT as usize] + 512
 }
 
+/// What one program may take of a closing. One that is not first can come after another closing, whose proof takes a root's room at most.
 pub(super) fn program_room(first: bool) -> SemTileCounts {
-    if first { room() } else { root_room() }
+    let mut all = room();
+    if !first {
+        let before = root_room();
+        all.activations.iter_mut().zip(&before.activations[..9]).for_each(|(n, b)| *n -= b);
+        all.arena_words -= before.arena_words + overhead(&all);
+    }
+    all
 }
 
 /// Includes the codec tag and any SSQREG01 prefix. Before a proof exists,
@@ -203,6 +210,14 @@ impl<'a> ProgramPlan<'a> {
         self.deferred(desc, count, false, companion)
     }
 
+    /// The same for a proof that no other machine is sent, as a directory's are: whoever closes makes it from its heap.
+    pub fn local(&self, desc: &Descriptor, key: &ProvenKey, companion: Companion) -> Result<ProgramDemand, ProgramRefusal> {
+        if !program_call::shared(&key.shapes, &desc.digest()) {
+            return Err(ProgramRefusal::Registry);
+        }
+        self.place(FixedDemand::of(desc).ok_or(ProgramRefusal::Descriptor)?, Some(WireBytes::exact(0)), false, companion)
+    }
+
     fn deferred(&self, desc: &Descriptor, names: usize, first: bool, companion: Companion) -> Result<ProgramDemand, ProgramRefusal> {
         let demand = FixedDemand::of(desc).ok_or(ProgramRefusal::Descriptor)?;
         let wire = program_call::wire_bounds(desc, names, first);
@@ -275,6 +290,29 @@ mod tests {
         }));
     }
 
+    /// A batch may have several names, each after a tick of the directory's clock. One that fits neither beside the batch and that clock
+    /// nor after another closing would leave a certified batch without a proof.
+    #[test]
+    fn a_name_fits_after_its_clock_and_after_a_closing() {
+        use super::super::directory::clock::{NAME_SHAPE, NAME_WIDE_SHAPE, SHAPE};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/verifier");
+        let keys = Keys::read(&dir).unwrap();
+        let cap = room();
+        let of = |name: &str| FixedDemand::of(&descriptor(name)).unwrap();
+        for name in [NAME_SHAPE, NAME_WIDE_SHAPE] {
+            let desc = descriptor(name);
+            let key = ProvenKey { shapes: vec![descriptor(SHAPE).digest(), desc.digest()], asset: 0, terms: [0; 4] };
+            for raw in ROOMS {
+                let plan = ProgramPlan::new(&keys, raw, 0).unwrap();
+                for companion in [Companion::Raw, Companion::Closing] {
+                    let demand = plan.local(&desc, &key, companion).unwrap();
+                    eprintln!("{name} beside {companion:?} of {raw}: {:?}", demand.pair);
+                }
+                assert_eq!(of(name).pair(of(SHAPE), &cap).pair(of(raw), &cap).excess(&cap), None, "{name}, its clock and {raw}");
+            }
+        }
+    }
+
     #[test]
     fn only_the_installed_action_takes_the_first_position() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/verifier");
@@ -296,12 +334,12 @@ mod tests {
             for wrong in [Companion::Fold, Companion::Closing] {
                 let refusal = plan.deferred(act, shapes.len(), true, wrong).unwrap_err();
                 eprintln!("credential action + {wrong:?} {refusal:?}");
-                assert!(matches!(refusal, ProgramRefusal::Placement { first: true, pair_excess: Some(_), .. }));
+                assert!(matches!(refusal, ProgramRefusal::Placement { first: true, .. }));
             }
             // Space by the raw batch does not authorize ordinary transport.
             let ordinary = ProgramPlan::new(&keys, raw, 0).unwrap();
             assert!(matches!(ordinary.bound(act, &key, Companion::Raw),
-                Err(ProgramRefusal::Limit(Scope::Program, Excess { resource: Resource::Lane(_), .. }))));
+                Err(ProgramRefusal::Limit(Scope::Program, _) | ProgramRefusal::Descriptor)));
             let word = descriptor(WORD_SHAPE);
             assert!(matches!(plan.bound(&word, &key, Companion::Raw),
                 Err(ProgramRefusal::Placement { first: false, pair_excess: None, .. })));

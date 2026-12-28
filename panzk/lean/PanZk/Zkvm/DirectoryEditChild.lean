@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.DirectoryEditChild.Auth
+import PanZk.Zkvm.DirectoryEditChild.Rounds
 import PanZk.Zkvm.DirectoryEditChild.WebClaim
 import PanZk.Zkvm.DirectoryEdit
 import PanZk.Zkvm.CredentialGateChild
@@ -7,7 +8,7 @@ import PanZk.Zkvm.CredentialGateChild
 /-!
 # Pinned Directory Edit Receiver (`editPin`)
 
-20-region transparent SemVM state book (`StateAbi ⟨4, 0⟩`, entry `id = 0`) invoked by
+24-region transparent SemVM state book (`StateAbi ⟨4, 0⟩`, entry `id = 0`) invoked by
 `SolanaSquaredDirectoryLeg.entryM .edit` via `requireChildM`:
 - Region `0` (`editEntrySrc`): opens the pinned `config` / `authority` / `dirAuthority =
   chain H [commitD50 H toprfKey, commitD50 H home, treasury, ⟨leasePrice, maxTerm, graceSlots, 0⟩,
@@ -24,6 +25,9 @@ import PanZk.Zkvm.CredentialGateChild
 - Region `17` (`ts12SpongeSrc`), Region `18` (`pkShiftMatchSrc`), and Region `19` (`receiptLoopSrc`):
   10/11-block TurboSHAKE12 sponge, aligned/shifted 1,312-byte `pk` stream matcher, and
   `2 ≤ t ≤ N ≤ 10` threshold TOPRF issuance receipt verifier.
+
+- Regions `20`, `21` and `22` (`climbSrc`, `spendSrc`, `emptySrc`): the climbs of the trees, two levels of a path of 32 and one
+  of the pair of 256 a lane, and the levels of an empty tree. What a proof of this book costs to check goes by the words of its regions.
 
 Scope and limits:
 - Proves `ScopedSecret` (`mode = 0`), `ScopedPublic` (`mode = 1`), and `GlobalHandle` (`mode = 2`)
@@ -61,7 +65,7 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState
 open PanZk.Zkvm.SolanaSquared.Book PanZk.Zkvm.SolanaSquared.Fold
 open PanZk.Zkvm.SolanaSquared.DirectoryFrame (Wire Frame commitM commitM_bwp)
-open PanZk.Zkvm.SolanaSquared.DirectoryIndex (Canonical Node d50Zero checkCanonicalM checkCanonicalM_bwp)
+open PanZk.Zkvm.SolanaSquared.DirectoryIndex (Canonical Node d50Zero checkCanonicalM checkCanonicalM_bwp zeroNodeM zeroNodeM_bwp)
 open PanZk.Zkvm.SolanaSquared.CredentialGateChild (circuitVk constantKey_bwp)
 open PanZk.Zkvm.MlDsaBook (wd cellsW bwp_cellsW vs cZeta cSig zetaC)
 open PanZk.Zkvm.MlDsa44Book (sig44C mldsa44Srcs mldsa44RegionContract mldsa44Regions_satisfy)
@@ -76,7 +80,7 @@ def editEntryId : Nat := 0
 
 Heap layout (2 words per cons cell):
 - Cells `0..32` (`64` words = `block 0..15`):
-  - `0`: `tx`, `1`: `key`, `2`: `⟨nonce, slot, 0, 0⟩`
+  - `0`: `tx`, `1`: `key`, `2`: `⟨nonce, slot, 0, before⟩`, where `before` is the clock of the state before
   - `3`: `authority`, `4`: `editPin`, `5`: `gatePin`, `6`: `studioPin`
   - `7`: `directory`, `8`: `studio`, `9`: `doors`
   - `10`: `meta0`, `11`: `meta1`, `12`: `inst`
@@ -131,7 +135,7 @@ def editEntryForM (web : Bool) : SemM (W .u64) := do
   let preWs := fun (i : Nat) => e (20 + i)
   let postWs := fun (i : Nat) => e (70 + i)
   requireEqW (x 9) (e 2)
-  let a ← hash397M preWs (e 1) zero
+  let a ← hash397M preWs (x 11) zero
   let b ← hash397M postWs (e 2) zero
   let sf0 ← extractStateFieldsM preWs zero
   let sf1 ← extractStateFieldsM postWs zero
@@ -140,6 +144,11 @@ def editEntryForM (web : Bool) : SemM (W .u64) := do
   requireEqW (← extractWordM preWs 265) (← extractWordM postWs 265)
   requireEqW (← extractWordM preWs 273) (← extractWordM postWs 273)
   requireEqW sf0.window sf1.window
+  -- The state before may have an older clock than the edit begins with, as after a tick, where the queue is empty.
+  let still ← eqW (x 11) (e 1)
+  let drained ← eqNodeMaskM sf0.queueHead (← zeroNodeM)
+  requireW (← orW still drained)
+  requireLeW (x 11) (e 1)
   -- Read `ActionW`, `QueueW`, `home`, `spubPath`, auth pointers, lease policy, and payment witness (`cells 124..192`)
   let awList ← cellsM (← constW 124#64) 68
   let aw := fun (i : Nat) => awList.toArray[i]?.getD zero
@@ -195,21 +204,9 @@ def editEntryForM (web : Bool) : SemM (W .u64) := do
   sameD m0.mailRoot m1.mailRoot
   let v2Next ← hashD m0.v2Chain ⟨e 16, e 17, e 18, e 19⟩
   sameD m1.v2Chain v2Next
-  -- Read depth-32 Merkle paths & 256-level nullifier siblings (`cells 216..1288`)
-  let p1List ← cellsM (← constW 216#64) 336
-  let p1 := fun (i : Nat) => p1List.toArray[i]?.getD zero
-  let gapPath := nodesAt p1 0 dirDepth
-  let freePath := nodesAt p1 (7 * dirDepth) dirDepth
-  let recPath := nodesAt p1 (14 * dirDepth) dirDepth
-  let p2List ← cellsM (← constW 552#64) 224
-  let p2 := fun (i : Nat) => p2List.toArray[i]?.getD zero
-  let qPath := nodesAt p2 0 dirDepth
-  let qNextPath := nodesAt p2 (7 * dirDepth) dirDepth
-  let nList ← cellsM (← constW 776#64) 512
-  let nw := fun (i : Nat) => nList.toArray[i]?.getD zero
-  let nfSib := fun (i : Nat) => dwFrom nw (4 * i)
+  -- The siblings of the climbs stay in the heap (`cells 216..1288`), where the regions 20 and 21 read them.
   -- Verify trees, queue, receipts, record leaves, lease policy/payment, statements, and `DRGDIR/EDIT/v1`
-  let stmt ← checkActionTreesForM web home leaseCfg payW e sf0 sf1 m0 m1 act qw gapPath freePath recPath qPath qNextPath nfSib zero one
+  let stmt ← checkActionTreesForM web home leaseCfg payW e sf0 sf1 m0 m1 act qw 216#64 328#64 440#64 552#64 664#64 776#64 zero one
   -- Verify FIPS 204 ML-DSA-44 signature, 1,312-byte `pk` key/pin binding, and `DRGCER04` receipt quorum
   let debt ← webDebtM web (e 0) act.mode act.nameKey stmt webInputs.2 zero
   checkEditAuthM debt.1 act.mode sf0.toprfKey stmt act.nameKey spubPath act.oldOwnerPin
@@ -229,14 +226,19 @@ def editEntryForM (web : Bool) : SemM (W .u64) := do
 def editEntrySrcFor (web : Bool) : SemSrc :=
   SemM.regionC editEntryId "directory_edit_child" 1 8 (editEntryForM web)
 
-/-- The complete 20-region pinned directory edit child book (`StateAbi ⟨4, 0⟩`):
+/-- The regions of the book, by number. -/
+def editSrcsFor (web : Bool) : List SemSrc :=
+  [editEntrySrcFor web] ++ (dirSpongeSrc :: mldsa44Srcs.tail) ++ [ts12SpongeSrc, pkShiftMatchSrc, receiptLoopSrc, climbSrc, spendSrc, emptySrc, roundsSrc]
+
+/-- The complete 24-region pinned directory edit child book (`StateAbi ⟨4, 0⟩`):
 entry `0` + ML-DSA-44 verifier `1..16` + TurboSHAKE12 PK sponge `17` +
-PK matcher `18` + `DRGCER04` receipt loop `19`. -/
+PK matcher `18` + `DRGCER04` receipt loop `19` + the climbs `20` and `21` + the empty tree `22` +
+the rounds that region `1` calls, `23`. -/
 def editChildBookFor (web : Bool) : SemBook :=
   { name := "ssq_directory_edit_child"
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
-    srcs := [editEntrySrcFor web] ++ mldsa44Srcs ++ [ts12SpongeSrc, pkShiftMatchSrc, receiptLoopSrc] }
+    srcs := editSrcsFor web }
 
 abbrev editEntryM := editEntryForM false
 abbrev editEntrySrc := editEntrySrcFor false
@@ -278,6 +280,8 @@ structure EditChildWitness where
   paySaltSeed : Dg
   nonce : Word
   slot : Word
+  /-- The clock of the state before. -/
+  before : Word
   w : Nat → Word
   pre397 : Nat → Word
   post397 : Nat → Word
@@ -330,7 +334,9 @@ structure EditProofFor (web : Bool) (H : Comp) (Q : Asked) (P : Permutation) (me
   batchSeqEq : extractWord run.pre397 273 = extractWord run.post397 273
   windowEq : (extractStateFields run.pre397).window = (extractStateFields run.post397).window
   windowPos : 0 < (extractStateFields run.pre397).window.toNat
-  dirPre : run.pre.directory = H (hash397 P run.pre397 (run.w 1)) run.meta0Dg
+  /-- The edit begins at the slot `w 1`: the state's own, or a later one that a tick over an empty queue would bring. -/
+  ticked : run.before.toNat ≤ (run.w 1).toNat ∧ (run.before = run.w 1 ∨ (extractStateFields run.pre397).queueHead = d50Zero)
+  dirPre : run.pre.directory = H (hash397 P run.pre397 run.before) run.meta0Dg
   postVal : run.post = (Frame.mk (H (hash397 P run.post397 (run.w 2)) run.meta1Dg) run.pre.studio run.pre.doors cfgRoot).commit H
   canG0 : Canonical run.m0.gapRoot
   canR0 : Canonical run.m0.recRoot
@@ -350,7 +356,7 @@ structure EditProofFor (web : Bool) (H : Comp) (Q : Asked) (P : Permutation) (me
   webDebt : WebDebt H Q web (run.w 0) run.act.mode run.act.nameKey run.stmt run.webIdentity run.webDue
   authOk : EditAuthOk P mem run.mlDsaBase run.roster (authOp web (run.w 0) run.act.mode) run.act.mode run.toprfKey run.stmt run.act.nameKey run.spubPath run.act.oldOwnerPin
   factBlocks :
-    let a := hash397 P run.pre397 (run.w 1)
+    let a := hash397 P run.pre397 run.before
     let b := hash397 P run.post397 (run.w 2)
     let blocks : List Dg := [
       circuitVk PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit, a, b, run.meta0Dg, run.meta1Dg,
@@ -379,7 +385,7 @@ private theorem arrGetD_lt {l : List Wire} {z : Wire} {n : Nat}
 private theorem keccakP12Perm_len (l : List Word) : (keccakP12Perm l).length = 25 := by
   simp [keccakP12Perm]
 
-/-- Contract table for all 20 regions of `(editChildBookFor web)`. -/
+/-- Contract table for all 24 regions of `(editChildBookFor web)`. -/
 def editContractsFor (web : Bool) (H : Comp) (Q : Asked) : BookContracts (editChildBookFor web) := fun r =>
   if r = editEntryId then
     fun mem _ _ cs ret => EditRunFor web H Q keccakP12Perm mem (dgAt cs 0) (dgAt cs 4) ret
@@ -391,6 +397,14 @@ def editContractsFor (web : Bool) (H : Comp) (Q : Asked) : BookContracts (editCh
     pkShiftMatchC
   else if r = 19 then
     receiptLoopC keccakP12Perm
+  else if r = 20 then
+    climbC keccakP12Perm
+  else if r = 21 then
+    spendC H Q
+  else if r = 22 then
+    emptyC keccakP12Perm
+  else if r = 23 then
+    roundsC
   else
     fun _ _ _ _ _ => True
 
@@ -453,7 +467,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
         eList.toArray[i + 2]?.getD zero, eList.toArray[i + 3]?.getD zero⟩ : DW).Lt m :=
     fun m hm i => ⟨heLt m hm _, heLt m hm _, heLt m hm _, heLt m hm _⟩
   refine (SemBWP.of_semWP (wp_requireEqW (hxLt _ (by omega) 9) (heLt _ (by omega) 2))).step ?_; intro _ _ _ _ ⟨_, _, hSlotEq⟩
-  refine (hash397M_bwp hp (fun l _ => keccakP12Perm_len l) (fun i => heLt _ (by omega) (20 + i)) (heLt _ (by omega) 1) (by omega) hzero).step ?_
+  refine (hash397M_bwp hp (fun l _ => keccakP12Perm_len l) (fun i => heLt _ (by omega) (20 + i)) (hxLt _ (by omega) 11) (by omega) hzero).step ?_
   intro aW _ _ _ ⟨_, haLt, hValidPre, haEq⟩
   refine (hash397M_bwp hp (fun l _ => keccakP12Perm_len l) (fun i => heLt _ (by omega) (70 + i)) (heLt _ (by omega) 2) (by omega) hzero).step ?_
   intro bW _ _ _ ⟨_, hbLt, hValidPost, hbEq⟩
@@ -471,6 +485,14 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
   refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_; intro _ _ _ _ ⟨_, _, hBatchSeqEq⟩
   refine (SemBWP.of_semWP (wp_requireEqW (Nat.lt_of_lt_of_le bsf0.2.2.2.2.2.2 (by omega)) (Nat.lt_of_lt_of_le bsf1.2.2.2.2.2.2 (by omega)))).step ?_
   intro _ _ _ _ ⟨_, _, hWinEq⟩
+  have hx11 := hxLt _ (Nat.le_refl _) 11
+  have he1 := heLt _ (Nat.le_refl _) 1
+  bstep still hstill
+  refine zeroNodeM_bwp.step ?_; intro emptyQ _ _ _ ⟨_, bemptyQ, eemptyQ⟩
+  refine (eqNodeMaskM_bwp (bsf0.2.2.1.mono (by omega)) bemptyQ).step ?_; intro drained _ _ _ ⟨_, bdrained, hdrained⟩
+  bstep tickOk htickOk
+  refine (SemBWP.of_semWP (wp_requireW (by omega))).step ?_; intro _ _ _ _ ⟨_, _, hTickOk⟩
+  refine (SemBWP.of_semWP (wp_requireLeW (by omega) (by omega))).step ?_; intro _ _ _ _ ⟨_, _, hTickLe⟩
   -- `awList`: `ActionW`, `QueueW`, `home`, `spubPath`, auth pointers, lease policy, and payment witness (`cells 124..192`)
   bstep awCells hawCells
   refine (cellsM_bwp 68 (by omega)).step ?_
@@ -578,29 +600,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
   refine (hashD_bwp hs ⟨hmLt _ (by omega) 28, hmLt _ (by omega) 29, hmLt _ (by omega) 30, hmLt _ (by omega) 31⟩
     (hedgLt _ (by omega) 16)).step ?_; intro v2NextW _ _ _ ⟨_, bv2Next, hv2NextEq⟩
   refine (sameD_bwp ⟨hmLt _ (by omega) 60, hmLt _ (by omega) 61, hmLt _ (by omega) 62, hmLt _ (by omega) 63⟩ bv2Next).step ?_
-  intro _ _ _ _ ⟨_, hv2NextSame⟩
-  -- Read Merkle paths & nullifier siblings (`cells 216..1288`)
-  bstep p1Cells hp1Cells
-  refine (cellsM_bwp 336 (by omega)).step ?_
-  intro p1List nP1 _ _ ⟨_, _, hp1ListLt⟩
-  have hp1Lt : ∀ m, nP1 ≤ m → ∀ i, (p1List.toArray[i]?.getD zero).id < m := fun m hm i =>
-    arrGetD_lt (fun w hw => Nat.lt_of_lt_of_le (hp1ListLt w hw) hm) (by omega) i
-  have hP1Nodes : ∀ m, nP1 ≤ m → ∀ off cnt, ∀ u ∈ nodesAt (fun i => p1List.toArray[i]?.getD zero) off cnt, u.Lt m := by
-    intro m hm off cnt u hu; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hu
-    exact ⟨⟨hp1Lt m hm _, hp1Lt m hm _, hp1Lt m hm _, hp1Lt m hm _⟩, hp1Lt m hm _, hp1Lt m hm _, hp1Lt m hm _⟩
-  bstep p2Cells hp2Cells
-  refine (cellsM_bwp 224 (by omega)).step ?_
-  intro p2List nP2 _ _ ⟨_, _, hp2ListLt⟩
-  have hp2Lt : ∀ m, nP2 ≤ m → ∀ i, (p2List.toArray[i]?.getD zero).id < m := fun m hm i =>
-    arrGetD_lt (fun w hw => Nat.lt_of_lt_of_le (hp2ListLt w hw) hm) (by omega) i
-  have hP2Nodes : ∀ m, nP2 ≤ m → ∀ off cnt, ∀ u ∈ nodesAt (fun i => p2List.toArray[i]?.getD zero) off cnt, u.Lt m := by
-    intro m hm off cnt u hu; obtain ⟨_, _, rfl⟩ := List.mem_map.mp hu
-    exact ⟨⟨hp2Lt m hm _, hp2Lt m hm _, hp2Lt m hm _, hp2Lt m hm _⟩, hp2Lt m hm _, hp2Lt m hm _, hp2Lt m hm _⟩
-  bstep nCells hnCells
-  refine (cellsM_bwp 512 (by omega)).step ?_
-  intro nList nN _ _ ⟨_, _, hnListLt⟩
-  have hnLt : ∀ m, nN ≤ m → ∀ i, (nList.toArray[i]?.getD zero).id < m := fun m hm i =>
-    arrGetD_lt (fun w hw => Nat.lt_of_lt_of_le (hnListLt w hw) hm) (by omega) i
+  intro _ nN _ _ ⟨_, hv2NextSame⟩
   -- E2/E3/E4/F1/F3/F6: `checkActionTreesM`
   refine (checkActionTreesM_bwp (web := web) hs hp (fun l _ => keccakP12Perm_len l)
     (hAwNode nN (by omega) 100)
@@ -610,11 +610,10 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     (bsf0.mono (by omega)) (bsf1.mono (by omega))
     (hMetaLt nN (by omega) 0) (hMetaLt nN (by omega) 32)
     (hActLt nN (by omega)) (hQwLt nN (by omega))
-    (by simp [nodesAt]) (by simp [nodesAt]) (by simp [nodesAt]) (by simp [nodesAt]) (by simp [nodesAt])
-    (hP1Nodes nN (by omega) 0 dirDepth) (hP1Nodes nN (by omega) (7 * dirDepth) dirDepth)
-    (hP1Nodes nN (by omega) (14 * dirDepth) dirDepth)
-    (hP2Nodes nN (by omega) 0 dirDepth) (hP2Nodes nN (by omega) (7 * dirDepth) dirDepth)
-    (fun i _ => ⟨hnLt nN (Nat.le_refl _) _, hnLt nN (Nat.le_refl _) _, hnLt nN (Nat.le_refl _) _, hnLt nN (Nat.le_refl _) _⟩)
+    216#64 328#64 440#64 552#64 664#64 776#64
+    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cClimb] using this)
+    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cSpend] using this)
+    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cEmpty] using this)
     (by omega) (by omega) hzero hone
     hf0g hf0r hf0q hf0t hf0nf hf0rc hf0w hf1g hf1r hf1q hf1nf hf1rc).step ?_
   intro stmt _ _ _ ⟨_, bstmt, nfPath, hTrees⟩
@@ -670,8 +669,6 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
   let e := fun (i : Nat) => eList.toArray[i]?.getD zero
   let m := fun (i : Nat) => mList.toArray[i]?.getD zero
   let aw := fun (i : Nat) => awList.toArray[i]?.getD zero
-  let p1 := fun (i : Nat) => p1List.toArray[i]?.getD zero
-  let p2 := fun (i : Nat) => p2List.toArray[i]?.getD zero
   have hzVal : (⟨zero, zero, zero, zero⟩ : DW).v V = Dg.zero := Dg.ext hzero hzero hzero hzero
   let leaseCfgVal : LeaseCfgVal :=
     ⟨(dwFrom aw 118).v V, V (aw 122).id, V (aw 123).id, V (aw 124).id⟩
@@ -756,7 +753,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     have h1 := (hboundEq rfl).2
     simp only [List.map_cons, List.map_nil] at h1
     rwa [hPreV, hBoundLast] at h1
-  have hDirPre : (block 7).v V = H (hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (e 1).id)) ((block 10).v V) := by
+  have hDirPre : (block 7).v V = H (hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (x 11).id)) ((block 10).v V) := by
     have h1 := (edirPre rfl).1; rw [haEq] at h1; exact (hDirPreSame rfl).trans h1
   have hPostV : (block 15).v V =
       (Frame.mk (H (hash397 keccakP12Perm (fun i => V (e (70 + i)).id) (V (e 2).id)) ((block 11).v V))
@@ -766,7 +763,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
   have hSetAll := hsettledEq rfl
   have hFactV : factW.v V = chain H ([
       circuitVk PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit,
-      hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (e 1).id),
+      hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (x 11).id),
       hash397 keccakP12Perm (fun i => V (e (70 + i)).id) (V (e 2).id),
       (block 10).v V, (block 11).v V,
       ⟨V (e 0).id, V (e 1).id, V (e 2).id, V (e 3).id⟩,
@@ -780,7 +777,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     exact h1
   have hFactCh : ChainIn H Q Dg.zero ([
       circuitVk PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit,
-      hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (e 1).id),
+      hash397 keccakP12Perm (fun i => V (e (20 + i)).id) (V (x 11).id),
       hash397 keccakP12Perm (fun i => V (e (70 + i)).id) (V (e 2).id),
       (block 10).v V, (block 11).v V,
       ⟨V (e 0).id, V (e 1).id, V (e 2).id, V (e 3).id⟩,
@@ -820,6 +817,7 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     paySaltSeed := (dwFrom aw 129).v V
     nonce := V (x 8).id
     slot := V (x 9).id
+    before := V (x 11).id
     w := fun i => V (e i).id
     pre397 := fun i => V (e (20 + i)).id
     post397 := fun i => V (e (70 + i)).id
@@ -830,11 +828,11 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     stmt := stmt.val V
     spubPath := (nodeAt aw 107).val V
     mlDsaBase := V (aw 115).id
-    gapPath := (nodesAt p1 0 dirDepth).map (Node.val V)
-    freePath := (nodesAt p1 (7 * dirDepth) dirDepth).map (Node.val V)
-    recPath := (nodesAt p1 (14 * dirDepth) dirDepth).map (Node.val V)
-    qPath := (nodesAt p2 0 dirDepth).map (Node.val V)
-    qNextPath := (nodesAt p2 (7 * dirDepth) dirDepth).map (Node.val V)
+    gapPath := heapNodes mem 216#64 32
+    freePath := heapNodes mem 328#64 32
+    recPath := heapNodes mem 440#64 32
+    qPath := heapNodes mem 552#64 32
+    qNextPath := heapNodes mem 664#64 32
     nfPath := nfPath
   }, {
     canToprf := hCanTop
@@ -860,6 +858,10 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     batchSeqEq := ebs0.symm.trans ((hBatchSeqEq rfl).trans ebs1)
     windowEq := hf0w.symm.trans ((hWinEq rfl).trans hf1w)
     windowPos := hWinPos
+    ticked := ⟨hTickLe rfl, by
+      have h := hTickOk rfl
+      rw [htickOk, BitVec.getLsbD_or, Bool.or_eq_true, hstill, maskOf_getLsbD_zero, decide_eq_true_eq, hdrained, eemptyQ, hf0q] at h
+      exact h⟩
     dirPre := hDirPre
     postVal := hPostV
     canG0 := hCanG0
@@ -926,6 +928,85 @@ private theorem regionSat_of_eq (H : Comp) (Q : Asked) (sponge : SpongeRel)
     RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) s₁ :=
   @Eq.ndrec SemSrc s₂ (fun s => RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) s) h s₁ heq.symm
 
+private theorem editSponge_region {H : Comp} {Q : Asked} {sponge : SpongeRel} (hp : Book.IsPerm keccakP12Perm sponge) :
+    RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) dirSpongeSrc :=
+  @dirSponge_region sponge (editChildBookFor web) (mlDsaIsPerm_of_bookIsPerm hp) (editContractsFor web H Q)
+    (by unfold editContractsFor editEntryId; simp [mldsa44RegionContract]) (by unfold editContractsFor editEntryId; simp)
+
+/-- Apart from `editChild_regions`: written inside it, this makes Lean unfold the region itself. -/
+private theorem editRounds_region {H : Comp} {Q : Asked} {sponge : SpongeRel} :
+    RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) roundsSrc :=
+  @rounds_region sponge (editChildBookFor web) (editContractsFor web H Q) (by unfold editContractsFor editEntryId; simp)
+
+/-- The regions' numbers are their places. -/
+theorem editChild_ids : (editChildBookFor web).srcs.map (·.regionId) = List.range 24 := by
+  have hRegionId : ∀ {α : SemTy} (id : Nat) (name : String) (cost nc : Nat) (prog : SemM (W α)),
+      (SemM.regionC id name cost nc prog).regionId = id := by
+    intro α id name cost nc prog
+    obtain ⟨e, _, _, _⟩ := semRegionC_no_slots id name cost nc prog
+    rw [e]
+  have h0 : (editEntrySrcFor web).regionId = 0 := hRegionId ..
+  have h1 : dirSpongeSrc.regionId = 1 := hRegionId ..
+  have h2 : PanZk.Zkvm.MlDsaBook.zetaSrc.regionId = 2 := hRegionId ..
+  have h3 : PanZk.Zkvm.MlDsaBook.nttSrc.regionId = 3 := hRegionId ..
+  have h4 : PanZk.Zkvm.MlDsa44Book.ntts44Src.regionId = 4 := hRegionId ..
+  have h5 : PanZk.Zkvm.MlDsa44Book.range44Src.regionId = 5 := hRegionId ..
+  have h6 : PanZk.Zkvm.MlDsaBook.chalSrc.regionId = 6 := hRegionId ..
+  have h7 : PanZk.Zkvm.MlDsaBook.unpackSrc.regionId = 7 := hRegionId ..
+  have h8 : PanZk.Zkvm.MlDsaBook.fieldSrc.regionId = 8 := hRegionId ..
+  have h9 : PanZk.Zkvm.MlDsa44Book.expand44Src.regionId = 9 := hRegionId ..
+  have h10 : PanZk.Zkvm.MlDsaBook.blockSrc.regionId = 10 := hRegionId ..
+  have h11 : PanZk.Zkvm.MlDsaBook.rejectSrc.regionId = 11 := hRegionId ..
+  have h12 : PanZk.Zkvm.MlDsaBook.ballSrc.regionId = 12 := hRegionId ..
+  have h13 : PanZk.Zkvm.MlDsa44Book.hint44Src.regionId = 13 := hRegionId ..
+  have h14 : PanZk.Zkvm.MlDsa44Book.row44Src.regionId = 14 := hRegionId ..
+  have h15 : PanZk.Zkvm.MlDsa44Book.mult44Src.regionId = 15 := hRegionId ..
+  have h16 : PanZk.Zkvm.MlDsa44Book.sig44Src.regionId = 16 := hRegionId ..
+  have h17 : ts12SpongeSrc.regionId = 17 := hRegionId ..
+  have h18 : pkShiftMatchSrc.regionId = 18 := hRegionId ..
+  have h19 : receiptLoopSrc.regionId = 19 := hRegionId ..
+  have h20 : climbSrc.regionId = 20 := hRegionId ..
+  have h21 : spendSrc.regionId = 21 := hRegionId ..
+  have h22 : emptySrc.regionId = 22 := hRegionId ..
+  have h23 : roundsSrc.regionId = 23 := hRegionId ..
+  unfold editChildBookFor editSrcsFor mldsa44Srcs
+  simp only [List.tail_cons, List.cons_append, List.nil_append, List.map_cons, List.map_nil,
+    h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20, h21, h22, h23]
+  rfl
+
+/-- Every region of the book keeps its contract, whatever else is in the book that calls it. -/
+theorem editChild_regions {book : SemBook} {H : Comp} {Q : Asked} {sponge : SpongeRel}
+    (hs : IsComp H Q sponge) (hp : Book.IsPerm keccakP12Perm sponge) : ∀ src ∈ (editChildBookFor web).srcs,
+    RegionSatisfiesContract book sponge (editContractsFor web H Q) src := by
+  have all : ∀ src ∈ (editChildBookFor web).srcs,
+      RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) src := by
+    intro src hsrc
+    change src ∈ editSrcsFor web at hsrc
+    unfold editSrcsFor at hsrc
+    rcases List.mem_append.mp hsrc with hL | hR
+    · rcases List.mem_append.mp hL with h0 | hml
+      · exact regionSat_of_eq web H Q sponge src (editEntrySrcFor web) (List.mem_singleton.mp h0) (@editEntry_region web H Q sponge hs hp)
+      · rcases List.mem_cons.mp hml with h1 | hml
+        · exact regionSat_of_eq web H Q sponge src dirSpongeSrc h1 (@editSponge_region web H Q sponge hp)
+        · exact @editMldsa_regions web H Q sponge hp src (List.mem_of_mem_tail hml)
+    · rcases List.mem_cons.mp hR with h17 | hR1
+      · exact regionSat_of_eq web H Q sponge src ts12SpongeSrc h17 (@editTs12_region web H Q sponge hp)
+      · rcases List.mem_cons.mp hR1 with h18 | hR2
+        · exact regionSat_of_eq web H Q sponge src pkShiftMatchSrc h18 (@editPkMatch_region web H Q sponge)
+        · rcases List.mem_cons.mp hR2 with h19 | hR3
+          · exact regionSat_of_eq web H Q sponge src receiptLoopSrc h19 (@editReceipt_region web H Q sponge)
+          · rcases List.mem_cons.mp hR3 with h20 | hR4
+            · exact regionSat_of_eq web H Q sponge src climbSrc h20
+                (climb_region hp (editContractsFor web H Q) (by unfold editContractsFor editEntryId; simp))
+            · rcases List.mem_cons.mp hR4 with h21 | hR5
+              · exact regionSat_of_eq web H Q sponge src spendSrc h21
+                  (spend_region hs (editContractsFor web H Q) (by unfold editContractsFor editEntryId; simp))
+              · rcases List.mem_cons.mp hR5 with h22 | hR6
+                · exact regionSat_of_eq web H Q sponge src emptySrc h22
+                    (empty_region hp (editContractsFor web H Q) (by unfold editContractsFor editEntryId; simp))
+                · exact regionSat_of_eq web H Q sponge src roundsSrc (List.mem_singleton.mp hR6) (@editRounds_region web H Q sponge)
+  exact fun src hsrc => all src hsrc
+
 /-- **Whole-book soundness of `(editChildBookFor web)`**: every accepted `BookSem` run at
 entry region `0` satisfies `EditChildRunOk`. -/
 theorem editChild_run {H : Comp} {Q : Asked} {sponge : SpongeRel}
@@ -933,54 +1014,12 @@ theorem editChild_run {H : Comp} {Q : Asked} {sponge : SpongeRel}
     (mem : Heap) (r : SRec) (hder : BookSem (editChildBookFor web) mem sponge r)
     (hreg : r.region = 0#64) (hst : r.status = 0#64) :
     EditRunFor web H Q keccakP12Perm mem (dgAt r.carry 0) (dgAt r.carry 4) r.ret := by
-  have hRegionId : ∀ {α : SemTy} (id : Nat) (name : String) (cost nc : Nat) (prog : SemM (W α)),
-      (SemM.regionC id name cost nc prog).regionId = id := by
-    intro α id name cost nc prog
-    obtain ⟨e, _, _, _⟩ := semRegionC_no_slots id name cost nc prog
-    rw [e]
-  have hIdsList : (editChildBookFor web).srcs.map (·.regionId) = List.range 20 := by
-    have h0 : (editEntrySrcFor web).regionId = 0 := hRegionId ..
-    have h1 : PanZk.Zkvm.MlDsaBook.spongeSrc.regionId = 1 := hRegionId ..
-    have h2 : PanZk.Zkvm.MlDsaBook.zetaSrc.regionId = 2 := hRegionId ..
-    have h3 : PanZk.Zkvm.MlDsaBook.nttSrc.regionId = 3 := hRegionId ..
-    have h4 : PanZk.Zkvm.MlDsa44Book.ntts44Src.regionId = 4 := hRegionId ..
-    have h5 : PanZk.Zkvm.MlDsa44Book.range44Src.regionId = 5 := hRegionId ..
-    have h6 : PanZk.Zkvm.MlDsaBook.chalSrc.regionId = 6 := hRegionId ..
-    have h7 : PanZk.Zkvm.MlDsaBook.unpackSrc.regionId = 7 := hRegionId ..
-    have h8 : PanZk.Zkvm.MlDsaBook.fieldSrc.regionId = 8 := hRegionId ..
-    have h9 : PanZk.Zkvm.MlDsa44Book.expand44Src.regionId = 9 := hRegionId ..
-    have h10 : PanZk.Zkvm.MlDsaBook.blockSrc.regionId = 10 := hRegionId ..
-    have h11 : PanZk.Zkvm.MlDsaBook.rejectSrc.regionId = 11 := hRegionId ..
-    have h12 : PanZk.Zkvm.MlDsaBook.ballSrc.regionId = 12 := hRegionId ..
-    have h13 : PanZk.Zkvm.MlDsa44Book.hint44Src.regionId = 13 := hRegionId ..
-    have h14 : PanZk.Zkvm.MlDsa44Book.row44Src.regionId = 14 := hRegionId ..
-    have h15 : PanZk.Zkvm.MlDsa44Book.mult44Src.regionId = 15 := hRegionId ..
-    have h16 : PanZk.Zkvm.MlDsa44Book.sig44Src.regionId = 16 := hRegionId ..
-    have h17 : ts12SpongeSrc.regionId = 17 := hRegionId ..
-    have h18 : pkShiftMatchSrc.regionId = 18 := hRegionId ..
-    have h19 : receiptLoopSrc.regionId = 19 := hRegionId ..
-    unfold editChildBookFor mldsa44Srcs
-    simp only [List.cons_append, List.nil_append, List.map_cons, List.map_nil,
-      h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19]
-    rfl
   have hIds : ∀ src ∈ (editChildBookFor web).srcs, src.regionId < 2 ^ 64 := fun src hsrc => by
     have hm := List.mem_map_of_mem (f := (·.regionId)) hsrc
-    rw [hIdsList, List.mem_range] at hm
+    rw [editChild_ids, List.mem_range] at hm
     exact Nat.lt_trans hm (by decide)
-  have hRegions : ∀ src ∈ (editChildBookFor web).srcs,
-      RegionSatisfiesContract (editChildBookFor web) sponge (editContractsFor web H Q) src := by
-    intro src hsrc
-    change src ∈ ([(editEntrySrcFor web)] ++ mldsa44Srcs) ++ [ts12SpongeSrc, pkShiftMatchSrc, receiptLoopSrc] at hsrc
-    rcases List.mem_append.mp hsrc with hL | hR
-    · rcases List.mem_append.mp hL with h0 | hml
-      · exact regionSat_of_eq web H Q sponge src (editEntrySrcFor web) (List.mem_singleton.mp h0) (@editEntry_region web H Q sponge hs hp)
-      · exact @editMldsa_regions web H Q sponge hp src hml
-    · rcases List.mem_cons.mp hR with h17 | hR1
-      · exact regionSat_of_eq web H Q sponge src ts12SpongeSrc h17 (@editTs12_region web H Q sponge hp)
-      · rcases List.mem_cons.mp hR1 with h18 | hR2
-        · exact regionSat_of_eq web H Q sponge src pkShiftMatchSrc h18 (@editPkMatch_region web H Q sponge)
-        · exact regionSat_of_eq web H Q sponge src receiptLoopSrc (List.mem_singleton.mp hR2) (@editReceipt_region web H Q sponge)
-  have hall := prove_sembook_all_records (editChildBookFor web) hIds sponge (editContractsFor web H Q) hRegions mem r hder hst
+  have hall := prove_sembook_all_records (editChildBookFor web) hIds sponge (editContractsFor web H Q)
+    (editChild_regions web hs hp) mem r hder hst
   rw [hreg] at hall
   simpa [editContractsFor, editEntryId] using hall
 
@@ -1086,7 +1125,8 @@ theorem directoryEditChild_verified {H : Comp} {Q : Asked} {sponge : SpongeRel}
       pre.directory = H a meta0Dg ∧
       post = (Frame.mk (H b meta1Dg) pre.studio pre.doors (dgAt r.carry 4)).commit H ∧
       ValidPreimage397 pre397 ∧ ValidPreimage397 post397 ∧
-      hash397 keccakP12Perm pre397 (w 1) = a ∧ hash397 keccakP12Perm post397 (w 2) = b ∧
+      (∃ before : Word, hash397 keccakP12Perm pre397 before = a ∧ before.toNat ≤ (w 1).toNat ∧
+        (before = w 1 ∨ (extractStateFields pre397).queueHead = d50Zero)) ∧ hash397 keccakP12Perm post397 (w 2) = b ∧
       (extractStateFields pre397).toprfKey = toprfKey ∧ (extractStateFields post397).toprfKey = toprfKey ∧
       (extractStateFields pre397).wheel = d50Zero ∧ (extractStateFields post397).wheel = d50Zero ∧
       extractWord pre397 265 = extractWord post397 265 ∧
@@ -1119,7 +1159,7 @@ theorem directoryEditChild_verified {H : Comp} {Q : Asked} {sponge : SpongeRel}
     simp only [webTail, Bool.false_eq_true, ↓reduceIte, List.append_nil] at hFCh hSetQ hRetEq
     have hSetPair : run.post = post ∧
         chain H [circuitVk PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit,
-          hash397 keccakP12Perm run.pre397 (run.w 1), hash397 keccakP12Perm run.post397 (run.w 2),
+          hash397 keccakP12Perm run.pre397 run.before, hash397 keccakP12Perm run.post397 (run.w 2),
           run.meta0Dg, run.meta1Dg,
           ⟨run.w 0, run.w 1, run.w 2, run.w 3⟩, ⟨run.w 4, run.w 5, run.w 6, run.w 7⟩,
           ⟨run.w 8, run.w 9, run.w 10, run.w 11⟩, ⟨run.w 12, run.w 13, run.w 14, run.w 15⟩,
@@ -1201,7 +1241,7 @@ theorem directoryEditChild_verified {H : Comp} {Q : Asked} {sponge : SpongeRel}
       ⟨run.tx, run.key, run.payerKey, run.paySaltSeed⟩, run.stmt, run.spubPath,
       run.mlDsaBase, run.gapPath, run.freePath, run.recPath, run.qPath, run.qNextPath, run.nfPath,
       hrun.preCfg, hBoundV', hBoundCh', hDirPre', hPostVal',
-      hrun.validPre, hrun.validPost, hw1 ▸ haEq, hw2 ▸ hbEq, hTop0, hTop1,
+      hrun.validPre, hrun.validPost, ⟨run.before, haEq, Nat.le_trans hrun.ticked.1 (Nat.le_of_eq (congrArg BitVec.toNat hw1)), hrun.ticked.2.imp (·.trans hw1) id⟩, hw2 ▸ hbEq, hTop0, hTop1,
       hrun.sf0Wheel, hrun.sf1Wheel, hrun.epochEq, hrun.batchSeqEq, hrun.windowEq,
       hrun.meta0Val.symm.trans hm0Eq, hrun.meta1Val.symm.trans hm1Eq, hTreesW, hAuthW⟩
 

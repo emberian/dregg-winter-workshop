@@ -156,11 +156,13 @@ enum Kind {
     Mint,
     Move,
     SealClock,
+    Name,
+    NameWide,
 }
 
 impl Kind {
     fn program(self) -> &'static SemVmProgram {
-        static BOOKS: [OnceLock<SemVmProgram>; 7] = [const { OnceLock::new() }; 7];
+        static BOOKS: [OnceLock<SemVmProgram>; 9] = [const { OnceLock::new() }; 9];
         BOOKS[self as usize].get_or_init(|| {
             macro_rules! book {
                 ($name:literal) => {
@@ -169,6 +171,7 @@ impl Kind {
             }
             let bytes = match self {
                 Self::SealClock => book!("directory_seal_clock"),
+                Self::Name | Self::NameWide => book!("directory_name"),
                 Self::Seal => book!("directory_seal"),
                 Self::Edit => book!("directory_edit"),
                 Self::Scoped => book!("credential_scoped"),
@@ -183,12 +186,22 @@ impl Kind {
     }
 
     fn entry(self) -> u64 {
-        if matches!(self, Self::Seal | Self::SealClock) { 0 } else { 9 }
+        match self {
+            Self::Seal | Self::SealClock => 0,
+            Self::Name | Self::NameWide => receivers::NAME_ENTRY,
+            _ => 9,
+        }
     }
 
     fn room(self) -> SemTileCounts {
         if self == Self::SealClock {
             return SemTileCounts { activations: vec![1, 1, 1], arena_words: 4096, hash_ops: 64 };
+        }
+        if self == Self::Name {
+            return receivers::name_room(Profile::Direct.signatures());
+        }
+        if self == Self::NameWide {
+            return receivers::name_room(Profile::DirectWide.signatures());
         }
         if self == Self::Seal {
             return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
@@ -241,6 +254,9 @@ impl Kind {
             mint
         } else if self == Self::Edit {
             receivers::EDIT_OPENING
+        } else if matches!(self, Self::Name | Self::NameWide) {
+            // The closing reads this proof beside a batch's, which is opened the same way.
+            crate::solana_squared::step::fold::FOLD_OPENING
         } else {
             LastOpening::ROOM
         }
@@ -373,13 +389,13 @@ impl Candidate {
             return Err(StepError::Refused);
         }
         let Binding { instance, tx, account, nonce, slot } = binding;
-        let request = if matches!(kind, Kind::Seal | Kind::SealClock | Kind::Mint | Kind::Move) {
+        let request = if matches!(kind, Kind::Seal | Kind::SealClock | Kind::Name | Kind::NameWide | Kind::Mint | Kind::Move) {
             None
         } else {
             let descriptor = match kind {
                 Kind::Edit => pins.edit,
                 Kind::Scoped | Kind::Trade => pins.gate,
-                Kind::Seal | Kind::SealClock | Kind::Mint | Kind::Move => unreachable!(),
+                Kind::Seal | Kind::SealClock | Kind::Name | Kind::NameWide | Kind::Mint | Kind::Move => unreachable!(),
             };
             if descriptor == ZERO {
                 return Err(StepError::Shape("no receiver for this action"));
@@ -748,6 +764,8 @@ pub enum DirectoryWorkKind {
     Seal,
     Clock,
     Edit,
+    /// An edit whose one proof the closing takes in ([`DirectoryWork::direct`]).
+    Name,
     StudioMove,
     StudioMint(u8),
 }
@@ -755,9 +773,11 @@ pub enum DirectoryWorkKind {
 impl DirectoryWorkKind {
     fn kind(self, profile: Profile) -> Kind {
         match self {
-            Self::Seal if profile == Profile::SealClock => Kind::SealClock,
+            Self::Seal if profile != Profile::Ordinary => Kind::SealClock,
             Self::Seal => Kind::Seal,
             Self::Clock => Kind::SealClock,
+            Self::Name if profile == Profile::DirectWide => Kind::NameWide,
+            Self::Name => Kind::Name,
             Self::Edit => Kind::Edit,
             Self::StudioMove => Kind::Move,
             Self::StudioMint(_) => Kind::Mint,
@@ -767,7 +787,7 @@ impl DirectoryWorkKind {
     pub fn shape_index(self) -> usize {
         match self {
             Self::Seal | Self::Clock => 0,
-            Self::Edit => 1,
+            Self::Edit | Self::Name => 1,
             Self::StudioMove => 4,
             Self::StudioMint(_) => 5,
         }
@@ -786,6 +806,7 @@ impl DirectoryWorkKind {
             Self::Seal => Some(0),
             Self::Clock => Some(6),
             Self::Edit => Some(1),
+            Self::Name => Some(7),
             Self::StudioMove => Some(2),
             Self::StudioMint(0) => Some(3),
             Self::StudioMint(1) => Some(4),
@@ -803,6 +824,7 @@ impl DirectoryWorkKind {
             4 => Some(Self::StudioMint(1)),
             5 => Some(Self::StudioMint(2)),
             6 => Some(Self::Clock),
+            7 => Some(Self::Name),
             _ => None,
         }
     }
@@ -864,30 +886,22 @@ impl DirectoryWork {
     }
 
     fn installed(&self) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
-        let ordinary = Self::load_profile(Profile::Ordinary)?;
-        let selected = if self.shapes == ordinary.shape_digests {
-            if self.kind == DirectoryWorkKind::Clock {
-                return Err("ordinary directory key has no direct clock".into());
+        // The exact six names also enter bound_vk, checked against the claim before execution.
+        for profile in Profile::ALL {
+            let Ok(installed) = Self::load_profile(profile) else { continue };
+            if self.shapes == installed.shape_digests {
+                if !profile.proves(self.kind) {
+                    return Err(format!("this directory's key has no proof of {:?}", self.kind));
+                }
+                return Ok(installed);
             }
-            ordinary
-        } else {
-            // Only slot zero can vary. The exact six names also enter
-            // bound_vk, checked against the claim before execution.
-            if self.shapes[1..] != ordinary.shape_digests[1..] {
-                return Err("unregistered bound directory shapes".into());
-            }
-            let joint = Self::load_profile(Profile::SealClock)?;
-            if self.shapes != joint.shape_digests {
-                return Err("unregistered bound directory shapes".into());
-            }
-            joint
-        };
-        Ok(selected)
+        }
+        Err("unregistered bound directory shapes".into())
     }
 
     fn load_profile(profile: Profile) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
         type Cached = Option<(std::path::PathBuf, Arc<InstalledDirectoryDescriptors>)>;
-        static CACHE: [Mutex<Cached>; 2] = [const { Mutex::new(None) }; 2];
+        static CACHE: [Mutex<Cached>; 4] = [const { Mutex::new(None) }; 4];
         let cache = &CACHE[profile as usize];
         let rooms = std::env::var_os("SSQ_L1_DIR")
             .map(std::path::PathBuf::from)
@@ -950,6 +964,11 @@ impl DirectoryWork {
     fn execute_outer_with(&self, kind: Kind, studio_guest: Option<&Descriptor>) -> Result<SemExecution, String> {
         let mut arena = self.arena.clone();
         match self.kind {
+            DirectoryWorkKind::Name => {
+                if self.streams.is_some() || self.edit_child.is_some() {
+                    return Err("a direct edit has no proof below it".into());
+                }
+            }
             DirectoryWorkKind::Seal | DirectoryWorkKind::Clock => {
                 self.check_dispatch()?;
                 if self.streams.is_some() || self.edit_child.is_some() {
@@ -991,6 +1010,17 @@ impl DirectoryWork {
             return Err("bound directory program did not accept this leg".into());
         }
         Ok(exec)
+    }
+
+    /// The digest that an edit's child settles beside the commitment after: its two states, their metadata and the twenty words it shows.
+    fn edit_fact(&self) -> Result<Root, String> {
+        let reg = Venue::DirectoryEdit.registration();
+        let blk = |i: usize| -> Option<Root> { self.arena.get(4 * i..4 * i + 4)?.try_into().ok() };
+        let (m0, m1) = blk(10).zip(blk(11)).ok_or("truncated directory edit arena")?;
+        let public = reg.checked_public(self.arena.get(52..52 + reg.witness_words()).ok_or("truncated directory edit arena")?)?;
+        let a: Root = public.get(20..24).and_then(|w| w.try_into().ok()).ok_or("truncated directory edit words")?;
+        let b: Root = public.get(24..28).and_then(|w| w.try_into().ok()).ok_or("truncated directory edit words")?;
+        Ok(chain_from(chain(&[reg.step_key(), a, b, m0, m1]), public[..20].as_chunks::<4>().0))
     }
 
     fn verify_edit_with(&self, edit_child_desc: Option<&Descriptor>) -> Result<SemExecution, String> {
@@ -1041,10 +1071,7 @@ impl DirectoryWork {
         if after_frame.commitment() != self.after {
             return Err("directory edit post-frame disagrees with claim".into());
         }
-        let fact = chain_from(
-            chain(&[reg.step_key(), a, b, m0, m1]),
-            public[..20].as_chunks::<4>().0,
-        );
+        let fact = self.edit_fact()?;
         let expected_pre = chain_from(
             self.before,
             &[self.place.inst, self.place.tx, self.place.key, [self.place.nonce, self.place.slot, Kind::Edit as u64, 0]],
@@ -1054,7 +1081,9 @@ impl DirectoryWork {
             return Err("directory edit child pre/post disagrees with outer request".into());
         }
         if child_arena.len() < 2 * receivers::EDIT_BASE_ARENA_CELLS
-            || child_arena[0..52] != self.arena[0..52]
+            || child_arena[..11] != self.arena[..11]
+            || child_arena[11] != self.arena[53]
+            || child_arena[12..52] != self.arena[12..52]
             || child_arena[60..64] != self.after
             || child_arena[64..184] != self.arena[52..172]
             || child_arena[381..384] != [0, 0, 0]
@@ -1094,7 +1123,7 @@ impl DirectoryWork {
     ) -> Result<(), String> {
         match self.kind {
             DirectoryWorkKind::Edit => self.verify_edit_with(edit_child_desc).map(|_| ()),
-            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::Name | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
                 self.execute_outer_with(self.kind.kind(profile), studio_guest).map(|_| ())
             }
         }
@@ -1187,16 +1216,14 @@ impl DirectoryWork {
                 LastWireProof::of(kind.program(), outer_exec, kind.opening(), &room, seed_for(2))
                     .map_err(|e| format!("prove directory_edit: {e:?}"))?
             }
-            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::Name | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
                 let exec = self.execute_outer_with(kind, studio_guest)?;
                 LastWireProof::of(kind.program(), exec, kind.opening(), &kind.room(), seed_for(1))
                     .map_err(|e| format!("prove bound directory leg: {e:?}"))?
             }
         };
         let leg = ProvenLeg { key: self.key(), shape: shape.clone(), proof };
-        let bytes = leg.node_bytes().map_err(|e| format!("bound directory node_bytes: {e:?}"))?;
-        let call = ProgramCall::from_node_bytes(&bytes)
-            .map_err(|e| format!("bound directory ProgramCall: {e:?}"))?;
+        let call = ProgramCall::here(&leg).map_err(|e| format!("bound directory proof: {e}"))?;
         call.check_node(&inst, claim)
             .map_err(|e| format!("bound directory check_node: {e:?}"))?;
         Ok(call)
@@ -1272,7 +1299,7 @@ impl DirectoryWork {
             [cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?];
         let arena = cur.part()?;
         let (streams, edit_child) = match kind {
-            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock => (None, None),
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::Name => (None, None),
             DirectoryWorkKind::Edit => {
                 let pre = cur.root()?;
                 let post = cur.root()?;

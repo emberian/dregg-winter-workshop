@@ -126,13 +126,13 @@ pub(crate) fn preflight<'a>(
             Inside::Directory(_, work) => {
                 work.check(inst, claim)?;
                 let (shape, key) = work.bound()?;
-                budget.bound(&shape, &key, companion)
+                budget.local(&shape, &key, companion)
             }
             Inside::Pending(_, desc, key) => {
                 if !matches!(claim, Claim::Leg { vk, .. } if *vk == key.bound_vk()) {
                     return Err("deferred program for another key".into());
                 }
-                budget.bound(desc, key, companion)
+                budget.local(desc, key, companion)
             }
             // An agent is a local Closes::Bound and a note box a Closes::Paired, with no
             // ProgramCall wire. Each still consumes its claim and changes the next companion.

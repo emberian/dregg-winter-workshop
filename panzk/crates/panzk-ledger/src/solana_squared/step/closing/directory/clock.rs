@@ -6,20 +6,62 @@
 use super::{BOUND_SHAPE_NAMES, Candidate, DirectoryWork, DirectoryWorkKind, Kind, StepError};
 
 pub const SHAPE: &str = "directory_seal_clock";
+pub use super::receivers::{name_child_room, name_room};
+pub const NAME_SHAPE: &str = "directory_name";
+pub const NAME_WIDE_SHAPE: &str = "directory_name_wide";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Ordinary,
     SealClock,
+    /// An edit too is one proof, in a room for an owner and three seats.
+    Direct,
+    /// The same for an owner and seven seats, which is twice the table.
+    DirectWide,
 }
 
 impl Profile {
+    pub const ALL: [Self; 4] = [Self::Direct, Self::DirectWide, Self::SealClock, Self::Ordinary];
+
+    /// The key of a new directory whose names take the receipts of `threshold` seats, none of which is wasted room.
+    pub fn of_threshold(threshold: u16) -> Self {
+        [Self::Direct, Self::DirectWide].into_iter().find(|p| usize::from(threshold) < p.signatures()).unwrap_or(Self::SealClock)
+    }
+
+    /// The signatures that one edit may show under this key.
+    pub fn signatures(self) -> usize {
+        match self {
+            Self::Direct => 4,
+            Self::DirectWide => 8,
+            Self::SealClock | Self::Ordinary => 11,
+        }
+    }
+
+    /// Whether an edit is one proof.
+    pub fn direct(self) -> bool {
+        matches!(self, Self::Direct | Self::DirectWide)
+    }
+
     pub fn shape_names(self) -> [&'static str; 6] {
         let mut names = BOUND_SHAPE_NAMES;
-        if self == Self::SealClock {
+        if self != Self::Ordinary {
             names[0] = SHAPE;
         }
+        match self {
+            Self::Direct => names[1] = NAME_SHAPE,
+            Self::DirectWide => names[1] = NAME_WIDE_SHAPE,
+            Self::Ordinary | Self::SealClock => (),
+        }
         names
+    }
+
+    pub(super) fn proves(self, kind: DirectoryWorkKind) -> bool {
+        match kind {
+            DirectoryWorkKind::Clock => self != Self::Ordinary,
+            DirectoryWorkKind::Edit => !self.direct(),
+            DirectoryWorkKind::Name => self.direct(),
+            _ => true,
+        }
     }
 }
 
@@ -93,6 +135,36 @@ impl DirectoryWork {
         // The old memo is about the general receiver, never this execution.
         self.ran = Default::default();
         self
+    }
+
+    /// The same edit for a key that takes it as one proof (Lean `DirectoryEditDirect`): the edit child's heap, and behind it the
+    /// fact that the child settles, whose cell the header's word 10 has.
+    pub fn direct(mut self) -> Result<Self, String> {
+        if self.kind != DirectoryWorkKind::Edit {
+            return Ok(self);
+        }
+        let fact = self.edit_fact()?;
+        let (_, _, mut arena) = self.edit_child.take().ok_or("missing directory edit child arena")?;
+        if arena.len() % 2 != 0 || arena.get(10) != Some(&0) {
+            return Err("malformed directory edit child arena".into());
+        }
+        arena[10] = (arena.len() / 2) as u64;
+        arena.extend(fact);
+        self.arena = arena;
+        self.kind = DirectoryWorkKind::Name;
+        self.ran = Default::default();
+        Ok(self)
+    }
+
+    /// What the run of a leg that is one proof takes of its room, and that proof alone, for whoever records the shape.
+    pub fn counts(&self, profile: Profile) -> Result<super::SemTileCounts, String> {
+        Ok(super::SemTileCounts::of(&self.execute_outer_with(self.kind.kind(profile), None)?))
+    }
+
+    pub fn record(&self, profile: Profile, seed: [u8; 32]) -> Result<super::LastWireProof, String> {
+        let kind = self.kind.kind(profile);
+        let run = self.execute_outer_with(kind, None)?;
+        super::LastWireProof::of(kind.program(), run, kind.opening(), &kind.room(), seed).map_err(|e| format!("{e:?}"))
     }
 
     pub(super) fn check_dispatch(&self) -> Result<(), String> {

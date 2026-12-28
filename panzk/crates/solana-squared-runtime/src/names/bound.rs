@@ -13,7 +13,7 @@ use panzk_zkvm::solana_squared::oblivious_directory_account as od;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
-    BOUND_SHAPE_NAMES, Binding, clock::Profile, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
+    BOUND_SHAPE_NAMES, Binding, clock::{Profile, name_child_room}, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
     Pins, StudioKeys, TagSet, authority_root, build_edit_child_arena,
     dir_authority_with_roster_digest, edit_child_room, execute_edit_child,
 };
@@ -45,7 +45,7 @@ pub(crate) struct BoundDescriptors {
 impl BoundDescriptors {
     pub(crate) fn load(profile: Profile) -> Result<Arc<Self>, String> {
         type Cached = Option<(std::path::PathBuf, Arc<BoundDescriptors>)>;
-        static CACHE: [Mutex<Cached>; 2] = [const { Mutex::new(None) }; 2];
+        static CACHE: [Mutex<Cached>; Profile::ALL.len()] = [const { Mutex::new(None) }; Profile::ALL.len()];
         let dir = crate::core::sem_vm_dir()?;
         let mut guard = CACHE[profile as usize].lock().map_err(|e| format!("bound descriptor lock: {e}"))?;
         if let Some((_, cached)) = guard.as_ref().filter(|(path, _)| path == &dir) {
@@ -99,6 +99,8 @@ pub struct BoundDirectoryEnv {
     pub(crate) direct_clock: bool,
     /// Whether the key's first shape is the joint receiver of seals and clocks, whose seals have a heap of their own.
     joint: bool,
+    /// The signatures that an edit may show, where the key takes an edit as one proof.
+    direct: Option<usize>,
     pub(crate) descs: Arc<BoundDescriptors>,
     pub pins: Pins,
     pub key: ProvenKey,
@@ -117,13 +119,10 @@ impl BoundDirectoryEnv {
     pub fn load(m: &NetworkManifest, inst: Root) -> Result<Self, String> {
         let ledger = m.genesis_ledger()?;
         let held = super::held(&ledger).ok_or("no directory account in genesis")?;
-        let ordinary = Self::for_genesis(m, inst, Profile::Ordinary)?;
-        let env = if held.vk == wide(&ordinary.key.bound_vk()) {
-            ordinary
-        } else {
-            Self::for_genesis(m, inst, Profile::SealClock)
-                .map_err(|e| format!("genesis directory key differs from the ordinary key and the joint receiver is unavailable: {e}"))?
-        };
+        let env = Profile::ALL.into_iter()
+            .filter_map(|p| Self::for_genesis(m, inst, p).ok())
+            .find(|e| held.vk == wide(&e.key.bound_vk()))
+            .ok_or("the genesis directory key is of none of the descriptors that are installed here, or of other pins than the manifest's")?;
         if held.vk != wide(&env.key.bound_vk()) || held.commitment != wide(&env.genesis_frame().commitment()) {
             return Err("genesis directory key or frame disagrees with the installed descriptors and manifest pins".into());
         }
@@ -182,8 +181,9 @@ impl BoundDirectoryEnv {
             asset: 0,
         };
         Ok(Self {
-            direct_clock: profile == Profile::SealClock,
-            joint: profile == Profile::SealClock,
+            direct_clock: profile != Profile::Ordinary,
+            joint: profile != Profile::Ordinary,
+            direct: profile.direct().then(|| profile.signatures()),
             descs,
             pins,
             key,
@@ -369,8 +369,9 @@ pub(crate) fn prepare_edit(
             &witness,
         )
         .map_err(|e| format!("directory_edit_child VM refused edit: {e:?}"))?;
-        if !SemTileCounts::of(&exec).fits(&edit_child_room()) {
-            return Err("directory_edit_child execution exceeds pinned room".into());
+        let room = env.direct.map_or_else(edit_child_room, name_child_room);
+        if !SemTileCounts::of(&exec).fits(&room) {
+            return Err("more signatures than the directory's key has room for: a name shows its owner's and those of a threshold of seats".into());
         }
     }
     Ok(PendingBoundEdit {
@@ -423,6 +424,7 @@ pub(crate) fn show_pending_edit(
         .edit_work(shapes, &env.descs.edit_desc, child_pre, child_post, child_arena)
         .map_err(|e| format!("bound directory_edit work: {e:?}"))?;
     let work = if env.direct_clock { work.prefer_direct_clock() } else { work };
+    let work = if env.direct.is_some() { work.direct()? } else { work };
     work.check(inst, claim)
         .map_err(|e| format!("bound directory_edit work check: {e}"))?;
     Ok(Proof::Directory(Box::new(work)))

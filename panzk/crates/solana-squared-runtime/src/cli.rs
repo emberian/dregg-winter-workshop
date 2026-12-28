@@ -1740,14 +1740,15 @@ use panzk_zkvm::solana_squared::step::closing::directory::clock::Profile as Dire
 /// which costs what a name costs. Such networks run on, by the key in their genesis.
 #[cfg(test)]
 pub(crate) fn generate_with_edit_clock(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
-    generate_profile(o, false, false, DirectoryProfile::Ordinary)
+    generate_profile(o, false, false, Some(DirectoryProfile::Ordinary))
 }
 
 fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result<GeneratedCluster, String> {
-    generate_profile(o, rich, defer_flow, DirectoryProfile::SealClock)
+    generate_profile(o, rich, defer_flow, None)
 }
 
-fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_profile: DirectoryProfile) -> Result<GeneratedCluster, String> {
+/// `of` is the directory's key, for a test of an earlier one. Else it is the one whose room its committee's threshold fills.
+fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, of: Option<DirectoryProfile>) -> Result<GeneratedCluster, String> {
     // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
     let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
@@ -2159,6 +2160,7 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_p
         None if !o.chains.is_empty() => return Err("a network without markets follows no chain".into()),
         None => None,
     };
+    let directory_profile = of.unwrap_or_else(|| DirectoryProfile::of_threshold(directory.as_ref().map_or(0, |d| d.threshold)));
     let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::for_genesis(&manifest, chain.instance(), directory_profile)?);
     if let Some((issuer_pubkey_hex, issuer_acct, issuer_first)) = &issuer {
         let hex32 = |r: &Root| hex::encode(crate::book::address_of(r));
@@ -3175,6 +3177,8 @@ struct DealtDirectory {
     toprf_key_commit: String,
     lease: crate::names::v2::Lease,
     receipt_roster: [u8; 32],
+    /// The receipts that a name takes.
+    threshold: u16,
 }
 
 /// Compute the 32-byte canonical digest of a certifying TOPRF committee's `DRGCER04`
@@ -3315,7 +3319,7 @@ fn deal_directory_committee(
     write_private(&tmp.path().join("setup.json"), &serde_json::to_vec(&setup).map_err(|e| e.to_string())?)?;
     let dest = keys_dir.join("directory");
     fs::rename(tmp.path(), &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(Some(DealtDirectory { seats, toprf_key_commit, lease, receipt_roster }))
+    Ok(Some(DealtDirectory { seats, toprf_key_commit, lease, receipt_roster, threshold }))
 }
 
 const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(360);

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Emit the shape inputs for the shared account and its pinned child receivers.
 //!
-//! Two stages:
+//! Three stages:
+//! - `--name ARTIFACTS`, `--name-wide ARTIFACTS`: record `directory_name` and `directory_name_wide`, an edit as one proof, in
+//!   its rooms for an owner and three seats, or seven.
 //! - `--children ARTIFACTS`: records `credential_gate_child` and `directory_edit_child`
 //!   (requires only `verifier/credential/verifier.desc`). Uses a worst-case `t = N = 10`
 //!   `DRGCER04` paid `GlobalHandle` registration (`1 + 10` ML-DSA-44 verifications) under
@@ -31,7 +33,7 @@ use panzk_zkvm::solana_squared::{
             directory::{
                 Binding, Candidate, DirectoryMeta, Doors, EditWitness, Frame, GateStanding, Pins,
                 StudioKeys, TagSet, authority_root, dir_authority, edit_child_room,
-                execute_edit_child, handover_streams, mint_streams, lease_paid_tx, prove_edit_child,
+                build_edit_child_arena, clock, execute_edit_child, handover_streams, mint_streams, lease_paid_tx, prove_edit_child,
             },
         },
         last_wire::LastWireProof,
@@ -58,11 +60,11 @@ fn write(dir: &Path, proof: LastWireProof) {
     println!("{}: {} proof bytes", dir.display(), proof.proof.to_bytes().len());
 }
 
-fn make_global_register(home: &[u8; 50], toprf: &[u8; 50], slot: u64) -> (ReceiptRoster, Action, [u8; 50]) {
-    let seats: Vec<(Vec<u8>, _)> = (0u8..10)
+fn make_global_register(home: &[u8; 50], toprf: &[u8; 50], slot: u64, n: u8) -> (ReceiptRoster, Action, [u8; 50]) {
+    let seats: Vec<(Vec<u8>, _)> = (0u8..n)
         .map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[100 + i; 32]))
         .collect();
-    let roster = ReceiptRoster::new(10, seats.iter().map(|(pk, _)| pk.clone()).collect()).unwrap();
+    let roster = ReceiptRoster::new(n.into(), seats.iter().map(|(pk, _)| pk.clone()).collect()).unwrap();
     let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[41u8; 32]);
     let name_key = NotarylessJudge::global_handle_key_v2(toprf, &[0x55; 32]);
     let owner_pin = oblivious_naming::principal_pin(&pk);
@@ -77,7 +79,7 @@ fn make_global_register(home: &[u8; 50], toprf: &[u8; 50], slot: u64) -> (Receip
     };
     let stmt = reg.statement(home, toprf);
     let sig = ml_dsa_sign_deterministic(&sk, &stmt, GLOBAL_REGISTER_CONTEXT).unwrap();
-    let q: u16 = 0x03FF; // all 10 seats
+    let q: u16 = (1 << n) - 1; // all of them
     let digest = [0x99u8; 32];
     let rcpt_msg = ReceiptRoster::receipt_message(toprf, q, &name_key, &pk, &digest);
     let mut cert = RECEIPT_CERT_MAGIC.to_vec();
@@ -92,10 +94,12 @@ fn make_global_register(home: &[u8; 50], toprf: &[u8; 50], slot: u64) -> (Receip
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (children_only, base) = match args.as_slice() {
-        [flag, dir] if flag == "--children" => (true, dir.as_str()),
-        [dir] => (false, dir.as_str()),
-        _ => panic!("usage: record_directory [--children] ARTIFACTS"),
+    let (children_only, name_of, base) = match args.as_slice() {
+        [flag, dir] if flag == "--children" => (true, None, dir.as_str()),
+        [flag, dir] if flag == "--name" => (false, Some(clock::Profile::Direct), dir.as_str()),
+        [flag, dir] if flag == "--name-wide" => (false, Some(clock::Profile::DirectWide), dir.as_str()),
+        [dir] => (false, None, dir.as_str()),
+        _ => panic!("usage: record_directory [--children|--name|--name-wide] ARTIFACTS"),
     };
     let at = Path::new(base);
     let verifier = at.join("sem_vm/verifier");
@@ -105,7 +109,7 @@ fn main() {
     let home = [7u8; 50];
     let lease = LeasePolicy { treasury: [55; 4], price: 1_000, max_term: 500, grace_slots: 10 };
     let here = Binding { instance: [1, 2, 3, 4], tx: [5, 6, 7, 8], nonce: 8, slot: 17, account: [9, 10, 11, 12] };
-    let (roster, reg_action, reg_stmt) = make_global_register(&home, &toprf, here.slot);
+    let (roster, reg_action, reg_stmt) = make_global_register(&home, &toprf, here.slot, name_of.map_or(10, |p| p.signatures() as u8 - 1));
     let dir_auth = dir_authority(&toprf, &home, lease, &roster);
     let authority = authority_root(dir_auth, cred_shape);
 
@@ -149,6 +153,33 @@ fn main() {
         tx: lease_paid_tx(&reg_stmt, lease, payer_key, here.account, pay_salt_seed),
         ..here
     };
+
+    if let Some(profile) = name_of {
+        let edit_desc = descriptor(&verifier, "directory_edit_child").unwrap();
+        let pins = Pins { authority, edit: edit_desc.digest(), gate: [5; 4], studio: [6; 4] };
+        let frame = Frame {
+            directory: Frame::directory_leaf(&dir, meta0.commitment()),
+            studio: [8; 4],
+            doors: doors.commitment(),
+            config: pins.config(),
+        };
+        let replay = Replay::new(&dir, &judge, &reg_action).unwrap();
+        let mut dir1 = dir.clone();
+        dir1.step(&judge, &reg_action).unwrap();
+        let wit = EditWitness::from_action(&dir, &dir1, &reg_action, home, lease, roster, payer_key, pay_salt_seed).unwrap();
+        let edit_digest: [u64; 4] = replay.opening().unwrap().1[16..20].try_into().unwrap();
+        let meta1 = DirectoryMeta::of_directory(&dir1, 0, ZERO, panzk_zkvm::solana_squared::step::h(ZERO, edit_digest));
+        let cand = Candidate::directory(pins, here_paid, frame, [meta0.commitment(), meta1.commitment()], &replay).unwrap();
+        let (pre, post, arena) = build_edit_child_arena(
+            pins, dir_auth, cred_shape, here_paid, frame, cand.after(), &meta0, &meta1, &replay, &wit,
+        )
+        .unwrap();
+        let work = cand.edit_work([[1; 4]; 6], &edit_desc, pre, post, arena).unwrap().direct().unwrap();
+        let shape = profile.shape_names()[1];
+        println!("{shape}: {:?} of {:?}", work.counts(profile).unwrap(), clock::name_room(profile.signatures()));
+        write(&verifier.join(shape), work.record(profile, [51; 32]).unwrap());
+        return;
+    }
 
     if children_only {
         let pins = Pins { authority, edit: [4; 4], gate: [5; 4], studio: [6; 4] };

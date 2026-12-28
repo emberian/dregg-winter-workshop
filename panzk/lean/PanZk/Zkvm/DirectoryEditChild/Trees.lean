@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.DirectoryEditChild.Preimage
+import PanZk.Zkvm.DirectoryEditChild.Climb
 
 /-!
 # E2 / E3 / E4 / F1 / F3 / F6 Tree, Queue, Receipt, Record, Lease, Statement, and Edit-Fact Verifier
@@ -51,37 +51,6 @@ def dirDepth : Nat := 32
 
 /-- Spent leaf in the 256-level `NullifierTree256` (`SPENT_LEAF = [1, 0, 0, 0]`). -/
 def spentNfLeaf : Dg := ⟨1#64, 0#64, 0#64, 0#64⟩
-
-/-- Pure specification of an empty depth-`d` `SparseTree400` root over `P` (`DOMAIN_NODE = 27`). -/
-def emptyTree (P : Permutation) : Nat → D50 → D50
-  | 0, leaf => leaf
-  | d + 1, leaf =>
-    let sub := emptyTree P d leaf
-    pair P 27 sub sub
-
-/-- Compute the empty depth-`d` `SparseTree400` root in `SemM`. -/
-def emptyTreeM : Nat → Node → SemM Node
-  | 0, leaf => pure leaf
-  | d + 1, leaf => do
-    let sub ← emptyTreeM d leaf
-    pairM 27 sub sub
-
-theorem emptyTreeM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
-    {g : W .mask} {n : Nat} {es : ESt} {P : Permutation}
-    (hp : Book.IsPerm P sponge) (d : Nat) {leaf : Node} (hl : leaf.Lt n) :
-    SemBWP mem sponge C V g true n es (emptyTreeM d leaf) (fun out m _ =>
-      n ≤ m ∧ out.Lt m ∧ out.val V = emptyTree P d (leaf.val V)) := by
-  induction d generalizing n es with
-  | zero =>
-    unfold emptyTreeM emptyTree
-    exact .pure fun _ _ _ => ⟨Nat.le_refl n, hl, rfl⟩
-  | succ d ih =>
-    unfold emptyTreeM emptyTree
-    refine (ih hl).step ?_
-    intro sub _ _ _ ⟨_, bsub, esub⟩
-    refine (pairM_bwp hp 27 bsub bsub).weaken ?_
-    intro out _ _ _ ⟨_, bout, eout, _⟩
-    exact ⟨by omega, bout, by rw [eout, esub]⟩
 
 /-- Unsigned 64-bit saturating addition (matches `u64::saturating_add`). -/
 def satAdd64 (a b : Word) : Word :=
@@ -671,54 +640,6 @@ theorem openMetaM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V :
   simpa [DirectoryMeta.commit, DirectoryMeta.blocks, MetaW.val, Node.val, DW.v, e0, chain] using
     (hsame rfl).trans h1
 
-/-- Walk a 256-bit dual sparse Merkle path at `index` from `(v0, v1)`. -/
-def dualPath256M (index v0 v1 : DW) (sib : Nat → DW) : SemM (DW × DW) := do
-  let a ← limbM v0 v1 index.a (siblings sib 0)
-  let b ← limbM a.1 a.2 index.b (siblings sib 64)
-  let c ← limbM b.1 b.2 index.c (siblings sib 128)
-  limbM c.1 c.2 index.d (siblings sib 192)
-
-theorem dualPath256M_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
-    {g : W .mask} {n : Nat} {es : ESt} {H : Comp} {Q : Asked}
-    (hs : IsComp H Q sponge) {index v0 v1 : DW} {sib : Nat → DW}
-    (hi : index.Lt n) (h0 : v0.Lt n) (h1 : v1.Lt n) (hsib : ∀ i, i < 256 → (sib i).Lt n) :
-    SemBWP mem sponge C V g true n es (dualPath256M index v0 v1 sib) (fun out m _ =>
-      n ≤ m ∧ out.1.Lt m ∧ out.2.Lt m ∧
-      ∃ l : List Dg, l.length = 256 ∧
-        Path H Q l (index.v V).nat (v0.v V) (out.1.v V) ∧
-        Path H Q l (index.v V).nat (v1.v V) (out.2.v V)) := by
-  unfold dualPath256M
-  have hs64 : ∀ off m', n ≤ m' → off + 64 ≤ 256 → ∀ u ∈ siblings sib off, u.Lt m' := by
-    intro off m' hm' hbound u hu
-    obtain ⟨k, hk, rfl⟩ := List.mem_map.mp hu
-    exact (hsib (off + k) (by simp at hk; omega)).mono hm'
-  refine (DirectoryFrame.limbM_bwp hs (siblings sib 0) h0 h1 hi.a (hs64 0 n (Nat.le_refl n) (by decide))
-    (by simp only [siblings, List.length_map, List.length_range]; exact BitVec.isLt _)).step ?_
-  intro a _ _ _ ⟨_, ba1, ba2, ha0, ha1⟩
-  refine (DirectoryFrame.limbM_bwp hs (siblings sib 64) ba1 ba2 (Nat.lt_of_lt_of_le hi.b (by omega))
-    (hs64 64 _ (by omega) (by decide))
-    (by simp only [siblings, List.length_map, List.length_range]; exact BitVec.isLt _)).step ?_
-  intro b _ _ _ ⟨_, bb1, bb2, hb0, hb1⟩
-  refine (DirectoryFrame.limbM_bwp hs (siblings sib 128) bb1 bb2 (Nat.lt_of_lt_of_le hi.c (by omega))
-    (hs64 128 _ (by omega) (by decide))
-    (by simp only [siblings, List.length_map, List.length_range]; exact BitVec.isLt _)).step ?_
-  intro c _ _ _ ⟨_, bc1, bc2, hc0, hc1⟩
-  refine (DirectoryFrame.limbM_bwp hs (siblings sib 192) bc1 bc2 (Nat.lt_of_lt_of_le hi.d (by omega))
-    (hs64 192 _ (by omega) (by decide))
-    (by simp only [siblings, List.length_map, List.length_range]; exact BitVec.isLt _)).weaken ?_
-  intro d _ _ _ ⟨_, bd1, bd2, hd0, hd1⟩
-  have hlen64 : ∀ off, ((siblings sib off).map (DW.v V)).length = 64 := fun _ => by simp [siblings]
-  refine ⟨by omega, bd1, bd2,
-    ((siblings sib 0).map (DW.v V)) ++ (((siblings sib 64).map (DW.v V)) ++
-      (((siblings sib 128).map (DW.v V)) ++ ((siblings sib 192).map (DW.v V)))),
-    by simp [siblings], ?_, ?_⟩
-  · have p := ha0 _ _ _ (hb0 _ _ _ (hc0 _ _ _ (hd0 [] 0 (d.1.v V) ⟨rfl, rfl⟩)))
-    simp only [hlen64, List.append_nil, Nat.mul_zero, Nat.add_zero] at p
-    exact p
-  · have p := ha1 _ _ _ (hb1 _ _ _ (hc1 _ _ _ (hd1 [] 0 (d.2.v V) ⟨rfl, rfl⟩)))
-    simp only [hlen64, List.append_nil, Nat.mul_zero, Nat.add_zero] at p
-    exact p
-
 /-- Read a 400-bit `Node` from `7` consecutive wires starting at `off`. -/
 def nodeAt (f : Nat → Wire) (off : Nat) : Node :=
   ⟨⟨f off, f (off + 1), f (off + 2), f (off + 3)⟩, f (off + 4), f (off + 5), f (off + 6)⟩
@@ -977,9 +898,9 @@ structure QueueReceiptsOk (P : Permutation) (w : Nat → Word)
 and `receiptsRoot` across all 5 opcodes. -/
 def checkQueueAndReceiptsM (isReg isEnq isDrain isUpd isTick isRefuse : W .mask)
     (e : Nat → Wire) (sf0 sf1 : StateFieldsW) (a : ActionW) (q : QueueW)
-    (qPath qNextPath : List Node) (zero one : Wire) : SemM Unit := do
+    (qBase qNextBase : Word) (zero one : Wire) : SemM Unit := do
   let zNode ← zeroNodeM
-  let empty32 ← emptyTreeM dirDepth zNode
+  let empty32 ← emptyM zNode
   let q0Empty ← eqNodeMaskM sf0.queueHead zNode
   let q0NonEmpty ← ~w q0Empty
   let qHeadHash0 ← hashQueueHeadM q.qRoot0 q.qHead q.qTail q.qOldest zero
@@ -990,11 +911,11 @@ def checkQueueAndReceiptsM (isReg isEnq isDrain isUpd isTick isRefuse : W .mask)
   let qIdx ← muxW isEnq q.qTail q.qHead
   let qOldLeaf ← selectM isEnq zNode forceLeaf
   let qNewLeaf ← selectM isEnq forceLeaf zNode
-  let qOldRoot ← pathM qPath qIdx qOldLeaf
-  let qNewRoot ← pathM qPath qIdx qNewLeaf
+  let qOldRoot ← climbM qBase qIdx qOldLeaf
+  let qNewRoot ← climbM qBase qIdx qNewLeaf
   let qHead1 ← addW q.qHead one
   let qTail1 ← addW q.qTail one
-  let qNextRoot ← pathM qNextPath qHead1 nextLeaf
+  let qNextRoot ← climbM qNextBase qHead1 nextLeaf
   -- `EnqueueForced`:
   let enqWasEmpty ← andW isEnq q0Empty
   let enqWasNonEmpty ← andW isEnq q0NonEmpty
@@ -1057,9 +978,7 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
     (hRefB : (V isRefuse.id).getLsbD 0 = true ↔ V (e 0).id = 2#64 ∧ V (e 12).id ≠ 0#64)
     {sf0 sf1 : StateFieldsW} (hsf0 : sf0.Lt n) (hsf1 : sf1.Lt n)
     {a : ActionW} (ha : a.Lt n) {q : QueueW} (hq : q.Lt n)
-    {qPath qNextPath : List Node}
-    (hqLen : qPath.length = dirDepth) (hqnLen : qNextPath.length = dirDepth)
-    (hqP : ∀ u ∈ qPath, u.Lt n) (hqnP : ∀ u ∈ qNextPath, u.Lt n)
+    (qBase qNextBase : Word) (hC : Climbs P mem C) (hE : Empties P mem C)
     {zero one : Wire} (hz : zero.id < n) (ho : one.id < n)
     (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64)
     {f0 f1 : StateFields}
@@ -1067,10 +986,10 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
     (hf0w : V sf0.window.id = f0.window)
     (hf1q : sf1.queueHead.val V = f1.queueHead) (hf1r : sf1.receiptsRoot.val V = f1.receiptsRoot) :
     SemBWP mem sponge C V g true n es
-      (checkQueueAndReceiptsM isReg isEnq isDrain isUpd isTick isRefuse e sf0 sf1 a q qPath qNextPath zero one)
+      (checkQueueAndReceiptsM isReg isEnq isDrain isUpd isTick isRefuse e sf0 sf1 a q qBase qNextBase zero one)
       (fun _ m _ => n ≤ m ∧
         QueueReceiptsOk P (fun i => V (e i).id) f0 f1 (a.val V) (q.val V)
-          (qPath.map (Node.val V)) (qNextPath.map (Node.val V))) := by
+          (heapNodes mem qBase 32) (heapNodes mem qNextBase 32)) := by
   have he1 := he 1; have he12 := he 12; have he13 := he 13
   have hwin0 := hsf0.2.2.2.2.2.2
   have hqHd := hq.2.1; have hqTl := hq.2.2.1; have hqOld := hq.2.2.2.1
@@ -1078,7 +997,8 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
   have haMod := ha.2.1; have haLse := ha.2.2.2.2.2.1; have haEnq := ha.2.2.2.2.2.2.2.2.1
   unfold checkQueueAndReceiptsM
   refine zeroNodeM_bwp.step ?_; intro zNode _ _ _ ⟨_, bzN, ezN⟩
-  refine (emptyTreeM_bwp hp dirDepth bzN).step ?_; intro empty32 _ _ _ ⟨_, bemp, eemp⟩
+  refine (emptyM_bwp hE bzN).step ?_; intro empty32 _ _ _ ⟨_, bemp, eemp⟩
+  replace eemp : empty32.val V = emptyTree P dirDepth (zNode.val V) := eemp
   refine (eqNodeMaskM_bwp (hsf0.2.2.1.mono (by omega)) (bzN.mono (by omega))).step ?_
   intro q0Empty _ _ _ ⟨_, bq0E, eq0E⟩
   bstep q0NonEmpty hq0NE
@@ -1099,13 +1019,13 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
   intro qOldLeaf _ _ _ ⟨_, bqOL, eqOL⟩
   refine (selectM_bwp (by omega) (bfl.mono (by omega)) (bzN.mono (by omega))).step ?_
   intro qNewLeaf _ _ _ ⟨_, bqNL, eqNL⟩
-  refine (pathM_bwp hp qPath (by omega) (bqOL.mono (by omega)) (fun u hu => (hqP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC qBase (by omega) (bqOL.mono (by omega))).step ?_
   intro qOldRoot _ _ _ ⟨_, bqOR, hqIdxLt, hcanQP, eqOR⟩
-  refine (pathM_bwp hp qPath (by omega) (bqNL.mono (by omega)) (fun u hu => (hqP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC qBase (by omega) (bqNL.mono (by omega))).step ?_
   intro qNewRoot _ _ _ ⟨_, bqNR, _, _, eqNR⟩
   bstep qHead1 hqH1
   bstep qTail1 hqT1
-  refine (pathM_bwp hp qNextPath (by omega) (bnl.mono (by omega)) (fun u hu => (hqnP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC qNextBase (by omega) (bnl.mono (by omega))).step ?_
   intro qNextRoot _ _ _ ⟨_, bqNxR, hqH1Lt, hcanQNP, eqNxR⟩
   -- `EnqueueForced`
   bstep enqWasEmpty heWE; bstep enqWasNonEmpty heWNE
@@ -1155,10 +1075,10 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
   refine (sameNodeWhenM_bwp (by omega) (hsf1.2.2.2.2.2.1.mono (by omega)) (hsf0.2.2.2.2.2.1.mono (by omega))).weaken ?_
   intro _ _ _ _ ⟨_, hRc2⟩
   refine ⟨by omega, {
-    qPathLen := by simp [hqLen]
-    qNextPathLen := by simp [hqnLen]
-    canQPath := fun s hs => by obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hs; exact hcanQP u hu
-    canQNextPath := fun s hs => by obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hs; exact hcanQNP u hu
+    qPathLen := heapNodes_length _ _
+    qNextPathLen := heapNodes_length _ _
+    canQPath := hcanQP
+    canQNextPath := hcanQNP
     onEnqueue := fun hop => by
       have hE : (V isEnq.id).getLsbD 0 = true := by rw [hEnqB]; exact decide_eq_true hop
       have hRefF : (V isRefuse.id).getLsbD 0 = false := Bool.eq_false_iff.mpr fun h => by
@@ -1182,7 +1102,7 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
         have hO' : V enqOldest'.id = V q.qOldest.id := by rw [heO', hq0F]; rfl
         exact ⟨by simpa [hf0q, eqHH0, QueueW.val] using hE4 heWNET, hE5 heWNET,
           by simpa [hf1q, eeH1, eqNR, hidxE, hnlE, efl, hfsE, hqT1, e1, hO', QueueW.val, ActionW.val] using hE7 hE⟩
-      · simpa [hqLen, hidxE, QueueW.val] using hqIdxLt
+      · simpa [dirDepth, hidxE, QueueW.val] using hqIdxLt
       · simpa [eqOR, hidxE, holE, QueueW.val] using hE6 hE
       · simpa [hf1r, hf0r] using hRc2 hnRefT
     onDrain := fun hop => by
@@ -1200,14 +1120,14 @@ theorem checkQueueAndReceiptsM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
       have hBEIff : (V drainBecomesEmpty.id).getLsbD 0 = true ↔ V q.qHead.id + 1#64 = V q.qTail.id := by
         rw [hdBE, maskOf_getLsbD_zero, hqH1, e1, decide_eq_true_iff]
       refine ⟨hq0NE, by simpa [hf0q, eqHH0, QueueW.val] using hD2 hD, hD3 hD, hD4 hD, hD5 hD,
-        by simpa [hqLen, hidxD, QueueW.val] using hqIdxLt,
+        by simpa [dirDepth, hidxD, QueueW.val] using hqIdxLt,
         by simpa [eqOR, hidxD, holD, efl, hfsD, QueueW.val, ActionW.val] using hD6 hD,
         fun hempty => ?_, fun hmore => ?_, fun hr0 => ?_, fun hrnz => ?_⟩
       · have hET : (V drainEmpty.id).getLsbD 0 = true := by rw [hdE, BitVec.getLsbD_and, hD, hBEIff.mpr hempty]; rfl
         exact ⟨by simpa [eqNR, hidxD, hnlD, eemp, ezN, QueueW.val] using hD7 hET, by simpa [hf1q, ezN] using hD8 hET⟩
       · have hBF : (V drainBecomesEmpty.id).getLsbD 0 = false := Bool.eq_false_iff.mpr fun h => hmore (hBEIff.mp h)
         have hMT : (V drainMore.id).getLsbD 0 = true := by rw [hdM, BitVec.getLsbD_and, hD, hndBE, BitVec.getLsbD_not, hBF]; rfl
-        exact ⟨by simpa [hqnLen, hqH1, e1, QueueW.val] using hqH1Lt,
+        exact ⟨by simpa [dirDepth, hqH1, e1, QueueW.val] using hqH1Lt,
           by simpa [eqNxR, eqNR, hidxD, hnlD, hqH1, e1, enl, QueueW.val] using hD9 hMT,
           by simpa [hf1q, edH1, eqNR, hidxD, hnlD, hqH1, e1, QueueW.val] using hD10 hMT⟩
       · have hRefF : (V isRefuse.id).getLsbD 0 = false := Bool.eq_false_iff.mpr fun h => (hRefB.mp h).2 hr0
@@ -2281,7 +2201,7 @@ payment coupling, statements, and `DRGDIR/EDIT/v1` digest `w[16..20]`. Returns `
 def checkActionTreesForM (web : Bool) (home : Node) (cfg : LeaseCfgW) (pay : PayW)
     (e : Nat → Wire) (sf0 sf1 : StateFieldsW) (m0 m1 : MetaW)
     (a : ActionW) (q : QueueW)
-    (gapPath freePath recPath qPath qNextPath : List Node) (nfSib : Nat → DW)
+    (gapBase freeBase recBase qBase qNextBase nfBase : Word)
     (zero one : Wire) : SemM Node := do
   checkMetaAndBoundsM sf0 sf1 m0 m1 one
   -- Branch classification.
@@ -2306,7 +2226,7 @@ def checkActionTreesForM (web : Bool) (home : Node) (cfg : LeaseCfgW) (pay : Pay
   requireWhenM (← ~w isRefuse) refZero
   requireEqW (e 11) one
   -- Queue & receipts checks.
-  checkQueueAndReceiptsM isReg isEnq isDrain isUpd isTick isRefuse e sf0 sf1 a q qPath qNextPath zero one
+  checkQueueAndReceiptsM isReg isEnq isDrain isUpd isTick isRefuse e sf0 sf1 a q qBase qNextBase zero one
   -- Statement & `DRGDIR/EDIT/v1` binding (`w[16..20]`).
   let stmt ← computeStmtAndEditM home e sf0 a isEnq isDrain isUpd isTick zero
   -- Canonical record, gap, and nullifier openings.
@@ -2318,19 +2238,19 @@ def checkActionTreesForM (web : Bool) (home : Node) (cfg : LeaseCfgW) (pay : Pay
   let leftGapLeaf ← gapM a.lo a.nameKey
   let emptyGapLeaf ← gapM zNode zNode
   let rightGapLeaf ← gapM a.nameKey a.hi
-  let oldGapRoot ← pathM gapPath a.gapIdx oldGapLeaf
-  let midGapRoot ← pathM gapPath a.gapIdx leftGapLeaf
-  let emptyGapRoot ← pathM freePath m0.nextFree emptyGapLeaf
-  let newGapRoot ← pathM freePath m0.nextFree rightGapLeaf
+  let oldGapRoot ← climbM gapBase a.gapIdx oldGapLeaf
+  let midGapRoot ← climbM gapBase a.gapIdx leftGapLeaf
+  let emptyGapRoot ← climbM freeBase m0.nextFree emptyGapLeaf
+  let newGapRoot ← climbM freeBase m0.nextFree rightGapLeaf
   let recMode ← muxW isUpd a.oldMode a.mode
   let oldRecComputed ← hashRecLeafM a.nameKey a.oldMode a.oldSeq a.oldOwnerPin a.oldCtDig a.oldBlobDig a.oldLeaseExp zero
   let newRecComputed ← hashRecLeafM a.nameKey recMode (e 10) a.ownerPin a.ctDig a.blobDig a.leaseExp zero
   let recIdx ← muxW isFreshAdd m0.nextFree a.gapIdx
   let oldRecLeaf ← selectM isFreshAdd zNode oldRecComputed
-  let oldRecRoot ← pathM recPath recIdx oldRecLeaf
-  let newRecRoot ← pathM recPath recIdx newRecComputed
+  let oldRecRoot ← climbM recBase recIdx oldRecLeaf
+  let newRecRoot ← climbM recBase recIdx newRecComputed
   let spentLeaf : DW := ⟨one, zero, zero, zero⟩
-  let (nfOldRoot, nfNewRoot) ← dualPath256M a.feeNf z spentLeaf nfSib
+  let (nfOldRoot, nfNewRoot) ← spendM nfBase a.feeNf z spentLeaf
   let keyGt0 ← lt50MaskM zNode a.nameKey
   let keyLtMax ← lt50MaskM a.nameKey mNode
   let loLtKey ← lt50MaskM a.lo a.nameKey
@@ -2374,13 +2294,8 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
     {sf0 sf1 : StateFieldsW} (hsf0 : sf0.Lt n) (hsf1 : sf1.Lt n)
     {m0 m1 : MetaW} (hm0 : m0.Lt n) (hm1 : m1.Lt n)
     {a : ActionW} (ha : a.Lt n) {q : QueueW} (hq : q.Lt n)
-    {gapPath freePath recPath qPath qNextPath : List Node}
-    (hgLen : gapPath.length = dirDepth) (hfLen : freePath.length = dirDepth)
-    (hrLen : recPath.length = dirDepth) (hqLen : qPath.length = dirDepth)
-    (hqnLen : qNextPath.length = dirDepth)
-    (hgP : ∀ u ∈ gapPath, u.Lt n) (hfP : ∀ u ∈ freePath, u.Lt n)
-    (hrP : ∀ u ∈ recPath, u.Lt n) (hqP : ∀ u ∈ qPath, u.Lt n) (hqnP : ∀ u ∈ qNextPath, u.Lt n)
-    {nfSib : Nat → DW} (hnfS : ∀ i, i < 256 → (nfSib i).Lt n)
+    (gapBase freeBase recBase qBase qNextBase nfBase : Word) (hC : Climbs P mem C) (hS : Spends H Q mem C)
+    (hE : Empties P mem C)
     {zero one : Wire} (hz : zero.id < n) (ho : one.id < n)
     (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64)
     {f0 f1 : StateFields}
@@ -2392,13 +2307,13 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
     (hf1q : sf1.queueHead.val V = f1.queueHead) (hf1nf : sf1.nfRoot.v V = f1.nfRoot)
     (hf1rc : sf1.receiptsRoot.val V = f1.receiptsRoot) :
     SemBWP mem sponge C V g true n es
-      (checkActionTreesForM web home cfg pay e sf0 sf1 m0 m1 a q gapPath freePath recPath qPath qNextPath nfSib zero one)
+      (checkActionTreesForM web home cfg pay e sf0 sf1 m0 m1 a q gapBase freeBase recBase qBase qNextBase nfBase zero one)
       (fun stmt m _ => n ≤ m ∧ stmt.Lt m ∧
         ∃ nfPath : List Dg,
           ActionTreesFor web H Q P (home.val V) (cfg.val V) (pay.val V) (fun i => V (e i).id) f0 f1
             (m0.val V) (m1.val V) (a.val V) (q.val V) (stmt.val V)
-            (gapPath.map (Node.val V)) (freePath.map (Node.val V)) (recPath.map (Node.val V))
-            (qPath.map (Node.val V)) (qNextPath.map (Node.val V)) nfPath) := by
+            (heapNodes mem gapBase 32) (heapNodes mem freeBase 32) (heapNodes mem recBase 32)
+            (heapNodes mem qBase 32) (heapNodes mem qNextBase 32) nfPath) := by
   have he0 := he 0; have he1 := he 1; have he2 := he 2; have he3 := he 3
   have he4 := he 4; have he5 := he 5; have he6 := he 6; have he7 := he 7
   have he8 := he 8; have he9 := he 9; have he10 := he 10; have he11 := he 11
@@ -2447,7 +2362,7 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
   refine (checkQueueAndReceiptsM_bwp hp hPlen (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     (fun i => Nat.lt_of_lt_of_le (he i) (by omega)) hRegB hEnqB hDrainB hUpdB hTickB hRefB
     (hsf0.mono (by omega)) (hsf1.mono (by omega)) (ha.mono (by omega)) (hq.mono (by omega))
-    hqLen hqnLen (fun u hu => (hqP u hu).mono (by omega)) (fun u hu => (hqnP u hu).mono (by omega))
+    qBase qNextBase hC hE
     (by omega) (by omega) e0 e1 hf0q hf0rc hf0w hf1q hf1rc).step ?_
   intro _ _ _ _ ⟨_, hQR⟩
   -- Statement & `DRGDIR/EDIT/v1`
@@ -2468,13 +2383,13 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
   intro emptyGapLeaf _ _ _ ⟨_, begL, _, _, eegL, _⟩
   refine (gapM_bwp hp (ha.1.mono (by omega)) (ha.2.2.2.2.2.2.2.2.2.2.1.mono (by omega))).step ?_
   intro rightGapLeaf _ _ _ ⟨_, brgL, _, _, ergL, _⟩
-  refine (pathM_bwp hp gapPath (by omega) (bogL.mono (by omega)) (fun u hu => (hgP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC gapBase (by omega) (bogL.mono (by omega))).step ?_
   intro oldGapRoot _ _ _ ⟨_, bogR, hgapIdxLt, hCanGP, eogR⟩
-  refine (pathM_bwp hp gapPath (by omega) (blgL.mono (by omega)) (fun u hu => (hgP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC gapBase (by omega) (blgL.mono (by omega))).step ?_
   intro midGapRoot _ _ _ ⟨_, bmgR, _, _, emgR⟩
-  refine (pathM_bwp hp freePath (by omega) (begL.mono (by omega)) (fun u hu => (hfP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC freeBase (by omega) (begL.mono (by omega))).step ?_
   intro emptyGapRoot _ _ _ ⟨_, begR, _, hCanFP, eegR⟩
-  refine (pathM_bwp hp freePath (by omega) (brgL.mono (by omega)) (fun u hu => (hfP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC freeBase (by omega) (brgL.mono (by omega))).step ?_
   intro newGapRoot _ _ _ ⟨_, bngR, _, _, engR⟩
   bstep recMode hrecMode
   refine (hashRecLeafM_bwp hp hPlen (ha.1.mono (by omega)) (by omega) (by omega)
@@ -2488,14 +2403,13 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
   bstep recIdx hrecIdx
   refine (selectM_bwp (by omega) (bzN.mono (by omega)) (borC.mono (by omega))).step ?_
   intro oldRecLeaf _ _ _ ⟨_, borL, eorL⟩
-  refine (pathM_bwp hp recPath (by omega) borL (fun u hu => (hrP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC recBase (by omega) borL).step ?_
   intro oldRecRoot _ _ _ ⟨_, borR, _, hCanRP, eorR⟩
-  refine (pathM_bwp hp recPath (by omega) (bnrC.mono (by omega)) (fun u hu => (hrP u hu).mono (by omega))).step ?_
+  refine (climbM_bwp hC recBase (by omega) (bnrC.mono (by omega))).step ?_
   intro newRecRoot _ _ _ ⟨_, bnrR, _, _, enrR⟩
-  refine (dualPath256M_bwp hs (ha.2.2.2.2.2.2.1.mono (by omega))
+  refine (spendM_bwp hS nfBase (ha.2.2.2.2.2.2.1.mono (by omega))
     ⟨by dsimp; omega, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩
-    ⟨by dsimp; omega, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩
-    (fun i hi => (hnfS i hi).mono (by omega))).step ?_
+    ⟨by dsimp; omega, by dsimp; omega, by dsimp; omega, by dsimp; omega⟩).step ?_
   intro nfRoots _ _ _ ⟨_, bnf0, bnf1, nfPath, hnfLen, hnfPath0, hnfPath1⟩
   refine (lt50MaskM_bwp (bzN.mono (by omega)) (ha.1.mono (by omega))).step ?_; intro keyGt0 _ _ _ ⟨_, _, hkGt0⟩
   refine (lt50MaskM_bwp (ha.1.mono (by omega)) (bmN.mono (by omega))).step ?_; intro keyLtMax _ _ _ ⟨_, _, hkLtM⟩
@@ -2561,18 +2475,18 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
   exact {
     metaMatchesSf0 := hMeta0
     metaMatchesSf1 := hMeta1
-    gapLen := by simp [hgLen]
-    freeLen := by simp [hfLen]
-    recLen := by simp [hrLen]
+    gapLen := heapNodes_length _ _
+    freeLen := heapNodes_length _ _
+    recLen := heapNodes_length _ _
     nfLen := hnfLen
     canLo := hCanLo
     canHi := hCanHi
     canName := hCanName
     canStmt := hCanStmt
-    canGapPath := fun s hs => by obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hs; exact hCanGP u hu
-    canFreePath := fun s hs => by obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hs; exact hCanFP u hu
-    canRecPath := fun s hs => by obtain ⟨u, hu, rfl⟩ := List.mem_map.mp hs; exact hCanRP u hu
-    gapIdxBound := by simpa [hgLen, ActionW.val] using hgapIdxLt
+    canGapPath := hCanGP
+    canFreePath := hCanFP
+    canRecPath := hCanRP
+    gapIdxBound := by simpa [dirDepth, ActionW.val] using hgapIdxLt
     nextFree0Bound := hnf0Bnd
     nextFree1Bound := hnf1Bnd
     validBranch := by
@@ -2711,11 +2625,11 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
       have hShared : (V (e 12).id = 4#64 ∨ V (e 12).id = 5#64) →
           (V (e 9).id = 0#64 → (V a.gapIdx.id).toNat < (V m0.nextFree.id).toNat ∧
             d50ToNat (a.lo.val V) < d50ToNat (a.nameKey.val V) ∧ d50ToNat (a.nameKey.val V) < d50ToNat (a.hi.val V) ∧
-            path P (gapPath.map (Node.val V)) (V a.gapIdx.id) (pair P 26 (a.lo.val V) (a.hi.val V)) = f0.gapRoot) ∧
+            path P (heapNodes mem gapBase 32) (V a.gapIdx.id) (pair P 26 (a.lo.val V) (a.hi.val V)) = f0.gapRoot) ∧
           (V (e 9).id ≠ 0#64 → 0 < (V a.gapIdx.id).toNat ∧ (V a.gapIdx.id).toNat < (V m0.nextFree.id).toNat ∧
             a.lo.val V = a.nameKey.val V ∧ d50ToNat (a.lo.val V) < d50ToNat (a.hi.val V) ∧
-            path P (gapPath.map (Node.val V)) (V a.gapIdx.id) (pair P 26 (a.lo.val V) (a.hi.val V)) = f0.gapRoot ∧
-            path P (recPath.map (Node.val V)) (V a.gapIdx.id)
+            path P (heapNodes mem gapBase 32) (V a.gapIdx.id) (pair P 26 (a.lo.val V) (a.hi.val V)) = f0.gapRoot ∧
+            path P (heapNodes mem recBase 32) (V a.gapIdx.id)
               (hashRecLeaf P (a.nameKey.val V) (V a.oldMode.id) (V a.oldSeq.id)
                 (a.oldOwnerPin.v V) (a.oldCtDig.v V) (a.oldBlobDig.v V) (V a.oldLeaseExp.id)) = f0.recRoot ∧
             LapsedGlobalPair (V cfg.graceSlots.id) (V (e 1).id) (a.val V) ∧ V (e 9).id = V a.oldSeq.id) := by
@@ -2744,10 +2658,10 @@ theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C 
         exact ⟨h1, h2, h3', h4', by simpa [hf0nf, h5', ActionW.val] using hnfPath0,
           (hShared (.inr h5)).1, (hShared (.inr h5)).2⟩ }
 
-#assert_std_axioms emptyTreeM_bwp satAddM_bwp commitD50M_bwp
+#assert_std_axioms satAddM_bwp commitD50M_bwp
   hashSpubKeyM_bwp hashPrincipalOuterM_bwp hashQueueHeadM_bwp hashClockM_bwp
   hashRecLeafM_bwp hashForceLeafM_bwp hashReceiptM_bwp hashUpdateM_bwp
   hashEditM_bwp hashRegisterM_bwp
-  openMetaM_bwp dualPath256M_bwp checkQueueAndReceiptsM_bwp checkLeasePayM_bwp checkActionTreesM_bwp
+  openMetaM_bwp checkQueueAndReceiptsM_bwp checkLeasePayM_bwp checkActionTreesM_bwp
 
 end PanZk.Zkvm.SolanaSquared.DirectoryEditChild

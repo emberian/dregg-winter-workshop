@@ -139,10 +139,43 @@ pub fn edit_child_room() -> SemTileCounts {
             112,    // 17: ts12SpongeSrc (10 primary pk + 1 receiptMsg + 10 * 10 seat pk = 111)
             82,     // 18: pkShiftMatchSrc (1312 / 16 = 82 cells)
             10,     // 19: receiptLoopSrc (fixed 10-seat roster scan)
+            144,    // 20: climbSrc (9 paths of 32 levels, two a lane)
+            256,    // 21: spendSrc (one pair of 256)
+            32,     // 22: emptySrc (32 levels)
+            3_861,  // 23: roundsSrc (three a permutation of region 1)
         ],
         arena_words: 524_288,
         hash_ops: 4_096,
     }
+}
+
+/// The entry of the book that proves an edit alone (Lean `DirectoryEditDirect.entryId`).
+pub(super) const NAME_ENTRY: u64 = 24;
+
+/// The room of an edit's one proof with at most `signatures`, an owner's and the receipts': what the edit child's has for eleven.
+pub fn name_room(signatures: usize) -> SemTileCounts {
+    let mut room = name_child_room(signatures);
+    room.activations.push(1);
+    room.arena_words += 256;
+    room
+}
+
+/// The same for the run of the edit child alone, as whoever takes the edit into a batch has it.
+pub fn name_child_room(signatures: usize) -> SemTileCounts {
+    let mut room = edit_child_room();
+    for n in room.activations.iter_mut().skip(1).filter(|n| **n % 11 == 0) {
+        *n = *n / 11 * signatures;
+    }
+    // A polynomial of the key's matrix has its 256 coefficients out of the 280 candidates of five blocks, one in a thousand of
+    // which is no coefficient, and a challenge its 39 places out of 96 bytes. The room for eleven has six blocks and 264 bytes.
+    room.activations[10] = 16 * 5 * signatures;
+    room.activations[11] = 16 * 5 * 56 * signatures;
+    room.activations[12] = 96 * signatures;
+    let seats = signatures - 1;
+    room.activations[17] = 12 + 10 * seats;
+    // Beside the witness, what the regions write: 25 cells of the rounds for each permutation, and the rest.
+    room.arena_words = 2 * (EDIT_BASE_ARENA_CELLS + seats * RCPT_STRIDE + 25 * room.activations[1]) + 8_192;
+    room
 }
 
 /// Build the account's `Pins::authority` root pinning both the directory authority
@@ -911,7 +944,8 @@ pub fn build_edit_child_arena(
     for blk in [
         binding.tx,
         binding.account,
-        [binding.nonce, binding.slot, 0, 0],
+        // The last word is the clock of the state before, with which the edit begins here.
+        [binding.nonce, binding.slot, 0, replay.witness[1]],
         pins.authority,
         pins.edit,
         pins.gate,

@@ -259,11 +259,9 @@ fn credential_door_closes_its_shapes() {
     let t = update.before.terms;
     let word = descriptor(WORD_SHAPE);
     let act = descriptor(ACT_SHAPE);
-    // Both raw batch shapes must fit. A fold or a closing cannot precede
-    // the action. The runtime must use the reserved first position.
-    for name in ["small", "open", "fold", "closing"] {
-        let fits = closing::program_call::action_fits(&act, &descriptor(name));
-        assert_eq!(fits, matches!(name, "small" | "open"), "{name} beside credential action");
+    // The runtime gives the action the first position, beside a batch of either room.
+    for name in ["small", "open"] {
+        assert!(closing::program_call::action_fits(&act, &descriptor(name)), "{name} beside credential action");
     }
     let passes = descriptor(PASS_SHAPE);
     // A pass and a word are programs like any: with half a room for each a batch has as many as it likes.

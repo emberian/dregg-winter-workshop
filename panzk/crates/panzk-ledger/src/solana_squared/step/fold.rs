@@ -129,7 +129,8 @@ pub fn files() -> Vec<std::path::PathBuf> {
 pub fn additional_venues(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     use super::super::venue_circuit::general::margin_plan;
     use super::super::agent::brain_book;
-    [margin_plan::STRIDED_SHAPE, super::closing::directory::clock::SHAPE,
+    use super::closing::directory::clock;
+    [margin_plan::STRIDED_SHAPE, clock::SHAPE, clock::NAME_SHAPE, clock::NAME_WIDE_SHAPE,
         brain_book::SHAPE, brain_book::REBALANCER_SHAPE].into_iter()
         .map(|name| std::path::Path::new("verifier").join(name).join("verifier.desc"))
         .filter(|f| dir.join(f).is_file()).collect()

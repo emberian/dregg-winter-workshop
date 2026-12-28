@@ -86,21 +86,19 @@ pub const SHAPE: &str = "closing";
 /// The lanes for ledgers inside one closing. Their proofs share the verifier with the batch's proof.
 pub const MAX_BELOW: usize = 3;
 
-/// The counts that a closing's proof is padded to. Up to four proofs share the verifier lanes
-/// inherited from [`fold_room`]. Three open proofs fit, four do not. Ledgers inside share 64 entry and 64 exit lanes.
-/// The table has `2^32` bits.
+/// The counts that a closing's proof is padded to. Up to four proofs share the verifier's lanes, of which [`fold_room`] has those of
+/// two. Ledgers inside share 64 entry and 64 exit lanes. The table has `2^32` bits. It pads each region's lanes and the heap to a power
+/// of two, so the limits are those powers: beside the proof of a batch or of the closing before, that leaves room for a name and its clock.
 pub fn room() -> SemTileCounts {
     let mut room = fold_room();
-    let most = |x: &mut usize, n: usize| *x = n.max(*x);
-    most(&mut room.activations[0], 4);
-    // A later stretch replays the previous closing and the sparse evidence
-    // together (2,378 + 2,923 at b29cd8fc9). A fold never has that pair.
-    most(&mut room.activations[2], 5_376);
-    most(&mut room.activations[4], 64);
-    // The parent batch and two child ledgers each need 1,564 word checks in the open room.
-    most(&mut room.activations[7], 5_120);
-    most(&mut room.activations[8], 12);
     room.activations.truncate(9);
+    room.activations[0] = 4;
+    room.activations[8] = 12;
+    room.activations[4] = 64;
+    // A later stretch replays the previous closing and the sparse evidence together (2,378 + 2,923 at b29cd8fc9), and the parent
+    // batch and two child ledgers each need 1,564 word checks in the open room: more than a fold ever has of the two.
+    room.activations.iter_mut().for_each(|n| *n = n.next_power_of_two());
+    room.arena_words = room.arena_words.next_power_of_two();
     room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1, 3, 1]);
     room
 }
