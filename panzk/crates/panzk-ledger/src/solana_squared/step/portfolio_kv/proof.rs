@@ -242,12 +242,14 @@ impl PortfolioRegistration {
     }
 }
 
-/// 1-hop `ssq_rvcfg_wrap_v1` recursive compressor (`--rvcfg-wrap`): verifies ONE inner `<4, 17>`
-/// `LastWireProof` and states the same roots and outputs. No proof of it has been made: `PanZk.Zkvm.RvCfgWrap`
-/// says how large the child of the lending guest is and why its descriptor does not come out.
+/// Verify one inner `<4, 17>` proof and state the same roots and outputs.
+/// The MASP wrapper pins inner entry 9. The RV64 wrapper pins entry 0.
+/// No wrapped proof of the lending guest has been made. See
+/// `PanZk.Zkvm.RvCfgWrap` for the size of its child and descriptor.
 pub struct RvCfgWrapper {
     wrap_book: &'static SemVmProgram,
     inner_desc: Descriptor,
+    inner_entry: u64,
     inner_args: Root,
     asset: u64,
 }
@@ -262,7 +264,21 @@ impl RvCfgWrapper {
         if wrap_book.name() != WRAP_NAME || wrap_book.state_abi() != Some(WRAP_ABI) {
             return Err(StepError::Shape("expected ssq_rvcfg_wrap_v1 book"));
         }
-        Ok(Self { wrap_book, inner_desc, inner_args, asset })
+        Ok(Self { wrap_book, inner_desc, inner_entry: 0, inner_args, asset })
+    }
+
+    /// A bound child whose first nine regions verify its own child. Both
+    /// books use the same statement layout, but pin different entry ids.
+    pub fn bound(
+        wrap_book: &'static SemVmProgram,
+        inner_desc: Descriptor,
+        inner_args: Root,
+        asset: u64,
+    ) -> Result<Self> {
+        if wrap_book.name() != "ssq_bound_wrap_v1" || wrap_book.state_abi() != Some(WRAP_ABI) {
+            return Err(StepError::Shape("expected ssq_bound_wrap_v1 book"));
+        }
+        Ok(Self { wrap_book, inner_desc, inner_entry: 9, inner_args, asset })
     }
 
     /// Pinned outer terms `H(H(["SSQWRAP1", 0, 0, 0], inner_desc.digest()), inner_args)`.
@@ -281,12 +297,12 @@ impl RvCfgWrapper {
         opening
     }
 
-    /// Execute `ssq_rvcfg_wrap_v1` over an inner `<4, 17>` `LastWireProof`, checking all fixed
-    /// statement header words (`entry_region = 0`, `arg0 = 0`, `arg1 = 0`, `fuel_limit = FUEL`,
+    /// Execute the wrapper over an inner `<4, 17>` `LastWireProof`, checking all fixed
+    /// statement header words (the pinned entry region, `arg0 = 0`, `arg1 = 0`, `fuel_limit = FUEL`,
     /// `outcome = Ok`, `args == inner_args`).
     pub fn execute(&self, inner: &LastWireProof) -> Result<SemExecution> {
         let s = &inner.statement;
-        if s.entry_region != 0
+        if s.entry_region != self.inner_entry
             || s.arg0 != 0
             || s.arg1 != 0
             || s.fuel_limit != FUEL

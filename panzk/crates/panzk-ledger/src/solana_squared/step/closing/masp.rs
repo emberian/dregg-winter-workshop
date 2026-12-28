@@ -2,7 +2,9 @@
 //! Unified Multi-Asset Shielded Pool (MASP) bound child of `ClosingBook`
 //! (Lean `PanZk.Zkvm.SolanaSquared.MaspLeg`, `StateAbi { nargs: 4, nouts: 17 }`).
 //!
-//! Registers under `ProvenKey { shapes: [masp_leg_shape, rights_proof::MARK], terms, asset: NATIVE }.bound_vk()`:
+//! The inner proof has the marked bound key below. For node submission the account
+//! registers the smaller wrapper shape with the same marker and asset. Its terms
+//! bind the original shape and terms. The wrapper proves the same transition.
 //! - Uses `boundHead(NATIVE = 0)` and `TAG_MASP_LEG = "SSQMASP1"`, cryptographically disjoint from
 //!   legacy single-token `Pool5Leg` (`asset != 0`).
 //! - Appends `rights_proof::MARK` (`[27, 0, 0, 0]`) so ONE unified MASP account closes:
@@ -121,8 +123,8 @@ impl MaspTerms {
         ])
     }
 
-    /// Returns a `ProvenKey` with `asset = NATIVE` (`0`) and trailing `rights_proof::MARK`
-    /// so BOTH `ClosingBook` lane 18 (`boundProg`) and lane 19 (`rightsProg`) accept this MASP.
+    /// The direct key of the inner program. This proof exceeds the
+    /// closing room. Node accounts use the marked wrapper key instead.
     pub fn proven_key(&self, leg_shape: Root) -> ProvenKey {
         ProvenKey {
             terms: self.commitment(),
@@ -494,6 +496,17 @@ impl MaspLegCandidate {
             ],
             arena_words: 3 << 19,
             hash_ops: 3_584,
+        }
+    }
+
+    /// One verification of the fixed D12 leg followed by the entry that publishes
+    /// its state and 17 outputs. Four words precede the block. The post-root,
+    /// output spine and return cell take another 40. No wire sizes this room.
+    pub fn wrap_room() -> SemTileCounts {
+        SemTileCounts {
+            activations: vec![1, 37_406, 2_034, 2_357, 19, 18_068, 277_154, 837, 3, 1],
+            arena_words: 4 + 3_036_980 + 40,
+            hash_ops: 2,
         }
     }
 

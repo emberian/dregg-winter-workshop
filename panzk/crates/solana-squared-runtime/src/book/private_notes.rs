@@ -12,7 +12,13 @@ use panzk_zkvm::solana_squared::{
     shielded_amm::{ShieldedKey, View},
     step::{
         Moves, Root, StepError,
-        closing::{Place, ProgramCall, ProvenLeg, payword::{PayWordLegCandidate, PayWordLegOp, payword_leg_program_from_bytes}},
+        closing::{
+            Place, ProgramCall, ProvenLeg,
+            masp::{MaspLegCandidate, MaspSpendOp, MaspTerms, masp_leg_program_from_bytes},
+            payword::{PayWordLegCandidate, PayWordLegOp, payword_leg_program_from_bytes},
+        },
+        last_wire::LastOpening,
+        span::recursive::mosaic::portfolio_kv::{RvCfgWrapper, WrappedRegistration},
     },
 };
 use std::sync::Mutex;
@@ -52,12 +58,20 @@ pub fn payword(
     across(c.place.key, c.after, c.moves, leg)
 }
 
+// The MASP proof itself is too large to share a closing with a batch. Pin
+// both installed shapes and the original MASP terms in one marked bound key.
+fn masp_registration(terms: &MaspTerms) -> Result<WrappedRegistration, String> {
+    static WRAP: Mutex<Option<&'static SemVmProgram>> = Mutex::new(None);
+    let book = load(&WRAP, "masp_wrap.semstate", |bytes| Ok(SemVmProgram::from_lean_state_book_bytes(bytes)?))?;
+    let wrapper = RvCfgWrapper::bound(book, installed("masp_leg")?, terms.commitment(), 0).map_err(super::why)?;
+    Ok(wrapper.register(installed("masp_wrap")?, MaspLegCandidate::wrap_room(), LastOpening::ROOM))
+}
+
 /// The VK a D12 notes account must already carry. Never turn a legacy
 /// account into a MASP as a side effect of submitting a transfer.
 pub fn masp_vk(key: &ShieldedKey) -> Result<Root, String> {
-    use panzk_zkvm::solana_squared::step::closing::masp::MaspTerms;
     let terms = MaspTerms::small(key, &installed("pool5")?).map_err(super::why)?;
-    Ok(terms.proven_key(installed("masp_leg")?.digest()).bound_vk())
+    Ok(masp_registration(&terms)?.vk())
 }
 
 /// Prove a private transfer on a bound MASP account. Both notes stay
@@ -66,11 +80,13 @@ pub fn masp_renew(
     before: &View, key: &ShieldedKey, place: Place, salt: Root, spend: &panzk_zkvm::solana_squared::shielded_amm::Spend,
     runs: &[GlobalSpend], entropy: [u8; 32],
 ) -> Result<(View, AcrossLeg), String> {
-    use panzk_zkvm::solana_squared::step::closing::masp::{MaspLegCandidate, MaspSpendOp, masp_leg_program_from_bytes};
     static BOOK: Mutex<Option<&'static SemVmProgram>> = Mutex::new(None);
     let c = MaspLegCandidate::prepare_small(before, key, place, MaspSpendOp::Renew { salt }, spend, runs, &installed("pool5")?).map_err(super::why)?;
     let book = load(&BOOK, "masp_leg.semstate", masp_leg_program_from_bytes)?;
-    let leg = c.bound(book, &installed("masp_leg")?, entropy).map_err(super::why)?;
+    let registration = masp_registration(&c.terms)?;
+    let inner = c.prove(book, entropy).map_err(super::why)?;
+    let seed = blake3::derive_key("solana-squared.masp-wrap/v1", &entropy);
+    let leg = registration.wrap_leg(registration.vk(), &inner, seed).map_err(super::why)?;
     across(c.place.key, c.after, c.moves, leg)
 }
 
@@ -79,10 +95,13 @@ mod tests {
     use super::*;
     use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
     use panzk_zkvm::solana_squared::{
-        evidence::Proof,
+        Account, evidence::Proof,
         shielded_amm::{Opening, Shielded},
         shielded_note::{Owned, Spending, note_asset, owner_of, renew_binding},
-        step::{claims::Claim, tx_of},
+        step::{
+            Auth, Batch, Ledger, StepLeg, Transaction, account, claims::Claim,
+            closing::{Companion, ProgramPlan, ProgramRefusal}, fold, tx_of, wide,
+        },
     };
 
     #[test]
@@ -108,7 +127,12 @@ mod tests {
         let archived = pool.renewed(spend.clone(), salt, place.slot).unwrap();
         let (view, leg) = masp_renew(pool.view(), &key, place, salt, &spend, &archived.leg.routed, [32; 32]).unwrap();
         assert_eq!(view.commitment(), archived.after.commitment());
-        let Proof::Proven(call) = leg.proof().unwrap() else { panic!("expected a bound program") };
+        let proof = leg.proof().unwrap();
+        let Proof::Proven(call) = &proof else { panic!("expected a bound program") };
+        let bytes = call.node_bytes();
+        assert!(bytes.len() <= ProgramCall::MAX_BYTES && !call.requires_first());
+        assert!(matches!(&leg.shown, AcrossProof::Proven(hex) if hex == &hex::encode(&bytes)));
+        assert!(ProgramCall::from_node_bytes(&bytes[..bytes.len()-1]).is_err());
         let vk = masp_vk(&key).unwrap();
         let claim = |slot| Claim::Leg {
             tx: place.tx, key: acct, commitment: leg.commitment, moves: Moves::lamports(0),
@@ -120,6 +144,64 @@ mod tests {
         if let Claim::Leg { vk, .. } = &mut wrong_key { vk[0] ^= 1; }
         assert!(call.check_node(&inst, &wrong_key).is_err());
         assert!(call.check_node(&[24; 4], &claim(place.slot)).is_err());
+        let terms = MaspTerms::small(&key, &installed("pool5").unwrap()).unwrap();
+        let inner = installed("masp_leg").unwrap().digest();
+        let registration = masp_registration(&terms).unwrap();
+        let keys = crate::core::tree_keys().unwrap();
+        for room in fold::ROOMS {
+            let plan = ProgramPlan::new(&keys, room, 0).unwrap();
+            let raw = plan.program(call, Companion::Raw).unwrap();
+            assert_eq!(raw.program.arena_words, registration.shape().block_words());
+            assert_eq!((raw.wire.min, raw.wire.max), (bytes.len(), bytes.len()));
+            let reserved = ProgramPlan::new(&keys, room, 1).unwrap();
+            assert!(matches!(reserved.program(call, Companion::Raw), Err(ProgramRefusal::Placement { .. })));
+            assert_eq!(reserved.program(call, Companion::Closing).unwrap().program, raw.program);
+        }
+        let mut changed_terms = terms;
+        changed_terms.pool5_desc[0] ^= 1;
+        let mut swapped = registration.key().clone();
+        swapped.shapes[0] = inner;
+        let mut altered = registration.key().clone();
+        altered.terms = terms.commitment();
+        for bad in [terms.proven_key(inner).bound_vk(), swapped.bound_vk(), altered.bound_vk(), masp_registration(&changed_terms).unwrap().vk()] {
+            let mut wrong = claim(place.slot);
+            if let Claim::Leg { vk, .. } = &mut wrong { *vk = bad; }
+            assert!(call.check_node(&inst, &wrong).is_err());
+        }
+        for i in 0..6 {
+            let mut wrong = claim(place.slot);
+            let Claim::Leg { before, commitment, key, nonce, tx, moves, .. } = &mut wrong else { unreachable!() };
+            match i {
+                0 => before[0] ^= 1,
+                1 => commitment[0] ^= 1,
+                2 => key[0] ^= 1,
+                3 => *nonce += 1,
+                4 => tx[0] ^= 1,
+                _ => moves.lamports = 1,
+            }
+            assert!(call.check_node(&inst, &wrong).is_err());
+        }
         assert!(archived.after.renewed(spend, salt, 3).is_err());
+
+        // Let the ledger derive the claim. The span prover must consume it
+        // through the ordinary transmitted-program path in lane 18.
+        let mut notes = account(&vk, &pool.commitment());
+        let Account::Vk(v) = &mut notes else { unreachable!() };
+        v.nonce = place.nonce;
+        let mut ledger = Ledger::genesis(vec![(acct, notes)], &[]).unwrap();
+        ledger.slot = place.slot;
+        let mut batch = Batch::new(inst, &ledger);
+        let moves = Moves { lamports: leg.lamports, asset: leg.asset, amount: leg.amount };
+        let update = StepLeg { key: leg.account, commitment: leg.commitment, moves, auth: Auth::Claimed };
+        batch.transaction(&Transaction { salt, legs: vec![update], ..Transaction::default() }).unwrap();
+        let tape = batch.proving_tape();
+        assert_eq!(tape.claims, [claim(place.slot)]);
+        let updated = batch.ledger().get(&acct).unwrap().as_vk().unwrap();
+        assert_eq!((updated.commitment, updated.nonce), (wide(&view.commitment()), place.nonce + 1));
+        let span = crate::core::prove_span(&tape, crate::core::SPAN_ROOM, &[(0, &proof)], false).unwrap();
+        span.holds().unwrap();
+        assert_eq!((span.statement().pre_root, span.statement().settled_root), (ledger.root(), batch.ledger().root()));
+        assert!(span.claims.is_empty());
+        assert_eq!(span.statement().outs[1..5], [0; 4]);
     }
 }
