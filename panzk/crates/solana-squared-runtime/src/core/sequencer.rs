@@ -3738,6 +3738,11 @@ impl Sequencer {
             if t.asked.as_ref().is_some_and(|a| k.done() > a.number && !k.has(&a.block)) {
                 return Ok(vec![]);
             }
+            // A member votes in the view that a quorum is in and in none before ([`super::wish::Clock::voting`]). A proposal is hundreds of kilobytes, and if the leader of each view that came to nothing went on
+            // sending its own, they would fill the members' links, and every later view would come to nothing by that. The votes that still come in are counted.
+            if t.asked.as_ref().is_some_and(|a| t.clock.has_left(c, a.number, a.round)) {
+                return Ok(vec![]);
+            }
             let Some(a) = t.asked.take_if(|a| c.now_ms.saturating_sub(a.sent_ms) >= c.retry_ms()) else { return Ok(vec![]) };
             return self.ask(c, Asked { sent_ms: c.now_ms, sent: a.sent.saturating_add(1), ..a });
         }
@@ -6892,6 +6897,17 @@ mod tests {
             assert_eq!(decoded.header.root(), x_lot.header.root());
             assert!(proposed.3.is_some());
             wish::verify_offer(&p1.common, 0, 2, &decoded, Some(&polka_xl), &proposed.4.unwrap()).unwrap();
+
+            // It sends that again for as long as the quorum is in its view, and no more once the quorum wished for the next.
+            let sends = |out: Effects| out.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::ProposeBlock { .. }, .. }));
+            p1.common.now_ms += p1.common.retry_ms();
+            assert!(sends(seq1.call(&p1.common).unwrap()));
+            let next: Vec<_> = [0u32, 1, 3].into_iter().map(|m| wish::sign_word(&p1.common, 0, m, 3, None, &member_keys[m as usize])).collect();
+            for w in next {
+                seq1.turn.as_mut().unwrap().clock.hear(&p1.common, PeerId::Committee(w.member), w);
+            }
+            p1.common.now_ms += p1.common.retry_ms();
+            assert!(!sends(seq1.call(&p1.common).unwrap()), "the proposal of a view that the quorum has left is sent again");
         }
     }
 

@@ -249,6 +249,11 @@ impl Clock {
         Ok(out)
     }
 
+    /// Whether a quorum has wished for a later view of `number` than `round`: nobody votes in that one any more.
+    pub(super) fn has_left(&self, c: &Common, number: u64, round: u64) -> bool {
+        self.entered.0 > round && self.scope.is_some() && self.scope == scope(c, number)
+    }
+
     pub(super) fn voting(&self, c: &Common, said: &ReplayState, number: u64, round: u64) -> bool {
         self.entered.0 == round && self.scope.is_some() && self.scope == scope(c, number)
             && said.views.get(&number).is_some_and(|w| w.view == round && w.report.is_some())
