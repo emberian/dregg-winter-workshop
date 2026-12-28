@@ -375,7 +375,10 @@ impl Local {
     pub(crate) fn check_view(&self, view: &Value) -> Result<(), String> {
         let Some((scope, pin)) = self.provision else { return Ok(()) };
         if view["account"].is_null() { return Err("missing directory opening".into()); }
-        let pins = crate::names::v2::Pins::read(view, &scope, &field(&view["account"], "commitment_hex")?)?;
+        // A commitment here is of 32 bytes, and the ledger's field for one is of 50.
+        let mut state = [0; 50];
+        state[..32].copy_from_slice(&field::<32>(&view["account"], "commitment_hex")?);
+        let pins = crate::names::v2::Pins::read(view, &scope, &state)?;
         if pins.committee != pin { return Err("another directory committee".into()); }
         Ok(())
     }

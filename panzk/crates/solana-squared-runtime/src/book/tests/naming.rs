@@ -101,6 +101,26 @@ impl Net {
     }
 }
 
+/// A seat that `keygen` dealt looks at the directory that its own node shows before it answers anybody: it takes the one that the account commits to, after a batch that changed no name as well, and no
+/// other. A seat that takes none lets nobody have a name.
+#[test]
+fn a_dealt_seat_serves_the_directory_of_its_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = network(dir.path(), false);
+    n.acts(vec![]);
+    // As `core` shows an account: its commitment in 32 bytes.
+    let shown = |n: &Net, commitment: &[u8]| { let mut v = n.view(false); v["account"] = json!({ "commitment_hex": hex::encode(&commitment[..32]) }); v };
+    let state = n.t.commitment(&names::account());
+    let mut other = state;
+    other[0] ^= 1;
+    for seat in 0..2 {
+        let local = Local::provisioned(&n.keys.join(format!("directory/{seat}/names-v2")), n.scope, None).unwrap();
+        local.check_view(&shown(&n, &state)).unwrap();
+        assert!(local.check_view(&shown(&n, &other)).is_err());
+        assert!(local.check_view(&n.view(false)).is_err(), "without the account");
+    }
+}
+
 fn location(id: u8) -> oblivious_naming::living::ScopeOpening {
     oblivious_naming::living::NameLocator::ScopedSecret { salt256: [id; 32], path: "pay".into() }
         .scope_opening().unwrap()
