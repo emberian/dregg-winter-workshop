@@ -39,14 +39,11 @@ def attestedFields (n t : Nat) (pins server template : Dg) : Prop :=
     (msg.drop 115).take 32 = blockBytes server ∧
     (msg.drop 147).take 32 = blockBytes template
 
-theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
-    (nb : ¬ SolanaSquared.Book.Broken H Q)
-    (kt : TermsIn H Q T) (ft : FitsTerms T)
-    (ks : AgentIn H Q s) (fit : Fits T s) (good : Good T s)
-    {S : Nat → Word} {post tx key inst : Dg} {gain amount nonce slot : Word}
-    (run : SaysFulfil H Q S)
-    (g : Closing.Gains S (s.dg H) post (T.dg H) gain amount)
-    (where_ : Closing.Where S tx key inst nonce slot) :
+/-- The public receipt of the fulfilment leg. The selected answer is
+represented by its commitment. Recovering an actual step needs an answer
+from the host with that commitment. -/
+def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
+    (post tx key : Dg) (gain amount slot : Word) : Prop :=
     ∃ (i : Nat) (d : Due) (ask : Ask) (header pins server template metadata path keeper salt wordRoot : Dg)
       (old new : List Dg) (fee : Word),
       let blocks := [header, pins, server, template, metadata, path]
@@ -68,7 +65,17 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
         host.answers receipt = some ⟨d.to, ask, wide keeper, words⟩ →
         wordsD H (words.take T.words) = wordRoot →
         ∃ t, step host T slot.toNat s (.fulfil (wide keeper) receipt) = some t ∧
-          post = t.dg H ∧ (WordsIn H Q (words.take T.words) → AgentIn H Q t) := by
+          post = t.dg H ∧ (WordsIn H Q (words.take T.words) → AgentIn H Q t)
+
+theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
+    (nb : ¬ SolanaSquared.Book.Broken H Q)
+    (kt : TermsIn H Q T) (ft : FitsTerms T)
+    (ks : AgentIn H Q s) (fit : Fits T s) (good : Good T s)
+    {S : Nat → Word} {post tx key inst : Dg} {gain amount nonce slot : Word}
+    (run : SaysFulfil H Q S)
+    (g : Closing.Gains S (s.dg H) post (T.dg H) gain amount)
+    (where_ : Closing.Where S tx key inst nonce slot) :
+    SignedClosing H Q T s post tx key gain amount slot := by
   obtain ⟨mem, sp, r, hp, hs, hd, he, ok, rfl⟩ := run
   obtain ⟨d, ask, req, atDue, way, request, narrow, gainEq, zero, txEq, me,
     diff, _, _, slotEq, knownPost, postEq, removed⟩ := closing_of_run nb kt ft ks fit good hs hd he ok g where_
