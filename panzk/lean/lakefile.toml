@@ -444,6 +444,11 @@ root = "SsqRelayEmit"
 [[lean_exe]]
 name = "directory-child-emit"
 root = "DirectoryChildEmit"
+
+[[lean_exe]]
+name = "gift-delivery-emit"
+root = "GiftDeliveryEmit"
+
 [[lean_exe]]
 name = "payword-leg-emit"
 root = "PanZk.Zkvm.PayWordLegEmit"
