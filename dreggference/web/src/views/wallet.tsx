@@ -5,6 +5,7 @@ import { type Entry, SHOWN_LINKS } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
+import { orderProgress, pendingProof } from "../lib/settlement_progress";
 import { type Home, live } from "../explorer";
 import { offerReturns } from "../../wallet-ext/src/book-receipt";
 import { TOKEN, ago, base58, count, decimal, lasts, money, plainly, said, short, sol, some, token, units } from "../format";
@@ -68,12 +69,19 @@ function NewWallet(p: { me: Me }) {
   </Panel>;
 }
 
+function OpeningProgress(p: { chain: Chain }) {
+  return <Show when={pendingProof(p.chain.status(), p.chain.link().is === "up")}>{work =>
+    <p class="fine">The network has been proving <a href={"#/network/batch/" + work().seq}>batch {work().seq}</a> for {work().minutes} min.
+      Opening an account can take longer while a proof is running.</p>
+  }</Show>;
+}
+
 function Accounts(p: Personal) {
   const { chain, session } = p;
   const opens = doing(session.openAccount);
   return <>
     <h1>Your accounts</h1>
-    <Show when={session.registering()}>{step => <p class="empty" role="status">{step()}</p>}</Show>
+    <Show when={session.registering()}>{step => <><p class="empty" role="status">{step()}</p><OpeningProgress chain={chain} /></>}</Show>
     <Outcome of={opens} />
     <Switch fallback={<p class="empty" role="status">Reading your wallet…</p>}>
       <Match when={session.elsewhere()}><p class="banner">Your wallet is on {session.elsewhere()}. <a href="#/network/node">Check the network</a>.</p></Match>
@@ -399,7 +407,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
         <Match when={!session.me() && !session.opening()}><h1>{session.waits() ? "Welcome back" : task()}</h1>
           <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">{session.waits() ? "Use your passkey to reopen your account." : chain.network() ? `Open an account to continue on ${chain.network()!.name}.` : "Connecting to the network…"}</p></Match>
-        <Match when={!account() && session.registering()}>{step => <><h1>Opening your account</h1><p class="lead" role="status">{step()}</p></>}</Match>
+        <Match when={!account() && session.registering()}>{step => <><h1>Opening your account</h1><p class="lead" role="status">{step()}</p><OpeningProgress chain={chain} /></>}</Match>
         <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Open a public account on {chain.network()?.name}. The wallet will request test SOL from the faucet.</p></Match>
         <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
         <Match when={account()}>{a => <><h1 class="balance-of">Public balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
@@ -686,8 +694,7 @@ function Activity(p: { chain: Chain; session: Session }) {
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
     if (e.exit?.claimed) return "Arrived on Solana";
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";
-    if (e.venuePayment) return e.venuePayment.settled ? "Settled on Solana" : "In the batch. Waiting for the proof on Solana";
-    const at = p.chain.settles(Number(e.seq));
+    const at = orderProgress(p.chain.settles(Number(e.seq)), e.venuePayment);
     return at.done ? "Settled on Solana" : at.progress;
   };
   return <Show when={list().length}><Panel title="Activity"><ul class="rows activity">

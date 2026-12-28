@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { plainly } from "../src/format.ts";
-import { settledRange, settlementProgress } from "../src/lib/settlement_progress.ts";
+import { orderProgress, pendingProof, settledRange, settlementProgress } from "../src/lib/settlement_progress.ts";
 import { PAYMENT_FEE, addressGate, mostOut, swapPrivacySummary } from "../src/lib/own_account.ts";
 import { settledSwap } from "../wallet-ext/src/ledger.ts";
 import { draw } from "../wallet-ext/src/ui.ts";
@@ -113,7 +113,7 @@ test("long wallet dialogs keep their action row pinned with row answer", () => {
 });
 
 test("proof work describes a wait and only the vault advances settlement", () => {
-  const job = { what: "span", first: 9, last: 11, provers: [0], for_ms: 503369 };
+  const job = { what: "span", first: 9, last: 11, provers: [0], for_ms: 59000 };
   const at = (n, v, proving = [job], online = true) => settlementProgress(n, { vault: v, proving }, online);
   const vault = { seq: 9, frozen: false };
   assert.deepEqual(at(9, vault), { done: false, progress: "Proof in progress" });
@@ -155,4 +155,32 @@ test("a jump in the settlement cursor reports all newly observed batches", () =>
   for (const pair of [[undefined, 10], [10, undefined], [12, 10], [10, 10], [0, Infinity], [-1, 3]]) {
     assert.equal(settledRange(...pair), undefined);
   }
+});
+
+test("a long earlier proof explains the queue without claiming the next account is in it", () => {
+  const job = { what: "child", first: 24, last: 24, provers: [0], for_ms: 831108 };
+  const status = { vault: { seq: 24, frozen: false }, proving: [job] };
+  assert.deepEqual(pendingProof(status, true), { seq: 24, minutes: 13 });
+  assert.equal(settlementProgress(24, status, true).progress, "Proof in progress for 13 min");
+  assert.deepEqual(settlementProgress(25, status, true), {
+    done: false, progress: "Awaiting settlement · Proving batch 24 for 13 min",
+  });
+  assert.equal(pendingProof(status, false), undefined);
+  assert.equal(pendingProof({ ...status, vault: { seq: 24, frozen: true } }, true), undefined);
+  for (const change of [{ for_ms: null }, { for_ms: "120000" }, { for_ms: 59999 }, { for_ms: Infinity },
+    { provers: [] }, { provers: [-1] }, { last: 23 }, { first: 25, last: 25 }])
+    assert.equal(pendingProof({ ...status, proving: [{ ...job, ...change }] }, true), undefined);
+  status.vault.seq++;
+  assert.equal(pendingProof(status, true), undefined);
+  assert.equal(settlementProgress(24, status, true).done, true);
+});
+
+test("a public order still needs its own receipt after the batch settles", () => {
+  const final = { done: true, progress: "Settled" };
+  const pending = { done: false, progress: "Proof requested" };
+  assert.deepEqual(orderProgress(pending, {}), pending);
+  assert.deepEqual(orderProgress(final), final);
+  for (const receipt of [{}, { settled: false }, { settled: "false" }])
+    assert.deepEqual(orderProgress(final, receipt), { done: false, progress: "Waiting for the wallet to verify this order" });
+  assert.deepEqual(orderProgress(pending, { settled: true }), final);
 });
