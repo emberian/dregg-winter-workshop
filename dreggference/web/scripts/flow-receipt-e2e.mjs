@@ -2,6 +2,7 @@
 // Each phase starts a new process. Only synthetic encrypted wallet stores
 // and public evidence survive. No operator key or private batch tape.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { locks } from "node:worker_threads";
@@ -26,6 +27,25 @@ const submitting = phase === "submit" || phase === "cross";
 let approvals = 0, authorizations = 0, jobs = 0, posts = 0, accepted = 0, reads = 0, error;
 let wrongOwner = false;
 let before, buyer;
+// Test-local fingerprint of the sealed entry, never an order lookup. Before
+// the cut, compare the decrypted body with the actual bytes on the wire.
+async function pending(sent) {
+  const db = read("buyer");
+  const keys = Object.keys(db).filter(k => k.startsWith("pending-flow/"));
+  assert.equal(keys.length, 1);
+  const [key] = keys, sealed = db[key];
+  assert.ok(sealed.iv && sealed.ciphertext);
+  const fingerprint = createHash("sha256").update(JSON.stringify(sealed)).digest("hex");
+  const packet = await buyer.wallet.lists().get(key);
+  if (sent !== undefined) {
+    assert.ok(JSON.stringify(packet.body) === sent);
+    save("sealed.json", fingerprint);
+  } else {
+    assert.equal(fingerprint, read("sealed.json"));
+    assert.ok(packet.body.keeperCap && packet.body.spend && packet.body.flowAdmit);
+  }
+  return key;
+}
 globalThis.fetch = async (input, init) => {
   const u = new URL(input);
   try {
@@ -61,12 +81,29 @@ globalThis.fetch = async (input, init) => {
           before = blob;
         }
         const response = await raw(input, init);
-        const { ok, error } = await response.clone().json();
-        assert.ok(response.ok && ok, String(error));
+        const { ok, error, pending: queued } = await response.clone().json();
+        if (response.status === 202) {
+          assert.equal(ok, undefined);
+          assert.equal(queued?.state, "received", String(error));
+          if (phase === "submit") {
+            // Local queueing does not show acceptance. Observe the matching
+            // resting bid before the cut, without any order-specific lookup.
+            const intent = order.spend.slice(192, 256), end = Date.now() + 120_000;
+            while (!(await node.state()).window.some(w => w.intent === intent && w.until === order.until)) {
+              assert.ok(Date.now() < end, "the queued bid never reached the window");
+              await new Promise(resolve => setTimeout(resolve, 250));
+            }
+          }
+        } else {
+          assert.ok(response.status === 200 && ok, String(error));
+          if (phase === "submit") assert.equal(ok.waits, true);
+        }
         accepted++;
         if (phase === "submit") {
-          assert.equal(ok.waits, true);
-          return Promise.reject(new Error("dropped after acceptance"));
+          await pending(init.body);
+          // Lose the real acknowledgement and deliver upstream.rs::lost
+          // to the wallet exactly as a forwarding timeout would.
+          return Response.json({ error: "it may have run: a node had it, and it did not answer in time. Look at the account before it is signed again." }, { status: 502 });
         }
         return response;
       }
@@ -144,6 +181,7 @@ if (phase === "submit") {
   if (error) throw error;
   assert.equal(lost.status, "unconfirmed");
   assert.equal(accepted, 1);
+  await pending();
   writeFileSync(file("earlier-vault"), before);
   assert.deepEqual([posts, approvals, authorizations, jobs], [1, 1, 1, 1]);
 } else if (phase === "cross") {
@@ -155,13 +193,16 @@ if (phase === "submit") {
   const resting = await buyer.ledger.checkOrder(bid.id);
   assert.equal(resting.state, "unspent");
   assert.deepEqual([posts, approvals, authorizations, jobs], [0, 0, 0, 0]);
+  await pending();
   await buyer.wallet.lock();
   await seller.ledger.swap(true, goods, cost(50n), undefined, true, { tradeNow: true });
   assert.equal(accepted, 1);
   assert.deepEqual([posts, approvals, authorizations, jobs], [1, 1, 1, 1]);
 } else if (phase === "recover") {
   assert.equal((await one(buyer)).status, "unconfirmed");
+  const key = await pending();
   const buy = await check(buyer), sell = await check(seller);
+  assert.equal(await buyer.wallet.lists().get(key), null);
   assert.ok(reads >= 2);
   assert.equal(buy.root, sell.root);
   assert.deepEqual([buy.money, buy.goods, sell.money, sell.goods].map(x => x.spent), [false, false, false, false]);
