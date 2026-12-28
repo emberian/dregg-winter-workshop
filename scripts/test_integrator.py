@@ -302,6 +302,82 @@ class GateResults(unittest.TestCase):
             self.assertEqual(result("lib", rust + "ℹ pass 1\n"), "no-test-matched")
 
 
+
+class Settlement(unittest.TestCase):
+    def gate(self, lane, target="lib", kind="heavy"):
+        g = I.row(f"{lane}\tc\t{target}\t-\texample\t{kind}\t-\t--exact", lane)
+        return g | dict(exes=["exe"], sha="same", dir=".", name="c")
+
+    def test_a_green_network_runs_first_even_after_a_long_run(self):
+        smoke = self.gate("directory-settlement", "test:multi_node_e2e", "light")
+        control = self.gate("credential-door", kind="light")
+        old = {"status": "green", "slow": True, "ranat": time.time()}
+        other = self.gate("ordinary", kind="light")
+        with patch.object(I, "LIGHT_PART", True), patch.dict(I.S, gates={g["id"]: old for g in [smoke, control]}):
+            order = sorted([[other], [control], [smoke]], key=I.light_order)
+            self.assertEqual(order, [[smoke], [control], [other]])
+            self.assertFalse(I.goes_slow(smoke))
+            self.assertFalse(I.goes_slow(control))
+            self.assertFalse(I.mergeable(smoke | {"args": ""}))
+            self.assertFalse(I.every_batch(other))
+            self.assertFalse(I.every_batch(smoke | {"request": "once"}))
+
+    def test_heavy_settlement_precedes_age_and_manual_priority(self):
+        def rank(g, at):
+            return I.slow_order(dict(line=g["line"], status="green", queued=g | dict(queued_at=at)), ["other"])
+        for g in (self.gate("last-proof", "test:custody_live_batch"), self.gate("directory-l1-proof"),
+                  self.gate("credential-door"), self.gate("deployed-programs")):
+            self.assertTrue(I.goes_slow(g))
+            self.assertLess(rank(g, 1), rank(g, 2))
+            self.assertLess(rank(g, 2), rank(self.gate("other"), 0))
+        self.assertFalse(I.every_batch(self.gate("deployed-programs-page")))
+
+    def test_a_new_build_error_survives_the_previous_network_finishing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(I, "save"), patch.object(I, "RUNNING", set()), \
+                patch.object(I, "HEAVY_BINS", Path(tmp)), patch.dict(I.S, gates={}, runs={}):
+            g = self.gate("directory-l1-proof")
+            gid = g["id"]
+            j = g | dict(own="old", commit="old", batch="1", seq=0, queued_at=1)
+            I.S["gates"][gid] = I.never(g, "old", "1") | dict(queued=j)
+            I.record(g, dict(status="build-red", secs=0, peak=0), "new", "2", None, 0)
+            self.assertEqual(I.pending(I.S["gates"][gid]), [j])
+            I.settled(gid, j, dict(status="green", secs=1, peak=10, log="ok"))
+            self.assertEqual(I.S["gates"][gid]["status"], "build-red")
+            self.assertFalse(I.S["gates"][gid]["queued"])
+
+    def test_three_batches_keep_their_programs_even_with_the_same_test_binary(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(I, "save"), patch.object(I, "RUNNING", set()), \
+                patch.object(I, "SBF", Path(tmp)), patch.object(I, "HEAVY_BINS", Path(tmp) / "bins"), \
+                patch.dict(I.S, gates={}, runs={}):
+            binary = Path(tmp) / "test"
+            binary.touch()
+            program = Path(tmp) / "current/node.so"
+            program.parent.mkdir()
+            g = self.gate("last-proof", "test:custody_live_batch") | {"exes": [str(binary)]}
+            gid = g["id"]
+            x = I.S["gates"][gid] = I.never(g, "a", "1")
+            for i, c in enumerate("abc"):
+                program.unlink(missing_ok=True)
+                program.write_text(c)
+                x["queued"] = I.queue(g, c, str(i), i)
+                if i == 0:
+                    I.RUNNING.add(x["queued"]["own"])
+            # The pending entries survive writing and reloading the state.
+            I.S["gates"][gid] = json.loads(json.dumps(x))
+            for i, c in enumerate("abc"):
+                x = I.S["gates"][gid]
+                self.assertEqual(len(I.pending(x)), 3 - i)
+                j = x["queued"]
+                self.assertEqual(j["commit"], c)
+                here = I.HEAVY_BINS / j["own"]
+                self.assertEqual((here / "sbf/node.so").read_text(), c)
+                self.assertEqual((here / "tree").read_text(), f"{i}-{c}")
+                I.settled(gid, j, dict(status="green", secs=1, peak=10, log="ok"))
+                self.assertFalse(here.exists())
+            self.assertEqual(I.S["gates"][gid]["commit"], "c")
+            self.assertFalse(I.S["gates"][gid]["queued"])
+
+
 class ProgramRelay(unittest.TestCase):
     @staticmethod
     def state(commit):

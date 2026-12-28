@@ -1941,8 +1941,40 @@ def room_for(gs):
     return MEMORY.free >= gb
 
 
+FIRST_NETWORK = "directory-settlement"
+
+
+def every_batch(g):
+    """These rows exercise settlement. Reusing a green or replacing a waiting run can hide
+    an entire broken release. Feature-specific rows run when their feature set is built."""
+    return not g.get("request") and (
+        g.get("target") == "test:custody_live_batch"
+        or g.get("lane") in (FIRST_NETWORK, "directory-l1-proof", "credential-door", "deployed-programs"))
+
+
+def goes_slow(g):
+    return not g.get("request") and (
+        not LIGHT_PART or g["target"] == "browser" or g["class"] == "heavy"
+        or not every_batch(g) and S["gates"].get(g["id"], {}).get("slow"))
+
+
+def light_order(gs):
+    old = [S["gates"].get(g["id"], {}) for g in gs]
+    good = all(o.get("status") == "green" for o in old)
+    return (not any(g["lane"] == FIRST_NETWORK for g in gs), not any(map(every_batch, gs)),
+            good, 0 if good else -len(gs), min(o.get("ranat", 0) for o in old))
+
+
+def slow_order(x, first):
+    j = x["queued"]
+    required = every_batch(j)
+    return (not required, j.get("queued_at", 0) if required else 0,
+            not any(word in x["line"] for word in first), x.get("status") != "never-run",
+            x.get("status") == "green", x.get("ranat", 0))
+
+
 def mergeable(g):
-    return len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
+    return not every_batch(g) and len(g["exes"]) == 1 and not g.get("request") and set(g["args"].split()) <= {"--nocapture"}
 
 
 def run_merged(src, gs, lg, who, view):
@@ -2127,6 +2159,10 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
                                "slow": old.get("slow", False), "queued": False, "took": res.get("peak") or old.get("took") or old.get("peak") or 0,      # known also while it does not compile
                                "since": old.get("since", commit) if keep else commit,
                                "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
+        # A build error in this batch must neither cancel older runnable settlement
+        # tests nor turn green when one of those finishes.
+        if every_batch(g) and exesha is None and old.get("queued"):
+            S["gates"][g["id"]].update(queued=old["queued"], begun=time.time())
         if bad and old.get("stands"):
             S["gates"][g["id"]]["stands"] = True
         if not bad:
@@ -2544,7 +2580,7 @@ def batch_of(c, wide, asked, alone):
         g["sha"] = sha("".join(shas[x] for x in used) + ("".join(oid(c, x) for x in g["closure"]) if g.get("cmd") else ""))
         old = S["gates"].get(g["id"])
         # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
-        stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
+        stale = every_batch(g) or not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
         if not stale:
             diff = changed(old["commit"], c)
             stale = (diff is None or g["target"] in READS_ALL_RUST and any(
@@ -2563,7 +2599,7 @@ def batch_of(c, wide, asked, alone):
                     inputs = "command and tracked trees" if g.get("cmd") else "executable and tracked inputs"
                     old["skipped"] = f"skipped in {bid}, unchanged {inputs} (last run {old.get('batch', '?')})"
                     vouch(old, g, c, seq)
-    slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or g["class"] == "heavy" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+    slow = [g for g in run if goes_slow(g)]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
     light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
@@ -2617,13 +2653,9 @@ def batch_of(c, wide, asked, alone):
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
     # First runs with a gate that is not green or has not run, those of many gates before those of one; then the ones longest untested. Without that
     # the 67 gates of the largest library, not compiled in one batch, got no verdict in the next two.
-    def turn(gs):
-        old = [S["gates"].get(g["id"], {}) for g in gs]
-        good = all(o.get("status") == "green" for o in old)
-        return (good, 0 if good else -len(gs), min(o.get("ranat", 0) for o in old))
     # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
-    work = sorted(parts + single, key=turn)
+    work = sorted(parts + single, key=light_order)
     left, dropped, view, begun = [len(light)], [0], View(bid) if light else None, [time.time()]
     most = max(BATCH_S, t["build"])
 
@@ -2650,8 +2682,9 @@ def batch_of(c, wide, asked, alone):
     def one(i_gs):
         i, gs = i_gs
         got = {}
-        PRESSING.on = pressing(gs)
-        if over():
+        required = any(map(every_batch, gs))
+        PRESSING.on = required or pressing(gs)
+        if not required and over():
             queue_up(gs)
             return
         if len(gs) > 1:
@@ -2659,24 +2692,28 @@ def batch_of(c, wide, asked, alone):
         for n, g in enumerate(gs):
             res = got.get(g["id"])
             try:                             # one by one takes minutes; the newest commit's batch goes first
-                res = res or not over() and MEMORY.run(g["id"], lambda cap: run_gate(src, g, g["exes"], cap, LIGHT_S, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view))
+                # localnet_up waits up to 360s for the directory and prints the nodes' logs on failure.
+                limit = BATCH_S if g["lane"] == FIRST_NETWORK else LIGHT_S
+                res = res or (required or not over()) and MEMORY.run(
+                    g["id"], lambda cap: run_gate(src, g, g["exes"], cap, limit, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view),
+                    says(g["line"], 2300) if required else 2300)
             except TimeUp:
                 res = None
             if not res:
                 queue_up([g])
                 continue
-            if res["status"] in CUT and not g.get("request") and not (LIGHT_PART and res["status"] == "oom"):
+            if not required and res["status"] in CUT and not g.get("request") and not (LIGHT_PART and res["status"] == "oom"):
                 keep_tree(f"{bid}-{c[:9]}", view)
             long = res.pop("long", False) or res["status"] in ("oom", "timeout") or (g["id"] not in got and res["secs"] > SLOW_S)
             with LOCK:
-                if res["status"] == "oom" and LIGHT_PART and not g.get("request"):      # hbox has the memory
+                if not required and res["status"] == "oom" and LIGHT_PART and not g.get("request"):      # hbox has the memory
                     S["elsewhere"].append(g["id"])
                     S["gates"].pop(g["id"], None)
                     left[0] -= 1
                     continue
-                if long:
+                if long and not required:
                     S["gates"].setdefault(g["id"], never(g, c, bid))["slow"] = True
-                if res["status"] in CUT and not g.get("request"):
+                if not required and res["status"] in CUT and not g.get("request"):
                     ends(g["id"], c, res)
                     S["gates"][g["id"]]["queued"] = queue(g, c, bid, seq, behind, view)
                 else:
@@ -2694,7 +2731,7 @@ def batch_of(c, wide, asked, alone):
         doing("tests", f"testing {c[:9]}: {len(light)} light gates in {len(work)} runs")
         try:
             # When its time is up, one() leaves what it is given to the next batch: that needs no memory.
-            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: over() or FORGE and pressing(gs) and len(LIGHT) < LIGHT_JOBS or room_for(gs))
+            in_turn(work, one, 4 * LIGHT_JOBS if FORGE else LIGHT_JOBS, lambda gs: gs[0]["lane"] == FIRST_NETWORK or over() or FORGE and pressing(gs) and len(LIGHT) < LIGHT_JOBS or room_for(gs))
         finally:
             view and view.drop()
         t["tests"] = time.time() - t0 - sum(t.values())
@@ -2748,8 +2785,13 @@ def queue(g, c, bid, seq, behind=None, view=None):
     # running can queue a new revision, which settled() retains separately.
     if g.get("target") == "browser" and old and old["own"] not in RUNNING and (TREES / old["tree"] / "browser").is_dir():
         return old
+    required = every_batch(g)
     own = f"{g['id']}-{g['sha']}"
-    if old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
+    if required:
+        # Even identical test executables can launch different node binaries or read
+        # different programs. Keep each batch's links until that run has ended.
+        own += f"-{bid}-{time.time_ns()}"
+    if not required and old and old.get("own") and old["own"] != own and old["own"] not in RUNNING:
         shutil.rmtree(HEAVY_BINS / old["own"], ignore_errors=True)
     if own not in RUNNING:                           # else its directory stays what it runs with; settled() then drops this entry, whose executable is the same
         (HEAVY_BINS / own).mkdir(parents=True, exist_ok=True)
@@ -2762,7 +2804,28 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins", "shared_rust")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
+    job = {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins", "shared_rust")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
+    if required:
+        job["queued_at"] = time.time()
+        if old:
+            old.setdefault("following", []).append(job)
+            return old
+    return job
+
+
+def pending(g):
+    head = g.get("queued")
+    return [head, *head.get("following", [])] if head else []
+
+
+def after_run(now, j):
+    jobs = [q for q in pending(now) if q["own"] != j["own"]]
+    if not jobs:
+        return False
+    head, *rest = jobs
+    if rest:
+        head["following"] = rest
+    return head
 
 
 def may_name(rq, f):
@@ -2864,11 +2927,11 @@ def settled(gid, j, res):
         RUNNING.discard(j["own"])
         now = S["gates"].get(gid)
         if now is not None:
-            newer = now.get("queued") if now.get("queued") and now["queued"]["sha"] != j["sha"] else False
+            newer = after_run(now, j)
             if j.get("behind") and res["status"] != "green":
                 res["behind"] = j["behind"]
                 lagging(j, res, j["behind"])
-            record(j, res, j["commit"], j["batch"], j["sha"], j["seq"])
+            record(j, res, j["commit"], j["batch"], j["sha"], j["seq"], j.get("queued_at"))
             S["gates"][gid].update(queued=newer, ranat=time.time())
     save()
 
@@ -2911,7 +2974,7 @@ def away_loop(who):
                 need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0)) or says(S["gates"][k]["line"], 0)
                 return min(AWAY_GB, need * 4 // 3072 + 1 if need else min(AWAY_GB // 2, 24))
             with LOCK:
-                q = sorted((not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") == "green", S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
+                q = sorted((*slow_order(S["gates"][k], first)[:3], S["gates"][k].get("status") == "green", S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
                            if S["gates"][k].get("queued") and for_away(k) and not any(r.startswith(f"{k}-") for r in RUNNING))
                 room = AWAY_GB - sum(AWAY_OWN.values())
                 gid = next((x[-1] for x in q if own(x[-1]) <= room), None)
@@ -3015,7 +3078,7 @@ def slow_loop(who, heavy):
                 continue
             first = [x for x in (LOOP / "first").read_text().splitlines() if x.strip()] if (LOOP / "first").exists() else []
             with LOCK:                               # not one that still runs from an older build
-                q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("status") == "green", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
+                q = [(*slow_order(S["gates"][k], first), k) for k in S["gates"] if S["gates"][k].get("queued")
                      and not any(r.startswith(f"{k}-") for r in RUNNING) and not only_away(k) and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
                 # Do not park the other slow workers on the same build lock. Once the page exists,
                 # its callers can run alongside the network journey.
@@ -3064,7 +3127,9 @@ def slow_loop(who, heavy):
             if not j.get("cmd") and (not all(map(os.path.exists, exes)) or sha("".join(map(file_sha, exes))) != (j.get("bins") or j["sha"])):
                 with LOCK:
                     RUNNING.discard(j["own"])
-                    S["gates"][gid].update(queued=False, exe=None, note="its executable was replaced; the next batch queues it again")
+                    current = S["gates"].get(gid)
+                    if current:
+                        current.update(queued=after_run(current, j), exe=None, note="its executable was replaced; the next batch queues it again")
                 continue
             doing(who, f"{j['line'].replace(chr(9), ' ')[:140]} ({len(q)} in the queue)")
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}.log"
@@ -3497,13 +3562,13 @@ def run():
         S.update(sent=[], home=[])
     S["away"] = AWAY
     shutil.rmtree(GATE / "views", ignore_errors=True)
-    kept = {g["queued"].get("own") for g in S["gates"].values() if g.get("queued")}
+    kept = {j["own"] for g in S["gates"].values() for j in pending(g)}
     for f in HEAVY_BINS.iterdir():
         if f.name not in kept:
             shutil.rmtree(f, ignore_errors=True)
     for g in S["gates"].values():
-        if g.get("queued") and not (TREES / g["queued"].get("tree", "-")).is_dir():      # the next batch queues it again
-            g.update(queued=False, exe=None)
+        while g.get("queued") and not (TREES / g["queued"].get("tree", "-")).is_dir():
+            g.update(queued=after_run(g, g["queued"]), exe=None)
     if LIGHT_PART:                                         # tools of its own, nothing of root's
         os.environ["HOME"] = str(ROOT / "home")
         shutil.rmtree(ROOT / "tmp", ignore_errors=True)
