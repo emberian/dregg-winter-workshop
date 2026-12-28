@@ -190,7 +190,7 @@ fn clean_vault_settle_receipt_refuses_exact_overdue_inbox_boundary() {
     let stake = [0xD3; 32];
     let batch_circuit = [0xC1; 32];
     let escape_circuit = [0xC2; 32];
-    made.manifest.execution = L1ExecutionKind::in_room(format!("direct:{}", hex::encode(batch_circuit)));
+    made.manifest.execution = L1ExecutionKind::single("direct", batch_circuit);
     made.manifest.trampoline_program_id_hex = hex::encode(trampoline);
     made.manifest.custody = Some(Programs {
         stake,

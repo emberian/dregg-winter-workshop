@@ -120,7 +120,7 @@ fn doctor_checks_the_deployment_and_reports_independent_failures_together() {
         assert!(good.contains(label), "{good}");
     }
 
-    m.execution = L1ExecutionKind::in_room(format!("open:{}", "42".repeat(32)));
+    m.execution = L1ExecutionKind::single("open", [0x42; 32]);
     let bad = run(&made.network, &owner, &header, Some(&missing_rooms), |url| {
         point(&mut m, url);
         m.l1_rpc_url = format!("{url}/missing");

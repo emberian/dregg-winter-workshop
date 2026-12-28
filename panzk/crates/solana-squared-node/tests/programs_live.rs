@@ -145,7 +145,7 @@ fn two_users_count_and_the_vault_settles_it() {
         base_port: ports(),
         // Named here, so that the way out gets its own circuit beside it.
         batch_circuit: Some(hex::decode(circuit.trim()).unwrap().try_into().unwrap()),
-        execution: L1ExecutionKind::custody_span_of(circuit.trim()).unwrap(),
+        execution: solana_squared_node::config::KeygenRoom::Pinned(L1ExecutionKind::custody_span_of(circuit.trim()).unwrap()),
         programs: vec![
             ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: elf(programs_at.join("crossing_counter.so")) },
             ProgramEntry { address_hex: hex::encode(TOKEN), elf_hex: elf(root().join("solana-lift/programs/spl_token.so")) },

@@ -40,7 +40,7 @@ fn chain() -> Chain {
     let programs = programs();
     assert_eq!(load_image(&programs[0].elf().unwrap()).unwrap().1.0, 3);
     assert_eq!(load_image(&programs[1].elf().unwrap()).unwrap().1.0, 0);
-    let mode = L1ExecutionKind::in_room(format!("small:{}", hex::encode([9; 32])));
+    let mode = L1ExecutionKind::single("small", [9; 32]);
     let create = |mode: &_, programs: &[ProgramEntry]| chain_of([0x42; 50], mode, BinZkProfile::Everyday80, programs);
     assert_eq!(
         create(&mode, &programs).unwrap_err(),

@@ -32,7 +32,7 @@ use crate::config::{
     ledger_code,
     load_secret_32,
     write_private,
-    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramAccount, ProgramEntry, ProvedPoolConfig, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, KeygenRoom, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramAccount, ProgramEntry, ProvedPoolConfig, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
@@ -933,7 +933,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 },
                 None => crate::l1::first_slot(),
             };
-        let execution = execution.with_programs(!programs.is_empty())?;
+            let execution = execution.with_programs(!programs.is_empty())?;
             let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,
@@ -1191,9 +1191,9 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
 }
 
 /// Choose whether a new network uses a custody vault beside its verifier (`custody == true`) and its
-/// [`L1ExecutionKind`] from `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`.
+/// [`KeygenRoom`] from `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`.
 /// Shared by `keygen` and `localnet up`.
-pub(crate) fn custody_from_env(execution: L1ExecutionKind) -> Result<(bool, L1ExecutionKind), String> {
+pub(crate) fn custody_from_env(execution: KeygenRoom) -> Result<(bool, KeygenRoom), String> {
     custody_from_pins(
         std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT").ok().filter(|s| !s.is_empty()).as_deref(),
         std::env::var("SOLANA_SQUARED_ESCAPE_CIRCUIT").ok().filter(|s| !s.is_empty()).as_deref(),
@@ -1204,8 +1204,8 @@ pub(crate) fn custody_from_env(execution: L1ExecutionKind) -> Result<(bool, L1Ex
 pub(crate) fn custody_from_pins(
     batch_circuit: Option<&str>,
     escape_circuit: Option<&str>,
-    execution: L1ExecutionKind,
-) -> Result<(bool, L1ExecutionKind), String> {
+    execution: KeygenRoom,
+) -> Result<(bool, KeygenRoom), String> {
     match (batch_circuit, escape_circuit) {
         (Some(pin), _) => Ok((true, L1ExecutionKind::in_room(format!("custody:{pin}")))),
         (None, None) => Ok((false, execution)),
@@ -1233,6 +1233,54 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
 pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 /// The same of the key of roots.
 pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits.words"];
+
+/// Only locally derived keys need writing beside network.toml for bootstrap.
+struct DerivedKeys {
+    batch: [Vec<u64>; 2],
+    root: Option<[Vec<u64>; 2]>,
+}
+
+impl DerivedKeys {
+    fn write(&self, dir: &Path) -> Result<(), String> {
+        let write = |files: [&str; 2], words: &[Vec<u64>; 2]| -> Result<(), String> {
+            for (name, w) in files.iter().zip(words) {
+                fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok(())
+        };
+        write(KEY_FILES, &self.batch)?;
+        if let Some(root) = &self.root {
+            write(ROOT_FILES, root)?;
+        }
+        Ok(())
+    }
+}
+
+/// A room key depends on its profile and programs, independently of the new vault.
+/// Pin the complete set once, before naming the ledger or choosing its genesis accounts.
+fn pin_execution(request: &KeygenRoom) -> Result<(L1ExecutionKind, Option<DerivedKeys>), String> {
+    let room = match request {
+        KeygenRoom::Pinned(pins) => {
+            pins.validate_pins()?;
+            return Ok((pins.clone(), None));
+        }
+        KeygenRoom::Derive(room) => room,
+    };
+    let profile = crate::config::profile_named(PROFILE)?;
+    let batch = crate::core::room_key(profile, room)?;
+    let room = format!("{room}:{}", hex::encode(sealed_key_digest(&batch[0])));
+    let roots = if crate::core::has_roots(profile) {
+        let words = crate::core::root_key()?;
+        let root = hex::encode(sealed_key_digest(&words[0]));
+        let tree = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
+        Some((words, (root, tree)))
+    } else {
+        None
+    };
+    let (words, pins) = roots.unzip();
+    let (root, tree) = pins.unzip();
+    Ok((L1ExecutionKind::L1ZkProof { room, root, tree }, Some(DerivedKeys { batch, root: words })))
+}
 
 /// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.
 const PROVING_LEASE_SLOTS: u64 = 3_000;
@@ -1295,7 +1343,7 @@ pub struct KeygenOptions {
     pub base_port: u16,
     pub l1_rpc_url: Option<String>,
     pub gpu: bool,
-    pub execution: L1ExecutionKind,
+    pub execution: KeygenRoom,
     /// Where proofs settle the batches: whether the vault is the one beside a verifier, which takes that program's receipts for the circuit that the network names
     /// (`$SOLANA_SQUARED_BATCH_CIRCUIT`) and pays a frozen vault's items on those of `escape_item.so`, or of the same program where `$SOLANA_SQUARED_ESCAPE_CIRCUIT` names one of its circuits, with stake and calls out in programs of their own. Without it the vault checks each proof itself.
     pub custody: bool,
@@ -1730,6 +1778,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     if o.drawn.is_some() && o.l1_rpc_url.is_some() {
         return Err("keys that are drawn from what somebody knows are for a simulation, which has its L1 inside".into());
     }
+    let (execution, derived) = pin_execution(&o.execution)?;
     let fresh = |what: &str| o.drawn.map_or_else(fresh_secret, |d| Ok(*blake3::keyed_hash(&d, what.as_bytes()).as_bytes()));
     let secret = |name: &str| -> Result<[u8; 32], String> {
         let s = fresh(name)?;
@@ -1761,27 +1810,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let members = (0..n).map(member).collect::<Result<Vec<_>, String>>()?;
 
     let salt = fresh("salt")?[..8].try_into().expect("8 bytes");
-    let (pinned_root, pinned_tree, root_words) = match &o.execution {
-        L1ExecutionKind::L1ZkProof { room, .. } if !room.contains(':') => {
-            if crate::core::has_roots(crate::config::profile_named(PROFILE)?) {
-                let rw = crate::core::root_key()?;
-                let r = hex::encode(sealed_key_digest(&rw[0]));
-                let t = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
-                (Some(r), Some(t), Some(rw))
-            } else {
-                (None, None, None)
-            }
-        }
-        L1ExecutionKind::L1ZkProof { root, tree, .. } => (root.clone(), tree.clone(), None),
-    };
-    let pinned_execution = match &o.execution {
-        L1ExecutionKind::L1ZkProof { room, .. } => L1ExecutionKind::L1ZkProof {
-            room: room.clone(),
-            root: pinned_root.clone(),
-            tree: pinned_tree.clone(),
-        },
-    };
-    let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&pinned_execution, PROFILE, &o.programs)?);
+    let L1ExecutionKind::L1ZkProof { room, .. } = &execution;
+    let venues = crate::l1::room_name(room) == ROOM;
+    let namespace = dsig_solana_wire::ledger_name::namespace(salt, &ledger_code(&execution, PROFILE, &o.programs)?);
     let vault = vault_address(&program_id, &authority, &namespace);
     let addresses: Vec<[u8; 32]> = members.iter().map(|(k, _)| k.verifying_key().to_bytes()).collect();
     let roster = Handoff {
@@ -1917,17 +1948,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         shown_to_l1: !o.custody,
         proved: None,
     };
-    let will_take_roots = match &o.execution {
-        L1ExecutionKind::L1ZkProof { room, root, tree } => {
-            if room.contains(':') {
-                root.is_some() && tree.is_some()
-            } else {
-                crate::core::has_roots(dsig_binfield::BinZkProfile::Everyday80)
-            }
-        }
-    };
     let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_keys(&keys_dir.join("issuer.key"))).transpose()?;
-    if issuer.is_some() && !will_take_roots {
+    if issuer.is_some() && !execution.program_calls() {
         return Err("credentials settle by proof, and this vault takes no program's proof".into());
     }
     let directory = deal_directory_committee(&keys_dir, authority, n, f, &ports, o.directory_lease.clone(), &fresh, &secret, &public)?;
@@ -1963,7 +1985,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         whole_every: crate::again::EVERY,
         first_epoch_seqs: o.first_epoch,
         profile: PROFILE.into(),
-        execution: pinned_execution,
+        execution,
         handoff_hex: hex::encode(roster.to_bytes()),
         chain_digest_hex: String::new(),
         step_instance_hex: String::new(),
@@ -2011,9 +2033,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
     let mut pool = has_pool.then_some(pool);
     // A pool whose orders a batch's proof takes in, where the vault takes roots: L1 has no other way to know of them.
-    if let (Some(p), L1ExecutionKind::L1ZkProof { room, tree, .. }) = (&mut pool, &o.execution)
-        && if room.contains(':') { tree.is_some() } else { crate::core::has_roots(manifest.bin_profile()) }
-    {
+    if let Some(p) = &mut pool && manifest.execution.takes_roots() {
         let shape = crate::core::proved_pool_shape()?.digest();
         let of = |n: u64| n / PROVED_PART;
         p.proved = Some(ProvedPoolConfig { address_hex: hex::encode(PROVED_POOL), shape_hex: hex::encode(crate::book::address_of(&shape)), lamports: of(p.pool_lamports), tokens: of(p.pool_tokens) });
@@ -2036,8 +2056,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         }),
         None => None,
     };
-    if o.bearer_feeds.is_some() && (markets.is_none() || rich || shapes.is_none() ||
-        !matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM)) {
+    if o.bearer_feeds.is_some() && (markets.is_none() || rich || shapes.is_none() || !venues) {
         return Err("--bearer-feeds requires a proof network with the venues room".into());
     }
     let markets = match (markets, o.market_lamports) {
@@ -2054,7 +2073,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             if m.proof_shapes.is_some() {
                 let shape = crate::core::ladder_descriptor()?.digest();
                 m.ladder_shape_hex = Some(hex::encode(crate::book::address_of(&shape)));
-                if !rich && matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM) {
+                if !rich && venues {
                     m.bearer_shapes_hex = Some(crate::markets::bearer::pins()?);
                     m.residual_pool_hex = pool.as_ref().map(|p| p.pool_address_hex.clone());
                     if let Some(path) = &o.bearer_feeds {
@@ -2074,7 +2093,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 // Seed only the ranges dealer on the proof network. Its subsidy
                 // still enters through the vault. No private-note market leg is enabled.
                 for c in &mut m.claims {
-                    if !o.demo_dealer || !matches!(c.shape, crate::claims::Shape::Ranges { .. }) || !matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM) {
+                    if !o.demo_dealer || !matches!(c.shape, crate::claims::Shape::Ranges { .. }) || !venues {
                         c.dealer = None;
                     }
                 }
@@ -2116,11 +2135,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     }
     // Agents are proved on any network whose vault takes roots and whose build has the agent verifier shape.
     // Rehearsal networks (`rich = true`) skip proof shapes and keep the multi-asset desk agent for local-step tests.
-    let proved_agents = !rich && matches!(
-        &o.execution,
-        L1ExecutionKind::L1ZkProof { room, root, tree }
-            if if room.contains(':') { root.is_some() && tree.is_some() } else { crate::core::has_roots(manifest.bin_profile()) }
-    );
+    let proved_agents = !rich && manifest.execution.program_calls();
     let agent_shape = if proved_agents {
         match crate::core::agent_descriptor() {
             Ok(d) => Some(d.digest()),
@@ -2165,20 +2180,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     begin_with(&mut manifest, o.genesis_accounts.clone())?;
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;
-    let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution;
-    if !room.contains(':') {
-        let write = |files: [&str; 2], words: &[Vec<u64>; 2]| -> Result<String, String> {
-            for (name, w) in files.iter().zip(words) {
-                fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
-            }
-            Ok(hex::encode(sealed_key_digest(&words[0])))
-        };
-        let named = format!("{room}:{}", write(KEY_FILES, &crate::core::l1_key(&manifest, room)?)?);
-        // A vault's keys are in its name, so it takes roots from its beginning on or never.
-        if let Some(rw) = &root_words {
-            write(ROOT_FILES, rw)?;
-        }
-        manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root: pinned_root, tree: pinned_tree };
+    // Check the completed manifest against the namespace and vault, as a node will at startup.
+    manifest.step_chain()?;
+    if let Some(keys) = derived {
+        keys.write(&dir)?;
         if manifest.execution.program_calls() {
             let pc = crate::book::ProvenContractEnv::load(&crate::book::statements_dir())
                 .map_err(|e| format!("provenContracts/provenTreasuries pins: {e}"))?;
@@ -2251,7 +2256,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
             // A vault takes messages where its proof shows what they did, and nowhere else.
-            allow_forced_public_tx: o.execution.custody_span() && !o.programs.is_empty(),
+            allow_forced_public_tx: manifest.execution.custody_span() && !o.programs.is_empty(),
         };
         if !programs.batch_verifiers.is_empty() { programs.validate_batch_keys()?; }
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
@@ -2555,7 +2560,7 @@ pub struct LocalnetOptions {
     pub provers: u32,
     pub base_port: u16,
     pub gpu: bool,
-    pub execution: L1ExecutionKind,
+    pub execution: KeygenRoom,
     /// As [`KeygenOptions`] has them.
     pub programs: Vec<ProgramEntry>,
     pub program_id: Option<[u8; 32]>,

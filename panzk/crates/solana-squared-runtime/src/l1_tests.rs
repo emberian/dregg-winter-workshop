@@ -805,9 +805,9 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let (mut n, ledger, keys) = step_net();
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
-    n.manifest.execution = L1ExecutionKind::in_room("small");
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), root: None, tree: None };
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
-    n.manifest.execution = L1ExecutionKind::in_room(format!("small:{}", hex::encode(sealed_key_digest(&vk_words))));
+    n.manifest.execution = L1ExecutionKind::single("small", sealed_key_digest(&vk_words));
 
     let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
     assert_eq!(room_name(room), ROOMS[0].0);
@@ -1722,7 +1722,7 @@ fn a_batch_of_each_room_by_either_program() {
         let (mut n, ledger, keys) = step_net();
         let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
         let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
-        n.manifest.execution = L1ExecutionKind::in_room(format!("{room}:{}", hex::encode(sealed_key_digest(&vk_words))));
+        n.manifest.execution = L1ExecutionKind::single(room, sealed_key_digest(&vk_words));
         println!("{room}: a proof of {} bytes, a key of {}, a book of {}", 8 * (proof_words.len() - machine::written_from(&vk_words)), 8 * vk_words.len(), 8 * programs.book.len());
         for (name, so) in [("rust", program()), ("lean", crate::vault_program::LEAN.to_vec())] {
             let l = bootstrap_l1(&n.manifest, &so, &n.keys).unwrap();
@@ -1818,7 +1818,7 @@ mod by_last_proof {
 
         /// A new L1 in the slot after the vault's first, whose vault names `key`, with the deposit the batch takes in, and the batch's header.
         fn open(&mut self, so: &[u8], key: &[u8; 32]) -> (InMemoryLiteSvmL1, Header) {
-            self.n.manifest.execution = L1ExecutionKind::in_room(format!("small:{}", hex::encode(key)));
+            self.n.manifest.execution = L1ExecutionKind::single("small", *key);
             let l = bootstrap_l1(&self.n.manifest, so, &self.n.keys).unwrap();
             l.warp_slots(self.n.manifest.slot_len).unwrap();
             l.rpc.add_program(&CHECKER, &self.checker).unwrap();

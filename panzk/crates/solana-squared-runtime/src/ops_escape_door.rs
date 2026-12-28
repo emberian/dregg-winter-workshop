@@ -953,11 +953,11 @@ mod tests {
             custody: true,
             bridged_mints: vec![], // intentionally empty to simulate dynamically registered mint (U6)!
             // Ledgers inside this one are under the key that names this tree.
-            execution: crate::config::L1ExecutionKind::L1ZkProof {
+            execution: crate::config::KeygenRoom::Pinned(crate::config::L1ExecutionKind::L1ZkProof {
                 room: format!("open:{}", hex::encode([7; 32])),
                 root: Some(hex::encode([8; 32])),
                 tree: Some(hex::encode(bytes(&[55, 5, 5, 5]))),
-            },
+            }),
             max_rounds: 1,
             max_seqs: 4,
             ticket_bits: 0,

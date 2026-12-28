@@ -8,7 +8,7 @@ const PATIENCE: u64 = 10_000;
 
 pub(super) fn plan() -> Plan {
     let names = ["sequencer", "committee-0", "committee-1", "committee-2", "committee-3", "light-client", "watchtower", "prover-0", "prover-1"];
-    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::in_room(crate::cli::ROOM), only_nodes: false, has_pool: false }
+    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::single(crate::cli::ROOM, [7; 32]), only_nodes: false, has_pool: false }
 }
 
 pub(super) fn digest(seq: u64) -> [u8; 32] {
@@ -87,7 +87,7 @@ fn two_histories_of_one_batch_are_seen() {
 /// left is another history.
 #[test]
 fn a_custody_vault_stands_where_its_state_says() {
-    let custody = || Plan { execution: L1ExecutionKind::in_room(format!("custody:{}", "07".repeat(32))), ..plan() };
+    let custody = || Plan { execution: L1ExecutionKind::single("custody", [7; 32]), ..plan() };
     let at = |slot: u64, count: u64, last: u64| Vault { state: after(last), settled: vec![], ..vault(slot, count, slot) };
     let show = |w: &mut Watch, seq: u64| w.header(seq, "light-client", seq, seq, &digest(seq), &after(seq));
     let mut w = Watch::new(custody());

@@ -40,7 +40,7 @@ fn proof_keygen_refuses_an_agent_without_a_verified_transition() {
     // A proof room whose vault takes no roots cannot verify SovereignBook agent moves.
     let no_roots = KeygenOptions {
         producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
-        execution: L1ExecutionKind::L1ZkProof { room: format!("open:{}", hex::encode([7; 32])), root: None, tree: None },
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("no-roots"))
     };
     let why = generate_cluster_configs(&no_roots).unwrap_err();

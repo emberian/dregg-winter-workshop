@@ -13,7 +13,7 @@ struct Sealed {
 }
 
 impl Sealed {
-    fn new(execution: Option<L1ExecutionKind>, other: u64) -> Self {
+    fn new(execution: Option<crate::config::KeygenRoom>, other: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let options = KeygenOptions { max_seqs: 4, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
         let options = KeygenOptions { execution: execution.unwrap_or_else(|| options.execution.clone()), ..options };

@@ -207,7 +207,7 @@ fn keygen_keeps_the_network_launcher_free() {
 }
 
 impl Net {
-    fn up(execution: L1ExecutionKind) -> Net {
+    fn up(execution: solana_squared_node::config::KeygenRoom) -> Net {
         Self::with(|o| o.execution = execution)
     }
 

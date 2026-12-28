@@ -246,6 +246,11 @@ fn a_batch_has_room_in_its_proof() {
     let digest = room.strip_prefix(&format!("{ROOM}:")).unwrap();
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
+    let root = crate::bill::words(&dir.path().join("net").join(ROOT_FILES[0])).unwrap();
+    assert_eq!(m.execution.keys().unwrap(), [sealed_key_digest(&words), sealed_key_digest(&root)]);
+    assert_eq!(m.execution.tree().unwrap(), Some(crate::core::tree_keys().unwrap().digest()));
+    assert!(m.execution.takes_roots() && m.genesis_pool.as_ref().unwrap().proved.is_some());
+    assert_eq!(NetworkManifest::load(&dir.path().join("net/network.toml")).unwrap().execution, m.execution);
     // Keygen derives this from a real proof. The sequencer reads the emitted key.
     assert_eq!(crate::core::vault_key(&m).unwrap(), crate::core::l1_key(&m, ROOM).unwrap());
     let mut wrong = m.clone();
@@ -1856,9 +1861,12 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
     let pin_hex = "19".repeat(32);
     let (custody, exec) = custody_from_pins(Some(&pin_hex), None, base.clone()).unwrap();
     assert!(custody);
-    assert_eq!(exec, L1ExecutionKind::in_room(format!("custody:{pin_hex}")));
-
+    let pins = L1ExecutionKind::single("custody", [0x19; 32]);
+    assert_eq!(exec, KeygenRoom::Pinned(pins.clone()));
     let tmp = tempfile::tempdir().unwrap();
+    assert!(matches!(pin_execution(&exec), Ok((p, None)) if p == pins));
+    assert!(pin_execution(&L1ExecutionKind::in_room("custody:01")).is_err());
+
     let batch_circuit = [0x19; 32];
     let made = generate_cluster_configs(&KeygenOptions {
         custody: true,
@@ -1875,6 +1883,42 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
     .unwrap();
     let p = made.manifest.custody.as_ref().expect("custody programs");
     assert_eq!(p.batch_circuit, batch_circuit);
+    let span = L1ExecutionKind::custody_span_of(&pin_hex).unwrap();
+    assert_eq!(exec.clone().with_programs(false).unwrap(), exec);
+    assert_eq!(exec.with_programs(true).unwrap(), KeygenRoom::Pinned(span.clone()));
+    assert_eq!(base.clone().with_programs(true).unwrap(), base);
+    assert!(span.custody_span() && !span.takes_roots() && span.tree().unwrap().is_some());
+    assert!(matches!(pin_execution(&KeygenRoom::Pinned(span.clone())), Ok((p, None)) if p == span));
+    // A span has the tree for program runs, but its vault cannot take a root of pool orders.
+    let pooled = generate_cluster_configs(&KeygenOptions {
+        custody: true, batch_circuit: Some(batch_circuit), execution: KeygenRoom::Pinned(span.clone()),
+        ..small(tmp.path().join("span"))
+    }).unwrap();
+    let network = NetworkManifest::load(&pooled.network).unwrap();
+    assert_eq!(network.execution, span);
+    assert!(network.genesis_pool.as_ref().unwrap().proved.is_none());
+    assert!(network.genesis_markets.is_none() && network.agent_shape().unwrap().is_none());
+    crate::book::Env::new(&network, None, &tmp.path().join("reader")).unwrap();
+    let digest = "07".repeat(32);
+    for (room, root, tree) in [
+        ("open", true, false), ("open", false, true), ("custody", true, false),
+        ("custody", false, true), ("custody", true, true),
+        ("custody-span", false, false), ("custody-span", true, false), ("custody-span", true, true),
+    ] {
+        let execution = L1ExecutionKind::L1ZkProof {
+            room: format!("{room}:{digest}"),
+            root: root.then(|| digest.clone()),
+            tree: tree.then(|| digest.clone()),
+        };
+        let why = execution.validate_pins().unwrap_err();
+        let bad = NetworkManifest { execution: execution.clone(), ..made.manifest.clone() };
+        let path = tmp.path().join("bad.toml");
+        fs::write(&path, toml::to_string(&bad).unwrap()).unwrap();
+        assert!(NetworkManifest::load(&path).unwrap_err().contains(&why), "{execution:?}");
+        let o = KeygenOptions { execution: KeygenRoom::Pinned(execution), pool: false, ..small(tmp.path().join("partial")) };
+        assert_eq!(generate_cluster_configs(&o).unwrap_err(), why);
+        assert!(!o.out_dir.join("network.toml").exists() && !o.out_dir.join("keys").exists());
+    }
     assert!(p.escape_verifier.is_some());
     assert_eq!(p.escape_circuit, crate::l1::way_out::escape_pins(&made.manifest).unwrap().circuit_id());
     crate::vault_program::circuits_named(&made.manifest).unwrap();

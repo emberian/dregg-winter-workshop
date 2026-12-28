@@ -361,7 +361,7 @@ fn a_lease_without_a_batch_is_told() {
 fn a_follower_watch_tells_when_a_minute_behind_or_frozen_state_differs() {
     let follower_plan = |has_pool: bool| super::super::Plan {
         nodes: vec![("follower-0".into(), "http://127.0.0.1:18820".into())],
-        quorum: 3, members: 4, stakes: vec![30, 25, 20, 15, 10], execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
+        quorum: 3, members: 4, stakes: vec![30, 25, 20, 15, 10], execution: crate::config::L1ExecutionKind::single(crate::cli::ROOM, [7; 32]),
         only_nodes: true, has_pool,
     };
     let status = |ready: bool, seq: u64, agreed: u64, state: &[u8], frozen: bool, notes_seq: Option<u64>, notes_ready: bool| Answer::Says {

@@ -47,6 +47,13 @@ impl RoleKind {
     }
 }
 
+/// Input to key generation. A room whose keys still need deriving cannot go into a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeygenRoom {
+    Derive(String),
+    Pinned(L1ExecutionKind),
+}
+
 /// How L1 validates settled batches for this vault (`bridge_vault::V_EXECUTION`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -59,10 +66,22 @@ pub enum L1ExecutionKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<String>,
         /// The digest of the keys of folds and closings in hex ([`panzk_zkvm::solana_squared::step::fold::Keys::digest`]), which the root's program has as a constant and the key of a ledger inside this one names.
-        /// There with `root`.
+        /// Present with `root`, or on its own for a custody span.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tree: Option<String>,
     },
+}
+
+impl KeygenRoom {
+    /// Program runs require a custody span. Only the plain custody request changes room.
+    pub(crate) fn with_programs(self, any: bool) -> Result<Self, String> {
+        if any && let Self::Pinned(L1ExecutionKind::L1ZkProof { room, root: None, tree: None }) = &self
+            && let Some(pin) = room.strip_prefix("custody:")
+        {
+            return L1ExecutionKind::custody_span_of(pin).map(Self::Pinned);
+        }
+        Ok(self)
+    }
 }
 
 impl L1ExecutionKind {
@@ -77,15 +96,6 @@ impl L1ExecutionKind {
         matches!(self, Self::L1ZkProof { room, root: None, tree: Some(_) } if room.starts_with("custody-span:"))
     }
 
-    /// Of a custody network that runs programs: their runs are proved to the vault by the span proof, whose circuit is another.
-    pub(crate) fn with_programs(self, any: bool) -> Result<Self, String> {
-        let Self::L1ZkProof { room, .. } = &self;
-        match room.strip_prefix("custody:") {
-            Some(pin) if any => Self::custody_span_of(pin),
-            _ => Ok(self),
-        }
-    }
-
     /// Of a custody vault that takes the span proof of the circuit `pin`, in hex, over the proofs that this program makes.
     pub fn custody_span_of(pin: &str) -> Result<Self, String> {
         let pin = decode_hex_exact::<32>("the span proof's circuit", pin)?;
@@ -93,9 +103,44 @@ impl L1ExecutionKind {
         Ok(Self::L1ZkProof { room: format!("custody-span:{}", hex::encode(pin)), root: None, tree: Some(tree) })
     }
 
-    /// Of a vault that takes proofs in the room `room` alone.
-    pub fn in_room(room: impl Into<String>) -> Self {
-        Self::L1ZkProof { room: room.into(), root: None, tree: None }
+    /// Request a room for keygen. A caller that supplies the key digest already pins that room alone.
+    /// Use [`Self::single`] for a manifest with a known single key.
+    pub fn in_room(room: impl Into<String>) -> KeygenRoom {
+        let room = room.into();
+        if room.contains(':') {
+            KeygenRoom::Pinned(Self::L1ZkProof { room, root: None, tree: None })
+        } else {
+            KeygenRoom::Derive(room)
+        }
+    }
+
+    /// A vault that accepts just this sealed key.
+    pub fn single(room: &str, key: [u8; 32]) -> Self {
+        Self::L1ZkProof { room: format!("{room}:{}", hex::encode(key)), root: None, tree: None }
+    }
+
+    /// The same check for supplied keygen pins and every decoded network manifest.
+    /// An ordinary vault can also accept roots. Its proof key and the tree it verifies go together.
+    pub(crate) fn validate_pins(&self) -> Result<(), String> {
+        self.keys()?;
+        self.tree()?;
+        let Self::L1ZkProof { room, root, tree } = self;
+        match (crate::l1::room_name(room), root, tree) {
+            ("", _, _) => Err("execution.room needs a room name".into()),
+            (_, Some(_), None) => Err("a root proof requires both execution.root and execution.tree".into()),
+            ("custody-span", None, Some(_)) => Ok(()),
+            ("custody-span", _, _) => Err("a custody span requires just execution.tree beside its circuit".into()),
+            ("custody", None, None) => Ok(()),
+            ("custody", _, _) => Err("a custody circuit takes neither execution.root nor execution.tree".into()),
+            (_, None, Some(_)) => Err("a tree without a root does not name this room's proofs".into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn read_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let pins = Self::deserialize(d)?;
+        pins.validate_pins().map_err(serde::de::Error::custom)?;
+        Ok(pins)
     }
 
     /// The digests of the sealed keys that the vault takes proofs under, in the order of its name.
@@ -314,6 +359,7 @@ pub struct NetworkManifest {
     /// The tier of the network's proofs, by its name ([`profile_named`]).
     #[serde(deserialize_with = "a_profile")]
     pub profile: String,
+    #[serde(deserialize_with = "L1ExecutionKind::read_pins")]
     pub execution: L1ExecutionKind,
     /// Full 156-byte `Handoff::to_bytes()` anchor in hex.
     pub handoff_hex: String,

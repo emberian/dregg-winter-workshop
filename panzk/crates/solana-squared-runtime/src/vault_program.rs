@@ -478,7 +478,7 @@ mod tests {
         let committee = manifest(|_| {});
         assert!(beside(&committee).unwrap().is_empty());
         let programs = crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: Vec::new(), batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, forced_fee: 0, seal_window_log2: 0, crossing: None, escape_verifier: None, allow_forced_public_tx: false };
-        let of = |p: &crate::l1::clean::Programs| NetworkManifest { execution: L1ExecutionKind::in_room("open"), custody: Some(p.clone()), ..committee.clone() };
+        let of = |p: &crate::l1::clean::Programs| NetworkManifest { execution: L1ExecutionKind::single("open", [7; 32]), custody: Some(p.clone()), ..committee.clone() };
         let ids = |m: &NetworkManifest| beside(m).unwrap().iter().map(|b| (b.so, b.id)).collect::<Vec<_>>();
         let tramp = committee.trampoline_program_id().unwrap().unwrap();
         assert_eq!(ids(&of(&programs)), [("stake.so", [1; 32]), ("trampoline.so", tramp), ("last_proof.so", [2; 32])]);
@@ -517,14 +517,14 @@ mod tests {
         assert!(has.is_sorted_by(|a, b| a < b) && LEAN.starts_with(b"\x7fELF"));
         let proofs_open = manifest(|o| o.execution = L1ExecutionKind::in_room("open"));
         let proofs_small_with_spl = NetworkManifest {
-            execution: L1ExecutionKind::in_room("small"),
+            execution: L1ExecutionKind::single("small", [7; 32]),
             programs: vec![crate::config::ProgramEntry { address_hex: "11".repeat(32), elf_hex: String::new() }],
             ..proofs_open.clone()
         };
         // The same networks, where stakes are the committee and nobody hands over.
         let staked = |m: &NetworkManifest| NetworkManifest { producers: Some(crate::core::ProducersConfig { seed_hex: String::new(), list: vec![] }), ..m.clone() };
         let (seats_open, seats_with_spl) = (staked(&proofs_open), staked(&proofs_small_with_spl));
-        let with_pool = NetworkManifest { execution: L1ExecutionKind::in_room("small"), ..manifest(|o| o.pool = true) };
+        let with_pool = NetworkManifest { execution: L1ExecutionKind::single("small", [7; 32]), ..manifest(|o| o.pool = true) };
         assert!(with_pool.genesis_pool.is_some());
         let custody = |crossing| crate::l1::clean::Programs { stake: [1; 32], decider: [2; 32], batch_verifiers: Vec::new(), batch_circuit: [3; 32], escape_circuit: [4; 32], epoch_key_hash: [5; 32], force_window: 1, forced_fee: 0, seal_window_log2: 0, crossing, escape_verifier: None, allow_forced_public_tx: false };
         let by_a_verifier = |m: &NetworkManifest, crossing| NetworkManifest { custody: Some(custody(crossing)), ..m.clone() };
