@@ -7,7 +7,8 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 test("portable name receipts separate historical checks from fresh, read-only comparisons", async t => {
   const server = await createServer({
-    server: { port: 0, host: "127.0.0.1", hmr: false },
+    cacheDir: "node_modules/.vite-name-comparison-check",
+    server: { port: 0, host: "127.0.0.1", strictPort: false, hmr: false },
     plugins: [{
       name: "receipt-view",
       transform(source, id) {
@@ -41,6 +42,8 @@ test("portable name receipts separate historical checks from fresh, read-only co
     };
     const button = name => [...root.querySelectorAll("button")].find(b => b.innerText === name);
     const lookup = () => button("Look up now");
+    const originalAgent = () => root.querySelector('.receipt a[href^="#/apps/agent/"]')?.getAttribute("href");
+    const { base58 } = await import("/wallet-ext/src/wire.ts");
     const result = () => root.querySelector("[data-comparison]");
     const upload = bytes => {
       const files = new DataTransfer(), input = root.querySelector("input[type=file]");
@@ -55,7 +58,7 @@ test("portable name receipts separate historical checks from fresh, read-only co
       return b;
     };
     const network = { instance: "inst", vault: "vault", anchor: "anchor", proved: true };
-    const [net, setNet] = createSignal(network), [head, setHead] = createSignal(9), [cursor, setCursor] = createSignal(8);
+    const [net, setNet] = createSignal(network), [head, setHead] = createSignal(9), [cursor, setCursor] = createSignal(6);
     const state = "00".repeat(50), owner = "11".repeat(32), agent = "22".repeat(32);
     const end = { slot: "agent", agent, verifier: "33".repeat(50), operations: "7", allowed: "3" };
     const place = { key: "44".repeat(50), owner, mode: 1, sequence: "1", expiry: "77", slots: [end], authority: "1152921504606846979" };
@@ -107,6 +110,10 @@ test("portable name receipts separate historical checks from fresh, read-only co
     await until("saved receipt", () => button("Check"));
     button("Check").click();
     await until("historical check", lookup);
+    check("no return link while the historical batch is pending", !originalAgent());
+    setCursor(8);
+    const originalRoute = "#/apps/agent/" + base58(agent);
+    check("saved receipt opens only the checked agent address", originalAgent() === originalRoute && !queries.length);
     check("saved metadata cannot choose a locator or cause a lookup", !queries.length && checks.join() === "6" && root.innerText.includes("@org/team/agent"));
     lookup().click();
     await until("current check", result);
@@ -117,10 +124,12 @@ test("portable name receipts separate historical checks from fresh, read-only co
       !result().querySelector('a[href="#/apps/named-agent"]') && checks.join() === "6,9");
     setCursor(10);
     check("the settled agent link contains no locator", result().querySelector('a[href="#/apps/named-agent"]') && queries.length === 1);
-    fresh = { ...route, end: { ...end, verifier: "77".repeat(50) } };
+    const replacement = { ...end, agent: owner, verifier: "77".repeat(50) };
+    fresh = { ...route, place: { ...place, slots: [replacement] }, end: replacement };
     lookup().click();
     await until("new verifier", result);
     check("changed agent on a second fresh read", result().dataset.comparison === "changed" && result().innerText.includes("agent verifier changed"));
+    check("a different current agent cannot redirect a return", originalAgent() === originalRoute);
     upload(bytes(6));
     await until("import", () => checks.length === 4 && lookup());
     check("import only checks history and clears the earlier comparison", !result() && queries.length === 2);
@@ -129,6 +138,7 @@ test("portable name receipts separate historical checks from fresh, read-only co
     await until("revocation", result);
     check("withdrawn delegation leaves historical evidence in place", result().dataset.comparison === "lost" &&
       result().innerText.includes("@org has nobody at") && root.innerText.includes("batch 6"));
+    check("a reader can revisit the old address after revocation", originalAgent() === originalRoute);
     for (const change of [{ path: ["fake"] }, { slot: "pay" }, { name: { handle: "evil" } }, { instance: "elsewhere" }]) {
       fresh = { ...route, ...change };
       lookup().click();
@@ -149,10 +159,10 @@ test("portable name receipts separate historical checks from fresh, read-only co
     await until("private receipt", () => root.innerText.includes("Key of a secret name"));
     resume(); await tick();
     const n = queries.length;
-    check("a private key cannot launch a lookup or inherit an old answer", !lookup() && !result() && n === closed);
+    check("a private key cannot launch a lookup or inherit an old answer", !lookup() && !result() && !originalAgent() && n === closed);
     upload(bytes(6, 2));
     await until("site receipt", () => root.innerText.includes("other.invalid"));
-    check("a site cannot direct a lookup", !lookup() && !root.querySelector('a[href*="other.invalid"]'));
+    check("a site cannot direct a lookup", !lookup() && !originalAgent() && !root.querySelector('a[href*="other.invalid"]'));
     upload(bytes(6, 3));
     await until("wrong deployment", () => root.innerText.includes("does not match"));
     check("another instance refuses the old receipt", !lookup() && !result() && queries.length === n);
@@ -162,7 +172,7 @@ test("portable name receipts separate historical checks from fresh, read-only co
     lookup().click();
     await until("held during switch", () => resume);
     setNet({ ...network, anchor: "other" }); resume(); await tick();
-    check("a deployment switch removes the action and response", !lookup() && !result());
+    check("a deployment switch removes the action and response", !lookup() && !result() && !originalAgent());
     check("only configured batch URLs, one saved receipt and every guest closed",
       visits.every(v => [6, 9].some(i => v === location.origin + "/explore/batch/" + i)) &&
       (await receipts("inst")).length === 1 && queries.length === closed);

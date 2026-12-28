@@ -7,7 +7,7 @@ import type { Shown } from "../../wallet-ext/src/name-tree";
 import type { Chain } from "../chain";
 import { settledBy } from "../explorer";
 import { base58, count, said } from "../format";
-import { type Reading, checkNameReceipt, compareNames, current, destinations, lookAgain, publicQuestion } from "../lib/name_comparison";
+import { type Reading, checkNameReceipt, compareNames, current, destinations, lookAgain, publicQuestion, receiptAgent } from "../lib/name_comparison";
 import type { Person } from "../lib/naming_book";
 import { type Saved, drop, keep, receipts } from "../lib/receipts";
 import type { Session } from "../session";
@@ -296,6 +296,10 @@ export function ReceiptView(p: { chain: Chain; session: Session; bytes: Uint8Arr
           <p><strong>{settled(p.chain, r) === "waits" ? "Pending settlement." : "So it was."}</strong> After {batchLink(r)}, in the ledger’s own directory.</p>
           <Facts of={[name, ...evidence(r.of), settlementFact(p.chain, r)]} />
           <p class="fine">This receipt describes one batch. <a href="#/docs/privacy">What a receipt proves</a></p>
+          <Show when={settled(p.chain, r) !== "waits" && receiptAgent(r.of)}>{address =>
+            <p><a href={"#/apps/agent/" + base58(address())}>Open the original agent to check for payments</a>.
+              {" "}This opens the address from this batch even if the name changed. The receipt alone cannot tell you whether a letter arrived or a payment is due.</p>
+          }</Show>
           <Show when={publicQuestion(r.of)} fallback={<p>Only public handles and owner paths can be looked up here. No name was queried.</p>}>
             <Compare chain={p.chain} session={p.session} then={r} />
           </Show>
@@ -339,8 +343,8 @@ export function Receipts(p: { chain: Chain; session: Session }) {
           <Show when={fileError()}><p role="alert">{fileError()}</p></Show></div>
         <Show when={shown()} keyed>{b => <ReceiptView chain={p.chain} session={p.session} bytes={b} />}</Show>
       </Panel>
-      <Panel title="Your receipts" note="Kept in this browser with the payments they were for. Each has the name in it.">
-        <Show when={mine()?.length} fallback={<p class="empty">Pay somebody by name to have one.</p>}><ul class="rows"><For each={mine()}>{row}</For></ul></Show>
+      <Panel title="Your receipts" note="This browser keeps the name used for each payment or letter. Choose Check to see where it led.">
+        <Show when={mine()?.length} fallback={<p class="empty">Pay or write to an agent by name to keep a receipt here.</p>}><ul class="rows"><For each={mine()}>{row}</For></ul></Show>
       </Panel>
     </div>
   </>;

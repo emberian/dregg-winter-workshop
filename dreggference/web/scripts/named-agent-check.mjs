@@ -7,7 +7,8 @@ const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 test("named agent review and fresh receipt in a browser", async t => {
   const server = await createServer({
-    server: { port: 0, host: "127.0.0.1", hmr: false },
+    cacheDir: "node_modules/.vite-named-agent-check",
+    server: { port: 0, host: "127.0.0.1", strictPort: false, hmr: false },
     plugins: [{
       name: "test-agent", enforce: "pre",
       resolveId(id, from) {

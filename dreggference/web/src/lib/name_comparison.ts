@@ -107,6 +107,16 @@ export function destinations(r: CheckedReceipt) {
   return r.end && r.end.allowed !== "0" ? [r.end] : [];
 }
 
+/** Return to the original account without following a name that may have
+ * changed. Only a checked, successful public /agent lookup selects it.
+ * This is an address to inspect, never authority to send another letter. */
+export function receiptAgent(r: CheckedReceipt): string | undefined {
+  if (!publicQuestion(r) || r.slot !== "agent" || r.ended || r.end?.slot !== "agent") return;
+  const end = r.end;
+  if (!/^[0-9a-f]{64}$/.test(end.agent) || !/^[1-9][0-9]*$/.test(end.allowed)) return;
+  if (r.place?.slots.some(s => s.slot === "agent" && fields(s) === fields(end))) return end.agent;
+}
+
 export function compareNames(before: CheckedReceipt, after: CheckedReceipt) {
   const a = before.place, b = after.place, changes: string[] = [];
   const prior = destinations(before), next = destinations(after);

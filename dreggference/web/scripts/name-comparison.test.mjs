@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkNameReceipt, compareNames, current, destinations, lookAgain, publicQuestion, receiptBatch } from "../src/lib/name_comparison.ts";
+import { checkNameReceipt, compareNames, current, destinations, lookAgain, publicQuestion, receiptAgent, receiptBatch } from "../src/lib/name_comparison.ts";
 import { NamingBook } from "../src/lib/naming_book.ts";
 
 const owner = "ab".repeat(32), agent = "cd".repeat(32), one = "11".repeat(32);
@@ -28,6 +28,20 @@ test("a checked public question preserves the distinction between an owner path 
     { name: { handle: "~org" } }, { name: { owner, path: "a/../b" } }, { path: ["secret:abc"] },
     { path: ["team/agent"] }, { slot: "https://site.invalid/" }, { slot: "sub:team" }])
     assert.equal(publicQuestion({ ...before, ...change }), undefined);
+});
+
+test("only the selected public agent in the checked record can be reopened", () => {
+  assert.equal(receiptAgent(before), agent);
+  assert.equal(receiptAgent({ ...before, path: [], mounts: [] }), agent);
+  for (const change of [{ name: { key: owner } }, { name: { handle: "org", origin: "https://site.invalid" } },
+    { slot: "" }, { slot: "pay" }, { end: pay }, { end: null }, { ended: { at: 0, why: "lapsed" } },
+    { place: undefined }, { place: { ...place, slots: [pay] } }, { end: { ...end, agent: one } },
+    { end: { ...end, verifier: "aa".repeat(50) } }])
+    assert.equal(receiptAgent({ ...before, ...change }), undefined);
+  for (const change of [{ allowed: "0" }, { allowed: "00" }, { agent: "broken" }]) {
+    const bad = { ...end, ...change };
+    assert.equal(receiptAgent({ ...before, end: bad, place: { ...place, slots: [bad] } }), undefined);
+  }
 });
 
 test("the guest walk keeps a bare handle's certified absence, never opens the user's saved book", async () => {
