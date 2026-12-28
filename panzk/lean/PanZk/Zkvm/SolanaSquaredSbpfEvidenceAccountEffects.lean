@@ -55,6 +55,20 @@ private theorem tokenData_bwp {cells z : Wire} (bc : cells.id < n) (bz : z.id < 
         rw [ep] at eq
         exact Prod.ext eq.1 eq.2
 
+/-- The two holdings, the initial digest and the selected final digest are
+available in that order. Their wire bounds persist to the point where the
+changed-cell count is emitted, even when the second data call was skipped. -/
+theorem ImagesW.bound_of_stages {h h' : Holds} {d d' : DW} {count : Wire}
+    {m₁ m₂ m₃ m₄ : Nat}
+    (before : h.Bound m₁) (after : h'.Bound m₂) (initial : d.Lt m₃) (final : d'.Lt m₄)
+    (h12 : m₁ ≤ m₂) (h23 : m₂ ≤ m₃) (h34 : m₃ ≤ m₄) (last : m₄ ≤ n)
+    (counted : count.id < n) :
+    (ImagesW.mk h h' d d' count).Bound n := by
+  have m3 := Nat.le_trans h34 last
+  have m2 := Nat.le_trans h23 m3
+  exact ⟨before.mono (Nat.le_trans h12 m2), after.mono m2, initial.mono m3,
+    final.mono last, counted⟩
+
 set_option maxHeartbeats 4000000 in
 set_option maxRecDepth 8192 in
 theorem checkImages_bwp (hs : IsComp H Q sponge)
@@ -159,7 +173,7 @@ theorem checkImages_bwp (hs : IsComp H Q sponge)
   bstep selected esel
   bstep counted ecnt
   refine .pure fun _ _ _ => ⟨by omega,
-    ⟨bh.mono (by omega),bh'.mono (by omega),bg.mono (by omega),bout.mono (by omega),by wlt⟩,
+    ImagesW.bound_of_stages bh bh' bg bout (by omega) (by omega) (by omega) (by omega) (by wlt),
     ⟨hold,hold',⟨_,oldOk,dig,fun yes => ⟨_,(newOk yes).1,(newOk yes).2.1⟩,fun no => ?_⟩,?_,?_⟩,?_⟩
   · change out.v V = dg.v V
     rw [eout,ite_eq_right (by simp [no])]
@@ -173,6 +187,6 @@ theorem checkImages_bwp (hs : IsComp H Q sponge)
     simp only [ecnt,hw.differ,esel,elt,hw.len,hw.len',maskOf_getLsbD_zero,decide_eq_true_eq,
       old.2,BitVec.add_assoc,eq]
 
-#assert_std_axioms checkImages_bwp
+#assert_std_axioms ImagesW.bound_of_stages checkImages_bwp
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
