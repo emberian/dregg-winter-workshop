@@ -99,8 +99,8 @@ use panzk_zkvm::solana_squared::step::{Ledger, Transaction};
 use panzk_zkvm::verifier_machine::Descriptor;
 
 /// Match the exact transaction and both account openings at the place
-/// of clearing. Only the ordered spend child is currently executable.
-/// Its output is not by itself a proof of the aggregate or of settlement.
+/// of clearing. The order execution binds the spend chain. Collection
+/// starts from the cleared account. Neither proves the aggregate.
 pub fn witness(
     env: &Env, state: &DeskState, public: &PublicPart, proofs: &[FlowShareProof],
     tx: &Transaction, spend: &Descriptor, collection: &Descriptor,
@@ -304,6 +304,54 @@ mod tests {
         let slot = ledger.slot;
         let (collection, paid) = live.collection(&key, after, ledger, payment.clone(), env.profile()).unwrap();
         let st = after.statement(ledger, &collection.digest(), &paid.after.commitment(), [0, 0]).unwrap();
+        // Both executions must name the same actual successor. Keep the
+        // ordinary receiver isolated from the recursive proof format.
+        use panzk_zkvm::solana_squared::step::closing::{Place, flow_collect::{CollectBook, FlowCollectCandidate}};
+        use panzk_zkvm::sem_vm::SemTileCounts;
+        live.prior.check_accounts(state.ledger.root(), state.ledger.inbox, live.pool_data).unwrap();
+        let order_book = flow_clear::OrderBook::load(&std::fs::read(dir.parent().unwrap().join("pool5_flow_orders.semstate")).unwrap()).unwrap();
+        let order_run = live.execute_orders(order_book).unwrap();
+        assert_eq!(order_run.statement.pre_root, notes.commitment());
+        assert_eq!(order_run.statement.args, live.terms);
+        assert_eq!(order_run.statement.settled_root, live.digest);
+        assert!(order_run.statement.outs.is_empty());
+        assert!(order_run.arena_words.starts_with(&live.arena));
+        let collect_book = CollectBook::load(&std::fs::read(dir.parent().unwrap().join("pool5_flow_collect_leg.semstate")).unwrap()).unwrap();
+        // At most two orders follow the buyer in this three-owner fixture.
+        let prepare = |request: &amm::FlowSelfSettle| {
+            FlowCollectCandidate::immediate(&live, after, ledger, request, &small, &settlement, 2)
+        };
+        assert!(prepare(&payment).is_err());
+        let mb = crate::flow_claim::machine_settlement(pool, &notes.scope(), &cap, &payout, &clear).unwrap();
+        for field in ["escrowCm", "moneyRecord", "goodsRecord"] { assert_eq!(mb[field], body[field]); }
+        let machine = crate::net::flow_self_settle_action(&serde_json::to_vec(&mb).unwrap()).unwrap();
+        assert!(crate::book::checked_payment(&env, after, &machine, nonce).is_err());
+        assert!(crate::book::checked_machine_payment(&env, after, &action, nonce).is_err());
+        let recursive = crate::book::checked_machine_payment(&env, after, &machine, nonce).unwrap();
+        assert_eq!(recursive.salt, payment.salt);
+        assert_eq!(recursive.notes, payment.notes);
+        assert_eq!(recursive.amounts, payment.amounts);
+        assert!(FlowCollectCandidate::immediate(&live, after, &state.ledger, &recursive, &small, &settlement, 2).is_err());
+        assert!(FlowCollectCandidate::immediate(&live, notes, ledger, &recursive, &small, &settlement, 2).is_err());
+        let candidate = prepare(&recursive).unwrap();
+        assert_eq!(candidate.place, Place { tx: collection.digest(), nonce, slot, key: pool.notes, inst: env.inst });
+        assert_eq!(candidate.moves, collection.legs[0].moves);
+        let mut collected = Batch::new(env.inst, ledger);
+        collected.transaction(&collection).unwrap();
+        let [claim] = collected.claims() else { panic!("one collection, one claim") };
+        assert_eq!(Place::of(&env.inst, claim), Some(candidate.place));
+        let collect_run = candidate.execute(collect_book).unwrap();
+        assert_eq!(collect_run.statement.pre_root, live.after);
+        assert_eq!(collect_run.statement.args, live.terms);
+        assert_eq!(collect_run.statement.settled_root, paid.after.commitment());
+        assert_eq!(collect_run.statement.outs, candidate.expected_outs());
+        assert_eq!(candidate.after.to_bytes(), paid.after.view().to_bytes());
+        assert!(FlowCollectCandidate::immediate(&live, &paid.after, collected.ledger(), &recursive, &small, &settlement, 2).is_err());
+        let mut wrong = recursive;
+        wrong.notes.swap(0, 1);
+        // Recording checks the Machine proof against its public note order.
+        assert!(prepare(&wrong).is_err());
+        eprintln!("three-owner order and collection counts {:?} {:?}", SemTileCounts::of(&order_run), SemTileCounts::of(&collect_run));
         let book = panzk_zkvm::solana_squared::fission::Book::default();
         let taken = after.verify_and_follow(&paid.leg, &st, &book, env.profile()).unwrap();
         assert_eq!(taken.notes(), after.notes() + 2);
@@ -312,6 +360,7 @@ mod tests {
         for cm in payment.notes { assert!(taken.find(&cm).is_some()); }
         assert!(crate::book::checked_payment(&env, &taken, &action, nonce + 1).is_err());
         assert!(taken.self_settled(payment, slot + 1).is_err());
+        assert!(crate::book::checked_machine_payment(&env, &taken, &machine, nonce + 1).is_err());
         let pair = cap.mint(&clear, &terms.money, &terms.goods).unwrap();
         for (field, note) in [("moneyRecord", pair.money), ("goodsRecord", pair.goods)] {
             let row = &body[field];
