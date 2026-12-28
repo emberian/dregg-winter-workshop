@@ -119,6 +119,28 @@ async function visitor(who, does) {
 }
 
 const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+// The old page can still have an optimistic toast. Only a fresh rendering
+// of the persisted journal can confirm that the receipt survived a restart.
+async function checkActivity(page, receipts) {
+  let posts = 0;
+  const posted = r => { if (r.method() === "POST" && r.url().endsWith("/market")) posts++; };
+  page.on("request", posted);
+  try {
+    await page.goto(SITE + "/#/you");
+    await page.reload();
+    for (const { title, seq, delta } of receipts) {
+      const item = page.locator(".activity > li").filter({ has: page.getByText(title, { exact: true }) });
+      await item.getByRole("link", { name: "batch " + seq, exact: true }).waitFor();
+      await item.locator("small").filter({ hasText: /^Settled on Solana,/ }).waitFor();
+      const amount = BigInt(delta);
+      await item.getByText((amount < 0n ? "−" : "+") + sol(amount < 0n ? -amount : amount), { exact: true }).waitFor();
+    }
+    assert.equal(posts, 0, "reopening the wallet must not submit another order");
+  } finally {
+    page.off("request", posted);
+  }
+}
+
 const VISITS = {
  async hall({ page, panel, step, shot, initial }) {
     const m = await ask("/markets"), listing = m.bearerPartitions?.find(p =>
@@ -151,9 +173,12 @@ const VISITS = {
     const batches = (await ask("/state")).batches;
     await waitForSettlement(NODE, batches);
     await panel("Your account").getByText(sol(initial - 10_005_000n), { exact: true }).waitFor();
-    step(JSON.stringify(await marketReceipt(ask, from, bid, h.address, 10_000_000n, ok.tx)));
+    const paid = await marketReceipt(ask, from, bid, h.address, 10_000_000n, ok.tx);
+    step(JSON.stringify(paid));
     await shot("public-hall-bid");
-    step("public bid for the second claim settled through batch " + (BigInt(batches) - 1n) + " in " + h.address);
+    await checkActivity(page, [{ title: "Bid in a partition hall", ...paid }]);
+    await shot("public-hall-receipt");
+    step("public bid for the second claim settled in batch " + paid.seq + " in " + h.address + ", confirmed after reload");
  },
 
  async claims({ page, panel, step, shot, initial }) {
@@ -164,6 +189,7 @@ const VISITS = {
     await page.goto(SITE + "/#/markets/claims/" + base58(claim.of.address));
     await page.getByRole("button", { name: "Dealer", exact: true }).click();
     const form = panel("Scoring dealer");
+    const receipts = [];
     let previous, balance = initial;
     for (const [i, buy] of [true, false].entries()) {
       await form.getByText(buy ? "Buy from dealer" : "Sell to dealer", { exact: true }).click();
@@ -193,10 +219,14 @@ const VISITS = {
       assert.equal(body.ok.netLamportsIntoDealer, String(payment.action.cost));
       balance += BigInt(paid.delta);
       await panel("Your account").getByText(sol(balance), { exact: true }).waitFor();
+      receipts.push({ title: buy ? "Buy from the dealer" : "Sell to the dealer", ...paid });
       step(JSON.stringify({ ...paid, balance: String(balance) }));
       await shot(buy ? "claims-dealer-buy" : "claims-dealer-sell");
-      step(`one-time ${buy ? "purchase" : "sale"} of 100000 bearer units at dealer ${key}, settled through batch ${BigInt(batches) - 1n}`);
+      step(`one-time ${buy ? "purchase" : "sale"} of 100000 bearer units at dealer ${key}, settled in batch ${paid.seq}`);
     }
+    await checkActivity(page, receipts);
+    await shot("claims-dealer-receipts");
+    step("both settled orders confirmed after reload");
  },
 
  async pool({ page, panel, said, step, shot, venue }) {
