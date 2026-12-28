@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredPool5Leg
 import PanZk.Zkvm.DirectoryIndex
 import PanZk.Pool.GlobalNullifiers
 import PanZk.Zkvm.SolanaSquaredFoldSound
@@ -946,6 +947,135 @@ a concrete `MerkleCollision`. -/
   | .inr c => exact ⟨c⟩
 
 end SharedGnf
+
+/-! The nullifier updates of the two legs use the same operations. The
+leg-specific entry regions and child verifications stay distinct. -/
+
+def Tree.pool (t : Tree) : Pool5Leg.Tree := ⟨t.depth, t.root, t.next⟩
+
+private theorem lt_shared (a b : Node) : ltNode a b = Pool5Leg.ltNode a b := by
+  unfold ltNode Pool5Leg.ltNode
+  rfl
+
+private theorem empty_shared (i : Nat) : emptyM i = Pool5Leg.emptyM i := by rfl
+
+private theorem lookup_shared (depth : Wire) (ds : List Nat) (cap : Wire) (empty : Node) :
+    (forIn ds (cap,empty) fun i s => do
+      let hit ← eqW depth (← k i)
+      let cap' ← muxW hit (← k (2 ^ i)) s.1
+      let empty' ← selectM hit (← emptyM i) s.2
+      return .yield (cap',empty')) = Pool5Leg.growLookupM depth ds cap empty := by
+  induction ds generalizing cap empty with
+  | nil => rfl
+  | cons d ds ih =>
+    simp only [List.forIn_cons, bind_assoc, pure_bind, Pool5Leg.growLookupM, ih]
+    rfl
+
+private theorem grow_shared (t : Tree) :
+    (do return (← growM t).pool : SemM Pool5Leg.Tree) = Pool5Leg.growM t.pool := by
+  unfold growM Pool5Leg.growM
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', bind_assoc, pure_bind, lookup_shared]
+  rfl
+
+private theorem literal_shared : literalPart "DRG-GNF/v1" = Pool5Leg.literalPart "DRG-GNF/v1" := by
+  unfold literalPart
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range']
+  rfl
+
+private theorem part_shared (z : Wire) (xs : List Wire) (pos : Nat) (words : Array Wire) :
+    (forIn xs (words,pos) fun x s => do
+      let i := s.2 / 8
+      let shift := (s.2 % 8) * 8
+      let lo ← if shift == 0 then pure x else shlW x (UInt8.ofNat shift)
+      let hi ← if shift == 0 then pure z else shrW x (UInt8.ofNat (64 - shift))
+      let w ← xorW (s.1[i]?.getD z) lo
+      return .yield (((s.1.set! i w).set! (i+1) hi), s.2 + 8)) =
+    (do return (← Pool5Leg.packOnePartM z pos words xs, pos + 8 * xs.length) :
+      SemM (Array Wire × Nat)) := by
+  induction xs generalizing pos words with
+  | nil => rfl
+  | cons x xs ih =>
+    have step : pos + 8 * (x :: xs).length = pos + 8 + 8 * xs.length := by
+      rw [List.length_cons]; omega
+    simp only [pure_bind] at ih
+    by_cases h : ((pos % 8) * 8 == 0) = true <;>
+      simp only [List.forIn_cons, Pool5Leg.packOnePartM, h, Bool.false_eq_true, ↓reduceIte, bind_assoc, pure_bind,
+        ih, step]
+
+private theorem parts_shared (z : Wire) (parts : List Part) (len : Nat) (words : Array Wire) :
+    (forIn parts (words,len) fun p s => do
+      let ws ← Pool5Leg.packOnePartM z s.2 s.1 p.2
+      return .yield (ws,s.2+p.1)) =
+    (do return (← Pool5Leg.packPartsLoop z len words parts).swap : SemM (Array Wire × Nat)) := by
+  induction parts generalizing len words with
+  | nil => rfl
+  | cons p parts ih =>
+    cases p
+    simp only [List.forIn_cons, Pool5Leg.packPartsLoop, bind_assoc, pure_bind, ih]
+
+private theorem pack_shared (parts : List Part) : packParts parts = Pool5Leg.packParts parts := by
+  unfold packParts Pool5Leg.packParts
+  have one := part_shared
+  simp only [pure_bind] at one
+  simp only [one, parts_shared, bind_assoc, pure_bind]
+  rfl
+
+private theorem xor_shared (xs ys : List Wire) : xorL xs ys = Pool5Leg.xorL xs ys := by
+  induction xs generalizing ys with
+  | nil => rfl
+  | cons x xs ih =>
+    cases ys with
+    | nil => rfl
+    | cons y ys => simp only [xorL,Pool5Leg.xorL,ih]
+
+private theorem block_shared (words : Array Wire) (z : Wire) (i : Nat) (last : W .mask) :
+    (forIn (List.range 17) #[] fun j (blk : Array Wire) => do
+      let x := words[17 * i + j]?.getD z
+      let w ← if j == 16 then xorW x (← muxW last (← constW 0x8000000000000000#64) z) else pure x
+      return .yield (blk.push w)) =
+    Pool5Leg.absorbBlockM words z i last (List.range 17) #[] := by
+  rfl
+
+private theorem loop_shared (words : Array Wire) (z len : Wire) (ds : List Nat)
+    (st : List Wire) (out : Node) :
+    (do
+      let r ← forIn ds (st,out) fun i s => do
+        let active ← ltW (← k (i * 136)) len
+        let last ← leW len (← k ((i + 1) * 136))
+        let block ← Pool5Leg.absorbBlockM words z i last (List.range 17) #[]
+        let st' ← permW (← xorL block.toList s.1)
+        let out' ← selectM active (← take50 st' z) s.2
+        return .yield (st',out')
+      return r.2 : SemM Node) = Pool5Leg.absorbLoop words z len ds st out := by
+  induction ds generalizing st out with
+  | nil => rfl
+  | cons i ds ih =>
+    simp only [List.forIn_cons, bind_assoc, pure_bind, Pool5Leg.absorbLoop, ih]
+    simp only [xor_shared]
+    rfl
+
+private theorem raw_shared (parts : List Part) : rawM parts = Pool5Leg.rawM parts := by
+  unfold rawM Pool5Leg.rawM absorbM Pool5Leg.absorbM
+  have range (n : Nat) : List.range' ([:n] : Std.Legacy.Range).start
+      ([:n] : Std.Legacy.Range).size ([:n] : Std.Legacy.Range).step = List.range n := by
+    simp [Std.Legacy.Range.size, List.range_eq_range']
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', range, block_shared, loop_shared, pack_shared]
+  rfl
+
+private theorem key_shared (nf : DW) : keyM nf = Pool5Leg.keyM nf := by
+  unfold keyM Pool5Leg.keyM
+  simp only [literal_shared,raw_shared]
+  rfl
+
+theorem insert_shared (t : Tree) (nf : DW) (base : Nat) :
+    (do return (← insertM t nf base).pool : SemM Pool5Leg.Tree) =
+      Pool5Leg.insertM t.pool nf base := by
+  unfold insertM Pool5Leg.insertM
+  have rd : readNode = Pool5Leg.readNode := rfl
+  have upd : updateM = Pool5Leg.updateM := rfl
+  have const : k = Pool5Leg.k := rfl
+  rw [← grow_shared]
+  simp only [lt_shared, key_shared, bind_assoc, pure_bind, rd, upd, const, empty_shared, Tree.pool]
 
 /-- Predicate matching the in-circuit `PayWordSettle` mode, slot-expiry, and output-shape rules. -/
 def PayWordSlotAndOutputOk (settleMode expirySlot slot : Word) (payeeCm refundCm : Dg) : Prop :=

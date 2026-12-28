@@ -4,6 +4,7 @@ import PanZk.Zkvm.SolanaSquaredClosingSound
 import PanZk.Zkvm.TransparentHidingSound
 import PanZk.Zkvm.TransparentMachineIs
 import PanZk.Zkvm.MlDsaBook.Rules
+import PanZk.Zkvm.SolanaSquaredKvLegBwp
 
 /-! The child of a bound Studio leg. The proof below concerns the
 actual receiveM call and its returned statement. The account supplies
@@ -760,6 +761,20 @@ theorem real_perm (dom : UInt8) : IsPerm (realSponge 12 dom) := by
     rw [TransparentDuplex.getD_append_25 xs ys lx, TransparentDuplex.lanes_eq xs ys lx, rounds_eq] at e
     exact e
 
+/-- Read both actual region-10 calls from a successful evaluation of the
+pair. The log requires a book derivation for each reply. -/
+theorem climbs_of_run {dom : UInt8} {a b pre post : List (W .u64)} {i : W .u64} (p : Word)
+    (ha : Below (a ++ [i] ++ pre) n) (hb : Below (b ++ [i] ++ post) n)
+    (len : es.vals.length = n) (guard : g.id < n) (on : (V g.id).getLsbD 0 = true)
+    (agree : Agree V (evalSOps (runSem (pairedCallsM p i a b pre post) g n).2.2 es))
+    (ok : (evalSOps (runSem (pairedCallsM p i a b pre post) g n).2.2 es).status = 0#64)
+    (log : ∀ q ∈ (evalSOps (runSem (pairedCallsM p i a b pre post) g n).2.2 es).log,
+      EnvLogOk mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom)) q) :
+    (runSem (pairedCallsM p i a b pre post) g n).1 = post ∧
+    ClimbCall (BookSem (boundBook true) mem (realSponge 12 dom)) p (V i.id) (vs V a) (vs V pre) ∧
+    ClimbCall (BookSem (boundBook true) mem (realSponge 12 dom)) p (V i.id) (vs V b) (vs V post) :=
+  (pairedCallsM_bwp p ha hb).hold len guard on agree ok log
+
 /-- In the actual mint book, old and new agree on the index, all 20
 padded heap siblings and the domain-27 Keccak-p[1600,12] compression. -/
 theorem studio_write {dom : UInt8}
@@ -772,7 +787,11 @@ theorem studio_write {dom : UInt8}
         (∀ s ∈ pathAt mem p 10, padded s) ∧
         Paired.both (ascend branchHash) (V i.id).toNat (vs V a) (vs V b) (pathAt mem p 10) =
           (vs V pre,vs V post)) :=
-  paired_write (branchM_bwp (real_perm dom)) p ha hb la lb ll lr
+  ⟨by
+    intro len guard on agree ok log
+    obtain ⟨ret,old,new⟩ := climbs_of_run p ha hb len guard on agree ok log
+    exact ⟨ret, studio_paths (real_perm dom) (by simp [vs,la]) (by simp [vs,lb])
+      (by simp [vs,ll]) (by simp [vs,lr]) old new⟩⟩
 
 #assert_std_axioms real_perm studio_write
 
@@ -929,5 +948,244 @@ theorem studio_receiver {mint : Bool} {dom : UInt8} {base : Word} {shape : Dg} {
   cases mint <;> rfl
 
 #assert_std_axioms fields_length studio_receiver
+
+/-- The status and log belong to the whole receiver, including all
+statement comparisons after the verification call. -/
+theorem received_of_run {mint : Bool} {dom : UInt8} {base : W .u64} {shape : DW} {r : Request}
+    (hb : base.id < n) (hs : shape.Lt n) (hr : ∀ f ∈ r.fields, f.Lt n)
+    (len : es.vals.length = n) (guard : g.id < n) (on : (V g.id).getLsbD 0 = true)
+    (agree : Agree V (evalSOps (runSem (receiveM base shape r) g n).2.2 es))
+    (ok : (evalSOps (runSem (receiveM base shape r) g n).2.2 es).status = 0#64)
+    (log : ∀ q ∈ (evalSOps (runSem (receiveM base shape r) g n).2.2 es).log,
+      EnvLogOk mem (realSponge 12 dom) (BookSem (boundBook mint) mem (realSponge 12 dom)) q) :
+    Received (BookSem (boundBook mint) mem (realSponge 12 dom)) mem (V base.id) (shape.v V) V r :=
+  (receiveM_bwp hb hs hr).hold len guard on agree ok log
+
+/-- Use the registered child at the receiver in either bound program. -/
+theorem receiveM_verified {mint : Bool} {dom : UInt8} {base : W .u64} {shape : DW} {r : Request}
+    (hb : base.id < n) (hs : shape.Lt n) (hr : ∀ f ∈ r.fields, f.Lt n)
+    (D : List Word) (child : Child) (desc : describes D child = true)
+    (pin : shape.v V = dgS (fun j => (nameOf 12 D).getD j 0#64) 0)
+    (c : PanZk.Zkvm.TransparentHiding.Circuit) (p : Dsig.Spine.BinPcsShape)
+    (hc : HidingChildOf c child) (hwf : CircuitWf c) (hsh : OpeningShapeOk c.sh p)
+    (pub : c.publicWords = if mint then 250 else 50) (context : c.contextBytes = 50)
+    (io : r.publicIO.length = if mint then 5 else 1) (binding : r.binding.length = 7) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook mint) mem (realSponge 12 dom))
+      V g true n es (receiveM base shape r) (fun _ _ _ =>
+        (readBy mem (V base.id).toNat ≠ D ∧ nameOf 12 (readBy mem (V base.id).toNat) = nameOf 12 D) ∨
+        ∃ S : Streams, IsProof child S ∧ HidingVerified c p
+          (r.fields.map fun f => (f.value V).toNat) S) :=
+  ⟨fun len guard on agree ok log =>
+    studio_receiver (received_of_run hb hs hr len guard on agree ok log)
+      D child desc pin c p hc hwf hsh pub context io binding⟩
+
+#assert_std_axioms climbs_of_run received_of_run receiveM_verified
+
+open KvLeg (bwp_mono_any bwp_forIn_range array_push_two)
+
+/-- A permutation allocates its 25 output wires as one block. This
+scope fact is independent of how the input bytes were packed. -/
+private theorem perm_scope (xs : List (W .u64)) :
+    SemBWP mem sponge C V g true n es (MlDsaBook.permW xs)
+      (fun st k _ => Below st k ∧ st.length = 25) := by
+  constructor
+  intro _ _ _ _ _ _
+  change Below ((List.range 25).map fun j => ⟨n+j⟩) (n+25) ∧ _
+  refine ⟨?_, (List.length_map _).trans List.length_range⟩
+  intro w hw
+  obtain ⟨j,hj,rfl⟩ := List.mem_map.mp hw
+  exact Nat.add_lt_add_left (List.mem_range.mp hj) n
+
+private theorem sponge_scope (domain : Nat) (parts : List (Nat × List (W .u64))) :
+    SemBWP mem sponge C V g true n es (Studio.sponge domain parts)
+      (fun d k _ => DigestAt d k ∧ padded (vs V d)) := by
+  have state : SemBWP mem sponge C V g true n es (spongeState domain parts)
+      (fun out k _ => Below out.1 k ∧ out.1.length = 25) := by
+    unfold spongeState
+    refine (bwp_mono_any _).step ?_
+    intro _ _ _ _ _
+    refine (bwp_mono_any _).step ?_
+    intro packed _ _ _ _
+    refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
+    intro z _ _ _ ⟨_,hz,_,_⟩
+    refine (bwp_forIn_range 0 _ (List.replicate 25 z) _
+      (fun _ st k => Below st k ∧ st.length = 25)
+      ⟨repBelow hz 25, List.length_replicate⟩ ?_).step ?_
+    · intro i st _ _ _ _ _
+      refine (bwp_mono_any _).step ?_
+      intro block _ _ _ _
+      refine (bwp_mono_any _).step ?_
+      intro input _ _ _ _
+      refine (perm_scope input).step ?_
+      intro out _ _ _ h
+      exact .pure fun _ _ _ => ⟨by omega,h⟩
+    · intro st _ _ _ ⟨_,h⟩
+      exact .pure fun _ _ _ => h
+  unfold Studio.sponge
+  refine state.step ?_
+  intro st _ _ _ ⟨h,l⟩
+  refine (SemBWP.of_semWP (wp_constW 65535#64)).step ?_
+  intro mask _ _ _ ⟨_,hm,_,em⟩
+  refine (SemBWP.of_semWP (wp_andW (Nat.lt_of_lt_of_le
+    (d6_lt (z := st.2) h (by omega)) (by omega)) hm)).step ?_
+  intro last _ _ _ ⟨_,hl,_,el⟩
+  refine .pure fun _ _ _ => ⟨⟨?_, by simp [l]⟩, ?_⟩
+  · intro w hw
+    rcases List.mem_append.mp hw with hw | hw
+    · exact Nat.lt_of_lt_of_le (h w (List.mem_of_mem_take hw)) (by omega)
+    · have e : w = last := by simpa using hw
+      exact e.symm ▸ hl
+  · have len : (vs V (st.1.take 6)).length = 6 := by simp [vs,l]
+    change padded (vs V (st.1.take 6 ++ [last]))
+    have e : vs V (st.1.take 6 ++ [last]) = vs V (st.1.take 6) ++ [V last.id] := by
+      simp [vs]
+    rw [e, padded, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega),
+      len, Nat.sub_self]
+    change (V last.id >>> 16) = 0#64
+    rw [el,em]
+    exact (show ∀ x : Word, ((x &&& 65535#64) >>> 16) = 0#64 by intro x; bv_decide) _
+
+private theorem leaf_scope (fields : List (List (W .u64))) (kind shown : W .u64)
+    (holder : List (W .u64)) (moves : W .u64) :
+    SemBWP mem sponge C V g true n es (leaf fields kind shown holder moves)
+      (fun d k _ => DigestAt d k ∧ padded (vs V d)) := by
+  unfold leaf framed
+  refine (bwp_mono_any _).step ?_
+  intro _ _ _ _ _
+  refine (bwp_mono_any _).step ?_
+  intro _ _ _ _ _
+  refine (bwp_mono_any _).step ?_
+  intro _ _ _ _ _
+  exact sponge_scope _ _
+
+/-- Seven consecutive words of the claimed root, including the odd
+word alignment of the second process write. -/
+def rootWords (mem : Heap) (start : Nat) :=
+  (List.range 7).map fun j => wd mem 0#64 (start+j)
+
+private theorem readSeven (start : Nat) :
+    SemBWP mem sponge C V g true n es (readWords start 7)
+      (fun d k _ => DigestAt d k ∧ vs V d = rootWords mem start) := by
+  unfold readWords
+  let I : Nat → Array (W .u64) → Nat → Prop := fun i arr k =>
+    arr.size + 2 * (start / 2) = 2 * i ∧
+    ∀ j (hj : j < arr.size), (arr[j]'hj).id < k ∧
+      V (arr[j]'hj).id = wd mem 0#64 (2 * (start / 2) + j)
+  refine (bwp_forIn_range _ _ #[] _ I ⟨by simp, by simp⟩ ?_).step ?_
+  · intro i arr _ _ _ _ ⟨sz,read⟩
+    refine (SemBWP.of_semWP (wp_constW (w64 i))).step ?_
+    intro p _ _ _ ⟨_,hp,_,ep⟩
+    mstep ab eab
+    refine .pure fun _ _ _ => ⟨by omega, by simp [Array.size_push]; omega, ?_⟩
+    intro j hj
+    rw [array_push_two arr ab.1 ab.2 hj]
+    split
+    · rename_i lt
+      exact ⟨Nat.lt_of_lt_of_le (read j lt).1 (by omega), (read j lt).2⟩
+    · split
+      · rename_i eq
+        rw [show 2 * (start / 2) + j = 2 * i by omega]
+        exact ⟨by omega, by simp [wd, eab.1, W.toConsPtr, ep]⟩
+      · have : j = arr.size + 1 := by simp [Array.size_push] at hj; omega
+        rw [show 2 * (start / 2) + j = 2 * i + 1 by omega]
+        exact ⟨by omega, by simp [wd, eab.2, W.toConsPtr, ep,
+          show (2 * i + 1) % 2 = 1 by omega, show (2 * i + 1) / 2 = i by omega]⟩
+  · intro arr _ _ _ ⟨_,sz,read⟩
+    have len : ((arr.toList.drop (start % 2)).take 7).length = 7 := by
+      simp only [List.length_take,List.length_drop,Array.length_toList]; omega
+    refine .pure fun _ _ _ => ⟨⟨?_,len⟩,?_⟩
+    · intro w hw
+      obtain ⟨j,hj,rfl⟩ := List.mem_iff_getElem.mp (List.mem_of_mem_drop (List.mem_of_mem_take hw))
+      exact (read j (by simpa using hj)).1
+    · unfold vs rootWords
+      apply List.ext_getElem (by simp only [List.length_map,len,List.length_range])
+      intro j _ hj
+      have lt : j < 7 := by simpa using hj
+      simp only [List.getElem_map,List.getElem_take,List.getElem_drop,Array.getElem_toList,
+        List.getElem_range]
+      have e := (read (start % 2 + j) (by omega)).2
+      rwa [show 2 * (start / 2) + (start % 2 + j) = start + j by omega] at e
+
+private theorem digest_bwp (start : Nat) :
+    SemBWP mem sponge C V g true n es (digest start)
+      (fun d k _ => DigestAt d k ∧ vs V d = rootWords mem start ∧ padded (vs V d)) := by
+  have form : digest start = (do
+      let xs ← readWords start 7
+      let z ← constW 0#64
+      for i in [0:1] do
+        requireEqW (← shrW (xs.getD (i*7+6) z) 16) z
+      return xs) := by rfl
+  rw [form]
+  have one : List.range' ([0:1] : Std.Legacy.Range).start ([0:1] : Std.Legacy.Range).size
+      ([0:1] : Std.Legacy.Range).step = [0] := by decide
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', one, List.forIn_cons,
+    List.forIn_nil, bind_assoc, pure_bind, Nat.zero_mul, Nat.zero_add]
+  refine (readSeven start).step ?_
+  intro xs _ _ _ ⟨h,e⟩
+  mstep z ez
+  have h6 := d6_lt (z := z) h.below (by rw [h.len]; decide)
+  mstep high eh
+  mstep check ec
+  refine .pure fun _ _ _ => ⟨h.later (by omega), e, ?_⟩
+  rw [padded, getD_vs xs z (by rw [h.len]; decide)]
+  exact eh.symm.trans (ec.trans ez)
+
+/-- Every supplied root is read from the tape, and all three digests
+are canonical before the calls are made. -/
+def RootRead (mem : Heap) (V : Nat → Word) (off : Nat) (d : WriteData) : Prop :=
+  vs V d.post = rootWords mem off ∧ padded (vs V d.post) ∧
+  padded (vs V d.old) ∧ padded (vs V d.fresh)
+
+theorem gap_produces {dom : UInt8} (lo hi lo' hi' : List (W .u64)) (off : Nat) :
+    Produces mem dom V g n (gapWriteM lo hi lo' hi' off) (RootRead mem V off) := by
+  intro m es' _
+  unfold gapWriteM pair
+  refine (sponge_scope _ _).step ?_
+  intro a _ _ _ ⟨ha,pa⟩
+  refine (sponge_scope _ _).step ?_
+  intro b _ _ _ ⟨hb,pb⟩
+  refine (digest_bwp off).step ?_
+  intro post _ _ _ ⟨hp,e,p⟩
+  exact .pure fun _ _ _ => ⟨⟨ha.later (by omega),hb.later (by omega),hp⟩,e,p,pa,pb⟩
+
+theorem piece_produces {dom : UInt8} (fields : List (List (W .u64))) (kind shown : W .u64)
+    (holder : List (W .u64)) {z : W .u64} (hz : z.id < n) (ez : V z.id = 0#64) (off : Nat) :
+    Produces mem dom V g n (pieceWriteM fields kind shown holder z off)
+      (fun d => RootRead mem V off d ∧ vs V d.old = List.replicate 7 0#64) := by
+  intro m es' _
+  unfold pieceWriteM
+  refine (leaf_scope _ _ _ _ _).step ?_
+  intro b _ _ _ ⟨hb,pb⟩
+  refine (digest_bwp off).step ?_
+  intro post _ _ _ ⟨hp,e,p⟩
+  have zero : vs V (List.replicate 7 z) = List.replicate 7 0#64 := by simp [vs,ez]
+  exact .pure fun _ _ _ =>
+    ⟨⟨⟨repBelow (by omega) 7, List.length_replicate⟩,hb.later (by omega),hp⟩,
+      ⟨e,p,show padded (vs V (List.replicate 7 z)) by rw [zero]; rfl,pb⟩,zero⟩
+
+/-- The bound transition starts at word 68. It checks the two process
+roots at 1132 and 1139 in order, then the piece root at 1146. -/
+theorem bound_mint_writes {dom : UInt8} {processes pieces : List (W .u64)}
+    {slot free count z : W .u64} (lo hi process : List (W .u64))
+    (fields : List (List (W .u64))) (kind shown : W .u64) (holder : List (W .u64))
+    (hp : DigestAt processes n) (hq : DigestAt pieces n)
+    (hs : slot.id < n) (hf : free.id < n) (hc : count.id < n)
+    (hz : z.id < n) (ez : V z.id = 0#64) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true n es (mintWritesM 68 processes pieces slot free count
+        (gapWriteM lo hi lo process 1132)
+        (gapWriteM (List.replicate 7 z) (List.replicate 7 z) process hi 1139)
+        (pieceWriteM fields kind shown holder z 1146))
+      (fun result m _ => ∃ a b c : WriteData,
+        RootRead mem V 1132 a ∧ RootRead mem V 1139 b ∧
+        (RootRead mem V 1146 c ∧ vs V c.old = List.replicate 7 0#64) ∧
+        OpenedWrite mem V 515 slot processes a ∧
+        OpenedWrite mem V 655 free a.post b ∧ OpenedWrite mem V 353 count pieces c ∧
+        result = (b.post,c.post,c.fresh) ∧ DigestAt b.post m ∧
+          DigestAt c.post m ∧ DigestAt c.fresh m) :=
+  mintWritesM_bwp hp hq hs hf hc (gap_produces _ _ _ _ _) (gap_produces _ _ _ _ _)
+    (piece_produces _ _ _ _ hz ez _)
+
+#assert_std_axioms digest_bwp gap_produces piece_produces bound_mint_writes
 
 end PanZk.Zkvm.SolanaSquared.Studio

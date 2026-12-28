@@ -241,7 +241,7 @@ private def replace (root : Words) (index : Wire) (path old new : Words) : SemM 
 private def state (processes pieces : Words) (n : Wire) : SemM DW := do
   short (← framed "solana-squared.collection/v1" [dg processes, dg pieces, num n])
 
-private def leaf (fields : List Words) (kind shown : Wire) (holder : Words) (moves : Wire) : SemM Words := do
+def leaf (fields : List Words) (kind shown : Wire) (holder : Words) (moves : Wire) : SemM Words := do
   let tail ← pack [(1, [kind]), (1, [shown]), dg holder, num moves]
   framed "solana-squared.collection.piece/v1" (fields.map dg ++ [tail])
 
@@ -288,6 +288,15 @@ structure WriteData where
   old : List (W .u64)
   fresh : List (W .u64)
   post : List (W .u64)
+
+/-- The two gap rewrites and the piece append use the same digest reader.
+The offsets of their post-roots are relative to the start of the update tape. -/
+def gapWriteM (lo hi lo' hi' : Words) (rootAt : Nat) : SemM WriteData := do
+  return ⟨← pair 26 lo hi, ← pair 26 lo' hi', ← digest rootAt⟩
+
+def pieceWriteM (fields : List Words) (kind shown : Wire) (holder : Words)
+    (z : Wire) (rootAt : Nat) : SemM WriteData := do
+  return ⟨List.replicate 7 z, ← leaf fields kind shown holder z, ← digest rootAt⟩
 
 /-- In a bound mint, consume these three paths in order. Keep leaf and
 digest reads immediately before their own write to share no advice across
@@ -350,9 +359,9 @@ def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) :
     requireW (← ltW slot free)
     let (inserted, appended, record) ← if sharedPaths then
         mintWritesM start processes pieces slot free count
-          (do return ⟨← pair 26 lo hi, ← pair 26 lo process, ← digest 1064⟩)
-          (do return ⟨← pair 26 zero zero, ← pair 26 process hi, ← digest 1071⟩)
-          (do return ⟨zero, ← leaf fields kind shown holder z, ← digest 1078⟩)
+          (gapWriteM lo hi lo process (start+1064))
+          (gapWriteM zero zero process hi (start+1071))
+          (pieceWriteM fields kind shown holder z (start+1078))
       else do
         let mid ← replace processes slot head (← pair 26 lo hi) (← pair 26 lo process)
         let inserted ← replace mid free tail (← pair 26 zero zero) (← pair 26 process hi)
