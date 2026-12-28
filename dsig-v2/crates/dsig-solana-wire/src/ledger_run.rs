@@ -22,7 +22,7 @@ use dsig_field::keccak::keccak_p12;
 
 use crate::bridge_vault::{Digest50, EXIT_DEPTH, MAX_EXITS, deposit_link, exit_leaf, exit_node};
 use crate::keccak::{Digest, Keccak256Oracle};
-use crate::places::{EMPTY, TREES, digit, element, lone, place};
+use crate::places::{EMPTY, Rise, element, place};
 
 /// Lean `Dg`: four words.
 pub type Dg = [u64; 4];
@@ -317,49 +317,34 @@ fn some(b: &mut Reader<'_>) -> Result<u32, Refused> {
 /// Lean `Put`: by what is read next, the map with the root `*r` has `v` at `key`, zero where nothing is, and with `w` there the root is the new `*r`. Data: how many trees are over the key; the first of
 /// them that it shares with one other key, whose record then is where `v` would be (zero where there is none), and that record, by how many blocks; then of each tree, the last first, which siblings are not an empty tree's, a bit each from the leaf up, and those.
 fn put(b: &mut Reader<'_>, key: &Dg, v: Dg, w: Dg, r: &mut Dg) -> Result<(), Refused> {
-    let (at, trees, from) = (place(key), b.byte()? as usize, b.byte()? as usize);
-    if trees == 0 || trees > TREES || from >= trees || (from > 0 && v != ZERO) {
+    let (trees, from) = (b.byte()?, b.byte()?);
+    if from >= trees {
         return Err(Refused::Opening);
     }
-    let mut other = (ZERO, ZERO);
+    let mut other = None;
     if from > 0 {
         let n = b.byte()?;
         if !matches!(n, 2 | 6) {
             return Err(Refused::Opening);
         }
-        let first = compress(&ZERO, &b.dg()?);
-        other = (first, first);
+        let first = place(&b.dg()?);
+        let mut leaf = first;
         for _ in 1..n {
-            other.1 = compress(&other.1, &b.dg()?);
+            leaf = compress(&leaf, &b.dg()?);
         }
+        other = Some([first, leaf]);
     }
-    let (mut u, mut n) = (v, w);
-    for q in (0..trees).rev() {
-        let i = digit(&at, q);
+    let mut rise = Rise::begin(place(key), v, w, trees, from, other).ok_or(Refused::Opening)?;
+    loop {
         let some = some(b)?;
-        let mut pair = (u, n);
-        for l in 0..DEPTH {
-            let s = if some >> l & 1 == 1 { b.dg()? } else { EMPTY[l] };
-            pair = if i >> l & 1 == 1 { (compress(&s, &pair.0), compress(&s, &pair.1)) } else { (compress(&pair.0, &s), compress(&pair.1, &s)) };
-        }
-        if q == 0 {
-            if pair.0 != *r {
+        if let Some([old, new]) = rise.tree(|l| if some >> l & 1 == 1 { b.dg() } else { Ok(EMPTY[l]) }, Refused::Opening)? {
+            if old != *r {
                 return Err(Refused::Opening);
             }
-            *r = pair.1;
+            *r = new;
             return Ok(());
         }
-        u = if from > 0 && q >= from {
-            if pair.0 != lone(digit(&other.0, q), other.1) {
-                return Err(Refused::Opening);
-            }
-            other.1
-        } else {
-            compress(&ZERO, &pair.0)
-        };
-        n = compress(&ZERO, &pair.1);
     }
-    Err(Refused::Opening)
 }
 
 /// The set with the root `r` has `x` (Lean `IsIn`), by what is read next.

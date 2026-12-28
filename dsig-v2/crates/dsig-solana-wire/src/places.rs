@@ -43,6 +43,56 @@ pub fn found<E>(place: &Dg, leaf: Dg, trees: usize, mut next: impl FnMut() -> Re
     Ok(u)
 }
 
+/// One key being put into a map, tree by tree from its last to its first (Lean `Rises`): what one tree's leaf is without the record and with it. Each tree is some 70 hashes, so a program may
+/// keep this between two of its calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Rise {
+    at: Dg,
+    /// The place and the leaf of the key that is alone where the trees from `from` on are made.
+    other: [Dg; 2],
+    old: Dg,
+    new: Dg,
+    /// Trees still to climb.
+    trees: u64,
+    from: u64,
+}
+
+impl Rise {
+    /// The key whose place is `at` has the leaf `old`, zero where it is not there, and gets `new`. It is in `trees` trees. With `from` not zero, the one other key, of `other`'s place and leaf, is alone at
+    /// the digits that they share, and the trees from that one on are new: then the key is not there.
+    pub fn begin(at: Dg, old: Dg, new: Dg, trees: u8, from: u8, other: Option<[Dg; 2]>) -> Option<Self> {
+        let sound = (1..=TREES as u8).contains(&trees) && from < trees && (from > 0) == other.is_some() && (from == 0 || old == ZERO);
+        sound.then(|| Rise { at, other: other.unwrap_or_default(), old, new, trees: trees.into(), from: from.into() })
+    }
+
+    /// Climb one tree, by its siblings from the leaf up. After the last: the map's root before and after. `wrong` is what is said where the other key is not alone in a tree said to be new.
+    pub fn tree<E>(&mut self, mut next: impl FnMut(usize) -> Result<Dg, E>, wrong: E) -> Result<Option<[Dg; 2]>, E> {
+        let Some(q) = self.trees.checked_sub(1).filter(|q| *q < TREES as u64) else { return Err(wrong) };
+        let i = digit(&self.at, q as usize);
+        let (mut old, mut new) = (self.old, self.new);
+        for l in 0..LEVELS {
+            let s = next(l)?;
+            (old, new) = if i >> l & 1 == 1 { (compress(&s, &old), compress(&s, &new)) } else { (compress(&old, &s), compress(&new, &s)) };
+        }
+        self.trees = q;
+        if q == 0 {
+            return Ok(Some([old, new]));
+        }
+        self.old = if self.from > 0 && q >= self.from {
+            let [place, leaf] = &self.other;
+            if old != lone(digit(place, q as usize), *leaf) {
+                return Err(wrong);
+            }
+            *leaf
+        } else {
+            compress(&ZERO, &old)
+        };
+        self.new = compress(&ZERO, &new);
+        Ok(None)
+    }
+}
+
 /// The root of a tree in which `x` at `at` is alone (Lean `lone`).
 pub fn lone(at: u64, x: Dg) -> Dg {
     climb::<core::convert::Infallible>(at, x, |l| Ok(EMPTY[l])).unwrap_or_else(|e| match e {})
