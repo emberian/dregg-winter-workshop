@@ -15,7 +15,9 @@ import { pathToFileURL } from "node:url";
 import { watchChange } from "./kept-settlement.mjs";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { token } from "../src/format.ts";
-import { base58 } from "../wallet-ext/src/wire.ts";
+import { address32, base58 } from "../wallet-ext/src/wire.ts";
+import { settledBatches, settledKey, signedAction } from "./settled-action.mjs";
+import { checkPublicTrade } from "./public-trade-receipt.mjs";
 import { doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 as name58, unbase58 } from "./l1-fault.mjs";
 
@@ -80,6 +82,10 @@ async function person(who) {
   page.on("pageerror", e => wrong.push(String(e)));
   page.on("response", async r => { if (r.status() >= 400 && !(r.status() === 404 && optionalLook(r.url()))) { const line = `${new URL(r.url()).pathname} ${r.status()}: ${(await r.text().catch(() => "")).slice(0, 300)}`; if (!doneAgain(line)) wrong.push(line); } });
   const p = { who, context, page, wrong, hears: () => lost === 0, go: hash => page.goto(SITE + "/#/" + hash), panel: name => page.getByRole("region", { name, exact: true }) };
+  p.orders = [];
+  page.on("response", r => {
+    if (r.ok() && r.request().method() === "POST" && r.url() === NODE + "/market") p.orders.push(r);
+  });
   p.failed = async () => { const bad = page.locator("main .outcome[data-is=failed]:not(:empty)"); if (await bad.count()) throw new Error(`${who}: the page says: ${await bad.first().innerText()}`); };
   /** Press, and wait for what the page or the network then says. A failure on the page ends the wait. */
   p.press = async (button, what, is) => {
@@ -97,6 +103,7 @@ async function person(who) {
     const given = BigInt((await ask("/faucet")).lamports);
     await until(who + " has the faucet's SOL", async () => await p.has() === sol(given));
     p.solana = await page.getByRole("heading", { name: "On Solana", exact: true }).locator("xpath=following-sibling::dl[1]").locator("button[title]").first().getAttribute("title");
+    if (FAULT) p.owner = address32(await page.locator('main button[aria-label^="Copy your Solana² address"]').first().getAttribute("title", { timeout: T }));
     return given;
   };
   /** Bring SOL from the wallet's own address on Solana, by the page. */
@@ -168,6 +175,7 @@ try {
   assert.equal(net.settledBy, "proof");
   assert.ok(net.markets, "a network with public venues (--markets)");
   const first = await markets();
+  let receipt, payee;
   const stranger = await person("stranger");
   const given = await stranger.open();
   await stranger.shot("1-account");
@@ -182,6 +190,7 @@ try {
     // Paid from the account like everything else here. The price, and to whom it goes, are the directory's.
     const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), settled = await watchChange(NODE, "directoryV2", T), lease = names.v2.lease;
     const treasury = name58(Buffer.from(lease.treasury)), had = await lamports(treasury), price = BigInt(lease.lamports);
+    payee = treasury;
     await stranger.go("apps/names");
     assert.equal(await own.locator("input[type=file]").count(), 0, "a name takes no file");
     await own.locator("input:not([type=checkbox])").first().fill(name);
@@ -260,7 +269,7 @@ try {
     step("rest", { waited, book: base58(book.address), price: offer.price, qty: offer.qty, batches: await allSettled() });
     // Somebody else, with SOL alone, takes a part of it.
     const taker = await person("taker");
-    await taker.open();
+    assert.equal(await taker.open(), given);
     const take = await taker.order("book", base58(book.address), "Trade with this book", "0.004");
     const now = (await mine()).slots.find(s => s.qty !== "0");
     assert.ok(BigInt(now.qty) < BigInt(offer.qty) && BigInt(now.owed) > 0n, "the offer is filled in part, and its price is owed to the stranger");
@@ -277,6 +286,14 @@ try {
     await stranger.page.getByText(/^No order book is open at this address\. A book closes when its maker takes the last offer out/).waitFor();
     await stranger.shot("5-collected");
     step("collect", { waited: out, lamports: String(got), batches: await allSettled() });
+    if (FAULT && payee) {
+      assert.equal(stranger.orders.length, 3);
+      assert.equal(taker.orders.length, 1);
+      const [poolOrder, post, collect] = stranger.orders.map(signedAction);
+      receipt = { maker: stranger.owner, taker: taker.owner, treasury: payee, pool: first.clmm.address, grant: given,
+        book: own, asset: first.asset, price: BigInt(offer.price), bought: BigInt(take.paid), owed: BigInt(now.owed),
+        poolOrder, post, collect, fill: signedAction(taker.orders[0]) };
+    }
   }
 
   const to = fresh();
@@ -290,6 +307,8 @@ try {
   // The control: what the sequencer sends of a batch's proof is kept back, or damaged in one bit a piece, on its way to Solana. Everything else goes through, the committee's certificate too.
   if (FAULT) for (const [way, amount, text] of [["withhold", 10_000_000n, "0.01"], ["damage", 20_000_000n, "0.02"]]) {
     const fault = async (method, at = "") => (await fetch(FAULT + at, { method })).json(), other = fresh(), before = await settlements(), at = (await ask("/status")).l1_seq;
+    const previous = (await ask("/status")).certified_seq;
+    assert.ok(Number.isSafeInteger(previous) && previous < at, "there is already a pending certificate");
     assert.equal((await fault("PUT", "/" + way)).on, way, "the fault is not on, and what follows would show nothing");
     await stranger.withdraw(amount, text, other);
     const seen = await until("L1 gets a proof that is " + (way === "damage" ? "damaged, and refuses it" : "not there"), async () => { const f = await fault("GET"); return f.touched > 0 && (way === "withhold" || f.refused.length > 0) && f; });
@@ -300,7 +319,7 @@ try {
     assert.equal((await ask("/status")).l1_seq, at, "the vault settled a batch without a good proof");
     assert.equal((await settlements()).settled, before.settled, "a settlement landed without a good proof");
     await stranger.shot("7-" + way);
-    step(way === "damage" ? "damaged proof refused" : "no proof, no payment", { transactions: seen.touched, refused: seen.refused[0], l1Seq: at, certified: certified_seq, paid: "0" });
+    step(way === "damage" ? "damaged proof refused" : "no proof, no payment", { transactions: seen.touched, refused: seen.refused[0], l1Seq: at, previous, certified: certified_seq, paid: "0" });
     assert.equal((await fault("DELETE")).on, false);
     await until("Solana pays it when the proof is good", async () => await lamports(other) === amount);
     step("then a good proof pays", { to: other, lamports: String(amount), batches: await allSettled() });
@@ -312,7 +331,24 @@ try {
   for (const p of people) await until(p.who + " hears of batches again", p.hears, 60_000);
   for (const p of people) assert.deepEqual(p.wrong, [], `${p.who}: what the page or the node said that it should not`);
   step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
-  const report = { ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
+  let payments;
+  if (receipt) {
+    // Each batch is read again outside both browser profiles. The local
+    // direct vault keeps the whole short walk in its digest history.
+    const history = [];
+    let tip;
+    for await (const { head, tape } of settledBatches(ask, net, 0n)) {
+      tip ??= head;
+      assert.equal(head.instance, net.vault);
+      history.push(tape);
+    }
+    assert.equal(history.length, batches);
+    const account = async address => settledKey(net, address, await ask("/light/account/" + address));
+    const [makerAccount, takerAccount] = await Promise.all([account(receipt.maker), account(receipt.taker)]);
+    payments = checkPublicTrade(history.reverse(), { ...receipt, tip, stages: walked, makerAccount, takerAccount });
+    console.log("Checked final account effects", JSON.stringify(payments));
+  }
+  const report = { payments, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
   if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
   const six = ["account", "deposit", "name", "swap", "rest", "withdraw"], done = six.filter(n => walked.some(w => w.name === n));
   assert.deepEqual([...done, ...Object.keys(unwalked)].sort(), [...six].sort(), "each of the six steps is walked, or named as not walked");
