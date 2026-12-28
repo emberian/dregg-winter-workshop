@@ -2,13 +2,15 @@
 import PanZk.Zkvm.AgentFulfilPost
 import PanZk.Zkvm.AgentFulfilSigned
 import PanZk.Zkvm.AgentFulfilJson
+import PanZk.Zkvm.AgentFulfilContext
 
 /-! # The paid call and its signers
 
 The payout, deleted obligation and verified message all belong to one
 execution. The statement below hides its heap. The pins, server and
-template are those in the unique opened request. The session ID and both
-commitments are in the very message that the majority signed. The records
+template are those in the unique opened request. The account, call number, request digest and
+keeper give the signed context. The session ID and both commitments
+belong to that same message. The records
 open to an HTTP 200 response. The scanner captures bytes from this
 body. Prefixing their length, packing them and applying the agent's quota
 gives the actual letter and hence the exact updated agent. The interval
@@ -35,7 +37,8 @@ set_option maxHeartbeats 1800000
 
 /-- All signers verify the same bytes. Both the message and the ordered set
 of seats give the seat commitment in the paid request. -/
-def attestedFields (n t : Nat) (pins server template : Dg) (body : Bytes) : Prop :=
+def attestedFields (n t : Nat) (pins server template : Dg)
+    (context : List UInt8) (body : Bytes) : Prop :=
   1 ≤ t ∧ t ≤ n ∧ n ≤ 4 ∧ n < 2 * t ∧
   ∃ (msg : List UInt8) (seat : Nat → List UInt8) (signers : List Nat),
     msg.length = 408 ∧ (∀ i < n, (seat i).length = 32) ∧
@@ -45,6 +48,7 @@ def attestedFields (n t : Nat) (pins server template : Dg) (body : Bytes) : Prop
       sha3_256 pk = seat i ∧ mldsa87Decoded pk msg σ) ∧
     keccak256 (asciiBytes "pqtlsn/seat-keys" ++ ((List.range n).map seat).flatten) =
       blockBytes pins ∧
+    (msg.drop 71).take 32 = context ∧
     (msg.drop 275).take 32 = blockBytes pins ∧
     (msg.drop 115).take 32 = blockBytes server ∧
     (msg.drop 147).take 32 = blockBytes template ∧
@@ -71,7 +75,8 @@ def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
       (∀ xs, ChainIn H Q Dg.zero xs → chain H xs = nar d.to → xs = blocks) ∧
       header.a = 0x2f5447412f515353#64 ∧ header.b = 9#64 ∧
       metadata.b = 1#64 ∧ 1 ≤ metadata.c.toNat ∧ metadata.c.toNat ≤ 8 ∧ metadata.d = 0#64 ∧
-      attestedFields header.c.toNat header.d.toNat pins server template body ∧
+      attestedFields header.c.toNat header.d.toNat pins server template
+        (askContext (wide key) ask d.to (wide keeper)) body ∧
       body = left ++ raw ++ right ∧ raw ≠ [] ∧ ByteRange raw ∧
       fee = w64 (T.reply d.lamports) ∧
       gain = BitVec.ofInt 64 (-((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
@@ -125,7 +130,7 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
   have interval := entry_interval hs hd he ok resp parsed
   rw [size] at interval
   obtain ⟨raw, left, right, body, ne, bytes, root, wordsIn⟩ := interval
-  obtain ⟨d', ask', here, call, _, _, fee, update⟩ :=
+  obtain ⟨d', ask', here, call, _, _, which, fee, update⟩ :=
     updated_of_entry nb kt ft terms.symm ks fit good before.symm hs hd he ok
   have eq : d' = d := Option.some.inj (here.symm.trans atDue)
   subst d'
@@ -143,8 +148,12 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
     obtain ⟨_, bounds, _⟩ := responseCalls_of_run hp hd he ok
     refine ⟨lo, le, hi, maj, arrBytes arena 128#64 408,
       fun i => arrBytes arena (154#64 + w64 (2 * i)) 32, signers, arrBytes_length ..,
-      fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, field, server, template,
+      fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, ?_, field, server, template,
       secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status, rfl⟩
+    · have ctx := entry_context hp hd he ok
+      have target : nar d.to = cellD mem (cX 1) := request.trans req.digest
+      rw [which, ← target, wide_nar narrow, ← me] at ctx
+      exact ctx.trans (context_numD _ _ _ _)
     · rw [len]; exact bounds.1
     · rw [len]; exact bounds.2
   · rw [me, txEq, req.transaction]

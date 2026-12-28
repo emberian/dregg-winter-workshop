@@ -156,6 +156,7 @@ theorem updated_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     let i := (cellD mem cArg).c.toNat
     ∃ d ask, s.dues[i]? = some d ∧ d.way = .call ask ∧
       nar d.to = chain H (requestCells mem) ∧ hi d.to = Dg.zero ∧
+      (cellD mem (cX 3) = numD ask.episode ask.place 1 0) ∧
       feeWord mem = w64 (T.reply d.lamports) ∧
       ∀ words : List Nat, wordsD H (words.take T.words) = cellD mem cWordsDg →
         let letter : Letter := ⟨d.to, words.take T.words, T.reply d.lamports⟩
@@ -193,7 +194,10 @@ theorem updated_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     by_cases h : T.least < d.lamports
     · rw [ite_eq_left h, Terms.reply, Nat.min_eq_left (Nat.le_of_lt h)]
     · rw [ite_eq_right h, Terms.reply, Nat.min_eq_right (Nat.le_of_not_lt h)]
-  refine ⟨d, ask, here, call, request.symm.trans opened.digest.symm, high, fee, ?_⟩
+  have which : cellD mem (cX 3) = d.way.more H :=
+    congrArg (fun xs : List Dg => xs.getD 3 Dg.zero) cells
+  rw [call] at which
+  refine ⟨d, ask, here, call, request.symm.trans opened.digest.symm, high, which, fee, ?_⟩
   intro words wordEq
   let letter : Letter := ⟨d.to, words.take T.words, T.reply d.lamports⟩
   let t := { s with dues := s.dues.eraseIdx (cellD mem cArg).c.toNat, inbox := s.inbox ++ [letter] }
@@ -249,7 +253,7 @@ theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
         ∃ t, step host T (cellD mem cAt).b.toNat s (.fulfil keeper receipt) = some t ∧
           recAt mem (mem r.ret).1 = t.dg H ∧
           (WordsIn H Q (words.take T.words) → AgentIn H Q t) := by
-  obtain ⟨d, ask, here, way, req, hi, _, updated⟩ :=
+  obtain ⟨d, ask, here, way, req, hi, _, _, updated⟩ :=
     updated_of_entry nb kt ft eqT ks fit good eqS hs run hr ok
   refine ⟨d, ask, here, way, req, hi, ?_⟩
   intro host receipt keeper words answer wordEq
