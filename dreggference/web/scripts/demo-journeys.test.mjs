@@ -555,13 +555,21 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   await a.account();
   const settled = await takesName(a, name);
   await settled();
-  await c.go("apps/names");
-  await handleField(c.panel("Look somebody up")).fill("@" + name);
-  await c.page.getByRole("button", { name: "Look it up", exact: true }).click();
-  await c.page.getByText(`@${name}`).first().waitFor();
   const { solana } = await a.addresses();
-  // The reader sees the owner's address on Solana, shortened as the page shortens it: its beginning and its end.
-  await c.page.locator(`button[title="${solana}"]`).first().waitFor();
+  assert.match(solana, /^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
+  await c.go("apps/names");
+  const lookup = c.panel("Look somebody up");
+  await handleField(lookup).fill("@" + name);
+  const started = Date.now();
+  await lookup.getByRole("button", { name: "Look it up", exact: true }).click();
+  // A message that nobody owns @name also contains its text. Require
+  // the exact handle and the owner's full Solana address on the same card.
+  const card = lookup.locator(".somebody").filter({ has: c.page.getByText("@" + name, { exact: true }) });
+  await until("checked address for @" + name, async () => {
+    await c.noFailure();
+    return card.locator(`button[title="${solana}"]`).isVisible();
+  });
+  t.diagnostic("Independent verified lookup took " + (Date.now() - started) + " ms");
   await a.end(); await c.end();
 });
 
