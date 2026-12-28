@@ -1064,3 +1064,60 @@ fn a_resting_buy_leaves_the_queue_when_a_later_sum_has_no_seller() {
     w.offers[1].sell = true;
     assert!(w.unpaid_sum(&w.offers[0], &desk, None).unwrap_err().contains("it is not paid"));
 }
+
+/// A batch with a sum of private orders is in every chain and not locked, since the quorum is cut. Then a producer loses its stake for two blocks of a slot, and by the weights that are left the seats of Flow do
+/// not open for every quorum: no member votes for that batch. When the quorum is back the number has to go to another batch at once.
+fn a_conviction_under_an_unlocked_sum<const TWO_GEAR: bool>() {
+    let buy = |user| Step::Order { user, sell: false, lasts: 0 };
+    let of = Scenario {
+        seed: 28, kind: Kind::Seats, corrupt: 0, wrong: vec![],
+        drift: Kind::Seats.nodes().into_iter().map(|p| (p, 0)).collect(),
+        storm: 0, steps: vec![(0, buy(0))], ends: false, proved: false,
+    };
+    let mut w: Storm<TWO_GEAR> = Storm::begin(&of, &Made::default());
+    let advance = |w: &mut Storm<TWO_GEAR>, what: &str, most: u64, until: &dyn Fn(&Storm<TWO_GEAR>) -> bool| {
+        let end = w.now() + most;
+        while !until(w) {
+            assert!(w.now() < end, "{what}: not in {most} ms; L1 is at {}, {:?}", w.s.settled(), w.s.producer(0).status());
+            w.pass(TICK);
+            w.looks();
+        }
+    };
+    advance(&mut w, "two people have notes", 120_000, &|w| w.people[..2].iter().all(|p| !p.0.notes.is_empty()) && w.s.agree());
+    // 350 of the 1,000 cannot vote.
+    w.s.apart.extend([PeerId::Committee(0), PeerId::Committee(2)]);
+    w.does(&buy(0));
+    w.does(&buy(1));
+    let sum = |w: &Storm<TWO_GEAR>, p: u32| {
+        let k = w.s.producer(p).chain().unwrap();
+        let b = k.block(k.locked())?;
+        let body = w.s.live().find_map(|(_, n)| n.body(&b.batch))?;
+        PublicPart::from_bytes(&body.public).unwrap().flow_items.len().ge(&2).then_some((b.seq, b.batch))
+    };
+    advance(&mut w, "an unlocked batch with a sum in every chain", 120_000, &|w| (0..7).all(|p| sum(w, p).is_some() && sum(w, p) == sum(w, 0)));
+    let (number, batch) = sum(&w, 0).unwrap();
+    let total = |w: &Storm<TWO_GEAR>, p| w.s.producer(p).chain().unwrap().weights(0).unwrap().total;
+    let before = total(&w, 0);
+    w.s.doubles = Some(load_ed25519_signing_key(w.s.made.keys_dir.join("producer-1.key")).unwrap());
+    advance(&mut w, "the producer that signed two blocks has lost its stake", 240_000, &|w| (0..7).all(|p| total(w, p) < before));
+    w.s.doubles = None;
+    assert!(w.s.live().filter_map(|(_, n)| n.chain()).all(|k| k.locked() == number), "the batch was locked while the quorum was cut");
+    let said = w.s.alerts.len();
+    w.s.apart.clear();
+    // The orders of the sum are refused now, and two gears make no block that nobody asks for.
+    w.pay(AFTER, false);
+    advance(&mut w, "the network goes on without the sum", 30_000, &|w| w.s.settled() > number && w.s.agree());
+    assert!(w.s.alerts[said..].iter().all(|a| a.1 != "batch_not_voted"), "a chain has a batch that no member votes for: {:?}", &w.s.alerts[said..]);
+    assert!(w.s.producer(0).chain().unwrap().block(number).is_none_or(|b| b.batch != batch), "the sum was locked by weights that do not open it");
+    check_chain(&w.s);
+}
+
+#[test]
+fn a_conviction_takes_an_unlocked_sum_off_the_chain() {
+    a_conviction_under_an_unlocked_sum::<false>();
+}
+
+#[test]
+fn a_conviction_takes_an_unlocked_sum_off_the_two_gear_chain() {
+    a_conviction_under_an_unlocked_sum::<true>();
+}

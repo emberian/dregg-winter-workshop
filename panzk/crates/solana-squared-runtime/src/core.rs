@@ -678,6 +678,8 @@ struct Needs {
     entries: Vec<crate::book::Entry>,
     tables: BTreeMap<u64, panzk_zkvm::solana_squared::certified::Weights>,
     sealed: Vec<u64>,
+    /// Whether it sums private orders, which the seats of Flow open by the voting weights of its number.
+    sums: bool,
 }
 
 /// A batch of megabytes, with a proof for each order in it, is read once if it is good. If it is not, this node may lack something yet: it is read again when what it goes by is another
@@ -1525,8 +1527,10 @@ impl Common {
                 self.reads += 1;
                 self.read.insert(root, of.map_or(Reading::Not { by, ms: self.now_ms, times }, Reading::Good));
             }
-            // What this node cannot say yet, since it is behind L1, it says when it looks again.
-            let good = matches!(self.read.get(&root), Some(Reading::Good(n)) if self.on_l1(b.seq, n).is_ok());
+            // What this node cannot say yet, since it is behind L1, it says when it looks again. The same of a sum that the seats do not open by the weights of now: a conviction can take that from a
+            // block that is in every chain and not locked. No member votes for it any more ([`Self::flow_at`]), so it is on no chain, and its number is made anew without the sum. A quorum's prevotes or its lock
+            // still count for it, by the weights that they were given under.
+            let good = matches!(self.read.get(&root), Some(Reading::Good(n)) if self.on_l1(b.seq, n).is_ok() && self.sum_opens(b, n).is_ok());
             // Once it is read this node knows that the batch names this block, and it may take the block's lock, whether or not it can run the batch: a quorum has.
             let new = matches!(self.read.get(&root), Some(Reading::Good(_))) && self.chain.as_mut().is_some_and(|k| k.name(&root));
             if !good {
@@ -1623,7 +1627,9 @@ impl Common {
     /// Whether `body` is the batch of the block `b`, which goes on from the last locked one, and one that the members may vote for. Once it is locked it is too late.
     #[cfg(test)]
     fn may_vote(&self, b: &Block, body: &Body) -> Result<(), String> {
-        self.on_l1(b.seq, &self.reading(b, body)?)
+        let n = self.reading(b, body)?;
+        self.on_l1(b.seq, &n)?;
+        self.sum_opens(b, &n)
     }
 
     /// Whether L1 has what the batch of number `seq` takes from there, as this node sees it.
@@ -1632,7 +1638,16 @@ impl Common {
         self.queued_there(seq, n.inbox, &n.entries, &n.sealed)
     }
 
-    /// The same but for what L1 says, which the batch needs.
+    /// Whether the members would open the sum that the block `b` has, where it has one: what each asks before it votes.
+    fn sum_opens(&self, b: &Block, n: &Needs) -> Result<(), String> {
+        if !n.sums {
+            return Ok(());
+        }
+        let voted = self.chain.as_ref().is_some_and(|k| k.on_polka_path(&b.header.root()));
+        self.flow_at(b.seq, voted).map(drop)
+    }
+
+    /// The same but for what L1 says, which the batch needs, and the weights by which its sum opens.
     fn reading(&self, b: &Block, body: &Body) -> Result<Needs, String> {
         let said = PublicPart::from_bytes(&body.public)?;
         // The slot in the public part is the one that the header on L1 will have.
@@ -1649,7 +1664,7 @@ impl Common {
         for e in &of.envelopes {
             self.check_envelope_openable(b.seq, e, allow_before)?;
         }
-        Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()?, sealed: said.sealed_slots })
+        Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()?, sealed: said.sealed_slots, sums: of.sum.is_some() })
     }
 
     /// Whose word a proof of batch `seq` carries to the vault. `None`: no committee's in this network.
