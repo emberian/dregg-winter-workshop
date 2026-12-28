@@ -232,7 +232,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       <p class="fine">These names are saved in this wallet. Choose Manage to check the current record privately.</p>
       <ul class="rows activity"><For each={names()}>{n => <li>
         <div>
-          <strong style={{ "white-space": "normal", "overflow-wrap": "anywhere" }}>@{n}</strong>
+          <strong class="whole">@{n}</strong>
           <Show when={payment(n)}>{e => <p class="fine">Lease payment of {sol(-BigInt(e().moved!))} in batch {e().seq}.</p>}</Show>
         </div>
         <button type="button" aria-expanded={editing() === n} aria-label={(editing() === n ? "Close @" : "Manage @") + n}

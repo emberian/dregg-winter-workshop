@@ -470,6 +470,8 @@ button.text, .copy { padding: 0; border: 0; background: none; min-height: 0; col
 .banner.news { background: var(--panel); color: inherit; border: 1px solid var(--control-border); }
 
 .form { display: grid; gap: 11px; }
+.form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rows strong.whole { white-space: normal; }
 .form .fine { margin: 0; }
 .somebody { display: grid; gap: 8px; padding: 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
 .somebody > p { margin: 0; }

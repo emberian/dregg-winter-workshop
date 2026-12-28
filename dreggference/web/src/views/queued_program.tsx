@@ -13,7 +13,7 @@ export function localQueue(p: Here, view: Deployments) {
     isLoopbackUrl(location.href) && !p.session.hasExtension();
 }
 
-const key = (s: string) => <code style={{ "overflow-wrap": "anywhere" }}>{base58(s)}</code>;
+const key = (s: string) => <code>{base58(s)}</code>;
 type Review = { i: ReturnType<typeof instruction>; q: Preview; send: () => Promise<void> };
 
 export function QueuedProgram(p: Here & { address: string; deployed: Deployment; view: Deployments }) {
@@ -118,7 +118,7 @@ export function QueuedProgram(p: Here & { address: string; deployed: Deployment;
         <Show when={session.me()} fallback={<p><a href="#/you">Open your wallet</a> to review an instruction.</p>}>{me => <>
           <p>Local Solana only. The wallet at {key(me().publicKey)} signs and pays from its local Solana balance.</p>
           <form class="form" onInput={clear} onSubmit={e => e.preventDefault()}>
-            <fieldset class="form" style={{ "min-width": "0", padding: 0, border: 0 }} disabled={busy()}>
+            <fieldset class="form" disabled={busy()}>
               <label><input type="checkbox" checked={assign()} onChange={e => setAssign(e.currentTarget.checked)} /> Assign my fresh ledger account to this program</label>
               <Show when={assign()} fallback={<>
                 <Field name="Accounts" area value={accounts()} set={setAccounts} placeholder={"address:w\npayer:s"}
