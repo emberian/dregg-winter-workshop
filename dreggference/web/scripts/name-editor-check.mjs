@@ -77,7 +77,7 @@ test("name management reads only on demand, checks again before signing and refr
     };
     const dispose = render(() => Search({ session, chain, initial: "", routes: false }), root);
     await tick();
-    const input = root.querySelector('input[placeholder="@alice"]');
+    const input = root.querySelector('fieldset input[placeholder="@alice"]');
     input.value = "alice"; input.dispatchEvent(new Event("input", { bubbles: true }));
     await click("Register @alice");
     update({ ...view(), names: [...view().names] }); await tick();
