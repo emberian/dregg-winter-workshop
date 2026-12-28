@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Deploy on a running custody span. Two other keys post System Assign and then
 //! a call through the vault. Each must settle before the next command starts.
+//! Set QUEUED_PROGRAM_WEB to an absolute built dreggference/web directory
+//! (VITE_SOLANA2_NODE=node) and PLAYWRIGHT to its Playwright module to pay
+//! through the embedded wallets in Chromium instead of the two CLI key files.
 #![cfg(feature = "litesvm-backend")]
 
 use std::fs;
@@ -24,6 +27,8 @@ use solana_squared_node::l1::{self, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1
 mod maker;
 #[path = "custody_live_batch/settled.rs"]
 mod settled;
+#[path = "deploy_call_live/browser.rs"]
+mod browser;
 
 const BIN: &str = env!("CARGO_BIN_EXE_solana-squared");
 const BALANCE: u64 = 5_000_000;
@@ -164,23 +169,29 @@ fn opened(network: &Network, key: &Root, vault: &L1VaultSnapshot) -> Account {
     account
 }
 
+enum Wallet {
+    Cli(PathBuf),
+    Browser(browser::Page),
+}
+
 struct User {
-    file: PathBuf,
+    wallet: Wallet,
     key: Address,
 }
 
 impl User {
-    fn new(dir: &Path, seed: u8, l1: &SolanaRpcL1Client) -> Self {
+    fn new(dir: &Path, seed: u8, web: Option<&Path>, m: &NetworkManifest, at: Address) -> Self {
+        if let Some(web) = web {
+            let (page, key) = browser::Page::open(web, m, at);
+            return Self { wallet: Wallet::Browser(page), key };
+        }
         let key = Keypair::new_from_array([seed; 32]).pubkey().to_bytes();
         let file = dir.join(format!("{seed}.key"));
         write_secret_0600(&file, &[seed; 32]).unwrap();
-        l1.airdrop_rpc(&key, 1_000_000_000).unwrap();
-        Self { file, key }
+        Self { wallet: Wallet::Cli(file), key }
     }
 
-    // The CLI preflights the instruction and submits a signed transaction.
-    // Check the actual vault record before its account can be closed.
-    fn post(&self, network: &Network, l1: &SolanaRpcL1Client, before: &L1VaultSnapshot, amount: u64, ix: evidence::Instruction) -> Address {
+    fn cli(payer: Address, file: &Path, network: &Network, amount: u64, ix: &evidence::Instruction) -> Value {
         let mut accounts = Vec::new();
         for &(key, signer, writable) in &ix.accounts {
             let flags = match (signer, writable) {
@@ -189,18 +200,30 @@ impl User {
                 (false, true) => "w",
                 (false, false) => unreachable!(),
             };
-            let who = if key == self.key { "me".to_owned() } else { show(key) };
+            let who = if key == payer { "me".to_owned() } else { show(key) };
             accounts.push(format!("{who}:{flags}"));
         }
         let (program, data, lamports) = (show(ix.program), hex::encode(&ix.data), amount.to_string());
-        let mut args = vec!["--key-file", self.file.to_str().unwrap(), "--program", &program, "--data", &data, "--lamports", &lamports];
+        let mut args = vec!["--key-file", file.to_str().unwrap(), "--program", &program, "--data", &data, "--lamports", &lamports];
         args.extend(accounts.iter().flat_map(|a| ["--account", a.as_str()]));
-        let sent: Value = serde_json::from_str(&network.command("message", "call", &args)).unwrap();
+        serde_json::from_str(&network.command("message", "call", &args)).unwrap()
+    }
+
+    // Check the actual vault record before its account can be closed.
+    fn post(&mut self, network: &Network, l1: &SolanaRpcL1Client, before: &L1VaultSnapshot, amount: u64, ix: evidence::Instruction) -> Address {
+        let sent = match &mut self.wallet {
+            Wallet::Cli(file) => Self::cli(self.key, file, network, amount, &ix),
+            Wallet::Browser(page) => page.post(before.inbox, amount, ix.accounts[0].0),
+        };
         assert_eq!(sent["entry"], before.inbox);
         assert!(sent["units"].as_u64().unwrap() > 0);
         let r = l1.inbox_record(before.inbox).unwrap();
         assert_eq!((r.kind, r.mint, r.amount, r.recipient, r.refund), (Kind::Public, SYSTEM, amount, self.key, self.key));
         assert_eq!(sent["message_hex"], hex::encode(&r.payload));
+        if matches!(self.wallet, Wallet::Browser(_)) {
+            browser::check_transaction(l1, &sent, &r);
+        }
+        let program = show(ix.program);
         // Reconstruct the entire legacy message with only its random nonce
         // taken from the queue (last eight bytes of the recent blockhash).
         let keys = evidence::message_accounts(&r.payload).unwrap();
@@ -216,6 +239,12 @@ impl User {
 #[test]
 #[ignore = "local custody span with real prover and last proofs"]
 fn deployed_program_takes_an_account_and_writes_it() {
+    let web = std::env::var_os("QUEUED_PROGRAM_WEB").map(PathBuf::from);
+    if let Some(path) = &web {
+        assert!(path.is_absolute() && path.join("dist/index.html").is_file());
+        assert!(path.join("scripts/queued-program-live.mjs").is_file());
+        eprintln!("Using Chromium with {}", path.display());
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
     let last = root.join("dsig-v2/crates/dsig-lastproof/artifacts");
     let circuit = fs::read_to_string(last.join("last_proof_span.name")).unwrap();
@@ -253,17 +282,11 @@ fn deployed_program_takes_an_account_and_writes_it() {
     let home = deployed::home(&name, 0);
     let at = address_of(&home);
     let program = show(at);
-    let new = User::new(dir.path(), 0x62, &l1);
-    let payer = User::new(dir.path(), 0x61, &l1);
-    let key = key_of(&new.key);
-    assert_ne!(new.key, payer.key);
     assert!(!m.programs_chain().unwrap().is_deployed_here(&at));
     let genesis = m.genesis_ledger().unwrap();
     assert_ne!(at, TOKEN);
     assert_ne!(elf, m.programs[0].elf().unwrap());
-    for k in [home, key, key_of(&payer.key)] {
-        assert!(genesis.get(&k).is_none());
-    }
+    assert!(genesis.get(&home).is_none());
 
     // The deployer uses a separate one-time-key account. Wait until the
     // light client sees its creation before sending money to that address.
@@ -271,7 +294,7 @@ fn deployed_program_takes_an_account_and_writes_it() {
     let secret = secret.to_str().unwrap();
     let reserved = network.command("solana-program", "reserve", &["--secret", secret]);
     let deployer = key_of(&reserved.parse::<Pubkey>().unwrap().to_bytes());
-    assert!(![key, key_of(&payer.key), home].contains(&deployer));
+    assert_ne!(deployer, home);
     network.wait("deployer account", || network.view(&deployer));
     let price = deployed::price(elf.len());
     let paid = 2 * price;
@@ -293,16 +316,32 @@ fn deployed_program_takes_an_account_and_writes_it() {
     };
     verify(&installed);
 
+    let open = |seed| {
+        let user = User::new(dir.path(), seed, web.as_deref(), m, at);
+        let key = key_of(&user.key);
+        assert_ne!(key, deployer);
+        assert!(genesis.get(&key).is_none());
+        l1.airdrop_rpc(&user.key, 1_000_000_000).unwrap();
+        user
+    };
+
     // Entry 1 funds a fresh System wallet. Only its own key signs Assign.
+    let mut new = open(0x62);
+    let key = key_of(&new.key);
     let assign = evidence::Instruction { program: SYSTEM, accounts: vec![(new.key, true, true)], data: [&1u32.to_le_bytes()[..], &at].concat() };
     let link = new.post(&network, &l1, &installed, BALANCE + FEE, assign);
     let (assigned, empty) = network.settled(&l1, &installed, 2, &key, "System Assign");
     assert_eq!(assigned.inbox_chain, link);
     let held = |data| Some((BALANCE, Held { owner: at, data, mark: Held::BORN }));
     assert_eq!(settled::program_account(&empty, &key, &assigned.state), held(vec![]));
+    if let Wallet::Browser(page) = new.wallet {
+        page.read(&key, &assigned, &empty);
+    }
 
     // Entry 2 has a different payer. The assigned account is writable and
     // does not sign. The program grows it from zero to sixteen bytes.
+    let mut payer = open(0x61);
+    assert_ne!(new.key, payer.key);
     let make = evidence::Instruction { program: at, accounts: vec![(new.key, false, true), (payer.key, true, false)], data: vec![9] };
     let link = payer.post(&network, &l1, &assigned, BALANCE, make);
     let (written, result) = network.settled(&l1, &assigned, 3, &key, "maker");
@@ -314,6 +353,9 @@ fn deployed_program_takes_an_account_and_writes_it() {
     assert_eq!(opened(&network, &key_of(&payer.key), &written), Account::Svm {
         lamports: BALANCE - FEE, token: None, data: wide(&dsig_solana_wire::ledger_run::EMPTY_DATA),
     });
+    if let Wallet::Browser(page) = payer.wallet {
+        page.read(&key, &written, &result);
+    }
     verify(&written);
     let end = NetworkManifest::load(network.0.dir.join("network.toml")).unwrap();
     assert_eq!(end.step_chain().unwrap().digest(), chain.digest());
