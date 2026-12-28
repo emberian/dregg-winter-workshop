@@ -55,7 +55,7 @@ def Updated (H : Comp) (Q : Asked) (mem : Heap) (p n : Word) (a b : Dg) : Prop :
     ∃ witness ret, runC H Q mem (p + 8#64) n (initCarry a (p + 8#64 + w64 (12 * n.toNat)) witness) ret ∧
       recAt mem ret = b
 
-private theorem Updated.run {p n : Word} {a b : Dg} (ok : Updated H Q mem p n a b) :
+theorem Updated.run {p n : Word} {a b : Dg} (ok : Updated H Q mem p n a b) :
     Run H Q mem (p + 8#64) (p + 8#64 + w64 (12 * n.toNat)) 0#64 n.toNat a Dg.zero b := by
   unfold Updated at ok
   split at ok
@@ -75,15 +75,16 @@ theorem shown_of_runs {pre post a b d₀ r₀ c₀ m₀ : Dg} {p n blocks out re
     (size : (128 + 193 * n.toNat) / 136 + 1 = blocks.toNat)
     (padding : arrBytes mem p (136 * blocks.toNat) = padWith 1 136 (arrBytes mem p (128 + 193 * n.toNat))) :
     ∃ es d r c m, es.length = n.toNat ∧ Shown H Q pre post es d r c m ∧
+      arrBytes mem p (128 + 193 * n.toNat) = keptBytes d r c m es ∧
       dgOfBytes (arrBytes mem (out + w64 (11 * (blocks.toNat - 1))) 32) = kept d r c m es := by
   obtain ⟨es, length, rising, puts, bytes⟩ := updates.run.stream even n.isLt
-  refine ⟨es, _, _, _, _, length, ⟨a, d₀, r₀, c₀, m₀, b, first.1, first.2.1, first.2.2, puts, rising, last⟩, ?_⟩
+  refine ⟨es, _, _, _, _, length, ⟨a, d₀, r₀, c₀, m₀, b, first.1, first.2.1, first.2.2, puts, rising, last⟩, bytes, ?_⟩
   rw [bytes] at padding
   symm
   apply absorbed hash _ _ _ _ es puts.six (by rw [length]; exact size)
   intro i hi
   rw [← padding, arrBytes_getD _ _ _ _ hi]
 
-#assert_std_axioms regions shown_of_runs
+#assert_std_axioms regions Updated.run shown_of_runs
 
 end PanZk.Zkvm.SolanaSquared.Book.Keep
