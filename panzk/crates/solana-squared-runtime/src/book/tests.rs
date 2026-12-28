@@ -18,6 +18,7 @@ mod locked_generated;
 mod locked_tests;
 mod masp_action;
 mod note_box_tests;
+mod payword_l1;
 mod private_lane;
 mod proved_tests;
 mod proved_vault;

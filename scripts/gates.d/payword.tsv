@@ -1,0 +1,1 @@
+payword	solana-squared-runtime	lib	-	book::tests::payword_l1::a_payment_channel_out_of_a_note_settles_on_the_proof_vault	heavy	GATE_GB=36	--exact --nocapture
