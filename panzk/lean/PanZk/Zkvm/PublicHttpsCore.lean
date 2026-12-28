@@ -19,7 +19,7 @@ open PanZk.Zkvm.SemVmRegionsEmit.SemReg
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP
-open PanZk.Zkvm.FpPcsLink (shifted unmoved relocate relocatable checks region relocate_sound relocate_entry)
+open PanZk.Zkvm.FpPcsLink (shifted unmoved relocate relocatable checks checksD region relocate_sound relocate_entry)
 open PanZk.Zkvm.MlDsaBook (IsPerm spongeC)
 open PanZk.Zkvm.SolanaSquared.Book (Word Dg Comp Asked IsComp dgAt)
 open PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
@@ -151,7 +151,7 @@ private theorem moved_carry {big b : SemBook} {offset target len : Nat}
     obtain ⟨s, hs, rfl⟩ := List.mem_map.mp (only t ht (by rw [he]; exact inside.1)
       (by rw [he]; exact inside.2))
     have ok := List.all_eq_true.mp hm s hs
-    simp only [checks, Bool.and_eq_true, beq_iff_eq] at ok
+    simp only [checks, checksD, Bool.and_eq_true, beq_iff_eq] at ok
     obtain ⟨⟨⟨⟨⟨hrid, _⟩, hnc⟩, _⟩, _⟩, _⟩ := ok
     rw [hrid] at he
     exact (hc.trans hnc).trans (of_decide_eq_true (List.all_eq_true.mp shape s hs) he)
