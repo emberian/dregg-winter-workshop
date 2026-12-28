@@ -125,7 +125,7 @@ export function portfolioOrder(method: Method, state: NodeState, m: PortfolioSna
     claimant: bound.claimant, salt: words(salt), fee: new U64(fee), posted: new U64(posted),
   };
   const order = { owner_key: words(holder), until: new U64(until), action };
-  const expected = { ...bound, ...paymentMessage(keys, txSalt, delta, a.under, instance, a.nonce),
+  const expected = { ...bound, ...paymentMessage(keys, txSalt, delta, a.under, instance, a.nonce, until),
     home, holder, keys, salt: txSalt, fee: String(fee), nonce: a.nonce, slot: String(slot), until: String(until),
     lamports: String(delta), asset: "0", amount: "0", liabilityOwed, excessCollateralRefund,
     paidAlone, settled: !left, closes: !left, lockedLamports: String(left), proofMode: "l1_proof" };
