@@ -19,6 +19,7 @@
 //!
 //! What a server can still do is give nothing. Then `/ready` and the log say which batch Solana has settled that nobody here gives, and another `--url` helps.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
@@ -275,6 +276,29 @@ struct Source {
     gave: bool,
 }
 
+/// After how many batches Solana's vault has its state, by the batches that a follower has ([`Follower::cut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// After so many, and after no other number that the vault's count allows.
+    At(u64),
+    /// Not among the batches here yet, or one of them is not on the disk.
+    Later,
+    /// After both, of a vault that counts proofs: the same state and inbox twice, and which of the two Solana settled nothing here tells.
+    Twice(u64, u64),
+    /// After none of the batches here up to so many, the most that the vault's count allows: they lead elsewhere.
+    Elsewhere(u64),
+}
+
+/// How far [`Follower::cut`] has read the batches on the disk for one answer of a vault that counts proofs, so that each is read once while they come.
+struct Scan {
+    /// Solana's count, state and inbox, and the first number looked at.
+    asked: (u64, Vec<u8>, u64, u64),
+    /// The batches before this were read: what they consumed in all, and the first number among them after which they leave Solana's state and inbox.
+    to: u64,
+    inbox: Option<u64>,
+    found: Option<u64>,
+}
+
 /// What a follower has.
 struct Follower {
     m: NetworkManifest,
@@ -319,6 +343,7 @@ struct Follower {
     lead: Option<usize>,
     /// What cannot be put right by waiting.
     wrong: Option<String>,
+    scan: RefCell<Option<Scan>>,
 }
 
 const EXIT: &str = "/exit.ssq";
@@ -423,7 +448,7 @@ impl Follower {
             .filter(|&limit| used_bytes > limit)
             .map(|limit| format!("disk limit reached: {used_bytes} bytes already used of {limit} allowed in {}", dir.display()));
         let mut f = Follower {
-            m, anchor, steps, sure: 0, dir: dir.into(), ended: false, batches, marks, used_bytes, max_disk_bytes, disk_full, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None,
+            m, anchor, steps, sure: 0, dir: dir.into(), ended: false, batches, marks, used_bytes, max_disk_bytes, disk_full, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None, scan: RefCell::new(None),
         };
         f.reload(u64::MAX)?;
         Ok(f)
@@ -452,6 +477,7 @@ impl Follower {
     }
 
     fn remove_batch(&mut self, name: &str) -> Result<(), String> {
+        *self.scan.get_mut() = None;
         let old_len = file_len(&self.dir.join("batches").join(name));
         self.batches.remove(name).map_err(disk)?;
         self.used_bytes = self.used_bytes.saturating_sub(old_len);
@@ -588,6 +614,84 @@ impl Follower {
         self.m.producers.is_none()
     }
 
+    /// Whether the vault counts the proofs that settled it and not its batches: a custody vault, where one proof may be of several batches of one epoch.
+    fn counts_proofs(&self) -> bool {
+        self.m.custody.is_some()
+    }
+
+    /// The most batches that the vault's `l1.seq` settlements cover, as whoever recovers from the seats' stripes counts them.
+    fn most(&self, l1: &L1VaultSnapshot) -> u64 {
+        *crate::da::recovery::covered(self.counts_proofs().then(|| self.m.vault_shares()), l1.seq).end()
+    }
+
+    /// After how many of the batches here Solana's vault has its state ([`Cut`]). Of a vault that counts batches that is its count; of one that counts proofs,
+    /// the one number from `l1.seq` to [`Self::most`] after which the batches here leave both its state and its consumed inbox. That is a state and no
+    /// history: other batches could have led to the same, and Solana keeps nothing of which ones did. The search goes on from the last number agreed, for
+    /// Solana's state never goes back.
+    fn cut(&self, l1: &L1VaultSnapshot) -> Cut {
+        let (next, most) = (self.at.next, self.most(l1));
+        if !self.counts_proofs() {
+            let here = if l1.seq == next { Some(self.at.ledger.commitment()) } else { self.kept(l1.seq).map(|b| b.header.prev_state) };
+            return match here {
+                _ if l1.seq > next => Cut::Later,
+                Some(h) if h[..] == l1.state[..] => Cut::At(l1.seq),
+                _ => Cut::Elsewhere(l1.seq),
+            };
+        }
+        let (from, top) = (l1.seq.max(self.agreed), most.min(next));
+        let asked = (l1.seq, l1.state.clone(), l1.inbox, from);
+        let mut scan = self.scan.borrow_mut();
+        // What was read for the same question still holds while every batch read is here.
+        let (mut p, mut inbox, mut found) = match scan.take().filter(|s| s.asked == asked && s.to <= next) {
+            Some(s) => (s.to, s.inbox, s.found),
+            None => {
+                // The inbox that the batches before `from` consumed: the genesis ledger's, or what the header before says.
+                let inbox = match from.checked_sub(1) {
+                    None if next == 0 => Some(self.at.ledger.inbox),
+                    None => self.m.genesis_ledger().ok().map(|l| l.inbox),
+                    Some(p) => self.kept(p).map(|b| b.header.inbox),
+                };
+                (from, inbox, None)
+            }
+        };
+        while p <= top {
+            let before = inbox;
+            let (state, consumed) = if p == next {
+                (self.at.ledger.commitment(), Some(self.at.ledger.inbox))
+            } else {
+                let Some(b) = self.kept(p) else { return Cut::Later };
+                (b.header.prev_state, inbox.replace(b.header.inbox))
+            };
+            let Some(consumed) = consumed else { return Cut::Later };
+            if state[..] == l1.state[..] && consumed == l1.inbox {
+                if let Some(a) = found {
+                    // The next look at the same question comes back to this one alone.
+                    *scan = Some(Scan { asked, to: p, inbox: before, found });
+                    return Cut::Twice(a, p);
+                }
+                found = Some(p);
+            }
+            p += 1;
+        }
+        // The ledger here is no batch on the disk yet, and is looked at again the next time.
+        if from <= top {
+            let to = p.min(next);
+            *scan = Some(Scan { asked, to, inbox, found: found.filter(|&f| f < to) });
+        }
+        match found {
+            Some(n) => Cut::At(n),
+            None if next >= most => Cut::Elsewhere(most),
+            None => Cut::Later,
+        }
+    }
+
+    /// What is past the batches that Solana has settled is still asked for: of a vault that goes on, what is certified; of a frozen vault that counts proofs, the batches
+    /// until one leaves its state, and none past the most that its settlements cover.
+    fn asks_on(&self) -> bool {
+        let Some((l1, _)) = &self.l1 else { return false };
+        !l1.frozen || self.counts_proofs() && self.at.next < self.most(l1) && matches!(self.cut(l1), Cut::Later)
+    }
+
     /// Whether `b`, which a server gave with the hand-overs `walk`, is the network's next batch. The hand-overs by which it is: those here, or `walk` where that goes on from them.
     fn check<'a>(&'a self, b: &Batch, walk: &'a [Step]) -> Result<&'a [Step], String> {
         let h = &b.header;
@@ -636,6 +740,10 @@ impl Follower {
             Err(e) => return Ok(Err(e)),
         };
         let (name, was) = (b.header.seq.to_string(), (self.at.next, self.at.trail, self.at.ledger.commitment()));
+        // What was read of another batch of this number is no more.
+        if self.scan.get_mut().as_ref().is_some_and(|s| s.to > b.header.seq) {
+            *self.scan.get_mut() = None;
+        }
         // On the disk first: what is shown here is here after a restart.
         let batch_bytes = b.to_bytes();
         self.put_batch(&name, &batch_bytes)?;
@@ -674,54 +782,67 @@ impl Follower {
     /// Compare with what Solana has: an error when the batches here lead elsewhere, and those since the two last agreed are gone then.
     fn agree(&mut self) -> Result<(), String> {
         let Some((l1, _)) = &self.l1 else { return Ok(()) };
-        let (n, state, frozen) = (l1.seq, l1.state.clone(), l1.frozen);
-        if n > self.at.next {
-            return Ok(());
+        let (settlements, frozen) = (l1.seq, l1.frozen);
+        match self.cut(l1) {
+            // Of two numbers after which the batches here leave a vault that counts proofs in its state, neither is agreed. `behind` says so.
+            Cut::Later | Cut::Twice(..) => Ok(()),
+            Cut::At(n) => self.agreed_at(n, frozen),
+            Cut::Elsewhere(n) => {
+                let (e, led) = if self.counts_proofs() {
+                    let e = format!("the state and inbox of the vault on Solana after {settlements} settlements are not those that this network's batches leave after any number of them from {settlements} to {n}");
+                    (e.clone(), e)
+                } else {
+                    (format!("the vault's state before batch {n} on Solana is not the one that this network's batches make"), format!("they do not lead to the state that Solana settled before batch {n}"))
+                };
+                if n == 0 || self.agreed >= n {
+                    let e = format!("{e}: the manifest is of another network, or the RPC at {} is of another chain", rpc_url(&self.m));
+                    self.wrong = Some(e.clone());
+                    return Err(e);
+                }
+                let from = self.agreed;
+                self.throw_away(from)?;
+                Err(format!("the batches from {from} on that were given here, though the committee signed them, are thrown away: {led}"))
+            }
         }
-        let here = if n == self.at.next { Some(self.at.ledger.commitment()) } else { self.kept(n).map(|b| b.header.prev_state) };
-        if here.is_some_and(|h| h[..] == state[..]) {
-            (self.agreed, self.wrong, self.lead) = (n, None, None);
-            self.sources.iter_mut().for_each(|s| s.gave = false);
-            if let Some((at, ledger)) = self.due.take_if(|d| d.0 <= n).filter(|d| d.0 > self.marked) {
-                self.put_mark(LEDGER, &ledger)?;
-                self.marked = at;
-            }
-            // A vault that is frozen ends in that state, whatever was certified after it.
-            if frozen && self.at.next > n {
-                self.reload(n)?;
-            }
-            if self.at.next == n {
-                self.prune_below_settled()?;
-            }
-            if frozen && self.at.next == n && self.pool.is_some() && self.notes.before(n) != Some(n) && !std::mem::replace(&mut self.back, true) {
-                self.notes_back().unwrap_or_else(|e| eprintln!("the notes' history before batch {n} is not to be made of the batches here: {e}"));
-            }
-            if frozen && self.at.next == n && !self.ended {
-                self.end()?;
-            }
-            let due = self.marked + if frozen { 1 } else { MARK };
-            if self.at.next == n && n >= due {
-                let bytes = self.at.to_bytes();
-                self.put_mark(LEDGER, &bytes)?;
-                self.marked = n;
-            }
-            return Ok(());
+    }
+
+    /// Solana's vault has the state that the first `n` batches here make.
+    fn agreed_at(&mut self, n: u64, frozen: bool) -> Result<(), String> {
+        (self.agreed, self.wrong, self.lead) = (n, None, None);
+        self.sources.iter_mut().for_each(|s| s.gave = false);
+        if let Some((at, ledger)) = self.due.take_if(|d| d.0 <= n).filter(|d| d.0 > self.marked) {
+            self.put_mark(LEDGER, &ledger)?;
+            self.marked = at;
         }
-        if n == 0 || self.agreed >= n {
-            let e = format!("the vault's state before batch {n} on Solana is not the one that this network's batches make: the manifest is of another network, or the RPC at {} is of another chain", rpc_url(&self.m));
-            self.wrong = Some(e.clone());
-            return Err(e);
+        // A vault that is frozen ends in that state, whatever was certified after it.
+        if frozen && self.at.next > n {
+            self.reload(n)?;
         }
-        let from = self.agreed;
-        self.throw_away(from)?;
-        Err(format!("the batches from {from} on that were given here do not lead to the state that Solana settled before batch {n}, though the committee signed them: they are thrown away"))
+        if self.at.next == n {
+            self.prune_below_settled()?;
+        }
+        if frozen && self.at.next == n && self.pool.is_some() && self.notes.before(n) != Some(n) && !std::mem::replace(&mut self.back, true) {
+            self.notes_back().unwrap_or_else(|e| eprintln!("the notes' history before batch {n} is not to be made of the batches here: {e}"));
+        }
+        if frozen && self.at.next == n && !self.ended {
+            self.end()?;
+        }
+        let due = self.marked + if frozen { 1 } else { MARK };
+        if self.at.next == n && n >= due {
+            let bytes = self.at.to_bytes();
+            self.put_mark(LEDGER, &bytes)?;
+            self.marked = n;
+        }
+        Ok(())
     }
 
     /// A certified tail may have arrived before settlement. Replay to the agreed boundary
     /// without rewinding the serving ledger or publishing any later, unsettled state.
+    /// The file names the batches replayed, as the notes' history in it does: of a vault that counts proofs that is not the vault's own count, and the
+    /// file binds no history of them, only the state and inbox that Solana has.
     fn exit_bytes(&self) -> Option<Vec<u8>> {
         let (l1, _) = self.l1.as_ref()?;
-        let n = l1.seq;
+        let Cut::At(n) = self.cut(l1) else { return None };
         if n > self.at.next || self.agreed != n {
             return None;
         }
@@ -778,17 +899,24 @@ impl Follower {
         if at.elapsed() > SILENT {
             return Some(format!("Solana has not answered for {} seconds: {}", at.elapsed().as_secs(), self.l1_trouble.as_deref().unwrap_or("")));
         }
+        let cut = self.cut(l1);
+        if let Cut::Twice(a, b) = cut {
+            let stands = if l1.frozen { "is frozen" } else { "stands" };
+            return Some(format!("Solana's vault {stands} after {} settlements, and its state and inbox are ambiguous here: the batches here leave them after {a} and after {b} of them, and nothing tells which Solana settled", l1.seq));
+        }
         if l1.frozen {
-            if self.at.next != l1.seq || self.at.ledger.commitment()[..] != l1.state[..] {
-                return Some(format!("Solana's vault is frozen before batch {}, and this follower stands at batch {} with another state", l1.seq, self.at.next));
+            let frozen = if self.counts_proofs() { format!("after {} settlements", l1.seq) } else { format!("before batch {}", l1.seq) };
+            if cut != Cut::At(self.at.next) || self.at.ledger.commitment()[..] != l1.state[..] {
+                return Some(format!("Solana's vault is frozen {frozen}, and this follower stands at batch {} with another state", self.at.next));
             }
-            if self.pool.is_some() && self.notes.before(l1.seq) != Some(l1.seq) {
-                return Some(format!("Solana's vault is frozen before batch {}, and this follower lacks the private notes' history for it", l1.seq));
+            if self.pool.is_some() && self.notes.before(self.at.next) != Some(self.at.next) {
+                return Some(format!("Solana's vault is frozen {frozen}, and this follower lacks the private notes' history for it"));
             }
             return None;
         }
-        (l1.seq > self.at.next).then(|| {
-            let lacks = format!("{} the batches from {} on, of which Solana has settled those before {}", crate::health::LACKS, self.at.next, l1.seq);
+        // Of a vault that counts proofs at least so many batches are settled as there are proofs.
+        (cut == Cut::Later).then(|| {
+            let lacks = format!("{} the batches from {} on, of which Solana has settled at least those before {}", crate::health::LACKS, self.at.next, l1.seq);
             let trouble = self.sources.iter().filter_map(|s| Some(format!("{}: {}", s.url, s.trouble.as_deref()?)));
             std::iter::once(lacks).chain(trouble).collect::<Vec<_>>().join("; ")
         })
@@ -990,18 +1118,22 @@ impl Follower {
 
     fn batch(&self, seq: u64) -> Result<Value, String> {
         let b = self.kept(seq).ok_or_else(|| format!("no batch {seq} here"))?;
-        let settled = self.l1.as_ref().is_some_and(|(l, _)| l.seq > seq);
+        // A vault that counts proofs keeps no digest of the batches that it settled, and a state that it has does not say which batches led to it.
+        let settled = !self.counts_proofs() && self.l1.as_ref().is_some_and(|(l, _)| l.seq > seq);
         Headed { walk: self.walk(b.header.epoch), header: &b.header, cert: &b.cert, availability: &b.availability }.batch(&b.data, settled)
     }
 
     fn status(&self) -> Value {
         let l1 = self.l1.as_ref().map(|(l, _)| l);
-        let settled = Some(&self.at.ledger).filter(|_| l1.is_some_and(|l| l.seq == self.at.next));
+        let cut = l1.filter(|_| self.counts_proofs()).map(|l| self.cut(l));
+        // Of a vault that counts proofs, `l1_seq` and the vault's `seq` are its count of them, and `agreed_seq` the number of batches here that leave its state.
+        let settled = Some(&self.at.ledger).filter(|_| if self.counts_proofs() { cut == Some(Cut::At(self.at.next)) } else { l1.is_some_and(|l| l.seq == self.at.next) });
+        let shows = if self.counts_proofs() { matches!(cut, Some(Cut::At(_))) } else { l1.is_some_and(|l| l.seq <= self.at.next) };
         json!({
             "role": "follower", "certified_seq": self.at.next.checked_sub(1), "l1_seq": l1.map(|l| l.seq), "l1_slot": l1.map(|l| l.slot), "agreed_seq": self.agreed,
             "state_hex": hex::encode(self.at.ledger.commitment()),
             "notes_seq": self.notes.seq(), "notes_needed": self.pool.is_some(), "notes_ready": self.pool.is_none() || self.notes.before(self.at.next) == Some(self.at.next),
-            "below_count": self.below.len(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
+            "below_count": self.below.len(), "shows_settled": shows, "behind": self.behind(),
             "disk": crate::health::disk(&self.dir), "disk_used_bytes": self.used_bytes, "disk_limit_bytes": self.max_disk_bytes,
             "vault": l1.map(|l| vault_json(l, l.slot, settled)),
             "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "patience_ms": SILENT.as_millis() as u64, "error": self.l1_trouble },
@@ -1157,15 +1289,16 @@ impl Shared {
         }
         let mut told = Instant::now();
         loop {
-            let (next, end, head) = {
+            // Of a vault that counts proofs at least so many batches are settled as there are proofs.
+            let (next, end) = {
                 let f = self.lock();
                 let Some((l1, _)) = &f.l1 else { return Ok(()) };
-                (f.at.next, l1.seq, !l1.frozen)
+                (f.at.next, l1.seq)
             };
             if next >= end {
                 self.lock().agree()?;
-                // What the committee, or two thirds of the stake, has certified and Solana has not settled yet.
-                if !head || !self.one(next, false, None) {
+                // What the committee, or two thirds of the stake, has certified and Solana has not settled yet ([`Follower::asks_on`]).
+                if !self.lock().asks_on() || !self.one(next, false, None) {
                     return Ok(());
                 }
                 // The history of the notes after this batch, before the server has gone on: it tells the last one alone, and the vault may freeze in any of them.
@@ -1239,7 +1372,8 @@ impl Shared {
                     eprintln!("Solana answers again");
                 }
                 if s.frozen && !f.l1.as_ref().is_some_and(|(l, _)| l.frozen) {
-                    eprintln!("the vault is frozen in its state before batch {}: what anybody has there leaves by `solana-squared escape`", s.seq);
+                    let after = if f.counts_proofs() { format!("after {} settlements", s.seq) } else { format!("before batch {}", s.seq) };
+                    eprintln!("the vault is frozen in its state {after}: what anybody has there leaves by `solana-squared escape`");
                 }
                 // One that is behind the last answer says nothing new.
                 if f.l1.as_ref().is_none_or(|(l, _)| (l.slot, l.seq) <= (s.slot, s.seq)) {

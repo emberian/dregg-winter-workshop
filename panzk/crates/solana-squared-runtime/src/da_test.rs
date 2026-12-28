@@ -340,11 +340,14 @@ fn frozen_span_reader_stops_at_the_certified_state() {
         assert_eq!((recovered.batches, recovered.ledger.commitment().to_vec()), (n as u64, roots[10].clone()));
     }
 
-    // One settlement is of one epoch, here of four batches.
-    let mut short = m.clone();
-    (short.first_epoch_seqs, short.max_seqs_per_epoch) = (None, 4);
-    let over = read_prefix(&short, &target(1, 9), &rows, 4).err().unwrap();
-    assert!(over.contains("the most that 1 settlements cover"), "{over}");
+    // One settlement is of one epoch, here the first, of four batches or of
+    // one. The root after the second batch is then not one settlement's.
+    for (first, n) in [(4, 9), (1, 2)] {
+        let mut short = m.clone();
+        (short.first_epoch_seqs, short.max_seqs_per_epoch) = (Some(first), 8);
+        let over = read_prefix(&short, &target(1, n), &rows, first as usize).err().unwrap();
+        assert!(over.contains("the most that 1 settlements cover"), "{over}");
+    }
 
     // A raw zero never admits a later state. A prefix shorter than the
     // number of settlements cannot suffice, even with the right root.
@@ -394,7 +397,7 @@ fn frozen_custody_span_from_certified_stripes() {
     use crate::quorum_seat::{Part, SeatKeys, joined, settlement};
     use dsig_solana_wire::claim_run::dg;
     use panzk_zkvm::solana_squared::step::closed::{
-        custody::opening,
+        Opening,
         custody_span::{CustodySpan, fold_children},
     };
 
@@ -455,7 +458,7 @@ fn frozen_custody_span_from_certified_stripes() {
             let signed = seats.iter_mut().enumerate().map(|(i, k)| (i as u32, k.sign(s.nonce, &s.word).unwrap())).collect();
             let frame = clean::Frame { batch, statement: s.statement, rotation: None };
             let child = fold_children(&inst, &prover.keys, children, 20).unwrap();
-            let span = CustodySpan::new(child, l.vault_address, opening(&l.vault_address, chain.digest()), &pre,
+            let span = CustodySpan::new(child, l.vault_address, Opening::of(&chain).unwrap(), &pre,
                 records, prev, s.statement.l1_ref_slot).unwrap()
                 .approved([0; 32], s.data, quorum.approval(&signed, s.nonce).unwrap()).unwrap();
             let proof = l.prove_custody_span(&frame, &span, prover.book, &prover.keys, &prover.last, [31 + batch as u8; 32]).unwrap();

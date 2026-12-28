@@ -814,3 +814,295 @@ fn a_ledger_inside_is_taken_by_the_root_that_its_account_has() {
     assert!(f.below.is_empty());
     assert!(f.take_below(at, ours).unwrap());
 }
+
+/// Simulated V3 account, real replay and public readers. No settlement proof is made here.
+/// Match the crossings' positions in custody_span_settles_01_and_08_closed_batches,
+/// using only lamports. The last header consumes nothing. Header 9 is a certified tail.
+#[cfg(feature = "litesvm-backend")]
+mod custody_span {
+    use super::*;
+    use crate::l1::{InMemoryLiteSvmL1, LiteSvmRpcServer};
+    use dsig_solana_wire::{bridge_vault::VaultV3, ledger_run::Crossing, samasika::Tip};
+    use panzk_zkvm::solana_squared::batch::publish;
+    use panzk_zkvm::solana_squared::step::{Auth, Batch as Tape, Keys, Moves, StepLeg, Transaction, ZERO, tx_of};
+
+    fn fixture() -> (World, InMemoryLiteSvmL1) {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            custody: true, pool: false, max_seqs: 16, max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0),
+            drawn: Some([74; 32]), batch_circuit: Some([7; 32]), escape_circuit: Some([8; 32]),
+            execution: crate::config::L1ExecutionKind::in_room(format!("custody:{}", hex::encode([7; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = made.manifest;
+        let keys = (0..m.members.len()).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let bank = crate::cli::bootstrap_l1_with_verifier(&m, crate::vault_program::LEAN, &made.keys_dir, Some(crate::vault_program::LEAN)).unwrap();
+        (World { m: m.for_strangers(), keys, batches: vec![], steps: vec![], dir }, bank)
+    }
+
+    fn history(w: &World, exits: bool, repeat: bool) -> (Vec<Batch>, Root) {
+        let (mut ledger, inst) = (w.m.genesis_ledger().unwrap(), w.m.step_chain().unwrap().instance());
+        let mut at = Place { instance: w.m.vault_address().unwrap(), epoch: 0, seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
+        let buyer = Keys::new([11; 32]);
+        let key = panzk_zkvm::solana_squared::step::home_of(&buyer.vk(), None, &ZERO, 0);
+        let mut batches = vec![];
+        let counts = if exits { [1, 2, 1, 1, 1, 1, 1, 1, 0, 0] } else { [1, 0, 0, 0, 0, 0, 0, 1, 0, 0] };
+        for count in counts {
+            let mut b = Tape::new(inst, &ledger);
+            if at.seq == 0 {
+                b.register(buyer.vk()).unwrap();
+                assert_eq!(b.create(buyer.vk(), None, ZERO, 0).unwrap(), key);
+            }
+            for _ in 0..count {
+                b.deposit(key, 50_000).unwrap();
+            }
+            if exits && matches!(at.seq, 0 | 3 | 8) {
+                let mut paid = vec![Crossing::value([41; 4], 1_000)];
+                if at.seq == 8 {
+                    paid.push(Crossing::value([42; 4], 1_000));
+                }
+                let salt = [at.seq + 1, 0, 0, 0];
+                let tx = tx_of(&salt, &paid, std::iter::once(key));
+                let moves = Moves::lamports(-1_000 * paid.len() as i64 - 5);
+                let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
+                let sig = buyer.sign(nonce, &b.leg_digest(&tx, &key, &ZERO, &moves).unwrap()).unwrap();
+                b.transaction(&Transaction {
+                    salt, exits: paid, fee: 5,
+                    legs: vec![StepLeg { key, commitment: ZERO, moves, auth: Auth::Signed(sig) }],
+                    ..Transaction::default()
+                }).unwrap();
+            }
+            if !repeat || at.seq != 9 {
+                b.tick();
+            }
+            let data = b.published();
+            let (deposits, paid) = flows_of(&data).unwrap();
+            assert_eq!(deposits.len(), count);
+            assert_eq!(paid.len(), if !exits { 0 } else { match at.seq { 0 | 3 => 1, 8 => 2, _ => 0 } });
+            let (zoda, coded) = publish(&data).unwrap();
+            at.tip = at.tip.block(at.seq + 1).unwrap();
+            let header = header_of(&at, ledger.inbox, &ledger.commitment(), &b.ledger().commitment(), &deposits, &paid, zoda).unwrap();
+            let cert = sign(&w.keys, &w.m.stakes(), &cert_message(&header.digest(&HostKeccak256)), &ALL);
+            let availability = Availability::open(&header, &data, &coded).unwrap();
+            ledger = b.ledger().clone();
+            (at.seq, at.inbox_chain, at.trail) = (at.seq + 1, header.inbox_chain, header.leaves(&HostKeccak256));
+            batches.push(Batch { header, cert, data, availability });
+        }
+        (batches, key)
+    }
+
+    #[test]
+    fn cold_follower_reads_one_plus_eight_from_public_inputs() {
+        let (mut w, bank) = fixture();
+        let (batches, key) = history(&w, true, false);
+        w.batches = batches;
+        let last = &w.batches[8].header;
+        assert_ne!(last.post_state, w.batches[1].header.post_state);
+        assert_eq!(last.inbox, 9);
+        assert_ne!(last.post_state, w.batches[9].header.post_state);
+        let account = bank.account(&bank.vault()).unwrap().unwrap();
+        let mut vault = VaultV3::from_bytes(&account.data).unwrap();
+        vault.batch_seq = 2;
+        vault.state_root.copy_from_slice(&last.post_state[..32]);
+        (vault.inbox_seq, vault.consumed_seq, vault.frozen) = (9, 9, true);
+        bank.rpc.put(&last.instance, &account.owner, vault.to_bytes().to_vec()).unwrap();
+        let rpc = LiteSvmRpcServer::spawn(&bank, "127.0.0.1:0").unwrap();
+        w.m.l1_rpc_url = rpc.url.clone();
+        assert_eq!(rpc_url(&w.m), rpc.url);
+        let client = SolanaRpcL1Client::from_manifest(&w.m, None, None).unwrap();
+        assert!(client.payer_lamports().is_none());
+        let observed = client.observe_vault().unwrap();
+        assert_eq!((observed.seq, observed.inbox, observed.frozen), (2, 9, true));
+        assert_eq!(observed.state, last.post_state);
+        assert!(observed.settled.is_empty());
+        assert_eq!(observed.trail, [0; 32]);
+        let shared = w.follower(&[server(w.honest())]);
+        shared.look(&client);
+        let f = shared.lock();
+        assert_eq!((f.at.next, f.agreed), (9, 9), "{}", f.status());
+        assert!(f.behind().is_none());
+        let file = std::fs::read(f.dir.join(crate::exit_file::NAME)).unwrap();
+        assert_eq!(Some(&file), f.exit_bytes().as_ref());
+        assert_eq!(&file[..8], crate::exit_file::MAGIC);
+        // The file names the nine batches replayed, not the two settlements that Solana counts.
+        assert_eq!(u64::from_le_bytes(file[8..16].try_into().unwrap()), 9);
+        let size = u64::from_le_bytes(file[16..24].try_into().unwrap()) as usize;
+        let ledger = Ledger::from_snapshot_bytes(&file[24..24 + size]).unwrap();
+        assert_eq!((ledger.commitment(), ledger.inbox), (last.post_state, 9));
+        let opening = hex::decode(f.account(&key).unwrap()["escape"]["self"].as_str().unwrap()).unwrap();
+        let record = dsig_solana_wire::wind_out::account(&observed.state, observed.inbox, &mut dsig_solana_wire::claim_run::Reader(&opening[1..]));
+        assert!(record.is_ok_and(|r| r[0] == key));
+    }
+
+    // Like observe_clean, the raw V3 view carries neither a trail nor a cache of header digests.
+    fn observed(w: &World, n: usize, settlements: u64) -> L1VaultSnapshot {
+        let inbox = w.batches[n - 1].header.inbox;
+        L1VaultSnapshot {
+            seq: settlements, inbox, deposits_total_count: inbox + 1, force_slots: 10, frozen: true,
+            trail: [0; 32], ..w.vault(n, 0, 0)
+        }
+    }
+
+    fn held(w: &World, dir: &Path, count: usize) -> Follower {
+        let mut f = Follower::open(dir, w.m.clone(), &["http://127.0.0.1:9".into()]).unwrap();
+        for b in &w.batches[..count] {
+            f.take(0, b, vec![]).unwrap().unwrap();
+        }
+        f
+    }
+
+    #[test]
+    fn a_certified_tail_is_not_part_of_the_download_or_the_frozen_state() {
+        let (mut w, _bank) = fixture();
+        (w.batches, _) = history(&w, false, false);
+        let vault = observed(&w, 9, 2);
+        assert_eq!((vault.seq, vault.inbox, vault.deposits_total_count), (2, 2, 3));
+        assert_eq!(w.batches[7].header.inbox, vault.inbox);
+        assert_ne!(w.batches[7].header.post_state, w.batches[8].header.post_state);
+        let dir = w.dir.path().join("ahead");
+        let mut f = held(&w, &dir, 10);
+        f.l1 = Some((L1VaultSnapshot { frozen: false, ..vault.clone() }, Instant::now()));
+        f.agree().unwrap();
+        assert_eq!((f.at.next, f.agreed), (10, 9));
+        assert!(f.behind().is_none());
+        let live = f.exit_bytes().unwrap();
+        assert_eq!(&live[8..16], &9u64.to_le_bytes());
+        assert_eq!(f.at.next, 10);
+        f.l1 = Some((vault.clone(), Instant::now()));
+        f.agree().unwrap();
+        assert_eq!((f.at.next, f.at.ledger.inbox, f.agreed), (9, 2, 9));
+        assert_eq!(std::fs::read(dir.join(crate::exit_file::NAME)).unwrap(), live);
+        assert_eq!(f.exit_bytes().unwrap(), live);
+        assert_eq!(f.status()["vault"]["seq"], 2);
+        assert_eq!(f.status()["l1_seq"], 2);
+        assert_eq!(f.status()["agreed_seq"], 9);
+        for seq in [0, 1, 3, 4, 8] {
+            assert_eq!(f.batch(seq).unwrap()["settled"], false, "state recovery supplies no historical inclusion");
+        }
+        f.l1.as_mut().unwrap().1 -= SILENT;
+        // `/exit.ssq` is served only while `behind` is none.
+        assert!(f.behind().is_some());
+        drop(f);
+        let mut restarted = Follower::open(&dir, w.m.clone(), &[]).unwrap();
+        restarted.l1 = Some((vault, Instant::now()));
+        restarted.agree().unwrap();
+        assert_eq!(restarted.at.next, 9);
+        assert_eq!(restarted.exit_bytes().unwrap(), live);
+    }
+
+    #[test]
+    fn refused_when_no_certified_prefix_matches_or_the_observed_cut_repeats() {
+        let (mut w, _bank) = fixture();
+        (w.batches, _) = history(&w, false, true);
+        let vault = observed(&w, 9, 2);
+        assert_eq!(w.batches[8].header.post_state, w.batches[9].header.post_state);
+        assert_eq!(w.batches[8].header.inbox, w.batches[9].header.inbox);
+        let missing = |f: &Follower| {
+            assert!(f.behind().is_some());
+            assert!(f.exit_bytes().is_none());
+            assert!(!f.dir.join(crate::exit_file::NAME).exists());
+            assert_eq!(f.status()["shows_settled"], false);
+        };
+        let mut f = held(&w, &w.dir.path().join("partial"), 4);
+        f.l1 = Some((vault.clone(), Instant::now()));
+        f.agree().unwrap();
+        missing(&f);
+        assert!(f.take(0, &w.batches[5], vec![]).unwrap().is_err());
+        let mut bad = w.batches[4].clone();
+        bad.cert.signatures.clear();
+        assert!(f.take(0, &bad, vec![]).unwrap().is_err());
+        let mut bad = w.batches[4].clone();
+        bad.data[0] ^= 1;
+        assert!(f.take(0, &bad, vec![]).unwrap().is_err());
+        missing(&f);
+
+        let mut f = held(&w, &w.dir.path().join("mismatch"), 9);
+        let mut wrong = vault.clone();
+        wrong.state[0] ^= 1;
+        for view in [
+            wrong,
+            L1VaultSnapshot { inbox: vault.inbox + 1, ..vault.clone() },
+            L1VaultSnapshot { seq: 10, ..vault.clone() },
+            L1VaultSnapshot { seq: 0, ..vault.clone() },
+        ] {
+            f.l1 = Some((view, Instant::now()));
+            let _ = f.agree();
+            missing(&f);
+        }
+        let mut f = held(&w, &w.dir.path().join("repeat"), 10);
+        f.l1 = Some((vault, Instant::now()));
+        let _ = f.agree();
+        missing(&f);
+        assert!(f.behind().unwrap().contains("ambiguous"));
+        // Asked again it reads the second of the two alone. A vault that goes on is as ambiguous.
+        assert_eq!(f.scan.borrow().as_ref().map(|s| (s.to, s.found)), Some((10, Some(9))));
+        f.l1.as_mut().unwrap().0.frozen = false;
+        f.agree().unwrap();
+        assert_eq!(f.agreed, 0);
+        assert!(f.behind().unwrap().contains("ambiguous"));
+    }
+
+    /// All the batches that one settlement can cover are here, an epoch of nine, and they lead elsewhere.
+    #[test]
+    fn batches_that_lead_elsewhere_are_thrown_away_and_agreed_ones_are_kept() {
+        let (mut w, _bank) = fixture();
+        (w.batches, _) = history(&w, false, false);
+        (w.m.first_epoch_seqs, w.m.max_seqs_per_epoch) = (None, 9);
+        let vault = observed(&w, 9, 1);
+        let mut state = vault.clone();
+        state.state[0] ^= 1;
+        let inbox = L1VaultSnapshot { inbox: vault.inbox + 1, ..vault.clone() };
+        for (i, bad) in [state, inbox].into_iter().enumerate() {
+            let mut f = held(&w, &w.dir.path().join(format!("elsewhere{i}")), 8);
+            f.l1 = Some((bad.clone(), Instant::now()));
+            assert_eq!(f.cut(&bad), Cut::Later);
+            assert!(f.asks_on());
+            f.take(0, &w.batches[8], vec![]).unwrap().unwrap();
+            assert_eq!(f.cut(&bad), Cut::Elsewhere(9));
+            assert!(!f.asks_on(), "a tenth batch is no part of one settlement");
+            assert!(f.agree().unwrap_err().contains("thrown away"));
+            assert_eq!((f.at.next, f.agreed), (0, 0));
+            assert!(f.kept(0).is_none() && f.wrong.is_none() && f.exit_bytes().is_none());
+
+            // The same batches with the vault that they do lead to.
+            for b in &w.batches[..9] {
+                f.take(0, b, vec![]).unwrap().unwrap();
+            }
+            f.l1 = Some((vault.clone(), Instant::now()));
+            f.agree().unwrap();
+            assert_eq!((f.at.next, f.agreed), (9, 9));
+            assert!(f.behind().is_none() && f.exit_bytes().is_some());
+
+            // What was agreed stays, and the vault is said to be another's.
+            f.l1 = Some((bad, Instant::now()));
+            assert!(f.agree().unwrap_err().contains("another chain"));
+            assert_eq!((f.at.next, f.agreed), (9, 9));
+            assert!(f.wrong.is_some() && f.exit_bytes().is_none());
+        }
+    }
+
+    #[test]
+    fn one_to_one_keeps_the_raw_count_and_direct_digest_checks() {
+        let (mut w, _bank) = fixture();
+        (w.batches, _) = history(&w, false, false);
+        let mut f = held(&w, &w.dir.path().join("single"), 2);
+        f.l1 = Some((observed(&w, 2, 2), Instant::now()));
+        f.agree().unwrap();
+        assert_eq!((f.at.next, f.agreed), (2, 2));
+        assert_eq!(&f.exit_bytes().unwrap()[8..16], &2u64.to_le_bytes());
+        assert_eq!(f.batch(1).unwrap()["settled"], false);
+
+        let direct = World::new(&[]).with(&[1, 2], &ALL);
+        let shared = direct.follower(&[server(direct.honest())]);
+        let vault = L1VaultSnapshot { frozen: true, ..direct.vault(2, 0, 2) };
+        let mut bad = vault.clone();
+        bad.settled[1][0] ^= 1;
+        assert_eq!(shared.sees(&bad), 1);
+        assert!(shared.lock().exit_bytes().is_none());
+        assert_eq!(shared.sees(&vault), 2);
+        let f = shared.lock();
+        assert!(f.behind().is_none());
+        assert_eq!(f.batch(1).unwrap()["settled"], true);
+        assert_eq!(&f.exit_bytes().unwrap()[8..16], &2u64.to_le_bytes());
+    }
+}

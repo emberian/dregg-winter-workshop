@@ -42,6 +42,7 @@ use crate::{
     config::NetworkManifest,
     l1::L1VaultSnapshot,
     note_history::{History, Keys, Told},
+    terms::Shares,
     wire::{BinReader, BinWriter, ShieldedRecordWire},
 };
 
@@ -456,9 +457,9 @@ fn certified_rows<'a>(anchor: &Handoff, seq: u64, prev: &[u8; 50], trail: &[u8; 
 #[derive(Default)]
 pub struct Recovered {
     pub ledger: Ledger,
-    /// How many certified batches were replayed to reach the frozen state. It is the least number that
-    /// does. A later batch can leave the same state and inbox, and the vault does not say which one it
-    /// settled last, so this suffices to leave by and is not the vault's history.
+    /// How many certified batches were replayed: the fewest that leave the frozen state and are as many
+    /// as the vault's settlements. A later batch can leave the same state and inbox, and the vault does
+    /// not say which one it settled last, so this suffices to leave by and is not the vault's history.
     pub batches: u64,
     pub below: Below,
     pub held: BTreeMap<[u8; 32], Held>,
@@ -957,12 +958,10 @@ async fn fetch(
 }
 
 /// The least and the most batches that the vault's settlements can cover. A custody vault counts
-/// settlements, and each is of one batch or of several of one epoch, whose committee signs it. Any
-/// other vault counts batches.
-fn covered(m: &NetworkManifest, settlements: u64) -> std::ops::RangeInclusive<u64> {
-    let shares = m.vault_shares();
-    let each = if m.custody.is_some() { shares.first.max(shares.each) } else { 1 };
-    settlements..=settlements.saturating_mul(each)
+/// settlements, and each is of one batch or of several of one epoch, whose committee signs it: `n`
+/// settlements end no later than the first `n` epochs do. Any other vault counts batches.
+pub(crate) fn covered(custody: Option<Shares>, settlements: u64) -> std::ops::RangeInclusive<u64> {
+    settlements..=custody.map_or(settlements, |s| s.start(settlements))
 }
 
 /// Replay certified batches from genesis to the first that leaves the frozen state and inbox, and ask
@@ -990,7 +989,7 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
         .build()
         .map_err(|e| e.to_string())?;
     let (mut trail, mut inbox_chain) = ([0; 32], [0; 32]);
-    let covered = covered(m, vault.seq);
+    let covered = covered(m.custody.as_ref().map(|_| m.vault_shares()), vault.seq);
     let frozen = |l: &Ledger| l.commitment().as_slice() == vault.state && l.inbox == vault.inbox;
     while state.batches < *covered.start() || !frozen(&state.ledger) {
         let seq = state.batches;
@@ -1075,6 +1074,17 @@ mod tests {
         shielded_amm::{Opening, owner_of, pay_to},
         step::wide,
     };
+
+    /// Epochs of 1, 8, 8, ... batches: a settlement is of batches of one epoch.
+    #[test]
+    fn settlements_cover_no_more_batches_than_their_epochs_have() {
+        let uneven = Some(Shares { first: 1, each: 8 });
+        for (settlements, most) in [(0, 0), (1, 1), (2, 9), (3, 17)] {
+            assert_eq!(covered(uneven, settlements), settlements..=most);
+        }
+        assert_eq!(covered(None, 2), 2..=2);
+        assert_eq!(covered(uneven, u64::MAX), u64::MAX..=u64::MAX);
+    }
 
     fn roots_to_bytes(roots: &[Root]) -> Vec<u8> {
         roots
