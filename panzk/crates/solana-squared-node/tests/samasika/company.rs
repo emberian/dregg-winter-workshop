@@ -49,3 +49,6 @@ fn what_waited_while_l1_was_away_goes_together() {
 fn a_hundred_and_twenty_eight_that_waited_go_together() {
     after_a_gap(128, 480_000);
 }
+
+#[path = "venue_progress.rs"]
+mod venue_progress;
