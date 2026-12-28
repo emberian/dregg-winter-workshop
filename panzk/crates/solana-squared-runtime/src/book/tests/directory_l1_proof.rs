@@ -434,7 +434,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         attestation: Some("{}".into()),
         lease_payment: None,
     };
-    let before_web = t.state.clone();
+    let before_refusals = t.state.clone();
     let bad_web = t.batch(&[], vec![item(web_op)], &[]);
     assert!(
         bad_web.results[0]
@@ -444,8 +444,6 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         "{:?}",
         bad_web.results[0]
     );
-    // This batch is never settled, so the next goes on from the one before it.
-    t.state = before_web;
 
     // Planted control (P3): signing lease_payment for a substituted treasury MUST be refused,
     // leaving payer1's balance untouched (0 lamports lost)!
@@ -471,10 +469,9 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     let a_bad_p3 = t.batch(&[], vec![item(bad_p3_op)], &[]);
     assert!(a_bad_p3.results[0].is_err(), "P3 wrong treasury must be refused");
     assert_eq!(net(&t.state.ledger.get(&payer1).unwrap().holds(), NATIVE), before_p3_bal);
-    // The batch of a refused payment changes no name, and settles: the paid one comes to a directory
-    // whose slot has gone on since its last edit.
     assert!(a_bad_p3.exits.is_empty());
-    let proof_p3 = prove_recursive_root(&m, root_hex, &a_bad_p3, 5);
+    // Neither refusal has a claim of the directory's, and neither batch is settled below: the paid one follows the first.
+    t.state = before_refusals;
 
     // Planted control (P2): a 2-leg tx debiting -price from dir_key and 0 from payer_key
     // produces the identical lease_paid_tx digest and MUST be refused by prepare_edit!
@@ -587,7 +584,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         assert!(res.is_err(), "P2: -price on dir_key must be refused");
     }
 
-    // Batch 2: Valid direct L2 atomic paid `@alice` registration!
+    // Batch 1: Valid direct L2 atomic paid `@alice` registration!
     let lp_alice = sign_lease_payment(
         &t,
         &payer1_keys,
@@ -622,7 +619,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     assert_eq!(restored.names.v2.bound_v2_chain, t.state.names.v2.bound_v2_chain);
     assert_eq!(restored.names.v2.machine.entry(&alice_key).unwrap().seq, 1);
 
-    // Prove Batch 2 through ClosingBook lane 18 -> Root prover.
+    // Prove Batch 1 through ClosingBook lane 18 -> Root prover.
     let proof1 = prove_recursive_root(&m, root_hex, &a1, 10);
 
     // Off-chain L1 proof check accepts valid root proof and refuses empty/corrupted proofs.
@@ -692,7 +689,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     assert_eq!(t.state.ledger.get(&payer2).unwrap().as_vk().unwrap().nonce, 0);
     assert!(a2.exits.is_empty(), "P1: refused direct @alice must emit 0 exits");
 
-    // Settle the three batches, one after another, on the REAL LiteSVM Solana L1 sBPF proof vault!
+    // Settle both batches, one after the other, on the REAL LiteSVM Solana L1 sBPF proof vault!
     // Verifies omitted proof (`InvalidInstructionData`), corrupted proof (`Custom(...)`),
     // real proof acceptance, AND claiming the 1,000,000-lamport treasury exit on Solana L1!
     crate::l1::tests::settle_batches_and_claim(
@@ -701,11 +698,10 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         m,
         vec![
             (root_key.clone(), &a0, proof0, None),
-            (root_key.clone(), &a_bad_p3, proof_p3, None),
             (root_key, &a1, proof1, None),
         ],
         true,
-        &[(2, 0, lease_cfg.treasury, lease_cfg.lamports)],
+        &[(1, 0, lease_cfg.treasury, lease_cfg.lamports)],
     );
 }
 

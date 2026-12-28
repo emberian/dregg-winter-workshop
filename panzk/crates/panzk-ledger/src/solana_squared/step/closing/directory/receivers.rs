@@ -49,8 +49,8 @@ const MLDSA_CELL: usize = ROOTS_CELL + 128; // 1416
 const PK_BUF_CELL: usize = MLDSA_CELL + SIG44_CELLS; // 20456
 const PK_OUT_CELL: usize = PK_BUF_CELL + 94; // 20550
 const RCPT_ARENA_CELL: usize = PK_OUT_CELL + 121; // 20671
-const RCPT_STRIDE: usize = SIG44_CELLS + 110; // 19150
-const EDIT_BASE_ARENA_CELLS: usize = RCPT_ARENA_CELL; // 20671
+pub(super) const RCPT_STRIDE: usize = SIG44_CELLS + 110; // 19150
+pub(super) const EDIT_BASE_ARENA_CELLS: usize = RCPT_ARENA_CELL; // 20671
 
 fn words32(b: &[u8; 32]) -> Root {
     std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
@@ -79,7 +79,7 @@ fn gate_child_program() -> &'static SemVmProgram {
     })
 }
 
-fn edit_child_program() -> &'static SemVmProgram {
+pub(super) fn edit_child_program() -> &'static SemVmProgram {
     static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
     BOOK.get_or_init(|| {
         let bytes = include_bytes!("../../../../../../panzk-zkvm/artifacts/polytope_margin/directory_edit_child.semstate").as_slice();
@@ -866,10 +866,10 @@ impl EditWitness {
     }
 }
 
-/// Execute the 20-region pinned `DirectoryEditChild` receiver (`StateAbi ⟨4, 0⟩`, entry 0)
-/// and return its verified `SemExecution` (for room measurement and proving).
+/// Build the verified `(pre_req, expected_settled, arena)` inputs for the 20-region pinned
+/// `DirectoryEditChild` receiver (`StateAbi ⟨4, 0⟩`, entry 0).
 #[allow(clippy::too_many_arguments)]
-pub fn execute_edit_child(
+pub fn build_edit_child_arena(
     pins: Pins,
     dir_auth: Root,
     cred_hiding_shape: Root,
@@ -880,7 +880,7 @@ pub fn execute_edit_child(
     meta1: &DirectoryMeta,
     replay: &Replay,
     witness: &EditWitness,
-) -> Result<SemExecution, StepError> {
+) -> Result<(Root, Root, Vec<u64>), StepError> {
     if pins.authority != authority_root(dir_auth, cred_hiding_shape)
         || before.config != pins.config()
         || replay.witness.len() < 120
@@ -1033,7 +1033,36 @@ pub fn execute_edit_child(
         }
         arena.extend_from_slice(seat_arena);
     }
+    Ok((pre_req, expected_settled, arena))
+}
 
+/// Execute the 20-region pinned `DirectoryEditChild` receiver (`StateAbi ⟨4, 0⟩`, entry 0)
+/// and return its verified `SemExecution` (for room measurement and proving).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_edit_child(
+    pins: Pins,
+    dir_auth: Root,
+    cred_hiding_shape: Root,
+    binding: Binding,
+    before: Frame,
+    after: Frame,
+    meta0: &DirectoryMeta,
+    meta1: &DirectoryMeta,
+    replay: &Replay,
+    witness: &EditWitness,
+) -> Result<SemExecution, StepError> {
+    let (pre_req, expected_settled, arena) = build_edit_child_arena(
+        pins,
+        dir_auth,
+        cred_hiding_shape,
+        binding,
+        before,
+        after,
+        meta0,
+        meta1,
+        replay,
+        witness,
+    )?;
     let prog = edit_child_program();
     let exec: SemExecution = prog.execute_with_args(0, 0, 0, &pins.config(), FUEL, pre_req, arena)?;
     if exec.statement.outcome != SemOutcome::Ok || exec.statement.settled_root != expected_settled {

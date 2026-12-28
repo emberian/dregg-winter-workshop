@@ -115,6 +115,19 @@ impl Registration {
         self.circuit.check_witness(public, w).map_err(|e| format!("venue witness: {e:?}"))
     }
 
+    pub(crate) fn checked_public(&self, w: &[u64]) -> Result<Vec<u64>, String> {
+        if w.len() != self.circuit.num_words() {
+            return Err("venue witness length".into());
+        }
+        let public: Vec<u64> = self.circuit.pub_io_words().iter().map(|&i| w[i]).collect();
+        self.check(&public, w)?;
+        Ok(public)
+    }
+
+    pub(crate) fn witness_words(&self) -> usize {
+        self.circuit.num_words()
+    }
+
     pub(super) fn prepare(&self, inputs: &[u64], asset: u64, aux: [Root; 3]) -> Result<Transition, String> {
         let w = self.run(inputs)?;
         let public: Vec<_> = self.circuit.pub_io_words().iter().map(|&i| w[i]).collect();

@@ -254,6 +254,12 @@ impl Shown {
                 }
                 w.check(&env.inst, claim)?;
             }
+            if let Proof::Directory(w) = proof {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("a bound directory or studio leg needs a recursive proof root".into());
+                }
+                w.check(&env.inst, claim)?;
+            }
             if let Proof::ProvedAgent(leg) = proof {
                 if !env.proved || env.code_below().is_err() {
                     return Err("a proved agent leg needs a recursive proof root".into());

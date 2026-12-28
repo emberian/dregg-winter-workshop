@@ -14,10 +14,10 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
     BOUND_SHAPE_NAMES, Binding, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
-    Pins, StudioKeys, TagSet, authority_root, dir_authority_with_roster_digest,
-    edit_child_room, execute_edit_child, prove_edit_child,
+    Pins, StudioKeys, TagSet, authority_root, build_edit_child_arena,
+    dir_authority_with_roster_digest, edit_child_room, execute_edit_child,
 };
-use panzk_zkvm::solana_squared::step::closing::{ProgramCall, ProvenKey, ProvenLeg};
+use panzk_zkvm::solana_squared::step::closing::ProvenKey;
 use panzk_zkvm::solana_squared::step::{
     self, Auth, Batch, Moves, Root, StepLeg, Transaction, ZERO, short, wide,
 };
@@ -252,7 +252,7 @@ pub(crate) fn opened(v: &Value, scope: &[u8; 32], directory: &[u8; 50], committe
 }
 
 /// One `DirectoryEdit` transition already appended to the batch's `StepBook` tape
-/// (and VM-verified via `execute_edit_child`), awaiting ZK proving in `Book::seal`.
+/// (and VM-verified via `execute_edit_child`), awaiting deferred proving in `prove_span`.
 #[derive(Clone)]
 pub(crate) struct PendingBoundEdit {
     pub claim_idx: usize,
@@ -263,13 +263,6 @@ pub(crate) struct PendingBoundEdit {
     pub after_meta: DirectoryMeta,
     pub replay: Arc<Replay>,
     pub witness: Box<EditWitness>,
-}
-
-fn bound_seed(entropy: [u8; 32], seq: u64, idx: usize, tag: u8) -> [u8; 32] {
-    super::short_digest(
-        b"solana-squared.bound-names-proof/v1",
-        &[&entropy, &seq.to_le_bytes(), &(idx as u64).to_le_bytes(), &[tag]],
-    )
 }
 
 /// Deterministic salt for an unpaid single-leg bound directory transition
@@ -358,18 +351,16 @@ pub(crate) fn prepare_edit(
     })
 }
 
-/// Prove one `PendingBoundEdit` (`DirectoryEditChild` -> `directory_edit` -> `ProgramCall`)
-/// and validate `ProgramCall::check_node` against `claim` (ClosingBook lane 18).
-pub(crate) fn prove_pending_edit(
+/// Build the VM-verified [`Proof::Directory`] (`DirectoryWork`) for one `PendingBoundEdit`
+/// so batch assembly stays fast and `prove_span` proves `DirectoryEditChild` -> `directory_edit`
+/// (`ProgramCall`, lane 18) off the actor thread.
+pub(crate) fn show_pending_edit(
     env: &BoundDirectoryEnv,
     inst: &Root,
     claim: &Claim,
     pending: &PendingBoundEdit,
-    seq: u64,
-    idx: usize,
-    entropy: [u8; 32],
 ) -> Result<Proof, String> {
-    let mut cand = Candidate::directory(
+    let cand = Candidate::directory(
         env.pins,
         pending.binding,
         pending.before_frame,
@@ -380,7 +371,7 @@ pub(crate) fn prove_pending_edit(
         &pending.replay,
     )
     .map_err(|e| format!("bound directory_edit candidate: {e:?}"))?;
-    let child = prove_edit_child(
+    let (child_pre, child_post, child_arena) = build_edit_child_arena(
         env.pins,
         env.dir_authority,
         env.descs.cred_desc.digest(),
@@ -391,35 +382,20 @@ pub(crate) fn prove_pending_edit(
         &pending.after_meta,
         &pending.replay,
         &pending.witness,
-        bound_seed(entropy, seq, idx, 10),
     )
-    .map_err(|e| format!("prove directory_edit_child: {e:?}"))?;
-    cand.check_edit_child(&env.descs.edit_desc, &child)
-        .map_err(|e| format!("check directory_edit_child: {e:?}"))?;
-    let outer = cand
-        .prove(
-            Some((&env.descs.edit_desc, &child)),
-            bound_seed(entropy, seq, idx, 1),
-        )
-        .map_err(|e| format!("prove directory_edit: {e:?}"))?;
-    let leg = ProvenLeg {
-        key: env.key.clone(),
-        shape: env.descs.shapes[1].clone(),
-        proof: outer,
-    };
-    let bytes = leg
-        .node_bytes()
-        .map_err(|e| format!("directory_edit node_bytes: {e:?}"))?;
-    let call = ProgramCall::from_node_bytes(&bytes)
-        .map_err(|e| format!("directory_edit ProgramCall: {e:?}"))?;
-    call.check_node(inst, claim)
-        .map_err(|e| format!("directory_edit check_node: {e:?}"))?;
-    Ok(Proof::Proven(Box::new(call)))
+    .map_err(|e| format!("build directory_edit_child arena: {e:?}"))?;
+    let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+    let work = cand
+        .edit_work(shapes, &env.descs.edit_desc, child_pre, child_post, child_arena)
+        .map_err(|e| format!("bound directory_edit work: {e:?}"))?;
+    work.check(inst, claim)
+        .map_err(|e| format!("bound directory_edit work check: {e}"))?;
+    Ok(Proof::Directory(Box::new(work)))
 }
 
 /// Append the closing `DirectorySeal` (`Action::SealBatch(slot)`, shape 0) transition to
-/// `batch` and (when `prove == true`) attach its `Proof::Proven(ProgramCall)` for
-/// lane 18 of the closing book.
+/// `batch` and (when `prove == true`) attach its VM-verified [`Proof::Directory`] (`DirectoryWork`)
+/// for lane 18 of the closing book (`prove_span`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_directory_seal(
     env: &BoundDirectoryEnv,
@@ -431,8 +407,6 @@ pub(crate) fn append_directory_seal(
     seq: u64,
     slot: u64,
     prove: bool,
-    entropy: [u8; 32],
-    seed_idx: usize,
 ) -> Result<(), String> {
     let key = super::account();
     let held = super::held(batch.ledger()).ok_or("missing bound shared directory account")?;
@@ -452,35 +426,28 @@ pub(crate) fn append_directory_seal(
     let cand = Candidate::directory(env.pins, binding, before_frame, [m, m], &replay)
         .map_err(|e| format!("bound directory_seal candidate: {e:?}"))?;
     let after = cand.after();
+    batch
+        .transaction(&Transaction {
+            salt,
+            legs: vec![StepLeg {
+                key,
+                commitment: after.commitment(),
+                moves: Moves::lamports(0),
+                auth: Auth::Claimed,
+            }],
+            ..Transaction::default()
+        })
+        .map_err(|e| format!("bound directory_seal transaction: {e:?}"))?;
     if prove {
-        let proof = cand
-            .prove(None, bound_seed(entropy, seq, seed_idx, 0))
-            .map_err(|e| format!("prove directory_seal: {e:?}"))?;
-        let proven = cand
-            .append_bound(batch, salt, &env.key, &env.descs.shapes[0], proof)
-            .map_err(|e| format!("append_bound directory_seal: {e:?}"))?;
-        let bytes = proven
-            .node_bytes()
-            .map_err(|e| format!("directory_seal node_bytes: {e:?}"))?;
-        let call = ProgramCall::from_node_bytes(&bytes)
-            .map_err(|e| format!("directory_seal ProgramCall: {e:?}"))?;
         let claim = batch.claims().last().ok_or("missing directory_seal claim")?;
-        call.check_node(batch.instance(), claim)
-            .map_err(|e| format!("directory_seal check_node: {e:?}"))?;
-        proofs.push(Some(Proof::Proven(Box::new(call))));
+        let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+        let work = cand
+            .seal_work(shapes)
+            .map_err(|e| format!("bound directory_seal work: {e:?}"))?;
+        work.check(batch.instance(), claim)
+            .map_err(|e| format!("bound directory_seal work check: {e}"))?;
+        proofs.push(Some(Proof::Directory(Box::new(work))));
     } else {
-        batch
-            .transaction(&Transaction {
-                salt,
-                legs: vec![StepLeg {
-                    key,
-                    commitment: after.commitment(),
-                    moves: Moves::lamports(0),
-                    auth: Auth::Claimed,
-                }],
-                ..Transaction::default()
-            })
-            .map_err(|e| format!("bound directory_seal transaction: {e:?}"))?;
         proofs.push(None);
     }
     Ok(())

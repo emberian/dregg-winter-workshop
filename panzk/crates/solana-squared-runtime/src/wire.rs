@@ -372,6 +372,9 @@ const PROVEN: u8 = 46;
 const DOOR: u8 = 59;
 /// A leg of the doors with what its program read: the header, and the four streams of a hiding proof.
 const MOST_DOOR: usize = 4 << 20;
+const DIRECTORY_WORK: u8 = 61;
+/// What a directory's or a studio's leg is proved from: its arena, and the streams of the drawing or the arena of the edit.
+const MOST_DIRECTORY_WORK: usize = 32 << 20;
 const STEP_L1: u8 = 47;
 const PROVED_AGENT: u8 = 58;
 use panzk_zkvm::solana_squared::step::closing::ProgramCall;
@@ -639,6 +642,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         }
         Proof::Door(l) => {
             w.u8(DOOR);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::Directory(l) => {
+            w.u8(DIRECTORY_WORK);
             w.bytes(&l.to_bytes());
         }
         Proof::Mosaic(t) => {
@@ -1198,6 +1205,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         ISSUE_PART => Proof::IssuePart,
         PROVEN => Proof::Proven(Box::new(ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?)),
         DOOR => Proof::Door(Box::new(panzk_zkvm::solana_squared::step::closing::credential_door::DoorWork::from_bytes(r.slice(MOST_DOOR)?)?)),
+        DIRECTORY_WORK => Proof::Directory(Box::new(panzk_zkvm::solana_squared::step::closing::directory::DirectoryWork::from_bytes(r.slice(MOST_DIRECTORY_WORK)?)?)),
         MOSAIC => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(r.slice(1024)?).ok()?)),
         PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),
         0 => Proof::Signed {

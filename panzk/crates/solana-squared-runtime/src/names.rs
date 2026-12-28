@@ -228,7 +228,9 @@ impl Book {
         }
     }
 
-    /// Prove the changes of the batch where `prove`, and close the directory in the batch's slot: one claim more, of the seal.
+    /// Record VM-verified deferred directory and Studio proofs where `prove`, and close the
+    /// directory in the batch's slot: one claim more, of the seal. Heavy lane-18 proving runs
+    /// off the sequencer actor thread inside `core::prove_span`.
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
         &self,
@@ -240,7 +242,7 @@ impl Book {
         env: &bound::BoundDirectoryEnv,
         seq: u64,
         prove: bool,
-        entropy: [u8; 32],
+        _entropy: [u8; 32],
     ) -> Result<(), String> {
         let slot = batch.ledger().slot;
         let inst = *batch.instance();
@@ -249,13 +251,13 @@ impl Book {
         }
         let mut shown = |idx: usize, proof| proofs.get_mut(idx).map(|at| *at = Some(proof)).ok_or("missing place for the proof of a claim of the directory's account");
         if prove {
-            for (idx, pending) in self.pending_studio.iter().enumerate() {
+            for pending in &self.pending_studio {
                 let claim = batch.claims().get(pending.claim_idx).ok_or("missing Studio claim")?;
-                shown(pending.claim_idx, studio_bound::prove_studio(env, &inst, claim, pending, seq, idx, entropy)?)?;
+                shown(pending.claim_idx, studio_bound::show_studio(env, &inst, claim, pending)?)?;
             }
-            for (idx, pending) in self.pending_bound.iter().enumerate() {
+            for pending in &self.pending_bound {
                 let claim = batch.claims().get(pending.claim_idx).ok_or("missing directory claim")?;
-                shown(pending.claim_idx, bound::prove_pending_edit(env, &inst, claim, pending, seq, idx, entropy)?)?;
+                shown(pending.claim_idx, bound::show_pending_edit(env, &inst, claim, pending)?)?;
             }
         }
         *recursive |= !self.pieces.is_empty();
@@ -266,7 +268,7 @@ impl Book {
         let before = names.v2.clone();
         let next = before.closed(names.here(), slot)?;
         Arc::make_mut(names).v2 = next;
-        bound::append_directory_seal(env, &before.machine, &before.bound_meta(), studio, batch, proofs, seq, slot, prove, entropy, self.pending_bound.len())?;
+        bound::append_directory_seal(env, &before.machine, &before.bound_meta(), studio, batch, proofs, seq, slot, prove)?;
         *recursive = true;
         Ok(())
     }

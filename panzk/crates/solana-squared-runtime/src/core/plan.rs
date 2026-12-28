@@ -21,7 +21,7 @@ impl Inside<'_> {
             Self::Program(_, p) if p.requires_first() => Phase::First,
             Self::Traded { .. } | Self::Cleared { .. } => Phase::Trade,
             Self::Issue(..) => Phase::Issue,
-            Self::Program(..) | Self::Door(..) | Self::Agent(..) | Self::Pending(..) => Phase::Program,
+            Self::Program(..) | Self::Door(..) | Self::Directory(..) | Self::Agent(..) | Self::Pending(..) => Phase::Program,
             Self::Below(..) => Phase::Below,
         }
     }
@@ -31,7 +31,7 @@ impl Inside<'_> {
             Self::Traded { first, orders, .. } => (*first, orders.len() + 1),
             Self::Cleared { first, signatures, .. } => (*first, signatures.len() + 1),
             Self::Issue(at, issue) => (*at, issue.count()),
-            Self::Door(at, _) | Self::Program(at, _) | Self::Agent(at, _)
+            Self::Door(at, _) | Self::Directory(at, _) | Self::Program(at, _) | Self::Agent(at, _)
             | Self::Below(at, _) | Self::Pending(at, ..) => (*at, 1),
         }
     }
@@ -113,6 +113,11 @@ pub(crate) fn preflight<'a>(
             Inside::Door(_, work) => {
                 work.check(inst, claim)?;
                 budget.door(work, companion)
+            }
+            Inside::Directory(_, work) => {
+                work.check(inst, claim)?;
+                let (shape, key) = work.bound()?;
+                budget.bound(&shape, &key, companion)
             }
             Inside::Pending(_, desc, key) => {
                 if !matches!(claim, Claim::Leg { vk, .. } if *vk == key.bound_vk()) {

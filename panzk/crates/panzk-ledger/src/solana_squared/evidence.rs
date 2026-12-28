@@ -543,6 +543,8 @@ pub enum Proof {
     Proven(Box<step::closing::ProgramCall>),
     /// A leg of the credential doors, whose proof a prover makes when it proves the batch.
     Door(Box<step::closing::credential_door::DoorWork>),
+    /// A leg of the shared bound directory/studio account, whose proof a prover makes in `prove_span`.
+    Directory(Box<step::closing::directory::DirectoryWork>),
     /// A bound issuer, one signed holder, their two cells and the rights terminator.
     Issued(Box<step::rights_proof::Issue>),
     IssuePart,

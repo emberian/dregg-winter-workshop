@@ -16,14 +16,15 @@ pub use web::{WebOpening, web_due};
 pub mod receivers;
 pub use tags::{Scoped, TagSet};
 pub use receivers::{
-    DIR_DEPTH, DirectoryMeta, EditWitness, GateStanding, authority_root, commit_d50,
-    dir_authority, dir_authority_with_roster_digest, edit_child_room, execute_edit_child,
-    gate_child_room, lease_exit_owed, lease_paid_tx, lease_pay_salt, prove_edit_child,
+    DIR_DEPTH, DirectoryMeta, EditWitness, GateStanding, authority_root, build_edit_child_arena,
+    commit_d50, dir_authority, dir_authority_with_roster_digest, edit_child_room,
+    execute_edit_child, gate_child_room, lease_exit_owed, lease_paid_tx, lease_pay_salt,
+    prove_edit_child,
 };
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{Claim, Place, ProvenKey, ProvenLeg};
+use super::{Claim, Place, ProgramCall, ProvenKey, ProvenLeg};
 use crate::solana_squared::step::{Auth, Batch, Moves, StepLeg, Transaction, narrow, tx_of};
 
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
@@ -175,6 +176,67 @@ impl Kind {
             assert_eq!(b.state_abi(), Some(StateAbi { nargs: 4, nouts: 17 }));
             b
         })
+    }
+
+    fn entry(self) -> u64 {
+        if self == Self::Seal { 0 } else { 9 }
+    }
+
+    fn room(self) -> SemTileCounts {
+        if self == Self::Seal {
+            return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
+        }
+        if self == Self::Edit {
+            // Sized for verifying the 20-region `DirectoryEditChild` (`t = N = 10` ML-DSA-44
+            // `DRGCER04` receiver, `EDIT_OPENING`): fits all descriptor blocks, duplex calls,
+            // loads, gates, and arena words cleanly while keeping the outer `directory_edit`
+            // verifier descriptor well inside `root_room()` and `ProgramCall::MAX_BYTES`.
+            return SemTileCounts {
+                activations: vec![1, 45_056, 2_816, 4_608, 32, 28_672, 327_680, 2_048, 3, 1],
+                arena_words: 4 << 20,
+                hash_ops: 2_048,
+            };
+        }
+        // One complete hiding receiver in the recursive mint step.
+        // Its parent still uses the ordinary lane-18 verifier and room.
+        let mut room = crate::solana_squared::step::fold::root_room();
+        if self == Self::Mint {
+            // Maxima across the three registered programs: 26,276
+            // digest blocks, 189,693 gate pairs and 2,115,004 words.
+            room.activations[1] = 27_136;
+            room.activations[6] = 196_608;
+            room.arena_words = 2_228_224;
+        }
+        if self == Self::Move {
+            // The delivery receiver has 21,688 descriptor blocks, 159,213
+            // gate pairs and a 1,752,584-word block before the Studio tape.
+            room.activations[1] = 22_528;
+            room.activations[6] = 163_840;
+            room.arena_words = 1_835_008;
+        }
+        room.activations.truncate(10);
+        if self == Self::Scoped {
+            // Region 10 (`dir_limb_step`): 4 limbs × 64 levels = 256 dual-tree Merkle steps.
+            room.activations.push(256);
+        }
+        if self == Self::Mint {
+            room.activations.push(60); // three writes, two paths, ten pairs of siblings
+        }
+        room
+    }
+
+    fn opening(self) -> LastOpening {
+        if matches!(self, Self::Mint | Self::Move) {
+            let mut mint = crate::solana_squared::step::fold::FOLD_OPENING;
+            // Same Common128 policy and fold schedule. At rate 2^-7
+            // the verifier opens 31 queries under a depth-five canopy.
+            mint.shape.log_inv_rate = 7;
+            mint
+        } else if self == Self::Edit {
+            receivers::EDIT_OPENING
+        } else {
+            LastOpening::ROOM
+        }
     }
 }
 
@@ -475,8 +537,9 @@ impl Candidate {
     }
 
     fn execute(&self, arena: Vec<u64>) -> Result<SemExecution, StepError> {
-        let entry = if self.kind == Kind::Seal { 0 } else { 9 };
-        let run = self.kind.program().execute_with_args(entry, 0, 0, &self.before.config, FUEL, self.before.commitment(), arena)?;
+        let run = self.kind.program().execute_with_args(
+            self.kind.entry(), 0, 0, &self.before.config, FUEL, self.before.commitment(), arena,
+        )?;
         let s = &run.statement;
         if s.outcome != SemOutcome::Ok || s.settled_root != self.after.commitment() || s.outs != self.binding.outputs() {
             return Err(StepError::Refused);
@@ -487,60 +550,11 @@ impl Candidate {
     /// A descriptor is recorded once for a room. An invocation cannot
     /// choose a new proof shape by changing the size of its evidence.
     pub fn room(&self) -> SemTileCounts {
-        if self.kind == Kind::Seal {
-            return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
-        }
-        if self.kind == Kind::Edit {
-            // Sized for verifying the 20-region `DirectoryEditChild` (`t = N = 10` ML-DSA-44
-            // `DRGCER04` receiver, `EDIT_OPENING`): fits all descriptor blocks, duplex calls,
-            // loads, gates, and arena words cleanly while keeping the outer `directory_edit`
-            // verifier descriptor well inside `root_room()` and `ProgramCall::MAX_BYTES`.
-            return SemTileCounts {
-                activations: vec![1, 45_056, 2_816, 4_608, 32, 28_672, 327_680, 2_048, 3, 1],
-                arena_words: 4 << 20,
-                hash_ops: 2_048,
-            };
-        }
-        // One complete hiding receiver in the recursive mint step.
-        // Its parent still uses the ordinary lane-18 verifier and room.
-        let mut room = crate::solana_squared::step::fold::root_room();
-        if self.kind == Kind::Mint {
-            // Maxima across the three registered programs: 26,276
-            // digest blocks, 189,693 gate pairs and 2,115,004 words.
-            room.activations[1] = 27_136;
-            room.activations[6] = 196_608;
-            room.arena_words = 2_228_224;
-        }
-        if self.kind == Kind::Move {
-            // The delivery receiver has 21,688 descriptor blocks, 159,213
-            // gate pairs and a 1,752,584-word block before the Studio tape.
-            room.activations[1] = 22_528;
-            room.activations[6] = 163_840;
-            room.arena_words = 1_835_008;
-        }
-        room.activations.truncate(10);
-        if self.kind == Kind::Scoped {
-            // Region 10 (`dir_limb_step`): 4 limbs × 64 levels = 256 dual-tree Merkle steps.
-            room.activations.push(256);
-        }
-        if self.kind == Kind::Mint {
-            room.activations.push(60); // three writes, two paths, ten pairs of siblings
-        }
-        room
+        self.kind.room()
     }
 
     pub fn opening(&self) -> LastOpening {
-        if matches!(self.kind, Kind::Mint | Kind::Move) {
-            let mut mint = crate::solana_squared::step::fold::FOLD_OPENING;
-            // Same Common128 policy and fold schedule. At rate 2^-7
-            // the verifier opens 31 queries under a depth-five canopy.
-            mint.shape.log_inv_rate = 7;
-            mint
-        } else if self.kind == Kind::Edit {
-            receivers::EDIT_OPENING
-        } else {
-            LastOpening::ROOM
-        }
+        self.kind.opening()
     }
 
     pub fn prove(&self, receiver: Option<(&Descriptor, &LastWireProof)>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
@@ -628,6 +642,621 @@ impl Candidate {
             return Err(StepError::Shape("composite proof exceeds its room"));
         }
         Ok(LastWireProof::of(self.kind.program(), exec, self.opening(), &room, seed)?)
+    }
+
+    /// Build a VM-verified deferred [`DirectoryWork`] for `DirectorySeal` (shape 0) so the
+    /// batch maker does not block on proving while assembling a batch.
+    pub fn seal_work(&self, shapes: [Root; 6]) -> Result<DirectoryWork, StepError> {
+        if self.kind != Kind::Seal || self.gap.is_some() {
+            return Err(StepError::Refused);
+        }
+        let work = DirectoryWork {
+            kind: DirectoryWorkKind::Seal,
+            shapes,
+            terms: self.before.config,
+            before: self.before.commitment(),
+            after: self.after.commitment(),
+            place: self.binding.place(),
+            arena: self.arena.clone(),
+            streams: None,
+            edit_child: None,
+            ran: Arc::default(),
+        };
+        work.verify_with(None, None).map_err(|_| StepError::Refused)?;
+        Ok(work)
+    }
+
+    /// Build a VM-verified deferred [`DirectoryWork`] for `DirectoryEdit` (shape 1) carrying
+    /// the verified `DirectoryEditChild` arena so `prove_span` proves both child and outer legs.
+    pub fn edit_work(
+        &self,
+        shapes: [Root; 6],
+        edit_desc: &Descriptor,
+        child_pre: Root,
+        child_post: Root,
+        child_arena: Vec<u64>,
+    ) -> Result<DirectoryWork, StepError> {
+        let Some(req) = self.request else { return Err(StepError::Refused) };
+        if self.kind != Kind::Edit
+            || req.descriptor != edit_desc.digest()
+            || req.pre != child_pre
+            || req.post != child_post
+        {
+            return Err(StepError::Refused);
+        }
+        let work = DirectoryWork {
+            kind: DirectoryWorkKind::Edit,
+            shapes,
+            terms: self.before.config,
+            before: self.before.commitment(),
+            after: self.after.commitment(),
+            place: self.binding.place(),
+            arena: self.arena.clone(),
+            streams: None,
+            edit_child: Some((child_pre, child_post, child_arena)),
+            ran: Arc::default(),
+        };
+        work.verify_with(Some(edit_desc), None).map_err(|_| StepError::Refused)?;
+        Ok(work)
+    }
+
+    /// Build a VM-verified deferred [`DirectoryWork`] for `studio_move_bound` (shape 4) or
+    /// `studio_mint_bound` (shape 5) carrying the four hiding guest verifier streams so
+    /// `prove_span` makes the lane-18 `ProgramCall` off the sequencer actor thread.
+    pub fn studio_work(
+        &self,
+        shapes: [Root; 6],
+        guest_idx: u8,
+        guest_desc: &Descriptor,
+        streams: [Vec<u64>; 4],
+    ) -> Result<DirectoryWork, StepError> {
+        let work_kind = match (self.kind, guest_idx) {
+            (Kind::Mint, 0..=2) => DirectoryWorkKind::StudioMint(guest_idx),
+            (Kind::Move, 3) => DirectoryWorkKind::StudioMove,
+            _ => return Err(StepError::Refused),
+        };
+        if self.guest != Some(guest_desc.digest()) {
+            return Err(StepError::Shape("wrong Studio guest"));
+        }
+        let work = DirectoryWork {
+            kind: work_kind,
+            shapes,
+            terms: self.before.config,
+            before: self.before.commitment(),
+            after: self.after.commitment(),
+            place: self.binding.place(),
+            arena: self.arena.clone(),
+            streams: Some(streams),
+            edit_child: None,
+            ran: Arc::default(),
+        };
+        work.verify_with(None, Some(guest_desc)).map_err(|_| StepError::Refused)?;
+        Ok(work)
+    }
+}
+
+/// Which transition of the shared 6-shape bound directory/studio account a [`DirectoryWork`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryWorkKind {
+    Seal,
+    Edit,
+    StudioMove,
+    StudioMint(u8),
+}
+
+impl DirectoryWorkKind {
+    fn kind(self) -> Kind {
+        match self {
+            Self::Seal => Kind::Seal,
+            Self::Edit => Kind::Edit,
+            Self::StudioMove => Kind::Move,
+            Self::StudioMint(_) => Kind::Mint,
+        }
+    }
+
+    pub fn shape_index(self) -> usize {
+        match self {
+            Self::Seal => 0,
+            Self::Edit => 1,
+            Self::StudioMove => 4,
+            Self::StudioMint(_) => 5,
+        }
+    }
+
+    pub fn guest_index(self) -> Option<usize> {
+        match self {
+            Self::StudioMint(k) if k < 3 => Some(usize::from(k)),
+            Self::StudioMove => Some(3),
+            _ => None,
+        }
+    }
+
+    fn wire_tag(self) -> Option<u64> {
+        match self {
+            Self::Seal => Some(0),
+            Self::Edit => Some(1),
+            Self::StudioMove => Some(2),
+            Self::StudioMint(0) => Some(3),
+            Self::StudioMint(1) => Some(4),
+            Self::StudioMint(2) => Some(5),
+            Self::StudioMint(_) => None,
+        }
+    }
+
+    fn from_wire_tag(tag: u64) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Seal),
+            1 => Some(Self::Edit),
+            2 => Some(Self::StudioMove),
+            3 => Some(Self::StudioMint(0)),
+            4 => Some(Self::StudioMint(1)),
+            5 => Some(Self::StudioMint(2)),
+            _ => None,
+        }
+    }
+}
+
+struct InstalledDirectoryDescriptors {
+    shape_digests: [Root; 6],
+    shapes: [Descriptor; 6],
+    edit_child: Descriptor,
+    studio_guests: [Descriptor; 4],
+}
+
+/// A leg of the shared 6-shape bound directory/studio account as the batch maker has it:
+/// the verified VM inputs and streams, without the heavy lane-18 proof. Every field is
+/// private and immutable so cached VM validation can never be reused across mutated fields.
+/// Committee members check it by running the VM in milliseconds, and the prover makes the
+/// `ProgramCall` inside `prove_span` before closing the batch.
+#[derive(Clone, Debug)]
+pub struct DirectoryWork {
+    kind: DirectoryWorkKind,
+    shapes: [Root; 6],
+    terms: Root,
+    before: Root,
+    after: Root,
+    place: Place,
+    arena: Vec<u64>,
+    streams: Option<[Vec<u64>; 4]>,
+    edit_child: Option<(Root, Root, Vec<u64>)>,
+    ran: Arc<OnceLock<Result<(), String>>>,
+}
+
+impl DirectoryWork {
+    pub fn kind(&self) -> DirectoryWorkKind {
+        self.kind
+    }
+
+    pub fn shapes(&self) -> &[Root; 6] {
+        &self.shapes
+    }
+
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    fn key(&self) -> ProvenKey {
+        ProvenKey { terms: self.terms, shapes: self.shapes.to_vec(), asset: 0 }
+    }
+
+    /// The program that this leg's proof is of as it is installed, and its account's key: how large the proof is before there is one.
+    pub fn bound(&self) -> Result<(Descriptor, ProvenKey), String> {
+        Ok((Self::installed(&self.shapes)?.shapes[self.kind.shape_index()].clone(), self.key()))
+    }
+
+    fn place_outs(&self) -> [u64; 17] {
+        let mut out = [0u64; 17];
+        out[3..].copy_from_slice(&self.place.outs());
+        out
+    }
+
+    fn installed(shapes: &[Root; 6]) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
+        static CACHE: Mutex<Option<(std::path::PathBuf, Arc<InstalledDirectoryDescriptors>)>> =
+            Mutex::new(None);
+        let rooms = std::env::var_os("SSQ_L1_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm"))
+                    .join("artifacts/sem_vm/solana_squared_l1")
+            });
+        let dir = rooms.parent().ok_or("missing verifier directory")?.join("verifier");
+        let descs = {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|(p, d)| (p == &dir).then(|| d.clone()))
+        };
+        let descs = match descs {
+            Some(cached) => cached,
+            None => {
+                let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
+                for name in BOUND_SHAPE_NAMES {
+                    loaded.push(super::descriptor(&dir, name)?);
+                }
+                let loaded_shapes: [Descriptor; 6] =
+                    loaded.try_into().map_err(|_| "bound directory shape count")?;
+                let shape_digests = std::array::from_fn(|i| loaded_shapes[i].digest());
+                let edit_child = super::descriptor(&dir, "directory_edit_child")?;
+                let mut guests = Vec::with_capacity(4);
+                for name in ["agate", "bloom", "weave", "move"] {
+                    guests.push(super::descriptor(&dir, name)?);
+                }
+                let studio_guests: [Descriptor; 4] =
+                    guests.try_into().map_err(|_| "studio guest count")?;
+                let fresh = Arc::new(InstalledDirectoryDescriptors {
+                    shape_digests,
+                    shapes: loaded_shapes,
+                    edit_child,
+                    studio_guests,
+                });
+                let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((dir, fresh.clone()));
+                fresh
+            }
+        };
+        if shapes != &descs.shape_digests {
+            return Err("unregistered bound directory shapes".into());
+        }
+        Ok(descs)
+    }
+
+    fn check_claim_binding(&self, inst: &Root, claim: &Claim) -> Result<(), String> {
+        let Claim::Leg { commitment, moves, before, vk, .. } = claim else {
+            return Err("bound directory work requires a leg claim".into());
+        };
+        if Place::of(inst, claim) != Some(self.place)
+            || *before != self.before
+            || *commitment != self.after
+            || *moves != Moves::lamports(0)
+            || *vk != self.key().bound_vk()
+        {
+            return Err("bound directory work disagrees with its claim".into());
+        }
+        Ok(())
+    }
+
+    fn execute_outer_with(&self, studio_guest: Option<&Descriptor>) -> Result<SemExecution, String> {
+        let kind = self.kind.kind();
+        let mut arena = self.arena.clone();
+        match self.kind {
+            DirectoryWorkKind::Seal => {
+                if self.streams.is_some() || self.edit_child.is_some() {
+                    return Err("directory seal work must not carry child streams or edit arena".into());
+                }
+            }
+            DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+                if self.edit_child.is_some() {
+                    return Err("studio work must not carry edit child arena".into());
+                }
+                let guest_idx = self.kind.guest_index().ok_or("unknown studio guest index")?;
+                let guest_desc = studio_guest.ok_or("missing studio guest descriptor")?;
+                let streams = self.streams.as_ref().ok_or("missing studio hiding streams")?;
+                if arena.len() < 52 + 16 {
+                    return Err("truncated studio arena header".into());
+                }
+                let pinned: Root = arena[52 + 4 * guest_idx..52 + 4 * guest_idx + 4].try_into().unwrap();
+                if pinned != guest_desc.digest() {
+                    return Err("studio work guest digest disagrees with arena keys".into());
+                }
+                arena[10] = guest_desc
+                    .append_main_block(&mut arena, streams)
+                    .map_err(|e| format!("studio guest main block: {e:?}"))?;
+            }
+            DirectoryWorkKind::Edit => {
+                return Err("directory edit outer execution requires its child proof".into());
+            }
+        }
+        let exec = kind
+            .program()
+            .execute_with_args(kind.entry(), 0, 0, &self.terms, FUEL, self.before, arena)
+            .map_err(|e| format!("bound directory VM refused leg: {e:?}"))?;
+        let s = &exec.statement;
+        if s.outcome != SemOutcome::Ok
+            || s.settled_root != self.after
+            || s.outs != self.place_outs()
+            || !SemTileCounts::of(&exec).fits(&kind.room())
+        {
+            return Err("bound directory program did not accept this leg".into());
+        }
+        Ok(exec)
+    }
+
+    fn verify_edit_with(&self, edit_child_desc: Option<&Descriptor>) -> Result<SemExecution, String> {
+        if self.streams.is_some() {
+            return Err("directory edit work must not carry studio streams".into());
+        }
+        let edit_desc = edit_child_desc.ok_or("missing directory edit child descriptor")?;
+        let (child_pre, child_post, child_arena) = self
+            .edit_child
+            .as_ref()
+            .ok_or("missing directory edit child arena")?;
+        let reg = Venue::DirectoryEdit.registration();
+        let wlen = reg.witness_words();
+        let expected_len = (52 + wlen).next_multiple_of(4);
+        if self.arena.len() != expected_len || wlen < 120 || self.arena[52 + wlen..].iter().any(|&w| w != 0) {
+            return Err("malformed directory edit arena length or padding".into());
+        }
+        let blk = |i: usize| -> Root { self.arena[4 * i..4 * i + 4].try_into().unwrap() };
+        if blk(0) != self.place.tx
+            || blk(1) != self.place.key
+            || self.arena[8] != self.place.nonce
+            || self.arena[9] != self.place.slot
+            || self.arena[10] != 0
+            || self.arena[11] != 0
+            || blk(12) != self.place.inst
+        {
+            return Err("directory edit arena header disagrees with claim place".into());
+        }
+        let pins = Pins { authority: blk(3), edit: blk(4), gate: blk(5), studio: blk(6) };
+        if pins.config() != self.terms || pins.edit != edit_desc.digest() {
+            return Err("directory edit arena pins disagree with terms or edit descriptor".into());
+        }
+        let before_frame = Frame { directory: blk(7), studio: blk(8), doors: blk(9), config: self.terms };
+        if before_frame.commitment() != self.before {
+            return Err("directory edit arena pre-frame disagrees with claim".into());
+        }
+        let (m0, m1) = (blk(10), blk(11));
+        let public = reg.checked_public(&self.arena[52..52 + wlen])?;
+        if public.len() != 28 || public[2] != self.place.slot {
+            return Err("directory edit Mosaic witness slot or public length mismatch".into());
+        }
+        let a: Root = public[20..24].try_into().unwrap();
+        let b: Root = public[24..28].try_into().unwrap();
+        if h(a, m0) != before_frame.directory {
+            return Err("directory edit pre-directory digest mismatch".into());
+        }
+        let after_frame = Frame { directory: h(b, m1), ..before_frame };
+        if after_frame.commitment() != self.after {
+            return Err("directory edit post-frame disagrees with claim".into());
+        }
+        let fact = chain_from(
+            chain(&[reg.step_key(), a, b, m0, m1]),
+            public[..20].as_chunks::<4>().0,
+        );
+        let expected_pre = chain_from(
+            self.before,
+            &[self.place.inst, self.place.tx, self.place.key, [self.place.nonce, self.place.slot, Kind::Edit as u64, 0]],
+        );
+        let expected_post = h(self.after, fact);
+        if *child_pre != expected_pre || *child_post != expected_post {
+            return Err("directory edit child pre/post disagrees with outer request".into());
+        }
+        if child_arena.len() < 2 * receivers::EDIT_BASE_ARENA_CELLS
+            || child_arena[0..52] != self.arena[0..52]
+            || child_arena[60..64] != self.after
+            || child_arena[64..184] != self.arena[52..172]
+            || child_arena[381..384] != [0, 0, 0]
+        {
+            return Err("directory edit child arena disagrees with outer witness".into());
+        }
+        let total_seats = child_arena[425];
+        let rcpt_q = child_arena[426];
+        if total_seats > crate::solana_squared::oblivious_directory_account::MAX_RECEIPT_SEATS as u64
+            || rcpt_q > u16::MAX as u64
+            || (rcpt_q >> total_seats) != 0
+        {
+            return Err("malformed directory edit child receipt seat mask".into());
+        }
+        let expected_child_len = 2 * (receivers::EDIT_BASE_ARENA_CELLS
+            + (rcpt_q.count_ones() as usize) * receivers::RCPT_STRIDE);
+        if child_arena.len() != expected_child_len {
+            return Err("non-canonical directory edit child arena length".into());
+        }
+        let exec = receivers::edit_child_program()
+            .execute_with_args(0, 0, 0, &self.terms, FUEL, *child_pre, child_arena.clone())
+            .map_err(|e| format!("directory_edit_child VM refused leg: {e:?}"))?;
+        if exec.statement.outcome != SemOutcome::Ok
+            || exec.statement.settled_root != *child_post
+            || !SemTileCounts::of(&exec).fits(&edit_child_room())
+        {
+            return Err("directory_edit_child did not accept this leg".into());
+        }
+        Ok(exec)
+    }
+
+    fn verify_with(
+        &self,
+        edit_child_desc: Option<&Descriptor>,
+        studio_guest: Option<&Descriptor>,
+    ) -> Result<(), String> {
+        match self.kind {
+            DirectoryWorkKind::Edit => self.verify_edit_with(edit_child_desc).map(|_| ()),
+            DirectoryWorkKind::Seal | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+                self.execute_outer_with(studio_guest).map(|_| ())
+            }
+        }
+    }
+
+    /// Check that this work shows `claim` against explicit descriptors (test-only; production
+    /// callers must use [`Self::check`], which binds strictly to installed descriptors).
+    #[cfg(test)]
+    pub(crate) fn check_with(
+        &self,
+        inst: &Root,
+        claim: &Claim,
+        edit_child_desc: Option<&Descriptor>,
+        studio_guest: Option<&Descriptor>,
+    ) -> Result<(), String> {
+        self.check_claim_binding(inst, claim)?;
+        self.verify_with(edit_child_desc, studio_guest)
+    }
+
+    /// Check that this work shows `claim`: it matches the exact claim, its shapes match the
+    /// locally installed registry, and the VM accepts it. Committee members check batches
+    /// this way in milliseconds; L1 checks the proof.
+    pub fn check(&self, inst: &Root, claim: &Claim) -> Result<(), String> {
+        self.check_claim_binding(inst, claim)?;
+        let descs = Self::installed(&self.shapes)?;
+        self.ran
+            .get_or_init(|| {
+                self.verify_with(
+                    Some(&descs.edit_child),
+                    self.kind.guest_index().map(|i| &descs.studio_guests[i]),
+                )
+            })
+            .clone()
+    }
+
+    /// Produce the lane-18 [`ProgramCall`] (`SSQREG01`) for `claim` using explicit descriptors.
+    /// `LastWireProof::of` is a transparent non-hiding proof whose Fiat-Shamir challenges bind
+    /// statement and polynomial commitments; `seed_for` provides deterministic prover domain
+    /// separation matching `core::child_seeds` and `DoorWork::prove`.
+    fn prove_with(
+        &self,
+        claim: &Claim,
+        shape: &Descriptor,
+        edit_child_desc: Option<&Descriptor>,
+        studio_guest: Option<&Descriptor>,
+    ) -> Result<ProgramCall, String> {
+        let inst = self.place.inst;
+        self.check_claim_binding(&inst, claim)?;
+        if shape.digest() != self.shapes[self.kind.shape_index()] {
+            return Err("bound directory shape descriptor digest mismatch".into());
+        }
+        let claim_digest = claim.digest(&inst).ok_or("bound directory claim without a digest")?;
+        let seed_for = |tag: u64| -> [u8; 32] {
+            crate::solana_squared::step::wide(&h(claim_digest, [tag, 0, 0, 0]))[..32]
+                .try_into()
+                .unwrap()
+        };
+        let kind = self.kind.kind();
+        let proof = match self.kind {
+            DirectoryWorkKind::Edit => {
+                let child_exec = self.verify_edit_with(edit_child_desc)?;
+                let edit_desc = edit_child_desc.ok_or("missing directory edit child descriptor")?;
+                let child = LastWireProof::of(
+                    receivers::edit_child_program(),
+                    child_exec,
+                    receivers::EDIT_OPENING,
+                    &edit_child_room(),
+                    seed_for(1),
+                )
+                .map_err(|e| format!("prove directory_edit_child: {e:?}"))?;
+                let mut outer_arena = self.arena.clone();
+                outer_arena[10] = edit_desc
+                    .append_main_block(&mut outer_arena, &child.streams().map_err(|e| format!("{e:?}"))?)
+                    .map_err(|e| format!("directory_edit main block: {e:?}"))?;
+                let outer_exec = kind
+                    .program()
+                    .execute_with_args(kind.entry(), 0, 0, &self.terms, FUEL, self.before, outer_arena)
+                    .map_err(|e| format!("directory_edit outer VM: {e:?}"))?;
+                let s = &outer_exec.statement;
+                let room = kind.room();
+                if s.outcome != SemOutcome::Ok
+                    || s.settled_root != self.after
+                    || s.outs != self.place_outs()
+                    || !SemTileCounts::of(&outer_exec).fits(&room)
+                {
+                    return Err("directory_edit outer execution failed".into());
+                }
+                LastWireProof::of(kind.program(), outer_exec, kind.opening(), &room, seed_for(2))
+                    .map_err(|e| format!("prove directory_edit: {e:?}"))?
+            }
+            DirectoryWorkKind::Seal | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+                let exec = self.execute_outer_with(studio_guest)?;
+                LastWireProof::of(kind.program(), exec, kind.opening(), &kind.room(), seed_for(1))
+                    .map_err(|e| format!("prove bound directory leg: {e:?}"))?
+            }
+        };
+        let leg = ProvenLeg { key: self.key(), shape: shape.clone(), proof };
+        let bytes = leg.node_bytes().map_err(|e| format!("bound directory node_bytes: {e:?}"))?;
+        let call = ProgramCall::from_node_bytes(&bytes)
+            .map_err(|e| format!("bound directory ProgramCall: {e:?}"))?;
+        call.check_node(&inst, claim)
+            .map_err(|e| format!("bound directory check_node: {e:?}"))?;
+        Ok(call)
+    }
+
+    /// Produce the lane-18 [`ProgramCall`] (`SSQREG01`) for `claim` from installed descriptors.
+    pub fn prove(&self, claim: &Claim) -> Result<ProgramCall, String> {
+        let descs = Self::installed(&self.shapes)?;
+        self.prove_with(
+            claim,
+            &descs.shapes[self.kind.shape_index()],
+            Some(&descs.edit_child),
+            self.kind.guest_index().map(|i| &descs.studio_guests[i]),
+        )
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let p = &self.place;
+        let tag = self.kind.wire_tag().expect("valid DirectoryWorkKind");
+        let mut w: Vec<u64> = vec![tag, p.nonce, p.slot];
+        for r in self
+            .shapes
+            .iter()
+            .chain([&self.terms, &self.before, &self.after, &p.tx, &p.key, &p.inst])
+        {
+            w.extend(r);
+        }
+        w.push(self.arena.len() as u64);
+        w.extend(&self.arena);
+        if let Some(streams) = &self.streams {
+            for s in streams {
+                w.push(s.len() as u64);
+                w.extend(s);
+            }
+        }
+        if let Some((pre, post, child_arena)) = &self.edit_child {
+            w.extend(pre);
+            w.extend(post);
+            w.push(child_arena.len() as u64);
+            w.extend(child_arena);
+        }
+        w.into_iter().flat_map(u64::to_le_bytes).collect()
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        struct WordCursor<'a>(&'a [[u8; 8]]);
+        impl WordCursor<'_> {
+            fn next_u64(&mut self) -> Option<u64> {
+                let (first, rest) = self.0.split_first()?;
+                self.0 = rest;
+                Some(u64::from_le_bytes(*first))
+            }
+            fn root(&mut self) -> Option<Root> {
+                Some([self.next_u64()?, self.next_u64()?, self.next_u64()?, self.next_u64()?])
+            }
+            fn part(&mut self) -> Option<Vec<u64>> {
+                let n = usize::try_from(self.next_u64()?).ok().filter(|&n| n <= self.0.len())?;
+                let (head, rest) = self.0.split_at(n);
+                self.0 = rest;
+                Some(head.iter().map(|x| u64::from_le_bytes(*x)).collect())
+            }
+            fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+        let (words, []) = b.as_chunks::<8>() else { return None };
+        let mut cur = WordCursor(words);
+        let kind = DirectoryWorkKind::from_wire_tag(cur.next_u64()?)?;
+        let (nonce, slot) = (cur.next_u64()?, cur.next_u64()?);
+        let shapes = [cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?];
+        let [terms, before, after, tx, key, inst] =
+            [cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?];
+        let arena = cur.part()?;
+        let (streams, edit_child) = match kind {
+            DirectoryWorkKind::Seal => (None, None),
+            DirectoryWorkKind::Edit => {
+                let pre = cur.root()?;
+                let post = cur.root()?;
+                let child_arena = cur.part()?;
+                (None, Some((pre, post, child_arena)))
+            }
+            DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+                (Some([cur.part()?, cur.part()?, cur.part()?, cur.part()?]), None)
+            }
+        };
+        cur.is_empty().then_some(DirectoryWork {
+            kind,
+            shapes,
+            terms,
+            before,
+            after,
+            place: Place { tx, nonce, slot, key, inst },
+            arena,
+            streams,
+            edit_child,
+            ran: Arc::default(),
+        })
     }
 }
 
@@ -2240,5 +2869,191 @@ mod tests {
         let meta5 = DirectoryMeta::of_directory(&dir5, 0, ZERO, h(meta4.v2_chain, rep_d2.opening().unwrap().1[16..20].try_into().unwrap()));
         let cand_d2 = Candidate::directory(pins, bind_d2, frame4, [meta4.commitment(), meta5.commitment()], &rep_d2).unwrap();
         prove_edit_child(pins, dir_auth, cred_desc.digest(), bind_d2, frame4, cand_d2.after(), &meta4, &meta5, &rep_d2, &wit_d2, [113; 32]).unwrap().verify().unwrap();
+    }
+
+    #[test]
+    fn directory_work_wire_roundtrip_and_tamper_controls() {
+        let dir = Directory::genesis([7; 50], 10);
+        let replay = Replay::new(&dir, &Clock, &Action::SealBatch(AT.slot)).unwrap();
+        let before = Frame { directory: Frame::directory_leaf(&dir, META), studio: [11; 4], doors: [12; 4], config: PINS.config() };
+        let cand = Candidate::directory(PINS, AT, before, [META, META], &replay).unwrap();
+        let shapes: [Root; 6] = [[1; 4], [2; 4], [3; 4], [4; 4], [5; 4], [6; 4]];
+        let work = cand.seal_work(shapes).unwrap();
+        let key = ProvenKey { terms: PINS.config(), shapes: shapes.to_vec(), asset: 0 };
+        let claim = Claim::Leg {
+            tx: AT.tx,
+            key: AT.account,
+            vk: key.bound_vk(),
+            before: before.commitment(),
+            commitment: cand.after().commitment(),
+            moves: Moves::lamports(0),
+            nonce: AT.nonce,
+            slot: AT.slot,
+        };
+        let raw = work.to_bytes();
+        let restored = DirectoryWork::from_bytes(&raw).expect("seal work decodes");
+        restored.check_with(&AT.instance, &claim, None, None).unwrap();
+
+        // Constructor-produced work with unregistered shapes must NEVER pass production `check()`.
+        assert!(
+            work.check(&AT.instance, &claim).is_err(),
+            "constructor-produced work with unregistered shapes must fail installed-registry check"
+        );
+
+        // Refuses wrong claim, 1-byte and whole-word truncation, trailing words, unknown kind tag, OOM length, and tampered arena.
+        let mut wrong_claim = claim.clone();
+        if let Claim::Leg { slot, .. } = &mut wrong_claim { *slot += 1; }
+        assert!(restored.check_with(&AT.instance, &wrong_claim, None, None).is_err());
+        assert!(DirectoryWork::from_bytes(&raw[..raw.len() - 1]).is_none());
+        assert!(DirectoryWork::from_bytes(&raw[..raw.len() - 8]).is_none());
+        let mut trailing = raw.clone();
+        trailing.extend_from_slice(&0u64.to_le_bytes());
+        assert!(DirectoryWork::from_bytes(&trailing).is_none());
+        let mut bad_kind = raw.clone();
+        bad_kind[0..8].copy_from_slice(&99u64.to_le_bytes());
+        assert!(DirectoryWork::from_bytes(&bad_kind).is_none());
+        let mut oom = raw.clone();
+        let arena_len_off = (3 + 12 * 4) * 8;
+        oom[arena_len_off..arena_len_off + 8].copy_from_slice(&(u64::MAX / 2).to_le_bytes());
+        assert!(DirectoryWork::from_bytes(&oom).is_none());
+        let mut tampered = raw.clone();
+        let mid = arena_len_off + 8 + 64;
+        tampered[mid] ^= 1;
+        let bad_work = DirectoryWork::from_bytes(&tampered).expect("tampered seal still parses");
+        assert!(bad_work.check_with(&AT.instance, &claim, None, None).is_err());
+
+        // Edit work canonical child-arena length, header binding, and tamper rejection.
+        let edit_dir = Directory::genesis([7; 50], 10);
+        let edit_act = Action::AdvanceClock(AT.slot);
+        let edit_rep = Replay::new(&edit_dir, &Clock, &edit_act).unwrap();
+        let mut edit_after = edit_dir.clone();
+        edit_after.step(&Clock, &edit_act).unwrap();
+        let meta0 = DirectoryMeta::of_directory(&edit_dir, 0, ZERO, ZERO);
+        let meta1 = DirectoryMeta::of_directory(
+            &edit_after,
+            0,
+            ZERO,
+            h(meta0.v2_chain, edit_rep.opening().unwrap().1[16..20].try_into().unwrap()),
+        );
+        let dir_auth = dir_authority_with_roster_digest(
+            &[7; 50],
+            &Clock.home(),
+            crate::solana_squared::oblivious_directory_account::LeasePolicy::DISABLED,
+            crate::solana_squared::oblivious_directory_account::ReceiptRoster::EMPTY.commitment(),
+        );
+        let cred_shape = [88; 4];
+        let edit_desc = crate::solana_squared::step::last_wire::tests::descriptor("directory_edit_child");
+        let edit_pins = Pins {
+            authority: authority_root(dir_auth, cred_shape),
+            edit: edit_desc.digest(),
+            gate: [5; 4],
+            studio: [6; 4],
+        };
+        let edit_before = Frame {
+            directory: Frame::directory_leaf(&edit_dir, meta0.commitment()),
+            studio: [11; 4],
+            doors: [12; 4],
+            config: edit_pins.config(),
+        };
+        let edit_cand = Candidate::directory(
+            edit_pins,
+            AT,
+            edit_before,
+            [meta0.commitment(), meta1.commitment()],
+            &edit_rep,
+        ).unwrap();
+        let edit_wit = EditWitness::from_action(
+            &edit_dir,
+            &edit_after,
+            &edit_act,
+            Clock.home(),
+            crate::solana_squared::oblivious_directory_account::LeasePolicy::DISABLED,
+            crate::solana_squared::oblivious_directory_account::ReceiptRoster::EMPTY,
+            ZERO,
+            ZERO,
+        ).unwrap();
+        let (cpre, cpost, carena) = build_edit_child_arena(
+            edit_pins,
+            dir_auth,
+            cred_shape,
+            AT,
+            edit_before,
+            edit_cand.after(),
+            &meta0,
+            &meta1,
+            &edit_rep,
+            &edit_wit,
+        ).unwrap();
+        let edit_work = edit_cand.edit_work(shapes, &edit_desc, cpre, cpost, carena.clone()).unwrap();
+        let edit_key = ProvenKey { terms: edit_pins.config(), shapes: shapes.to_vec(), asset: 0 };
+        let edit_claim = Claim::Leg {
+            tx: AT.tx,
+            key: AT.account,
+            vk: edit_key.bound_vk(),
+            before: edit_before.commitment(),
+            commitment: edit_cand.after().commitment(),
+            moves: Moves::lamports(0),
+            nonce: AT.nonce,
+            slot: AT.slot,
+        };
+        let edit_raw = edit_work.to_bytes();
+        assert!(edit_raw.len() < (4 << 20), "edit work bytes {}", edit_raw.len());
+        let edit_restored = DirectoryWork::from_bytes(&edit_raw).expect("edit work decodes");
+        edit_restored.check_with(&AT.instance, &edit_claim, Some(&edit_desc), None).unwrap();
+        assert!(DirectoryWork::from_bytes(&edit_raw[..edit_raw.len() - 8]).is_none());
+        // Extra trailing words inside child_arena must be refused by canonical length check.
+        let mut extra_child = carena.clone();
+        extra_child.push(0);
+        assert!(edit_cand.edit_work(shapes, &edit_desc, cpre, cpost, extra_child).is_err());
+        // Tampered child padding word must be refused.
+        let mut bad_pad = carena;
+        bad_pad[381] = 1;
+        assert!(edit_cand.edit_work(shapes, &edit_desc, cpre, cpost, bad_pad).is_err());
+        // Wrong child_post must be refused.
+        assert!(edit_cand.edit_work(shapes, &edit_desc, cpre, [cpost[0] ^ 1, cpost[1], cpost[2], cpost[3]], edit_work.edit_child.as_ref().unwrap().2.clone()).is_err());
+
+        // Studio wire codec boundary controls across all four tags (2..=5: StudioMove, StudioMint(0..3)):
+        // roundtrip, truncation, OOM corruption on each of the four stream lengths, and trailing words.
+        for studio_kind in [
+            DirectoryWorkKind::StudioMove,
+            DirectoryWorkKind::StudioMint(0),
+            DirectoryWorkKind::StudioMint(1),
+            DirectoryWorkKind::StudioMint(2),
+        ] {
+            let swork = DirectoryWork {
+                kind: studio_kind,
+                shapes,
+                terms: PINS.config(),
+                before: [1; 4],
+                after: [2; 4],
+                place: AT.place(),
+                arena: vec![10, 20, 30, 40],
+                streams: Some([vec![1, 2], vec![3, 4, 5], vec![6], vec![7, 8, 9, 10]]),
+                edit_child: None,
+                ran: Arc::default(),
+            };
+            let sraw = swork.to_bytes();
+            let sback = DirectoryWork::from_bytes(&sraw).expect("studio work decodes");
+            assert_eq!(sback.kind(), studio_kind);
+            assert_eq!(sback.to_bytes(), sraw);
+            // Unaligned and truncated frames rejected.
+            assert!(DirectoryWork::from_bytes(&sraw[..sraw.len() - 1]).is_none());
+            assert!(DirectoryWork::from_bytes(&sraw[..sraw.len() - 8]).is_none());
+            // Trailing word after the fourth stream rejected.
+            let mut strail = sraw.clone();
+            strail.extend_from_slice(&0u64.to_le_bytes());
+            assert!(DirectoryWork::from_bytes(&strail).is_none());
+            // Corrupting each of the four stream lengths to an OOM count must be rejected.
+            let mut off = (3 + 12 * 4 + 1 + swork.arena.len()) * 8;
+            for s in swork.streams.as_ref().unwrap() {
+                let mut bad = sraw.clone();
+                bad[off..off + 8].copy_from_slice(&(u64::MAX / 2).to_le_bytes());
+                assert!(DirectoryWork::from_bytes(&bad).is_none());
+                // Also test truncating inside each stream.
+                assert!(DirectoryWork::from_bytes(&sraw[..off + 8]).is_none());
+                off += (1 + s.len()) * 8;
+            }
+            assert_eq!(off, sraw.len());
+        }
     }
 }

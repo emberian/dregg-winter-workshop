@@ -3546,7 +3546,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Door(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Door(_) | Proof::Directory(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3563,6 +3563,8 @@ pub(crate) enum Inside<'a> {
     Door(usize, &'a closing::credential_door::DoorWork),
     /// Only in a draft, before the producer has made the bound proof.
     Pending(usize, &'a Descriptor, &'a closing::ProvenKey),
+    /// A leg of the account of names and pieces, which [`prove_span`] makes a program's proof of first.
+    Directory(usize, &'a closing::directory::DirectoryWork),
     Issue(usize, &'a Issue),
     /// A move of an agent, which whoever proves the batch proves from what the move is.
     Agent(usize, &'a agent::AgentLeg),
@@ -3614,6 +3616,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
             Proof::ProvedAgent(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Agent(at, l)),
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
             Proof::Door(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Door(at, w)),
+            Proof::Directory(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Directory(at, w)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
@@ -3720,11 +3723,11 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                 program_seed += 2;
                 left.drain(place..place + issue.count());
             }
-            Inside::Program(at, _) | Inside::Door(at, _) | Inside::Agent(at, _) => {
+            Inside::Program(at, _) | Inside::Door(at, _) | Inside::Directory(at, _) | Inside::Agent(at, _) => {
                 let place = left.binary_search(&at).map_err(|_| "missing program claim")?;
                 let of = claim(at)?;
                 let mut closes = vec![Closes::Left; left.len()];
-                let (door, agent);
+                let (door, named, agent);
                 closes[place] = match *item {
                     Inside::Program(_, call) => Closes::Transmitted(of, call),
                     Inside::Door(_, work) => {
@@ -3734,6 +3737,11 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                         }
                         door.check_node(&tape.inst, of)?;
                         Closes::Transmitted(of, &door)
+                    }
+                    Inside::Directory(_, work) => {
+                        named = on_device(gpu, || work.prove(of))??;
+                        named.check_node(&tape.inst, of)?;
+                        Closes::Transmitted(of, &named)
                     }
                     Inside::Agent(_, leg) => {
                         let (shape, own) = (agent_descriptor()?, seed(program_seed));

@@ -220,9 +220,9 @@ const NOT_HERE: [(&str, &str); 33] = [
     ("wallet_authority", "this front does not pass it on: it goes to a node of the network"),
     ("port_turn", "a turn of a wallet's port goes to /custody/port"),
 ];
-/// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
-/// piece 0.9 to 1.05 MB.
-pub const MOST: usize = 2 << 20;
+/// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and a bound Studio
+/// mint carries both the collection proof (~1.05 MB hex) and its hiding word-circuit proof (~0.95 MB hex).
+pub const MOST: usize = 4 << 20;
 /// A ticket that is used once. Each asker has one of its own, and each that is given is gone, so it is counted as an action is.
 pub const TICKET: &str = "/ggm/ticket";
 /// Response header added to `GET /status` when the front has a configured follower serving `/exit.ssq`.
@@ -997,6 +997,13 @@ follower = "http://127.0.0.1:18994"
         assert_eq!(limits.admit("::ffff:192.0.2.1".parse().unwrap(), &request("/credentials/enroll")).err().unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(limits.admit(b, &request("/faucet")).is_ok());
         assert!(limits.known.lock().unwrap().bodies.is_empty());
+        // Bound Studio Bloom mints carry both given_hex (~1.05 MB) and word_proof_hex (~0.95 MB, up to ~2.4 MB at Standard128).
+        let bound_mint = OnionRequest {
+            body: format!(r#"{{"kind":"piece","given_hex":"{}","word_proof_hex":"{}"}}"#, "0".repeat(1_200_000), "0".repeat(1_000_000)).into_bytes(),
+            ..request("/submit")
+        };
+        assert!(bound_mint.body.len() > (2 << 20) && bound_mint.body.len() < MOST);
+        assert!(limits.admit(a, &bound_mint).is_ok());
         let big = OnionRequest { body: vec![0; MOST + 1], ..request("/swap") };
         assert_eq!(limits.admit(a, &big).err().unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     }

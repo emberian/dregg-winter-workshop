@@ -117,7 +117,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
         .expect("ben must open the newly minted private piece");
     assert_eq!(minted_batch.batch.claims().len(), 1);
     assert_eq!(minted_batch.proofs.len(), 1);
-    assert!(matches!(minted_batch.proofs[0], Proof::Proven(_)) && is_taken_in(&minted_batch.proofs[0]));
+    assert!(matches!(minted_batch.proofs[0], Proof::Directory(_)) && is_taken_in(&minted_batch.proofs[0]));
     assert!(OnL1::of(&t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap().is_none());
     all_shown(&mut t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap();
 
@@ -157,7 +157,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     );
     assert_eq!(a.batch.claims().len(), 1);
     assert_eq!(a.proofs.len(), 1);
-    assert!(matches!(a.proofs[0], Proof::Proven(_)) && is_taken_in(&a.proofs[0]));
+    assert!(matches!(a.proofs[0], Proof::Directory(_)) && is_taken_in(&a.proofs[0]));
     assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none(), "leaked external claim");
     all_shown(&mut t.member, a.batch.claims(), &a.proofs).unwrap();
 
@@ -169,20 +169,45 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     wrong.studio = std::sync::Arc::new(names::studio());
     assert!(DeskState::from_bytes(&t.member, &wrong.to_bytes()).is_err());
 
-    // 7. Negative controls on BOTH Mint & Handover `ProgramCall` (`SSQREG01`):
-    for (label, batch) in [("studio_mint_bound", &minted_batch), ("studio_move_bound", &a)] {
-        let Proof::Proven(call) = &batch.proofs[0] else { unreachable!() };
+    // 7. Wire roundtrip & negative controls on BOTH Mint & Handover `DirectoryWork` + `ProgramCall`:
+    //    `DirectoryWork` stays fast during batch assembly and proves inside `ProverJob::Child`
+    //    (`core::prove_span`), while refusing tampered work, cross-claim replay, and omitted proofs.
+    for (label, batch, other) in [
+        ("studio_mint_bound", &minted_batch, &a),
+        ("studio_move_bound", &a, &minted_batch),
+    ] {
+        let encoded_work = encode_claim_proof(&batch.proofs[0]).unwrap();
+        let decoded = crate::wire::decode_claim_proof(&encoded_work).expect("DirectoryWork roundtrip");
+        let Proof::Directory(work) = decoded else { panic!("expected Proof::Directory for {label}") };
+        work.check(&batch.tape.inst, &batch.batch.claims()[0]).unwrap();
+        assert!(
+            work.check(&other.tape.inst, &other.batch.claims()[0]).is_err(),
+            "{label} DirectoryWork must refuse another batch's claim"
+        );
+        let mut mutated_work = work.to_bytes();
+        let mid = mutated_work.len() / 2;
+        mutated_work[mid] ^= 1;
+        assert!(
+            panzk_zkvm::solana_squared::step::closing::directory::DirectoryWork::from_bytes(&mutated_work)
+                .is_none_or(|bad_w| bad_w.check(&batch.tape.inst, &batch.batch.claims()[0]).is_err()),
+            "1-bit mutated {label} DirectoryWork must be rejected"
+        );
+        let unclosed = crate::core::prove_span(&batch.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
+        assert_eq!(unclosed.claims.len(), 1, "omitting Proof::Directory for {label} must leave the claim unclosed");
+    }
+    // Also check 1-bit mutation of the emitted `SSQREG01` `ProgramCall` directly on `studio_move_bound`.
+    {
+        let Proof::Directory(move_work) = &a.proofs[0] else { unreachable!() };
+        let call = move_work.prove(&a.batch.claims()[0]).unwrap();
         let mut mutated_call = call.node_bytes();
         let mid = mutated_call.len() / 2;
         mutated_call[mid] ^= 1;
         assert!(
             ProgramCall::from_node_bytes(&mutated_call)
-                .and_then(|c| c.check_node(&batch.tape.inst, &batch.batch.claims()[0]))
+                .and_then(|c| c.check_node(&a.tape.inst, &a.batch.claims()[0]))
                 .is_err(),
-            "1-bit mutated {label} ProgramCall must be rejected"
+            "1-bit mutated studio_move_bound ProgramCall must be rejected"
         );
-        let unclosed = crate::core::prove_span(&batch.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
-        assert_eq!(unclosed.claims.len(), 1, "omitting Proof::Proven for {label} must leave the claim unclosed");
     }
 
     // 8. Prove batch 0 (empty), batch 1 (private Mint via `studio_mint_bound`), and batch 2

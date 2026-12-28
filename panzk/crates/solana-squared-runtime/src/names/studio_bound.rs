@@ -19,7 +19,7 @@ use panzk_zkvm::solana_squared::step::claims::Claim;
 use panzk_zkvm::solana_squared::step::closing::directory::{
     Binding, Candidate, Frame, handover_streams, mint_streams,
 };
-use panzk_zkvm::solana_squared::step::closing::{Place, ProgramCall, ProvenLeg};
+use panzk_zkvm::solana_squared::step::closing::Place;
 use panzk_zkvm::solana_squared::evidence::Proof;
 use panzk_zkvm::solana_squared::step::{Auth, Batch, Moves, Root, StepLeg, Transaction, wide};
 use panzk_zkvm::solana_squared::Digest;
@@ -144,13 +144,6 @@ pub(crate) struct PendingStudio {
 
 fn studio_salt(seq: u64, nonce: u64, slot: u64) -> Root {
     [seq, super::SALT, nonce, (slot << 8) | 5]
-}
-
-fn studio_seed(entropy: [u8; 32], seq: u64, idx: usize) -> [u8; 32] {
-    super::short_digest(
-        b"solana-squared.bound-studio-move/v1",
-        &[&entropy, &seq.to_le_bytes(), &(idx as u64).to_le_bytes()],
-    )
 }
 
 /// Admit a Studio mint (`Given::New`) or handover (`Given::On`) onto a bound-key
@@ -283,17 +276,14 @@ pub(crate) fn prepare_studio(
     ))
 }
 
-/// Prove one `PendingStudio` (`{agate,bloom,weave}/verifier.desc` -> `studio_mint_bound`
-/// or `move/verifier.desc` -> `studio_move_bound` -> `ProgramCall` (`SSQREG01`)) and validate
-/// `ProgramCall::check_node` for `ClosingBook` lane 18.
-pub(crate) fn prove_studio(
+/// Build the VM-verified [`Proof::Directory`] (`DirectoryWork`) for one `PendingStudio`
+/// (`studio_mint_bound` or `studio_move_bound`) so batch assembly stays fast and `prove_span`
+/// generates the lane-18 `ProgramCall` (`SSQREG01`) off the actor thread.
+pub(crate) fn show_studio(
     env: &BoundDirectoryEnv,
     inst: &Root,
     claim: &Claim,
     pending: &PendingStudio,
-    seq: u64,
-    idx: usize,
-    entropy: [u8; 32],
 ) -> Result<Proof, String> {
     let cand = Candidate::studio(
         env.pins,
@@ -307,30 +297,21 @@ pub(crate) fn prove_studio(
     if cand.after() != pending.after_frame {
         return Err("bound Studio post-frame disagrees".into());
     }
-    let (guest, parent) = match &pending.leg.action {
+    let (guest_idx, guest) = match &pending.leg.action {
         CollectionMove::Mint(m) => (
+            m.piece.kind,
             env.descs
                 .drawings
                 .get(usize::from(m.piece.kind))
                 .ok_or("unknown Studio drawing program")?,
-            &env.descs.shapes[5],
         ),
-        CollectionMove::Transfer(_) => (&env.descs.move_desc, &env.descs.shapes[4]),
+        CollectionMove::Transfer(_) => (3u8, &env.descs.move_desc),
     };
-    let outer = cand
-        .prove_studio(guest, &pending.streams, studio_seed(entropy, seq, idx))
-        .map_err(|e| format!("prove Studio: {e:?}"))?;
-    let leg = ProvenLeg {
-        key: env.key.clone(),
-        shape: parent.clone(),
-        proof: outer,
-    };
-    let bytes = leg
-        .node_bytes()
-        .map_err(|e| format!("Studio node_bytes: {e:?}"))?;
-    let call = ProgramCall::from_node_bytes(&bytes)
-        .map_err(|e| format!("Studio ProgramCall: {e:?}"))?;
-    call.check_node(inst, claim)
-        .map_err(|e| format!("Studio check_node: {e:?}"))?;
-    Ok(Proof::Proven(Box::new(call)))
+    let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+    let work = cand
+        .studio_work(shapes, guest_idx, guest, pending.streams.clone())
+        .map_err(|e| format!("bound Studio work: {e:?}"))?;
+    work.check(inst, claim)
+        .map_err(|e| format!("bound Studio work check: {e}"))?;
+    Ok(Proof::Directory(Box::new(work)))
 }
