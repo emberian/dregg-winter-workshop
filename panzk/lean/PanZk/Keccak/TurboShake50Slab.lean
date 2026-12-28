@@ -37,6 +37,81 @@ def turbo50 (msg : List UInt8) : List (BitVec 64) :=
 
 @[simp] theorem turbo50_length (msg : List UInt8) : (turbo50 msg).length = 7 := rfl
 
+/-! ## Execution
+
+The specification composes functions from lanes to words. Direct
+evaluation of one final lane can traverse each earlier round many
+times. Retain all 25 results after each round and use an array for the
+message. The fallback preserves the function even outside the state.
+The compiler substitution is proved for all messages. -/
+
+private structure Snapshot where
+  words : Vector (BitVec 64) 25
+  outside : Nat → BitVec 64
+
+private def save (f : Nat → BitVec 64) : Snapshot :=
+  ⟨Vector.ofFn (fun i => f i.val), f⟩
+
+private def Snapshot.get (s : Snapshot) (i : Nat) :=
+  if h : i < 25 then s.words[i] else s.outside i
+
+private theorem get_save (f : Nat → BitVec 64) : (save f).get = f := by
+  funext i
+  by_cases h : i < 25 <;> simp [save, Snapshot.get, h]
+
+private def evalRounds (s : Snapshot) (is : List Nat) :=
+  is.foldl (fun t i => save (keccakRoundBV (rc12 i) t.get)) s
+
+private theorem evalRounds_eq (s : Snapshot) (is : List Nat) :
+    (evalRounds s is).get = is.foldl (fun t i => keccakRoundBV (rc12 i) t) s.get := by
+  unfold evalRounds
+  induction is generalizing s with
+  | nil => rfl
+  | cons i is ih => simp only [List.foldl_cons, ih, get_save]
+
+private def evalState (P : Nat → UInt8) : Nat → Snapshot
+  | 0 => save fun _ => 0#64
+  | k + 1 => evalRounds (save (absorbLimbs (evalState P k).get P k)) (List.range 12)
+
+private theorem evalState_eq (P : Nat → UInt8) (n : Nat) : (evalState P n).get = state P n := by
+  induction n with
+  | zero => rw [evalState, get_save, state]
+  | succ n ih => rw [evalState, evalRounds_eq, get_save, ih, state]; rfl
+
+private theorem indexed : ∀ (xs : List UInt8) (i : Nat), xs[i]?.getD 0 = byteAt xs i
+  | [], _ => rfl
+  | _ :: _, 0 => rfl
+  | _ :: xs, i+1 => indexed xs i
+
+private def evalPad (msg : List UInt8) : Nat → UInt8 :=
+  let a := msg.toArray
+  let n := a.size
+  let last := lastByte n
+  fun i => a[i]?.getD 0 ^^^ (if i = n then 0x1F else 0) ^^^ (if i = last then 0x80 else 0)
+
+private theorem evalPad_eq (msg : List UInt8) : evalPad msg = pad msg := by
+  funext i
+  simp [evalPad, indexed, pad, padAt]
+
+private def evalDigest (msg : List UInt8) : List (BitVec 64) :=
+  let s := (evalState (evalPad msg) (blocks msg.length)).get
+  [s 0, s 1, s 2, s 3, s 4, s 5, s 6 &&& 0xFFFF#64]
+
+@[csimp] theorem turbo50_eval : turbo50 = evalDigest := by
+  funext msg
+  simp only [turbo50, evalDigest, evalPad_eq, evalState_eq]
+
+-- Same empty and three-block vectors as Dsig.Compiler.FutamuraSlabEmit.
+private def limbs50 (d : BitVec 400) :=
+  (List.range 7).map fun i => BitVec.ofNat 64 (d.toNat >>> (64*i))
+
+#guard evalDigest [] == limbs50
+  0xba2f007fdd06df326beb60ea912ee1c0ed11dbe7f8189af53510c663662cdc9576c513ae05f967ec02781c87eaaf9d327a36#400
+#guard evalDigest ((List.range 289).map fun i => UInt8.ofNat (i % 251)) == limbs50
+  0x2cfe166311805860784bebe6b7e8837b5ee3cacf0593cdd4b9be75dfc631de2f881057c9fd727384c0240478908edb10b866#400
+
+#assert_std_axioms turbo50_eval
+
 /-! ## The padded message as linear forms -/
 
 theorem byteAt_zeros (n p : Nat) : byteAt ((List.replicate n 0#64).flatMap le8) p = 0 := by

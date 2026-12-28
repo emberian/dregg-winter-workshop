@@ -101,6 +101,25 @@ def replayAt (p : Prior) (mem : Heap) (data : Dg) (s : FlowStepSchedule) (r : Ro
   replayState compress permute mem (frameAt mem) (beforeAt mem) p.terms p.pre (orderRows mem permute)
     (editsAt mem permute) p.ladder s r.idx (r.execution p data).2
 
+/-- During a standalone replay also check the intermediate digests,
+even before the order verifier supplies the proof of the fields. -/
+def digestFrom (mem : Heap) : Dg → List SRec → Option Dg
+  | prev, [] => some prev
+  | prev, r :: rs =>
+    let next := chainFrom compress prev (fields mem r)
+    if recAt mem r.ret = next then digestFrom mem next rs else none
+
+theorem digestFrom_eq (mem : Heap) (prev : Dg) (rs : List SRec) {d : Dg}
+    (h : digestFrom mem prev rs = some d) :
+    chainFrom compress prev (rs.flatMap (fields mem)) = d := by
+  induction rs generalizing prev with
+  | nil => exact Option.some.inj h
+  | cons r rs ih =>
+    rw [digestFrom] at h
+    obtain ⟨_, rest⟩ := guards_passed h
+    rw [List.flatMap_cons, chainFrom, List.foldl_append]
+    exact ih _ rest
+
 def step (book : List UInt8) (p : Prior) (mem : Heap) (data : Dg) (s : FlowStepSchedule) :
     Option Effect :=
   if fitsArena mem && frameOK p mem && windowOK p.joint p.seq && validPool compress book p data &&
@@ -108,7 +127,9 @@ def step (book : List UInt8) (p : Prior) (mem : Heap) (data : Dg) (s : FlowStepS
     (route p data (reserveAt mem) s).bind fun r =>
       if routeCheck compress p mem s r data then
         (replayAt p mem data s r).bind fun out =>
-          if balanced p data r out.2.2 then some ⟨r, out.1, out.2.1, out.2.2⟩ else none
+          if balanced p data r out.2.2 &&
+              decide (digestFrom mem Dg.zero (orderRows mem permute) = some out.1) then
+            some ⟨r, out.1, out.2.1, out.2.2⟩ else none
       else none
   else none
 
@@ -122,6 +143,7 @@ structure Applied (book : List UInt8) (p : Prior) (mem : Heap) (data : Dg) (s : 
   selected : route p data (reserveAt mem) s = some e.chosenRoute
   priced : routeCheck compress p mem s e.chosenRoute data = true
   replayed : replayAt p mem data s e.chosenRoute = some (e.digest, e.post, e.result)
+  digest : Book.chain compress ((orderRows mem permute).flatMap (fields mem)) = e.digest
   money : e.result.movement.d0 + (e.chosenRoute.delta p data).1 + p.fee.toNat = 0
   goods : e.result.movement.d1 + (e.chosenRoute.delta p data).2 = 0
 
@@ -136,9 +158,11 @@ theorem applied {book : List UInt8} {p : Prior} {mem : Heap} {data : Dg} {s : Fl
   obtain ⟨⟨dg, post, res⟩, rep, h⟩ := Option.bind_eq_some_iff.mp h
   obtain ⟨bal, h⟩ := guards_passed h
   cases Option.some.inj h
-  obtain ⟨money, goods⟩ := of_decide_eq_true bal
-  exact ⟨arena, frame, window, venue, old, pick, priced, rep, money, goods⟩
+  obtain ⟨conserved, dgEq⟩ := Bool.and_eq_true_iff.mp bal
+  obtain ⟨money, goods⟩ := of_decide_eq_true conserved
+  exact ⟨arena, frame, window, venue, old, pick, priced, rep,
+    digestFrom_eq _ _ _ (of_decide_eq_true dgEq), money, goods⟩
 
-#assert_std_axioms permute_ok compress_ok record_ok applied
+#assert_std_axioms permute_ok compress_ok record_ok digestFrom_eq applied
 
 end PanZk.Zkvm.SolanaSquared.Pool5FlowClear
