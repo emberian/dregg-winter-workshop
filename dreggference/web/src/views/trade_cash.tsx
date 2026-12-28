@@ -30,6 +30,7 @@ import {
   PrivacyShutter,
   TheoremChip,
   doing,
+  onceOpen,
 } from "../ui";
 import { watchProposal } from "../lib/next_proposal";
 import { Cash, privateOrders } from "./cash";
@@ -71,7 +72,7 @@ function Actions(p: ObjectActions) {
       return of && (kind === "balance" || address === of.account);
     };
     const proposal = watchProposal(chain, () => kind === "notes" && !!current() && privateOrders(chain));
-    const stop = proposal.stop;
+    const stop = proposal.stop, split = onceOpen(() => privateOrders(chain));
     const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>
       <Show when={kind === "balance"}><h1>Private notes</h1></Show>
@@ -88,7 +89,7 @@ function Actions(p: ObjectActions) {
         <a href="#/network/sealed">Private order window</a>
         <Show when={chain.runs().credentials}><a href="#/apps/credentials">Credential requirements</a></Show>
       </nav></Show>
-      <Show when={kind === "notes" && privateOrders(chain) && reserves()}>{pool =>
+      <Show when={kind === "notes" && split() && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
           <FlowCurveInstrument chain={chain} session={session} pool={pool()} stop={stop()} />
         </Tool>
@@ -212,6 +213,7 @@ function FlowCurveInstrument(p: Desk & { stop?: string | undefined; pool: { lamp
     const useKeeper = keeper();
     const network = p.chain.network(), tranches = flowTranches(), sell = sellTokens();
     if (!hasLiveFlow()) throw new Error("This network cannot take private orders.");
+    if (!privateOrders(p.chain)) throw new Error("The newest batch is not verified yet. Try again in a moment.");
     if (p.stop) throw new Error(p.stop);
     if (!tranches.length || paused()) throw new Error(amountError() ?? "Review the order breakdown before submitting.");
     if (!p.session.me()) await p.session.start("new");
@@ -397,7 +399,7 @@ function FlowCurveInstrument(p: Desk & { stop?: string | undefined; pool: { lamp
               <p class="fine">Each order goes separately and may fill independently.</p>
               <Show when={p.stop}><p class="fine" role="status">{p.stop}</p></Show>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
-                busy="Sending orders…" disabled={!!p.stop || !flowTranches().length || paused()} />
+                busy="Sending orders…" disabled={!!p.stop || !privateOrders(p.chain) || !flowTranches().length || paused()} />
               <Show when={receipts().length}><ol aria-label="Order receipts" aria-live="polite">
                 <For each={receipts()}>{receipt => <li>{receipt}</li>}</For>
               </ol></Show>

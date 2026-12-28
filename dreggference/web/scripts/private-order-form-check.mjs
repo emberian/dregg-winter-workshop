@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// After each batch the page counts private orders as unavailable until its light client has the batch too. The form of a private order stays through that,
+// with what was typed and with what came of an order that was under way; it sends nothing meanwhile.
+import test from "node:test";
+import { createServer } from "vite";
+const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
+
+test("a private order's form keeps its draft and its answer when a batch comes", async t => {
+  const server = await createServer({
+    optimizeDeps: { include: ["@wallet-standard/core"] },
+    server: { port: 0, strictPort: false, host: "127.0.0.1", hmr: false },
+    plugins: [{
+      name: "private-order-form", enforce: "pre",
+      resolveId(source, importer) {
+        if (!importer?.endsWith("/views/cash.tsx")) return;
+        if (source === "../lib/settlement") return "\0readiness";
+        if (source === "../flow-order") return "\0quotes";
+      },
+      load(id) {
+        if (id === "\0readiness") return 'export const actionMethod = () => window.verified() ? "proof" : "unknown", flowProof = () => true;';
+        if (id === "\0quotes") return "export const lotSize = () => 1n, flowQuote = (_, sell, n) => ({ pays: n * 2n }), flowLot = () => ({ cost: 1n }), flowLimit = () => ({ fee: 5000n });";
+      },
+      transform(code, id) {
+        if (id.endsWith("/views/trade_cash.tsx")) return code + '\nexport { createSignal } from "solid-js"; export { render } from "solid-js/web";';
+      },
+    }],
+  });
+  t.after(() => server.close());
+  await server.listen();
+  const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), errors = [];
+  page.on("pageerror", e => errors.push(e));
+  await page.route(origin + "/test", route => route.fulfill({ contentType: "text/html", body: "<main></main>" }));
+  await page.route(u => u.origin !== origin, route => route.abort());
+  await page.goto(origin + "/test");
+  const passed = await page.evaluate(async () => {
+    const { render, createSignal, TradeCash } = await import("/src/views/trade_cash.tsx");
+    const root = document.querySelector("main"), passed = [], sent = [];
+    const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+    const check = (why, ok) => { if (!ok) throw Error(why + " | " + root.innerText.slice(0, 900)); passed.push(why); };
+    // Whatever the form asks that this test says nothing of is an empty answer.
+    const answers = of => new Proxy(of, { get: (x, k) => k in x ? x[k] : () => undefined });
+    const [verified, setVerified] = createSignal(true);
+    window.verified = verified;
+    const account = "11".repeat(32), state = { batches: "7", commitment: "c", light: "l", pool: { lamports: "1000000000000", tokens: "1000000000000" }, of: { account, asset: "5", recordsWhole: true, records: [] } };
+    const network = { name: "Test", vault: "v", instance: "i", anchor: "a", flow: {} }, link = { is: "up" };
+    const chain = answers({ url: () => "http://node", network: () => network, state: () => state, status: () => ({}), link: () => link, light: () => undefined, runs: () => ({}) });
+    const view = { account: {}, batch: undefined, activity: [], names: [], notes: [{ asset: "0", amount: "15000000", spent: false }] };
+    const me = { address: "wallet", publicKey: "bb".repeat(32) };
+    let answer;
+    const session = answers({
+      me: () => me, view: () => view, asset: () => "5", showing: () => true, elsewhere: () => false, hasExtension: () => false,
+      actEntry: () => new Promise((resolve, reject) => { sent.push(1); answer = { resolve, reject }; }),
+    });
+    const drop = render(() => TradeCash({ chain, session, kind: "notes", address: account }), root);
+    await tick();
+    const give = () => root.querySelector('input[aria-label="Give"]'), go = () => [...root.querySelectorAll(".go button")].find(b => /^(Swap|Approve)/.test(b.innerText));
+    const batch = async () => { setVerified(false); await tick(); };
+    check("the form is there", give() && go());
+    give().value = "0.01"; give().dispatchEvent(new InputEvent("input", { bubbles: true })); await tick();
+    const first = give();
+    await batch();
+    check("a draft stays while the newest batch is not verified", give() === first && give().value === "0.01");
+    check("nothing can be sent meanwhile", go().disabled);
+    setVerified(true); await tick();
+    check("the draft can be sent once it is", give() === first && give().value === "0.01" && !go().disabled);
+    go().click(); await tick();
+    check("one order went to the wallet", sent.length === 1);
+    await batch(); setVerified(true); await tick();
+    answer.resolve({ status: "unconfirmed", detail: "The node has your order." }); await tick();
+    const outcome = () => root.querySelector('.outcome[data-is="unconfirmed"]');
+    check("its answer is shown though a batch came while it was under way", outcome()?.innerText.includes("The node has your order."));
+    await batch(); setVerified(true); await tick();
+    check("and stays when the next batch comes", outcome()?.innerText.includes("The node has your order.") && sent.length === 1);
+    drop();
+    return passed;
+  });
+  for (const why of passed) t.diagnostic(why);
+  if (errors.length) throw errors[0];
+});
