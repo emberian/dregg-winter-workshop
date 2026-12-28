@@ -3227,7 +3227,7 @@ impl Sequencer {
     }
 
     /// Send a proposal that is in the log.
-    fn launch(&mut self, c: &Common, wal: &mut Wal, p: Proposal, waiting: Vec<Waiting>) -> Result<Effects, String> {
+    fn launch(&mut self, c: &mut Common, wal: &mut Wal, p: Proposal, waiting: Vec<Waiting>) -> Result<Effects, String> {
         let public = PublicPart::from_bytes(p.public.as_slice())?;
         let f = Self::flight(c, p, public, None, waiting)?;
         let p = &f.p;
@@ -3244,6 +3244,7 @@ impl Sequencer {
             (f.public.summed(), f.public.open_tickets.iter().map(|n| tickets::place(*n)).collect())
         });
         let seq = f.p.blind.lane.seq;
+        c.clear_sealed_replies();
         self.flight = Some(f);
         if let Some((orders, tickets)) = sealed {
             self.are_spent(wal, seq, orders, tickets)?;
@@ -3291,7 +3292,7 @@ impl Sequencer {
             // round only when we can change the openings. The logged round survives restart.
             let save_last = self.turn.is_none() && f.p.round + 2 == c.manifest.max_rounds
                 && u64::from(f.p.round) >= super::forced::BARE_FROM && f.public.items.is_empty() && !f.public.sealed();
-            if lacks_list || !self.head.sealed.is_empty() && (!save_last || c.can_add_opening(&self.head, &f.public)) {
+            if lacks_list || !self.head.sealed.is_empty() && (!save_last || c.replace_for_openings(&self.head, &f.public)) {
                 let f = self.flight.take().expect("an unsealed proposal");
                 self.replacement = Some((self.head.seq, f.p.round + 1));
                 self.offered.1.clear();
@@ -3382,6 +3383,7 @@ impl Sequencer {
             out.push(all(Self::release_msg(b, l, None)?));
         }
         out.push(all(f.p.msg(&c.com.lane(f.p.blind.lane.seq, f.p.round))?));
+        c.clear_sealed_replies();
         for p in f.tally.polkas.values() {
             out.push(all(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(p)?) }));
         }

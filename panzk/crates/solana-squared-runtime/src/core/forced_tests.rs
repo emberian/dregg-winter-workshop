@@ -571,3 +571,69 @@ fn entries_on_both_sides_of_a_hand_over_run() {
     let shares = b.made.manifest.vault_shares();
     assert_eq!(shares.epoch_of(b.nodes[&PeerId::Sequencer].common.newest().seq - 1), 1);
 }
+
+/// The members return the bytes of every omission they can read. The maker gets the
+/// keys of the two windows ten seconds apart. In the control nobody can open the second
+/// window, but an old reply for its bytes arrives on every tick.
+#[test]
+fn a_second_window_can_catch_up_but_repeated_bytes_cannot_keep_the_batch_waiting() {
+    for second in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = begin(dir.path(), 64);
+        let maker = PeerId::Sequencer;
+        let (x, first_account) = makes_account(0x11);
+        let (y, next_account) = makes_account(0x22);
+        let first = window_at(b.slot());
+        let delivered = Rc::new(RefCell::new(BTreeSet::new()));
+        let allowed = delivered.clone();
+        b.drops = Some(Box::new(move |_, to, m| {
+            if let WireMsg::WindowKey { window, .. } = &m
+                && (!second && *window != first || to == maker && !allowed.borrow().contains(window))
+            {
+                return None;
+            }
+            Some(m)
+        }));
+        assert_eq!(b.force(&[0, 1, 2, 3], &x), 0);
+        b.over();
+        let next = window_at(b.slot());
+        assert_ne!(first, next);
+        assert_eq!(b.force(&[0, 1, 2, 3], &y), 1);
+        b.takes_in(2);
+        b.over();
+        let end = b.now + 50_000;
+        b.until("the members insist on the entries they can read", |b| b.now >= end);
+        let sender = PeerId::Committee(0);
+        for i in 0..4 {
+            let c = &b.nodes[&PeerId::Committee(i)].common;
+            assert_eq!(c.openings(c.newest(), 64).len(), if second { 2 } else { 1 });
+        }
+        let NodeEffect::Send { msg, .. } = b.nodes[&sender].common.show_sealed(maker, 1).pop().unwrap() else { panic!("entry") };
+        b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
+        let end = b.now + 20_000;
+        b.until("a refused plain proposal", |b| b.now >= end);
+        assert_eq!(b.nodes[&maker].status()["sealed_round"]["round"], b.made.manifest.max_rounds - 2);
+        assert_eq!(b.certified, [0]);
+        delivered.borrow_mut().insert(first);
+        let start = b.now;
+        let ran = |b: &Bus| b.took(3) && b.has(&first_account) && b.has(&next_account) == second && b.certified.contains(&1);
+        while !ran(&b) && b.now < start + 70_000 {
+            if !second {
+                b.queue.push_back((maker, NodeIn::Net { from: sender, msg: msg.clone() }));
+            } else if b.now == start + 10_000 {
+                let n = &b.nodes[&maker];
+                assert_eq!(n.common.openings(n.common.newest(), 64).len(), 1);
+                assert_eq!(n.status()["sealed_round"]["round"], b.made.manifest.max_rounds - 2);
+                assert_eq!(b.certified, [0]);
+                delivered.borrow_mut().insert(next);
+            }
+            let tick = b.now + 100;
+            b.until("another tick", |b| b.now >= tick);
+        }
+        assert!(ran(&b), "second window readable = {second}");
+        let state = b.nodes[&maker].common.newest();
+        assert_eq!(state.ledger.get(&next_account).is_some(), second);
+        assert_eq!(state.sealed.keys().copied().collect::<Vec<_>>(), if second { vec![] } else { vec![1] });
+        assert!(matches!(state.ledger.get(&key_of(&[0x71; 32])), Some(Account::Svm { lamports: 1_500_000, .. })));
+    }
+}

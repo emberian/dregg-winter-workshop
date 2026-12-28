@@ -52,6 +52,10 @@ pub(super) struct Opens {
     quiet: BTreeSet<usize>,
     /// Entries that a batch was refused for, which its maker may lack something of.
     owed: BTreeSet<u64>,
+    /// A refusal can return bytes already here. A fetch reply has the same shape, so
+    /// ignore entries we asked for. Even a recent duplicate is only a scheduling hint.
+    fetched: BTreeSet<u64>,
+    echoed: BTreeSet<u64>,
     /// Whether something came since it last looked for entries that it can open.
     fresh: bool,
     /// When it last sent its keys, and up to which window; and up to which it last asked for the columns of entries that wait.
@@ -71,7 +75,7 @@ impl Opens {
                 }
             }
         }
-        Ok(Opens { keys: BTreeMap::new(), bytes, dir: dir.to_path_buf(), ready: BTreeMap::new(), seen: BTreeMap::new(), due: BTreeMap::new(), quiet: BTreeSet::new(), owed: BTreeSet::new(), fresh: true, told_ms: 0, told: (0, 0), asked: (0, 0) })
+        Ok(Opens { keys: BTreeMap::new(), bytes, dir: dir.to_path_buf(), ready: BTreeMap::new(), seen: BTreeMap::new(), due: BTreeMap::new(), quiet: BTreeSet::new(), owed: BTreeSet::new(), fetched: BTreeSet::new(), echoed: BTreeSet::new(), fresh: true, told_ms: 0, told: (0, 0), asked: (0, 0) })
     }
 
     fn keep(&mut self, n: u64, payload: &[u8]) -> Result<(), String> {
@@ -91,6 +95,8 @@ impl Opens {
             let _ = fs::remove_file(self.dir.join(n.to_string()));
         }
         self.ready.retain(|n, _| keep(n));
+        self.fetched.retain(|n| keep(n));
+        self.echoed.retain(|n| keep(n));
     }
 }
 
@@ -272,10 +278,39 @@ impl Common {
         })
     }
 
-    /// A maker can improve a refused batch as soon as it has the keys. The member's wait
-    /// for a plain batch started when that member could open the entry, possibly much earlier.
-    pub(super) fn can_add_opening(&mut self, pre: &DeskState, p: &PublicPart) -> bool {
+    /// Start a fresh collection on every send, including a retry. This distinguishes
+    /// messages on either side of the send even within the same clock tick.
+    pub(super) fn clear_sealed_replies(&mut self) {
+        self.opens.echoed.clear();
+    }
+
+    /// A member that refused the proposal may have returned a different window's
+    /// bytes too. Give its keys a chance to catch up, at most until the first real
+    /// opening reaches the ordinary patience bound. No reply resets that clock.
+    fn another_window_returning(&self, pre: &DeskState) -> bool {
+        let mut windows = BTreeSet::new();
+        let mut since = self.now_ms;
+        for (k, (n, p)) in self.can_open(pre).enumerate() {
+            windows.insert(p.at);
+            if k + 1 >= MOST_OPENED || windows.len() >= A_TIME {
+                return false;
+            }
+            since = since.min(self.opens.ready[&n]);
+        }
+        !windows.is_empty() && self.now_ms < since.saturating_add(PATIENT_MS)
+            && self.opens.echoed.iter().any(|i| pre.sealed.get(i).is_some_and(|p| {
+                // The due cache can be empty when the proposal came from the log.
+                p.piece.is_none() && !windows.contains(&p.at) && (self.opens.due.contains_key(&p.at) || self.is_due(p.at))
+            }))
+    }
+
+    /// Only a checked opening can justify spending the last fresh round. An echo
+    /// can suggest retrying a plain proposal, never what to put into its replacement.
+    pub(super) fn replace_for_openings(&mut self, pre: &DeskState, p: &PublicPart) -> bool {
         self.read_sealed();
+        if p.windows.is_empty() && !self.opens.echoed.is_empty() && self.another_window_returning(pre) {
+            return false;
+        }
         self.missing_opening(pre, p, |_, _, _| true).is_some()
     }
 
@@ -328,7 +363,12 @@ impl Common {
     pub(super) fn hear_sealed(&mut self, n: u64, hex: &str) -> Result<(), String> {
         let payload = unhex("a sealed entry", hex)?;
         match self.newest().sealed.get(&n) {
-            Some(p) if p.payload == *blake3::hash(&payload).as_bytes() => self.opens.keep(n, &payload),
+            Some(p) if p.payload == *blake3::hash(&payload).as_bytes() => {
+                if self.opens.bytes.get(&n) == Some(&payload) && !self.opens.fetched.contains(&n) {
+                    self.opens.echoed.insert(n);
+                }
+                self.opens.keep(n, &payload)
+            }
             _ => Ok(()),
         }
     }
@@ -392,7 +432,10 @@ impl Common {
         self.opens.fresh = true;
         self.read_sealed();
         let mut out: Effects = state.sealed.iter().filter(|(n, p)| p.piece.is_none() && !self.opens.bytes.contains_key(n)).take(A_TIME)
-            .map(|(n, _)| to_all(BroadcastTarget::AllCommittee, WireMsg::FetchSealedEntry { index: *n })).collect();
+            .map(|(n, _)| {
+                self.opens.fetched.insert(*n);
+                to_all(BroadcastTarget::AllCommittee, WireMsg::FetchSealedEntry { index: *n })
+            }).collect();
         out.extend(self.ask_columns(&state));
         Ok(out)
     }
