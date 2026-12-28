@@ -31,10 +31,10 @@ use dreggference_wire::pool5::POOL5_QUAD_DEPTH;
 // Lean Pool5Leg reserves 21 rows even on the D12 path. Both note
 // frontiers use the same packed representation as the order book.
 const FRONTIER_ROWS: usize = 21;
-const CAP: u32 = 1 << (2 * POOL5_QUAD_DEPTH);
+const CAP: u64 = 1 << (2 * POOL5_QUAD_DEPTH);
 
 // A post-count of exactly 4^12 needs the next height and its wider count.
-fn room_for_pair(next: u32) -> bool { next <= CAP - 3 }
+fn room_for_pair(next: u64) -> bool { next <= CAP - 3 }
 
 fn put_dw(arena: &mut [u64], cell: usize, d: Root) {
     arena[2 * cell..2 * cell + 4].copy_from_slice(&d);

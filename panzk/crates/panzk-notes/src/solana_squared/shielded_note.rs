@@ -6,7 +6,7 @@
 //! those a receiver checks. It needs hashes alone, no prover.
 
 use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN, POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_nullifier, pool5_owner_root, pool5_pk_prf};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN, POOL5_QUAD_DEPTH, Pool5NoteTree, pool5_nullifier, pool5_owner_root, pool5_pk_prf};
 use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::{hash_node, shake256_parts, turboshake256};
 use dsig_realcrypto::mlkem_diversified::{Address, CT_BYTES, Wallet, encapsulate};
@@ -447,7 +447,7 @@ fn pending_climb(leaves: &[Digest], at: usize) -> (Digest, Vec<Digest>) {
 /// The digest of the notes' tree as it grows ([`nullifiers_commitment_of_shown`]'s first 50 bytes): `base` where no escrow waits, and else that and the root of
 /// those that do. One escrow is shown of it by [`pending_path`], in as many hashes as the tree is deep.
 pub fn pending_growing(base: &Digest, leaves: &[Digest]) -> Digest {
-    if leaves.is_empty() { *base } else { digest50(b"solana-squared.flow-pending/v2", &[base, &pending_climb(leaves, 0).0]) }
+    pending_root(leaves).map_or(*base, |root| digest50(b"solana-squared.flow-pending/v2", &[base, &root]))
 }
 
 /// The root of the pending keeperless flow-order tree, or `None` when no escrows wait.
@@ -703,7 +703,7 @@ pub fn receive(wallet: &Wallet, sk: &Hash, records: &[NoteRecord]) -> Vec<(usize
 #[derive(Clone, Debug)]
 pub struct SecondInput {
     pub owned: Owned,
-    pub at: u32,
+    pub at: u64,
     pub path: Vec<QuadStep>,
 }
 
@@ -714,7 +714,7 @@ pub struct Spending {
     pub binding: Hash,
     /// What is spent, where it is in the account's tree, and the tree's root.
     pub owned: Owned,
-    pub at: u32,
+    pub at: u64,
     pub path: Vec<QuadStep>,
     /// Optional real second input note (`in_notes[1]`) of the same asset, at a distinct leaf index under `root`.
     pub second: Option<SecondInput>,
@@ -725,21 +725,59 @@ pub struct Spending {
 }
 
 impl Spending {
-    /// Spend `owned`, at `at` in `tree`. `None` when it is not there.
-    pub fn new(scope: Hash, binding: Hash, owned: &Owned, at: u32, tree: &SparsePool5Tree, made: [DrgPool5Note; 3], out: u64) -> Option<Self> {
+    /// Spend `owned`, at `at` in `tree` (`u32` position wrapper; accepts both fixed-depth and dynamic trees).
+    pub fn new<T: Pool5NoteTree + ?Sized>(
+        scope: Hash, binding: Hash, owned: &Owned, at: u32, tree: &T, made: [DrgPool5Note; 3], out: u64,
+    ) -> Option<Self> {
+        Self::new_at(scope, binding, owned, u64::from(at), tree, made, out)
+    }
+
+    /// Spend `owned`, at full 64-bit position `at` in `tree`. `None` when it is not there.
+    pub fn new_at<T: Pool5NoteTree + ?Sized>(
+        scope: Hash, binding: Hash, owned: &Owned, at: u64, tree: &T, made: [DrgPool5Note; 3], out: u64,
+    ) -> Option<Self> {
         let (path, root) = tree.opening(at)?;
         let s = Spending { scope, binding, owned: *owned, at, path, second: None, root, made, out };
         (quad_path_root(&owned.note.commitment(), &s.path) == root).then_some(s)
     }
 
-    /// Attach a real second input note at `at` in `tree` (`in_notes[1]`).
+    /// Spend `owned`, at full 64-bit position `at` against a retained historical `prefix_len` root of `tree`.
+    pub fn new_at_prefix<T: Pool5NoteTree + ?Sized>(
+        scope: Hash, binding: Hash, owned: &Owned, at: u64, prefix_len: u64, tree: &T, made: [DrgPool5Note; 3], out: u64,
+    ) -> Option<Self> {
+        let (path, root) = tree.opening_at(at, prefix_len)?;
+        let s = Spending { scope, binding, owned: *owned, at, path, second: None, root, made, out };
+        (quad_path_root(&owned.note.commitment(), &s.path) == root).then_some(s)
+    }
+
+    /// Attach a real second input note at `at` in `tree` (`u32` position wrapper).
+    pub fn with_second<T: Pool5NoteTree + ?Sized>(self, owned: &Owned, at: u32, tree: &T) -> Option<Self> {
+        self.with_second_at(owned, u64::from(at), tree)
+    }
+
+    /// Attach a real second input note at full 64-bit position `at` in `tree` (`in_notes[1]`).
     /// `None` if a second input is already set, `owned` is of another asset, `at == self.at`, or `tree` does not open `owned` under `self.root`.
-    pub fn with_second(mut self, owned: &Owned, at: u32, tree: &SparsePool5Tree) -> Option<Self> {
+    pub fn with_second_at<T: Pool5NoteTree + ?Sized>(mut self, owned: &Owned, at: u64, tree: &T) -> Option<Self> {
         if self.second.is_some() || owned.note.asset_id != self.owned.note.asset_id || at == self.at {
             return None;
         }
         let (path, root) = tree.opening(at)?;
-        if root != self.root || quad_path_root(&owned.note.commitment(), &path) != root {
+        if root != self.root || path.len() != self.path.len() || quad_path_root(&owned.note.commitment(), &path) != root {
+            return None;
+        }
+        self.second = Some(SecondInput { owned: *owned, at, path });
+        Some(self)
+    }
+
+    /// Attach a real second input note at full 64-bit position `at` against a retained historical `prefix_len` root of `tree`.
+    pub fn with_second_at_prefix<T: Pool5NoteTree + ?Sized>(
+        mut self, owned: &Owned, at: u64, prefix_len: u64, tree: &T,
+    ) -> Option<Self> {
+        if self.second.is_some() || owned.note.asset_id != self.owned.note.asset_id || at == self.at {
+            return None;
+        }
+        let (path, root) = tree.opening_at(at, prefix_len)?;
+        if root != self.root || path.len() != self.path.len() || quad_path_root(&owned.note.commitment(), &path) != root {
             return None;
         }
         self.second = Some(SecondInput { owned: *owned, at, path });
@@ -756,12 +794,12 @@ impl Spending {
 
     /// The nullifier the first note is spent under.
     pub fn nullifier(&self) -> Hash {
-        pool5_nullifier(&self.owned.key, &self.owned.note.commitment(), self.at.into(), &self.scope)
+        pool5_nullifier(&self.owned.key, &self.owned.note.commitment(), self.at, &self.scope)
     }
 
     /// The nullifier the real second input note is spent under, if one is attached.
     pub fn second_nullifier(&self) -> Option<Hash> {
-        self.second.as_ref().map(|sec| pool5_nullifier(&sec.owned.key, &sec.owned.note.commitment(), sec.at.into(), &self.scope))
+        self.second.as_ref().map(|sec| pool5_nullifier(&sec.owned.key, &sec.owned.note.commitment(), sec.at, &self.scope))
     }
 }
 
@@ -891,13 +929,17 @@ impl Job {
         let s = &self.spending;
         // At its whole size at once: no copy with the key is left behind.
         // 1-input (`SSQSPND1`) is 1,955 B; 2-input (`SSQSPND2`) is 3,310 B (both fit in 4,096 B).
+        if s.path.len() != POOL5_QUAD_DEPTH {
+            return None;
+        }
+        let at = u32::try_from(s.at).ok()?;
         let mut b = Zeroizing::new(Vec::with_capacity(4096));
         b.extend(if s.second.is_some() { JOB_TAG_V2 } else { JOB_TAG });
         b.push(PROFILES.iter().position(|p| *p == self.profile)? as u8);
         b.extend(self.seed);
         b.extend(self.circuit);
         [&s.scope, &s.binding, &s.owned.key, &s.owned.guard, &s.root].into_iter().for_each(|h| b.extend(h));
-        b.extend(s.at.to_le_bytes());
+        b.extend(at.to_le_bytes());
         b.extend(s.out.to_le_bytes());
         [&s.owned.note, &s.made[0], &s.made[1], &s.made[2]].into_iter().for_each(|n| b.extend(n.preimage()));
         s.path.iter().for_each(|p| b.extend(p.siblings.as_flattened()));
@@ -905,9 +947,10 @@ impl Job {
             if sec.path.len() != POOL5_QUAD_DEPTH {
                 return None;
             }
+            let s_at = u32::try_from(sec.at).ok()?;
             b.extend(sec.owned.key);
             b.extend(sec.owned.guard);
-            b.extend(sec.at.to_le_bytes());
+            b.extend(s_at.to_le_bytes());
             b.extend(sec.owned.note.preimage());
             sec.path.iter().for_each(|p| b.extend(p.siblings.as_flattened()));
         }
@@ -948,11 +991,11 @@ impl Job {
             if s_at == at || s_note.asset_id != owned.note.asset_id {
                 return None;
             }
-            Some(SecondInput { owned: Owned { note: s_note, key: s_key, guard: s_guard }, at: s_at, path: s_path })
+            Some(SecondInput { owned: Owned { note: s_note, key: s_key, guard: s_guard }, at: u64::from(s_at), path: s_path })
         } else {
             None
         };
-        r.0.is_empty().then_some(Job { profile, seed, circuit, spending: Spending { scope, binding, owned, at, path, second, root, made, out } })
+        r.0.is_empty().then_some(Job { profile, seed, circuit, spending: Spending { scope, binding, owned, at: u64::from(at), path, second, root, made, out } })
     }
 }
 
@@ -985,12 +1028,13 @@ pub struct Consolidating {
 
 impl Consolidating {
     /// Merge `2..=8` owned standard notes of the same asset and spend key into one fresh standard note
-    /// under `(sk_spend, out_guard, out_salt)`. `None` if any note is invalid, missing from `tree`, or overflows `u64`.
-    pub fn new(
+    /// under `(sk_spend, out_guard, out_salt)`. `None` if any note is invalid, missing from `tree`, or overflows `u64`, and
+    /// where `tree` has grown past depth 12: the circuit reads paths of that depth alone.
+    pub fn new<T: Pool5NoteTree + ?Sized>(
         scope: Hash,
         binding: Hash,
         owned_inputs: &[(&Owned, u32)],
-        tree: &SparsePool5Tree,
+        tree: &T,
         out_guard: Hash,
         out_salt: [u8; 24],
     ) -> Option<Self> {
@@ -999,7 +1043,7 @@ impl Consolidating {
         }
         let first = owned_inputs[0].0;
         let (sk_spend, tx_asset_id) = (first.key, first.note.asset_id);
-        let root = tree.root();
+        let root = tree.opening(owned_inputs[0].1.into())?.1;
         let mut inputs = Vec::with_capacity(owned_inputs.len());
         let mut total = 0u64;
         for (i, &(owned, at)) in owned_inputs.iter().enumerate() {
@@ -1013,8 +1057,8 @@ impl Consolidating {
                 return None;
             }
             total = total.checked_add(owned.note.amount)?;
-            let (path, r) = tree.opening(at)?;
-            if r != root || quad_path_root(&owned.note.commitment(), &path) != root {
+            let (path, r) = tree.opening(at.into())?;
+            if path.len() != POOL5_QUAD_DEPTH || r != root || quad_path_root(&owned.note.commitment(), &path) != root {
                 return None;
             }
             inputs.push(ConsolidateInput { note: owned.note, guard: owned.guard, at, path });
@@ -1048,9 +1092,9 @@ impl Consolidating {
                 scope: self.scope,
                 binding: self.binding,
                 owned: owned(&c[0]),
-                at: c[0].at,
+                at: u64::from(c[0].at),
                 path: c[0].path.clone(),
-                second: c.get(1).map(|i| SecondInput { owned: owned(i), at: i.at, path: i.path.clone() }),
+                second: c.get(1).map(|i| SecondInput { owned: owned(i), at: u64::from(i.at), path: i.path.clone() }),
                 root: self.root,
                 made: [nothing; 3],
                 out: 0,

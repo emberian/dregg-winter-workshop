@@ -68,7 +68,7 @@ fn put_frontier(arena: &mut [u64], cell: usize, view: &View) -> u64 {
     for (j, cm) in packed.chunks_exact(32).enumerate() {
         put_dw(arena, cell + 2 * j, words(cm.try_into().expect("one commitment")));
     }
-    u64::from(next)
+    next
 }
 
 fn put_run(arena: &mut [u64], base: usize, spend: &GlobalSpend) {
@@ -305,8 +305,8 @@ pub struct MaspLegCandidate {
 
 // The Rust View carries 12 rows and a u32 count, even with a separately
 // named wide verifier. At equality the book needs row 12 and a u64 count.
-fn room_for_three(next: u32) -> bool {
-    next < (1u32 << (2 * POOL5_QUAD_DEPTH)) - 3
+fn room_for_three(next: u64) -> bool {
+    next < (1u64 << (2 * POOL5_QUAD_DEPTH)) - 3
 }
 
 impl MaspLegCandidate {
@@ -669,7 +669,7 @@ mod tests {
     fn d12_three_outputs_stay_below_the_wide_frontier() {
         assert!(room_for_three((1 << 24) - 4));
         assert!(!room_for_three((1 << 24) - 3));
-        assert!(!room_for_three(u32::MAX));
+        assert!(!room_for_three(u64::MAX));
     }
 
     // Keep the note proof, the ledger claim and both emitted programs on one transaction.

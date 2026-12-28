@@ -18,7 +18,7 @@ pub const PATH_WIDTH: usize = WIDTH + 96 * super::POOL5_QUAD_DEPTH;
 /// Attach current openings to the entire table before evaluating a private
 /// query. The signed v1 pin is over the original entries and ordered leaves.
 pub fn with_paths(entries: &mut [Entry], leaves: &[Hash]) -> Option<()> {
-    let mut tree = super::SparsePool5Tree::new(super::POOL5_QUAD_DEPTH)?;
+    let mut tree = dreggference_wire::pool5::SparsePool5Tree::new(super::POOL5_QUAD_DEPTH)?;
     for leaf in leaves { tree.insert(*leaf)?; }
     for e in entries {
         if e.row.len() != WIDTH { return None; }

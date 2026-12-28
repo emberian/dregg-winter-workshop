@@ -5453,7 +5453,8 @@ fn fresh_of(env: &Env, w: &Work, notes: &Shielded, spend: &Spend, (asset, out): 
     if !notes.anchors().contains(&spend.anchor) {
         return Err("a spend under a root the account does not keep".into());
     }
-    env.checked(|| spend.check_of(&notes.scope(), (&amm::note_asset(asset), out), binding, env.profile(), notes.key.on_l1()).map_err(|_| "the proof is not of this spend".into()))
+    let grown = !notes.key.on_l1() && notes.note_depth() > dreggference_wire::pool5::POOL5_QUAD_DEPTH;
+    env.checked(|| spend.check_of_depth(&notes.scope(), (&amm::note_asset(asset), out), binding, env.profile(), notes.key.on_l1(), grown).map_err(|_| "the proof is not of this spend".into()))
 }
 
 /// The `8-to-1` consolidation is of 2..=8 fresh unspent notes under a kept anchor, and its proof verifies.

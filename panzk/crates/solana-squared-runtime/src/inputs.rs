@@ -244,7 +244,9 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
     for a in orders {
         let (o, (c, crowd, proof)) = decode_order(a, venue)?;
         let binding = flow_order_binding_of(&scope, &venue, o.until, &o.ciphertext);
-        o.spend.check_for(&scope, 0, &binding, env.profile(), pool.shielded.on_l1())?;
+        // The depth of the tree is the ledger's to know, and the leg asks it there: here either depth will do.
+        let l1 = pool.shielded.on_l1();
+        o.spend.check_for_depth(&scope, 0, &binding, env.profile(), l1, !l1)?;
         admitted.push(o.spend.made[0], &c, crowd, &proof, env.profile())?;
     }
     Ok(Some(admitted))

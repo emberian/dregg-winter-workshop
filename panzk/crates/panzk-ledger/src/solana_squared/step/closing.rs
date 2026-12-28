@@ -36,6 +36,7 @@ pub mod masp;
 pub mod payword;
 pub mod pool5_shield;
 pub mod reverse_order;
+pub mod shielded;
 
 use dsig_binfield::{BinZkProfile, Destination};
 
