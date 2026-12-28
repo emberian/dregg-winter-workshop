@@ -210,6 +210,13 @@ pub struct PublicProfilePolicy {
     pub latest: u64,
 }
 
+/// The last request of a public pqtlsn session must ask the server to close.
+/// The directory web receiver reconstructs these exact bytes from the endpoint.
+pub fn public_profile_get(host: &str, path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SolanaSquared\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
+// The older two-sided exchange signs a distinct template.
 fn profile_get(host: &str, path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SolanaSquared\r\nContent-Length: 0\r\n\r\n")
 }
@@ -228,7 +235,7 @@ impl PublicProfilePolicy {
         field: &[u8], expected: &[u8]) -> Result<(), ZkTlsError>
     {
         self.check()?;
-        let request = profile_get(host, path);
+        let request = public_profile_get(host, path);
         let call = NotarizedJsonCall::read(&receipt.receipt, &self.seats, &self.roots, request.as_bytes())?;
         let v = &call.verified;
         if !v.server_name.eq_ignore_ascii_case(host.as_bytes()) || v.requests[0].text.len() != request.len()

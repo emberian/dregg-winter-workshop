@@ -66,6 +66,20 @@ fn web_child_binds_roster_handle_statement_and_window() {
     split.pins.push([42; 32]);
     assert!(split.validate().is_err());
 
+    // The older two-sided GET has the same endpoint and response but
+    // omits the last-request header. Even a quorum cannot substitute it.
+    let (host, path, _) = web_child::endpoint("github.com", "octocat");
+    let request = web_child::profile_get(&host, &path);
+    let old = request.replace("Connection: close\r\n", "");
+    assert_ne!(old, request);
+    let body = format!(r#"{{"bio":"{}"}}"#, web_child::web_challenge(&w.stmt));
+    let old_session = web_child::session(&w.base, &w.pins, &host, old.as_bytes(), &body, TIME);
+    let old_sigs = [w.sign(0, &old_session), w.sign(2, &old_session)];
+    assert!(refused(
+        execute(&w.pinned, &policy, BOUND, &w.witness("octocat", &old_session, &w.pins, &old_sigs)),
+        "a template without Connection: close",
+    ));
+
     // (a) One signature where the pinned threshold is two.
     let mut one = w.witness("octocat", &s, &w.pins, &sigs);
     one.withheld = &[2];

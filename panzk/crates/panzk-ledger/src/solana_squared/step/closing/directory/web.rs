@@ -91,12 +91,8 @@ pub fn endpoint(origin: &str, handle: &str) -> (String, String, &'static [u8]) {
     (profile.host, profile.path, profile.field.as_bytes())
 }
 
-/// The request the child fixes: `panzk_vm::zktls_oracle::profile_get` with the `Connection: close` that
-/// pqtlsn's seats require of a session's last request (`pqtlsn-tls/src/request.rs`). The node's
-/// `profile_get` does not send that header yet.
-pub fn profile_get(host: &str, path: &str) -> String {
-    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: SolanaSquared\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-}
+/// The exact template the native public-profile verifier and the receiver both check.
+pub use panzk_vm::zktls_oracle::public_profile_get as profile_get;
 
 /// `names::v2::web_challenge`: 64 hexadecimal characters.
 pub fn web_challenge(message: &D50) -> String {
