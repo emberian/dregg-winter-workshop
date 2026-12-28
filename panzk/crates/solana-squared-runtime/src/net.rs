@@ -460,6 +460,38 @@ fn peer(core: &mut NodeCore, fx: &mut Effects, input: NodeIn, from: PeerId, repl
     }
 }
 
+fn progress_to(core: mpsc::Sender<CoreCmd>) -> impl Fn(NodeIn) -> bool {
+    move |event| core.try_send(CoreCmd::Event(event)).is_ok()
+}
+
+/// A full core queue never blocks the daemon's prover. The next completed
+/// step retries a dropped report. Only the worker decides when to renew.
+fn progress_reporter(job_id: u64, elapsed: impl Fn() -> Duration, report: impl Fn(NodeIn) -> bool) -> impl Fn() {
+    let sent = std::cell::Cell::new(None::<Duration>);
+    move || {
+        let now = elapsed();
+        if sent.get().is_none_or(|last| now.saturating_sub(last) >= Duration::from_millis(500))
+            && report(NodeIn::ProverProgress { job_id })
+        {
+            sent.set(Some(now));
+        }
+    }
+}
+
+/// Run the prover thread's job with the daemon's or the simulator's clock and
+/// event queue. Other roles can also run jobs, but hold no prover lease.
+pub fn run_prover_job(
+    role: RoleKind, job: &ProverJob, profile: dsig_binfield::BinZkProfile, prover_id: u32, gpu: bool,
+    elapsed: impl Fn() -> Duration + 'static, report: impl Fn(NodeIn) -> bool + 'static,
+) -> Result<ProverOutput, String> {
+    let prove = || execute_prover_job(job, profile, prover_id, gpu);
+    if role == RoleKind::Prover {
+        dsig_field::watchdog::scope(progress_reporter(job.id(), elapsed, report), prove)
+    } else {
+        prove()
+    }
+}
+
 fn core_loop(
     core: &mut NodeCore,
     fx: &mut Effects,
@@ -2833,7 +2865,8 @@ pub async fn start_daemon(
     thread("ssq-prover", &ended_tx, move || {
         while let Ok(job) = prover_rx.recv() {
             let (what, start) = (crate::prove::name_of(&job), Instant::now());
-            let came = match execute_prover_job(&job, profile, prover_id, gpu) {
+            let result = run_prover_job(role, &job, profile, prover_id, gpu, move || start.elapsed(), progress_to(prover_core.clone()));
+            let came = match result {
                 Ok(out) => {
                     println!("[{}] {what}: proved in {:.1} s", role.as_str(), start.elapsed().as_secs_f64());
                     NodeIn::ProverCompleted(out)
@@ -3072,6 +3105,25 @@ pub async fn run_with_payments(open: OpenPayments, role_cfg: RoleConfig, manifes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prover_progress_retries_a_full_queue_only_on_more_work() {
+        use dsig_field::watchdog::{pulse, scope};
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(CoreCmd::Stop).is_ok());
+        let report = progress_reporter(17, || Duration::ZERO, progress_to(tx));
+        scope(report, || {
+            pulse();
+            assert!(matches!(rx.try_recv(), Ok(CoreCmd::Stop)));
+            assert!(rx.try_recv().is_err());
+            pulse();
+            assert!(matches!(rx.try_recv(), Ok(CoreCmd::Event(NodeIn::ProverProgress { job_id: 17 }))));
+            pulse();
+            assert!(rx.try_recv().is_err(), "coalesce work at the same instant");
+        });
+        pulse();
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn action_names_match_the_first_word_of_debug() {

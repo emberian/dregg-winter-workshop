@@ -362,6 +362,8 @@ struct Sim {
     /// Provers whose results are kept back, and the results.
     held: BTreeSet<PeerId>,
     kept: Vec<(PeerId, ProverOutput)>,
+    /// Jobs to run explicitly when controlling the proof's progress.
+    paused: Option<Vec<(PeerId, ProverJob, u64)>>,
     crashes: Vec<Crash>,
     crashed: Vec<(PeerId, Moment, u64)>,
     /// The sequencer goes down when it is about to settle.
@@ -456,6 +458,7 @@ impl Sim {
             cuts: vec![],
             held: BTreeSet::new(),
             kept: vec![],
+            paused: None,
             crashes: vec![],
             crashed: vec![],
             dies_settling: false,
@@ -675,6 +678,10 @@ impl Sim {
                     if self.leaves.contains(&p) {
                         self.down(p, false);
                         return;
+                    }
+                    if let Some(jobs) = &mut self.paused {
+                        jobs.push((p, job, self.now));
+                        continue;
                     }
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
                     if self.held.contains(&p) {
@@ -1667,6 +1674,139 @@ fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_
 }
 
 // --- Leases ---
+
+/// Both jobs are real. Let the L1 prover advance for two leases or stop it
+/// inside a proof after one. The worker still ticks and its peer still polls.
+#[test]
+fn a_prover_renews_only_while_its_proof_advances() {
+    use solana_squared_node::{config::RoleKind, core::Task, net::run_prover_job};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    let c = proof_cluster(|_| ());
+    let profile = c.manifest.bin_profile();
+    // The fixture's round is 1.5s, hence a 30s initial lease. Measure real
+    // work separately from the deliberate pauses on the simulation clock.
+    const LEASE: u64 = 30_000;
+    let prove = |by, job: &ProverJob| {
+        let PeerId::Prover(id) = by else { unreachable!() };
+        let start = Instant::now();
+        let heard = Rc::new(Cell::new((start, Duration::ZERO, 0u64)));
+        let record = heard.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output = run_prover_job(RoleKind::Prover, job, profile, id, false, move || {
+            let (last, gap, n) = record.get();
+            let now = Instant::now();
+            record.set((now, gap.max(now - last), n + 1));
+            now - start
+        }, move |event| tx.send((Instant::now(), event)).is_ok()).unwrap();
+        let (last, gap, n) = heard.get();
+        let gap = gap.max(last.elapsed());
+        let (mut prev, mut longest, mut reports) = (start, Duration::ZERO, 0);
+        for (at, event) in rx.try_iter() {
+            assert!(matches!(event, NodeIn::ProverProgress { job_id } if job_id == job.id()));
+            longest = longest.max(at - prev);
+            prev = at;
+            reports += 1;
+        }
+        longest = longest.max(prev.elapsed());
+        println!("{by:?} job {} in {:?}, {n} pulses (max gap {gap:?}), {reports} reports (max gap {longest:?})", job.id(), start.elapsed());
+        assert!(n > 0 && gap < Duration::from_millis(LEASE / 4), "silent for {gap:?} in a quarter lease");
+        assert!(reports > 0 && longest < Duration::from_millis(LEASE / 4), "no report for {longest:?}");
+        output
+    };
+
+    for stalled in [false, true] {
+        let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
+        s.paused = Some(vec![]);
+        s.until("both proofs assigned", LEASE, |s| s.paused.as_ref().unwrap().len() == 2);
+        let mut jobs = std::mem::take(s.paused.as_mut().unwrap());
+        let at = jobs.iter().position(|(_, j, _)| matches!(j, ProverJob::L1TransparentSpan { first_seq: 0, last_seq: 0, .. })).unwrap();
+        let (original, job, _) = jobs.remove(at);
+        let (spare, committee, _) = jobs.pop().unwrap();
+        let PeerId::Prover(id) = original else { unreachable!() };
+        assert_ne!(original, spare);
+        assert!(matches!(committee, ProverJob::OffchainStepBatch { seq: 0, .. }));
+        s.feed(spare, NodeIn::ProverCompleted(prove(spare, &committee)));
+
+        let polls = Rc::new(Cell::new(0));
+        let seen = polls.clone();
+        let renewals = Rc::new(Cell::new(0));
+        let renewed = renewals.clone();
+        s.cuts.push(Box::new(move |from, to, m| {
+            if from == spare && to == SEQ && matches!(m, WireMsg::PollProverJob { .. }) {
+                seen.set(seen.get() + 1);
+            }
+            if from == original && to == SEQ && matches!(m, WireMsg::AtProverJob { .. }) {
+                renewed.set(renewed.get() + 1);
+            }
+            false
+        }));
+        let start = s.now;
+        let output = std::thread::scope(|scope| {
+            // Rendezvous on actual reports from the daemon's job runner. Advance
+            // five simulated seconds per completed step through two leases.
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let work = &job;
+            let worker = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, move || {
+                let ms = Cell::new(0);
+                run_prover_job(RoleKind::Prover, work, profile, id, false, move || {
+                    Duration::from_millis(ms.replace((ms.get() + 5_000).min(2 * LEASE)))
+                }, move |event| tx.send(event).is_ok()).unwrap()
+            }).unwrap();
+            for i in 0..12 {
+                let report = if stalled && i >= 6 {
+                    // Leave the prover blocked. A stale report cannot renew its job.
+                    NodeIn::ProverProgress { job_id: committee.id() }
+                } else {
+                    rx.recv_timeout(Duration::from_millis(LEASE)).expect("the proof must report work within one lease")
+                };
+                s.feed(original, report);
+                s.run(5_000);
+                if i == 5 {
+                    assert!(renewals.get() >= 3);
+                    assert!(s.paused.as_ref().unwrap().is_empty());
+                    polls.set(0);
+                }
+            }
+            assert!(polls.get() > 0 && s.vault().seq == 0);
+            assert!(if stalled { renewals.get() <= 4 } else { renewals.get() >= 7 });
+            if stalled {
+                s.until("the spare prover retries", LEASE / 4, |s| !s.paused.as_ref().unwrap().is_empty());
+            }
+            drop(rx);
+            worker.join().unwrap()
+        });
+        let (winner, proof) = if stalled {
+            let (other, retry, at) = s.paused.as_mut().unwrap().pop().unwrap();
+            assert_eq!(other, spare);
+            assert_eq!(serde_json::to_value(&retry).unwrap(), serde_json::to_value(&job).unwrap());
+            let after = at - (start + LEASE);
+            // Each worker dates a packet by its preceding tick.
+            assert!((LEASE - 2 * TICK..=LEASE + LEASE / 4).contains(&after), "retry after {after} ms");
+            println!("retry by {other:?} {after} simulated ms after progress stopped");
+            (other, prove(other, &retry))
+        } else {
+            (original, output.clone())
+        };
+        assert!(s.paused.as_ref().unwrap().is_empty(), "unexpected second assignment");
+        s.feed(winner, NodeIn::ProverCompleted(proof));
+        s.until("the proof settles on L1", LEASE, |s| s.vault().seq == 1);
+        let settled = s.now - start;
+        if stalled {
+            s.feed(original, NodeIn::ProverCompleted(output));
+            s.run(1_000);
+        }
+        assert!(s.paused.as_ref().unwrap().is_empty());
+        let accepted: Vec<_> = s.proofs.iter().filter_map(|e| match e {
+            ProofEvent::Proved { by, task: Task::Alone(0) } => Some(PeerId::Prover(*by)),
+            _ => None,
+        }).collect();
+        assert_eq!(accepted, [winner]);
+        println!("stalled={stalled}, {original:?} to {winner:?}, {} renewals, {} spare polls, settled in {settled} simulated ms", renewals.get(), polls.get());
+    }
+}
 
 /// Proofs that take longer than any lease, on a machine that is busy, are each made once and by one prover, who asks for no other meanwhile.
 #[test]

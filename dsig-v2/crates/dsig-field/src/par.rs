@@ -601,6 +601,8 @@ mod imp {
         let at = Location::caller();
         let start = trace::start();
         let r = body();
+        // Also covers single-threaded operations that never enter dispatch.
+        crate::watchdog::pulse();
         trace::record(at, start);
         r
     }

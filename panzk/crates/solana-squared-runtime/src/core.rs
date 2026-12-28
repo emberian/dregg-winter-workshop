@@ -252,6 +252,8 @@ pub enum NodeIn {
     L1Refused { first: u64, last: u64 },
     /// Prover worker job completion (local worker thread/GPU or remote worker callback).
     ProverCompleted(ProverOutput),
+    /// A step of this proof completed on the local prover thread.
+    ProverProgress { job_id: u64 },
     /// No proof came of the job of this number.
     ProverFailed { job_id: u64 },
     /// The proof that [`NodeEffect::ProveSlot`] asked for.
@@ -2780,6 +2782,12 @@ impl NodeCore {
                 Role::Prover(w) => w.on_output(c, output),
                 _ => Ok(vec![]),
             },
+            NodeIn::ProverProgress { job_id } => {
+                if let Role::Prover(w) = &mut self.of {
+                    w.progress(job_id);
+                }
+                Ok(vec![])
+            }
             NodeIn::ProverFailed { job_id } => {
                 if let Role::Prover(w) = &mut self.of {
                     w.on_failed(c, job_id);

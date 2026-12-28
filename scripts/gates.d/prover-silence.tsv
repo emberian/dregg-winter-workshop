@@ -1,0 +1,2 @@
+prover-silence	dsig-field	lib	-	watchdog::	light	-	-
+prover-silence	solana-squared-node	test:chaos_netsim	-	a_prover_renews_only_while_its_proof_advances	heavy	-	--exact --nocapture

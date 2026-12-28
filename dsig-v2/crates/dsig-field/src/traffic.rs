@@ -68,6 +68,7 @@ impl core::fmt::Display for Traffic {
 /// Record one pass that reads `read` bytes and writes `written` bytes.
 #[inline]
 pub fn stream(read: usize, written: usize) {
+    crate::watchdog::pulse();
     #[cfg(target_has_atomic = "64")]
     {
         READ.fetch_add(read as u64, core::sync::atomic::Ordering::Relaxed);

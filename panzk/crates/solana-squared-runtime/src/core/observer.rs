@@ -43,6 +43,8 @@ pub(super) struct Worker {
     busy: Option<(u64, u64)>,
     /// When it last said to who gave it the job that it is at it.
     said_ms: u64,
+    /// Work on this job since assignment or the last renewal. A tick alone says nothing about the prover thread.
+    moved: bool,
     /// The last result, for a sequencer that did not get it, and when each was sent it last.
     done: Option<(u64, WireMsg)>,
     sent: BTreeMap<PeerId, u64>,
@@ -79,11 +81,17 @@ impl Worker {
     }
 
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, said_ms: 0, done: None, sent: BTreeMap::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+        Worker { id, busy: None, said_ms: 0, moved: false, done: None, sent: BTreeMap::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
 
     pub(super) fn status(&self) -> Value {
         json!({ "prover": self.id, "job": self.busy.map(|b| b.0.to_string()), "rescues": self.rescue.map(|r| r.0) })
+    }
+
+    pub(super) fn progress(&mut self, job_id: u64) {
+        if self.busy.is_some_and(|(id, _)| id == job_id) {
+            self.moved = true;
+        }
     }
 
     pub(super) fn tick(&mut self, c: &mut Common) -> Result<Effects, String> {
@@ -91,10 +99,11 @@ impl Worker {
         // Keep the lease through the last proof and its upload. Do not ask for the same advice again while settling.
         let submitting = matches!(&self.proved, Some((_, L1Action::SettleExternal { .. })));
         let at_it = submitting || self.busy.is_some_and(|(id, since)| {
-            id & OWN_JOB == 0 && (c.manifest.execution.custody_room() || c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS)
+            id & OWN_JOB == 0 && (c.manifest.execution.custody_room() || self.moved && c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS)
         });
         if at_it && c.now_ms.saturating_sub(self.said_ms) >= super::sequencer::lease_ms(c) / 4 {
             self.said_ms = c.now_ms;
+            self.moved = false;
             out.push(send(self.of, WireMsg::AtProverJob { prover_id: self.id }));
         }
         if !submitting && self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
@@ -267,7 +276,7 @@ impl Worker {
                     return Ok(vec![]);
                 }
                 let job = super::custody::local_job(&c.manifest, job)?;
-                (self.busy, self.said_ms, self.of) = (Some((id, c.now_ms)), c.now_ms, from);
+                (self.busy, self.said_ms, self.moved, self.of) = (Some((id, c.now_ms)), c.now_ms, false, from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
             WireMsg::PublishDaStrip { .. } => {

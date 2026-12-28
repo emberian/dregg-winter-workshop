@@ -48,6 +48,7 @@ pub mod rng;
 pub mod sumcheck;
 pub mod traffic;
 pub mod transcript;
+pub mod watchdog;
 
 pub use duplex::Duplex;
 pub use ext5::Ext5;
