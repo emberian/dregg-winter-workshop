@@ -25,6 +25,7 @@ pub mod gauge;
 pub mod funded;
 pub mod ranges;
 pub mod creation;
+pub mod margin;
 mod proved;
 mod shared;
 pub use proved::bearer;
@@ -582,6 +583,7 @@ pub struct Markets {
     /// Public books at the last accepted move of each self-funding venue.
     pub venues: gauge::Openings,
     pub bearer: bearer::Openings,
+    pub margin_positions: margin::Positions,
     /// Most recent verified `RootSystemFlowBook` clearing batch.
     pub root_last: Option<RootBookClearingRecord>,
 }
@@ -606,6 +608,7 @@ impl Markets {
             polytope_covers: vec![],
             venues: c.cohort()?.into_iter().map(|g| (short(&g.venue.key.home()), std::sync::Arc::new(g.venue))).collect(),
             bearer: BTreeMap::new(),
+            margin_positions: BTreeMap::new(),
             root_last: None,
         };
         bearer::initial(e, &mut m)?;
@@ -640,6 +643,7 @@ impl Markets {
         if is(&e.clmm, &VkDesc::FissionedClmm(e.clmm_key), e.clmm_root(&self.clmm)) && books && hall && ladder && opened && claims::holds(&self.claims, l)
             && self.polytope_covers.iter().all(|c| c.backed(l))
             && bearer::backed(e, l, self)
+            && margin::backed(e, self, l)
             && self.venues.iter().all(|(home, leg)| gauge::backed(l, home, leg) || bearer::lp_keyed(e, l, home, leg))
         {
             Ok(())
@@ -697,7 +701,8 @@ impl Markets {
         // Flags 31 and 30 mark cover openings and partial payments. Only
         // set bit 29 when the optional public venue books follow both.
         let flags = (u32::from(extended) << 31) | (u32::from(halves) << 30) | (u32::from(!self.venues.is_empty()) << 29)
-            | (u32::from(!self.bearer.is_empty()) << 28);
+            | (u32::from(!self.bearer.is_empty()) << 28)
+            | (u32::from(!self.margin_positions.is_empty()) << 27);
         w.u32(self.polytope_covers.len() as u32 | flags);
         self.polytope_covers.iter().for_each(|c| c.write(w, extended));
         if halves {
@@ -708,6 +713,7 @@ impl Markets {
             self.venues.values().for_each(|leg| w.bytes(&leg.to_bytes()));
         }
         if !self.bearer.is_empty() { bearer::write(w, &self.bearer); }
+        if !self.margin_positions.is_empty() { margin::write(w, &self.margin_positions); }
         // Preserve the wire encoding of funded snapshots, including the empty queue count.
         if self.root_last.is_none() {
             return;
@@ -761,7 +767,7 @@ impl Markets {
             Some((seq, LadderFlowClearResult { cursor_before, cursor_after, net_quote_into_vault, net_base_out, cert }))
         })?;
         let header = r.u32()?;
-        let (count, halves) = (header & 0x0fff_ffff, header >> 30 & 1 != 0);
+        let (count, halves) = (header & 0x07ff_ffff, header >> 30 & 1 != 0);
         if count > claims::MOST_COVERS as u32 {
             return None;
         }
@@ -775,6 +781,7 @@ impl Markets {
         }
         let venues = if header & (1 << 29) != 0 { gauge::read(e, r)? } else { BTreeMap::new() };
         let bearer = if header & (1 << 28) != 0 { bearer::read(r, creation::MAX_PARTITIONS)? } else { BTreeMap::new() };
+        let margin_positions = if header & (1 << 27) != 0 { margin::read(r)? } else { BTreeMap::new() };
         // Refuse snapshots carrying retired queued orders or an unfunded result.
         let root_last = if r.is_empty() { None } else {
             if r.u32()? != 0 { return None; }
@@ -806,6 +813,7 @@ impl Markets {
             polytope_covers,
             venues,
             bearer,
+            margin_positions,
             root_last,
         })
     }
@@ -1207,6 +1215,7 @@ pub enum MarketAct {
     PublishFeed { issuer: Root, pair: usize, value: u64, signatures: [String; 2] },
     ResolveFeed { issuer: Root, number: u64 },
     VenueOrder { order: bearer::Order, signature_hex: String },
+    Margin { order: margin::Order, signature_hex: String },
     DealerFill { owner_key: Root, market: Root, signer_pubkey_hex: String, number: u64, kind: u64, units: i64, cost: i64, fee: u64, until: u64, signature_hex: String },
     /// Something with a market of claims.
     Claims { of: claims::Act },
@@ -1235,6 +1244,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         | MarketAct::Quote { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
         MarketAct::OpenPartition { .. } => vec![],
+        MarketAct::Margin { order, .. } => order.touches(),
         MarketAct::PublishFeed { issuer, .. } | MarketAct::ResolveFeed { issuer, .. } => vec![*issuer],
         MarketAct::VenueOrder { order, .. } => std::iter::once(order.owner_key).chain(order.home()).collect(),
         MarketAct::DealerFill { owner_key, market, .. } => vec![*owner_key, *market],
@@ -1463,7 +1473,7 @@ impl Work {
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
-            MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } | MarketAct::VenueOrder { .. } | MarketAct::DealerFill { .. } => return Err("venue orders execute at the close".into()),
+            MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } | MarketAct::VenueOrder { .. } | MarketAct::Margin { .. } | MarketAct::DealerFill { .. } => return Err("venue orders execute at the close".into()),
             MarketAct::RootBookSettle { orders, scale, search_budget, signatures } => {
                 let plan = funded::plan(env, e, self.batch.ledger(), self.slot(), self.state.seq, orders, *scale, *search_budget)?;
                 let result = plan.view(true);
@@ -1768,7 +1778,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         let takes = if let basket::Stage::Filled(owed) = &x.stage { owed.clone() } else { x.deposit.held(market).unwrap_or_default() };
         json!({ "deposit": hex::encode(n), "batch": dec(x.deposit.batch), "owner": hex::encode(x.deposit.owner), "takes": takes.iter().map(|(a, n)| json!({ "asset": dec(*a), "amount": dec(*n) })).collect::<Vec<_>>() })
     });
-    json!({
+    let mut page = json!({
         "l1Proved": env.proved,
         "venueProofs": venue_modes::venue_proofs(env, state),
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
@@ -1830,7 +1840,10 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
                 "fills": r.fills.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
             })),
         },
-    })
+    });
+    page["marginShape"] = json!(margin::profile(env).ok().map(|shape| at(&shape)));
+    page["marginPositions"] = Value::Array(margin::view(env, e, m, &state.ledger));
+    page
 }
 
 /// A question what an order would come to now, if nobody else came.
@@ -1840,6 +1853,7 @@ pub enum MarketQuote {
     OpenPartition { terms: creation::Terms },
     PublishFeed { issuer: Root, pair: usize, value: u64 },
     VenueOrder { order: bearer::Order },
+    Margin { order: margin::Order },
     Clmm { sell: bool, amount: String },
     Book { address: String, sell: bool, amount: String },
     /// Where the book is that an account's first offer opens.
@@ -1943,6 +1957,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::OpenPartition { terms } => creation::quote(env, e, m, &state.ledger, terms),
         MarketQuote::PublishFeed { issuer, pair, value } => bearer::publication_quote(env, e, m, &state.ledger, *issuer, *pair, *value),
         MarketQuote::VenueOrder { order } => bearer::quote(env, m, &state.ledger, order),
+        MarketQuote::Margin { order } => margin::quote(env, m, &state.ledger, order),
         MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),
         MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(env, &state.ledger, m, address, receive, deliver),
         MarketQuote::AutopoieticVenue { address, position, tip, opening } =>

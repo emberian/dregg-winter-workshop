@@ -1544,6 +1544,9 @@ impl Work {
                 if m.claims.len() >= MOST_MARKETS {
                     let over = m.claims.iter().find(|(k, h)| {
                         h.market.state.outcome.is_some()
+                            // Even a resolved template still names its enrolled feed.
+                            // Issuers and unpaid margin positions replay from these terms.
+                            && !e.bearer_feeds.iter().any(|spec| ClaimsConfig::address(spec.source) == **k)
                             && !m.polytope_covers.iter().any(|c| c.settled.is_none() && c.cover.markets.contains(k))
                             && self.batch.ledger().get(k).is_none_or(|a| net(&a.holds(), NATIVE) == i128::from(h.burned()))
                     }).map(|(k, _)| *k);
@@ -1766,6 +1769,9 @@ impl Work {
         use panzk_zkvm::solana_squared::step::{Signature, rights_proof::{Issue, RightsTx, Signed}};
         if matches!(a, crate::markets::MarketAct::PublishFeed { .. } | crate::markets::MarketAct::ResolveFeed { .. }) {
             return self.feed_action(env, a, prove);
+        }
+        if let crate::markets::MarketAct::Margin { order, signature_hex } = a {
+            return self.margin_order(env, order, signature_hex, prove);
         }
         if let crate::markets::MarketAct::VenueOrder { order, signature_hex } = a {
             return self.venue_order(env, order, signature_hex, prove);

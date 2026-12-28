@@ -45,6 +45,8 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. An
 | `root_book_settle` | `orders`, `scale`, `search_budget`, `signatures` | Exchange funded cash and goods together at the quoted prices |
 | `dealer_fill` | `owner_key`, `market`, `signer_pubkey_hex` (empty), `number`, `kind`, `units`, `cost`, `fee`, `until`, `signature_hex` | The leg of your account, by its one-time key, in the transaction of rights numbered `number` with the bound dealer of the market of claims `market`: positive `units` of the claim `kind` bought for `cost` lamports, negative ones given back for them. Only where the dealer settles by proof; it is carried out when the batch closes |
 | `venue_order` | `order`, `signature_hex` | `message_hex` of the answer to `POST /markets/quote` with `{"venue":"venue_order","order":…}`, by your account's one-time key. `order` has `address` (the venue), `owner_key`, `number`, `fee`, `until` and `action`: liquidity shares take `lock`, `burn`, `tick`, `endow`, `trade` and `residual`, a partition and its hall `mint`, `merge`, `redeem`, `bid`, `offer`, `clear` and `take` |
+| `open_partition` | `terms` | Quote with `venue` set to `open_partition`. Set `feed` to the enrolled address and supply `cut`, `q`, `closes` and `deadline`. The ledger creates an empty issuer and hall. |
+| `margin` | `order`, `signature_hex` | Quote with `venue` set to `margin`. Sign the unchanged account commitment and exact cash move with the one-time key for `owner_key`, valid through `until`. See [Funding a joint position](#funding-a-joint-position). |
 | `publish_feed` | `issuer`, `pair`, `value`, `signatures` | For each of the two reporters that `pair` names, its `message_hex` in the answer to `POST /markets/quote` with `{"venue":"publish_feed","issuer":…,"pair":…,"value":…}`. Good for the next slot, before the market's end |
 | `resolve_feed` | `issuer`, `number` | Nothing. The partition takes the value that the reporters published |
 | `claims` | `of` | See [markets of claims](markets.md) |
@@ -145,3 +147,13 @@ Use the [vault inbox](operating.md#what-the-four-programs-do) for a forced reque
 | Orders of one side in a batch of a hall | 256 |
 
 Where ranges or orders fill their places, the ones that bring most have them. What is over and not collected takes no place.
+
+## Funding a joint position
+
+On a recursive venues proof network with `marginShape`, select two different open binary issuer addresses in `GET /markets` under `bearerPartitions`. Each must have a registered proof key. Two cuts on one feed can reduce collateral. Either market can still fail independently and pay the even split.
+
+Send `POST /markets/quote` a body with `venue` set to `margin` and an `order` containing `owner_key` (the four words of the payer address), `until` (the last slot for the signature), and `action`. For funding, use `do` set to `fund`, `markets` (the two issuer hex addresses in order), `coef` (two rows of two signed integers, in leg order), `claimant` (another public account in hex), `salt` (four fresh words), `fee` and `posted`. Start with zero for `posted` to preview, then repeat with the exact positive amount. Check the keys, terms, fee and debit before signing. The payer receives any refund.
+
+Submit `act` set to `margin`, the same `order` and `signature_hex` to `POST /market`. Track the escrow by `home` in `GET /markets` under `marginPositions`. Wait for settlement. A quote alone does not fund the escrow.
+
+After both issuers resolve or reach their deadlines, either beneficiary can quote and sign a fresh order. Use that beneficiary's `owner_key` and an action containing `do` set to `release`, `escrow_hex` and `only` set to `claim` or `refund`. The first payment proves both issuer payouts. A positive remainder stays locked for the other account, which uses the same release API to collect it without another feed reading. Releases charge no fee. A zero share needs no signature. Only posted collateral is payable. Do not send extra funds directly to an escrow.

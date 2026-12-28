@@ -12,6 +12,8 @@ use crate::l1_shown::Shown as OnL1;
 
 #[path = "partition_creation.rs"]
 mod partition_creation;
+#[path = "margin.rs"]
+mod margin;
 
 /// Two public accounts under one-time keys, on a network that settles by proofs. The first paid for a private note.
 struct Street {

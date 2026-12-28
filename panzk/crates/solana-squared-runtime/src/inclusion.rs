@@ -53,6 +53,10 @@ pub(crate) fn lamport_fee(action: &MempoolAction) -> u64 {
             MarketAct::Order { fee, .. } | MarketAct::Quote { fee, .. } | MarketAct::Basket { fee, .. }
             | MarketAct::VenueOrder { order: crate::markets::bearer::Order { fee, .. }, .. }
             | MarketAct::DealerFill { fee, .. } | MarketAct::DarkLadderSweep { fee, .. } => *fee,
+            MarketAct::Margin { order, .. } => match &order.action {
+                crate::markets::margin::Action::Fund { fee, .. } => *fee,
+                crate::markets::margin::Action::Release { .. } => 0,
+            },
             MarketAct::Claims { of } => match of {
                 Act::Split { fee, .. } | Act::Merge { fee, .. } | Act::Redeem { fee, .. }
                 | Act::Bid { fee, .. } | Act::Take { fee, to: Some(_), .. } | Act::SeedDealer { fee, .. }

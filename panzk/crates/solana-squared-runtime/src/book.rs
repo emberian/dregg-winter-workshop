@@ -690,6 +690,7 @@ impl Env {
                 }
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } } => Err("the batch proof covers takers only. Maker quotes cannot settle here".into()),
+            MempoolAction::Market { act: MarketAct::Margin { .. } } => markets::margin::profile(self).map(drop),
             MempoolAction::Market { act: MarketAct::OpenPartition { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } }
                 if self.proved && self.venues && self.markets.as_ref().is_some_and(|e| e.bearer_shapes.is_some()) => Ok(()),
             MempoolAction::Market { act: MarketAct::DealerFill { signer_pubkey_hex, .. } }
@@ -5752,7 +5753,7 @@ impl Draft {
                 let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
                 Ok(Step::Moves { told, back: None })
             }
-            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
+            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::Margin { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
                 self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
                 Ok(Step::Deal(Box::new(act.clone())))
             }
@@ -5809,6 +5810,7 @@ impl Draft {
                 match &*act {
                     MarketAct::DealerFill { owner_key, market, .. } => self.held.extend([*owner_key, *market]),
                     MarketAct::PublishFeed { issuer, .. } | MarketAct::ResolveFeed { issuer, .. } => { self.held.insert(*issuer); }
+                    MarketAct::Margin { order, .. } => self.held.extend(order.touches()),
                     MarketAct::VenueOrder { order, .. } => self.held.extend(std::iter::once(order.owner_key).chain(order.home())),
                     _ => unreachable!(),
                 }
@@ -6592,7 +6594,7 @@ impl Draft {
                 tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
                 Ok(())
             }
-            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
+            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::Margin { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
                 self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
                 self.held.extend(markets::touches(env, act));
                 self.dealers.push((None, Box::new(act.clone())));

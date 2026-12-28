@@ -1,0 +1,1 @@
+margin-runtime	solana-squared-runtime	lib	-	book::tests::proved_tests::margin::	heavy	GATE_GB=30	--test-threads=1 --nocapture

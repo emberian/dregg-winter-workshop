@@ -278,6 +278,9 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
                 add("scoringDealer", address_of(&d.address), ProofMode::dealer(env, &state.ledger, d));
             }
         }
+        for (&home, record) in &m.margin_positions {
+            add("polytopeMargin", address_of(&home), crate::markets::margin::mode(env, m, &state.ledger, home, record));
+        }
         for c in &m.polytope_covers {
             add("polytopeMargin", address_of(&c.escrow().address()), ProofMode::margin(env, &state.ledger, c));
         }
