@@ -3853,15 +3853,46 @@ impl Work {
         }
     }
 
-    fn act(&mut self, env: &Env, action: &MempoolAction, beside: Beside) -> Result<Value, String> {
+    fn act(&mut self, env: &Env, mut action: &MempoolAction, beside: Beside) -> Result<Value, String> {
         let none = Ok(Value::Null);
         // That account takes proofs of the directory's own program, and no leg that an action names.
-        if touches(env, action).iter().any(is_names) {
+        // Check the entire chain once. Key changes update only the batch,
+        // never the directory address or the set of launchpad accounts.
+        let accounts = touches(env, action);
+        if accounts.iter().any(is_names) {
             return Err("the directory's account is nobody's to move".into());
         }
         if !matches!(action, MempoolAction::Launchpad { .. })
-            && touches(env, action).iter().any(|k| self.state.launchpad.contains(k)) {
+            && accounts.iter().any(|k| self.state.launchpad.contains(k)) {
             return Err("use the bound launchpad action for this venue".into());
+        }
+        // Each accepted change runs before its continuation. Keep a single
+        // action frame even when the final proof cannot fit the whole batch.
+        while let MempoolAction::ChangeKey { account, next, auth_hex, then } = action {
+            if launchpad::Directory::reserved(env, next) {
+                return Err("cannot change into a launch account".into());
+            }
+            deployments::is_not_given(next)?;
+            let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
+            if vk_account(self.batch.ledger(), account)?.floor.is_some() {
+                return Err("an account with a floor changes its key by what its floor asks".into());
+            }
+            if !self.batch.may_change(account, next, by.nonce) {
+                return Err(TAKEN.into());
+            }
+            self.batch.change_key(*account, *next, by).map_err(why)?;
+            action = match then.as_deref() {
+                None => return none,
+                // The kinds that run as they come. What waits for the batch's end is signed for an account as it was.
+                Some(
+                    a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
+                    | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. }
+                    | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
+                    | MempoolAction::TokensOut { .. } | MempoolAction::Shield { .. } | MempoolAction::DeployProgram { .. }),
+                ) => a,
+                Some(a) if crate::treasury::paired(a) => a,
+                Some(_) => return Err("this does not go in one action with a change of key: send the change first".into()),
+            };
         }
         match action {
             MempoolAction::Launchpad { request } => self.launchpad_action(env, request),
@@ -3903,32 +3934,7 @@ impl Work {
                 }
                 self.transfer(action).map(|()| Value::Null)
             }
-            MempoolAction::ChangeKey { account, next, auth_hex, then } => {
-                if launchpad::Directory::reserved(env, next) {
-                    return Err("cannot change into a launch account".into());
-                }
-                deployments::is_not_given(next)?;
-                let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
-                if vk_account(self.batch.ledger(), account)?.floor.is_some() {
-                    return Err("an account with a floor changes its key by what its floor asks".into());
-                }
-                if !self.batch.may_change(account, next, by.nonce) {
-                    return Err(TAKEN.into());
-                }
-                self.batch.change_key(*account, *next, by).map_err(why)?;
-                match then.as_deref() {
-                    None => none,
-                    // The kinds that run as they come. What waits for the batch's end is signed for an account as it was.
-                    Some(
-                        a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
-                        | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. }
-                        | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
-                        | MempoolAction::TokensOut { .. } | MempoolAction::Shield { .. } | MempoolAction::DeployProgram { .. }),
-                    ) => self.act(env, a, beside),
-                    Some(a) if crate::treasury::paired(a) => self.act(env, a, beside),
-                    Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
-                }
-            }
+            MempoolAction::ChangeKey { .. } => unreachable!("key changes were consumed above"),
             MempoolAction::AcrossInstances { salt, legs, fee } => {
                 let keys: Vec<Root> = legs.iter().map(|l| l.account).collect();
                 let mut proofs: Vec<Option<Proof>> = Vec::new();
@@ -5538,9 +5544,18 @@ pub(crate) fn fresh_consolidate(
 }
 
 /// Every account an action names whose nonce it moves.
-pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
+pub(crate) fn touches(env: &Env, mut a: &MempoolAction) -> Vec<Root> {
+    // A change has a single continuation. Accumulate its prefix once,
+    // preserving order and repeated accounts, even for an action that
+    // later turns out not to fit the batch.
+    let mut changes = Vec::new();
+    while let MempoolAction::ChangeKey { account, then, .. } = a {
+        changes.push(*account);
+        let Some(next) = then.as_deref() else { return changes };
+        a = next;
+    }
     let address = |s: &str| decode_hex_exact::<32>("", s).ok().map(|k| key_of(&k));
-    match a {
+    let tail: Vec<Root> = match a {
         MempoolAction::Launchpad { request } => vec![request.home],
         MempoolAction::AgentMove { address_hex, what, with, .. } => {
             // The agent serializes its own stores. A separate receiver has an
@@ -5554,7 +5569,6 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::TreasuryOpen(p) => env.proven_contract.as_ref().and_then(|pins| p.open(pins).ok()).map(|c| crate::treasury::address(&c)).into_iter().collect(),
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
-        MempoolAction::ChangeKey { account, then, .. } => std::iter::once(*account).chain(then.iter().flat_map(|a| touches(env, a))).collect(),
         MempoolAction::AcrossInstances { legs, .. } => legs
             .iter()
             .filter(|l| !matches!(l.shown, AcrossProof::ShieldedPay(_)))
@@ -5597,7 +5611,10 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             address(address_hex).into_iter().chain(*to).collect()
         }
         _ => vec![],
-    }
+    };
+    if changes.is_empty() { return tail; }
+    changes.extend(tail);
+    changes
 }
 
 /// Whoever checks what is done after `state` has what everybody has beside it.

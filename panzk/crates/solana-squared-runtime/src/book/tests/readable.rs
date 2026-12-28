@@ -340,20 +340,20 @@ fn an_action_in_an_action_reads_wherever_it_is() {
     let genesis = DeskState::genesis(&env, &m).unwrap();
     let begins: Vec<Entry> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().into_iter().map(|(k, n)| Entry { of: Deposit::value(n, k), brings: vec![] }).collect();
     let mut state = genesis;
-    let mut go = |state: &mut DeskState, entries: &[Entry], actions: Vec<MempoolAction>| {
+    let go = |env: &mut Env, state: &mut DeskState, entries: &[Entry], actions: Vec<MempoolAction>| {
         let public = PublicPart {
             slot: state.tip.slot + 1, inbox: state.ledger.inbox, deposits: entries.iter().map(|e| e.to_bytes().into()).collect(), prices: [1, 1, 1_000],
             items: actions.into_iter().map(PublicItem::from).collect(), ..PublicPart::default()
         };
-        let a = assemble(&mut env, state, &public, &[], true).unwrap();
-        let reads = [PublicPart::from_bytes(&public.to_bytes()).is_ok(), again(&mut env, state, &Script::from_bytes(&a.script.to_bytes()).unwrap(), &a.header).is_ok()];
+        let a = assemble(env, state, &public, &[], true).unwrap();
+        let reads = [PublicPart::from_bytes(&public.to_bytes()).is_ok(), again(env, state, &Script::from_bytes(&a.script.to_bytes()).unwrap(), &a.header).is_ok()];
         (a, reads)
     };
-    state = go(&mut state, &begins, vec![]).0.after;
+    state = go(&mut env, &mut state, &begins, vec![]).0.after;
     let keys: Vec<Keys> = (1..=126u8).map(|n| Keys::new([n; 32])).collect();
     let at: Vec<Root> = keys.iter().map(|k| home_of(&k.vk(), None, &PLAIN, 0)).collect();
     for some in keys.chunks(4) {
-        let a = go(&mut state, &[], some.iter().map(|k| MempoolAction::CreateAccount { vk: k.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }).collect()).0;
+        let a = go(&mut env, &mut state, &[], some.iter().map(|k| MempoolAction::CreateAccount { vk: k.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }).collect()).0;
         assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
         state = a.after;
     }
@@ -365,12 +365,26 @@ fn an_action_in_an_action_reads_wherever_it_is() {
             Some(Box::new(MempoolAction::ChangeKey { account: at[i], next, auth_hex: hex::encode(keys[i].changes(&at[i], &next, 0, &inst).unwrap().to_bytes()), then }))
         }).map(|a| *a).unwrap()
     };
+    // The terminal payment names both parties and can repeat an account
+    // already named by a change. No signature is needed to enumerate them.
+    let pay = MempoolAction::TransferOrExit {
+        salt: PLAIN, from: at[1], from_new_commitment: PLAIN, to: Some(at[2]), to_new_commitment: Some(PLAIN),
+        to_new_vk: None, exit_recipient_hex: None, lamports: 1, asset: NATIVE, token_amount: 0,
+        fee: 0, auth_hex: String::new(), signer_pubkey_hex: None,
+    };
+    assert_eq!(touches(&env, &pay), [at[1], at[2]]);
+    let change = |account, then| MempoolAction::ChangeKey {
+        account, next: PLAIN, auth_hex: String::new(), then: Some(Box::new(then)),
+    };
+    let payment = change(at[0], change(at[1], pay));
+    assert_eq!(touches(&env, &payment), [at[0], at[1], at[1], at[2]]);
     let mut most = 0;
     for n in [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 120, 126] {
         let action = nested(n);
+        assert_eq!(touches(&env, &action), at[..n].iter().rev().copied().collect::<Vec<_>>());
         let sent = serde_json::to_vec(&action).unwrap();
         let alone = serde_json::from_slice::<MempoolAction>(&sent).is_ok();
-        let (a, reads) = go(&mut state, &[], vec![action]);
+        let (a, reads) = go(&mut env, &mut state, &[], vec![action]);
         println!("{n} changes in one another, {} bytes: read alone {alone}, ran {}, read in a batch and made again {reads:?} {}", sent.len(), a.results[0].is_ok(), a.results[0].as_ref().err().cloned().unwrap_or_default());
         assert!(a.results[0].is_err() || reads == [true; 2], "a batch takes an action that nobody reads out of it");
         if a.results[0].is_ok() { most = n }
