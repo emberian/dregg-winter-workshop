@@ -1054,10 +1054,16 @@ fn leaf(
     let t = draw(&mut rec, &mut dst, line, gate::T_WORD);
     let at = layout.word_range(line).start + gate::T_WORD;
     words[at..at + 5].copy_from_slice(&t.0.map(|x| x.0));
+    if let Start::Verified(rows) = start {
+        leaf_rows::transcript(
+            &layout, rows, values.unwrap_or(&[]), program, stated,
+            &mut words, &mut spec, &mut rec, &mut dst,
+        )?;
+    }
     tape::compile_into(&layout, layout.id("tree").unwrap(), rec, &dst, &mut words, &mut spec)?;
     // A parent replays its child's unified argument, which draws tail
-    // challenges for the child's extension regions. A leaf has no
-    // extension equation, so it registers one region without rows, at the
+    // challenges for the child's extension regions. Even a leaf with
+    // no receiver rows needs one region without rows, at the
     // geometry of the Step's line fold and with no tail lane.
     let mut rowless = RowBinExtRegion::new(line, gate::VARS - 9, 0);
     rowless.tail_lane_end = 0;

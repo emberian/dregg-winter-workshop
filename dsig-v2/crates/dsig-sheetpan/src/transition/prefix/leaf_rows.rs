@@ -1,6 +1,10 @@
 //! A verified leaf's rows and carry ([`Start::Verified`]).
 //!
-//! The leaf's `leafrows` segment holds the rows of a flat proof's recorded receivers, an emitted
+//! A Machine leaf installs the transcript and ring switch in [`crate::machine_leaf`].
+//! Its carry states a fold of the opening lanes. The emitted piece below is the
+//! other receiver and has its own layout.
+//!
+//! The emitted receiver uses the `leafrows` segment for a flat proof's recorded
 //! piece (`Dsig.Sheetpan.TraceRows.rowsOf` of each receiver's recording, with its check rows and
 //! the zero row, laid out by `Dsig.Verifier.LeafLay`): slot `k` of the segment is words
 //! `8k .. 8k + 4` (`LeafLay.limbs`; the Gates rows read it at lane `k / 512`, slot `k % 512`). The
@@ -18,6 +22,7 @@
 //! (`SlotLeaf.selects_slot`), the mix and the unused coordinates zero. The leaf registers
 //! `Leaf.template` at line width 0 (`CycleVerified.base_verified`), so nothing else writes them.
 use super::Form;
+use crate::structured::RowBinExtRegion;
 use crate::lean_piece::{CARRY, Template};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::BinExt as E;
@@ -43,13 +48,17 @@ pub enum Coord {
     Bit(bool),
 }
 
-/// What a verified leaf's key fixes: the recorded rows as an emitted piece over `leafrows`, where
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Rows {
+    Piece { bytes: Vec<u8>, params: Vec<u64> },
+    Machine { header: Vec<u64> },
+}
+
+/// What a verified leaf's key fixes: the receiver over `leafrows`, where
 /// the recorded point and the carried value sit, and which deferred map the carry claims.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recorded {
-    /// The rows' template (`.spg`) and its parameter words.
-    rows: Vec<u8>,
-    params: Vec<u64>,
+    rows: Rows,
     /// Variables of the `leafrows` segment: `9` bits a slot, so `2^(vars - 9)` slots.
     vars: usize,
     /// The recorded point's coordinates, in the order the deferred map reads them.
@@ -74,7 +83,11 @@ impl Recorded {
         if past(value) || point.iter().any(|c| matches!(*c, Coord::Slot(s) if past(s))) {
             return Err("a recorded slot past the leaf rows segment".into());
         }
-        Ok(Self { rows, params, vars, point, value, flat })
+        Ok(Self { rows: Rows::Piece { bytes: rows, params }, vars, point, value, flat })
+    }
+
+    pub(crate) fn machine(header: Vec<u64>, vars: usize, point: Vec<Coord>, value: usize) -> Self {
+        Self { rows: Rows::Machine { header }, vars, point, value, flat: 0 }
     }
 
     /// Variables of the `leafrows` segment.
@@ -91,7 +104,37 @@ pub(crate) fn vars(start: &Start) -> Option<usize> {
     }
 }
 
-/// Write the proof's values into their slots of `leafrows` and install the recorded rows.
+fn assign(w: &mut [u64], values: &[(usize, E)]) -> Result<(), String> {
+    for &(slot, x) in values {
+        if slot >= w.len() / SLOT_WORDS {
+            return Err("a recorded slot past the leaf rows segment".into());
+        }
+        RowBinExtRegion::write_slot(w, 0, slot, 0, x);
+    }
+    Ok(())
+}
+
+/// Machine shares the Base Keccak segment. Extend its tape before compilation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transcript(
+    layout: &Layout,
+    rec: &Recorded,
+    values: &[(usize, E)],
+    program: &super::Program,
+    state: Option<&[u64]>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    tape: &mut super::TranscriptRecorder,
+    dst: &mut Vec<super::SqueezeDstSpan>,
+) -> Result<(), String> {
+    let Rows::Machine { header } = &rec.rows else { return Ok(()) };
+    let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
+    let w = &mut words[layout.word_range(seg)];
+    assign(w, values)?;
+    crate::machine_leaf::install(header, layout, program, state, seg, w, spec, tape, dst)
+}
+
+/// The single emitted piece has no transcript and installs after the work.
 pub(super) fn install(
     layout: &Layout,
     rec: &Recorded,
@@ -99,15 +142,10 @@ pub(super) fn install(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
+    let Rows::Piece { bytes, params } = &rec.rows else { return Ok(()) };
     let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
-    let w = &mut words[layout.word_range(seg)];
-    for &(slot, x) in values {
-        let at = SLOT_WORDS * slot;
-        let cell = w.get_mut(at..at + SLOT_WORDS).ok_or("a recorded slot past the leaf rows segment")?;
-        cell[..5].copy_from_slice(&x.0.map(|c| c.0));
-        cell[5..].fill(0);
-    }
-    Template::decode(&rec.rows)?.piece(&rec.params)?.install(layout, &[seg], words, spec)
+    assign(&mut words[layout.word_range(seg)], values)?;
+    Template::decode(bytes)?.piece(params)?.install(layout, &[seg], words, spec)
 }
 
 /// The source of each carry slot (`Carry` parameter `tab + i`): `0` zero, `1` one, `s >= 2`

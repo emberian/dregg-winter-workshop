@@ -61,6 +61,7 @@ pub mod clock_wheel;
 pub mod fft_gkr;
 pub mod lean_piece;
 pub mod link_replay;
+pub mod machine_leaf;
 pub mod gadgets;
 pub mod keccak_gkr;
 pub mod nft_step;
