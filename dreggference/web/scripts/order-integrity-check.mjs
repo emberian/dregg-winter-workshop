@@ -831,7 +831,8 @@ try {
       return fetchReal(url, options);
     };
     const [snapshot, connect] = createSignal();
-    window.testChain = { ...chain, savedExit: () => undefined, exitProblem: () => undefined, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
+    const [agentBrainPin, installBrain] = createSignal();
+    window.testChain = { ...chain, agentBrainPin, savedExit: () => undefined, exitProblem: () => undefined, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
       runs: () => ({ proved: true, credentials: true, markets: true, agents: true }), restarted: () => false, light: () => undefined, networks: () => [],
       status: () => ({ proving: [work], ticket_slabs: stock, vault: { seq: 4 }, settled_by: "proof" }) };
     window.testSession = { ...session, view: () => undefined, me: () => undefined, wallets: () => [], moved() {}, resume() {}, waits: () => false, passkeys: () => "no", opening: () => false,
@@ -948,6 +949,22 @@ try {
       root.innerText.includes("1 letter waiting") && root.textContent.includes("Epoch allowance spent0.000000002 SOL of 0.00000002 SOL") &&
       root.textContent.includes("The vault checks a batch proof") && !root.textContent.includes("accepts the committee certificate") &&
       el('a[href$="/agents/brain/' + b + '"]') && el('a[href$="/light/agent/' + agent.address + '"]'));
+    const pin = "42".repeat(32);
+    const rebalancer = { ...agent, mind: { ...agent.mind, name: "rebalancer", key: pin + "00".repeat(18),
+      determinism: "checked_unique", obs_scope: "summary_and_first_letter" } };
+    const installed = { ...state2, agents: [rebalancer], l1Proved: true,
+      venueProofs: [{ venue: "agent", address: agent.address, l1Proved: true, proofMode: "l1_proof" }] };
+    const cut = () => [...root.querySelectorAll("button")].find(x => x.textContent.trim() === "Cut off the letters");
+    connect(installed);
+    await wait(() => cut() && root.innerText.includes("Public observation"), "rebalancer form");
+    check("the account proof alone cannot enable the rebalancer", cut().disabled);
+    installBrain("43".repeat(32));
+    check("a different installation cannot operate the agent", cut().disabled);
+    installBrain(pin);
+    check("matching program and account enable the rebalancer", !cut().disabled);
+    installBrain(undefined);
+    check("losing the installation disables the same action", cut().disabled);
+    connect(state2);
     location.hash = "#/apps/credentials/poll";
     await wait(() => root.innerText.includes("Standard128"), "poll policy");
     el('a[href="#/apps/credentials/era/3"]').click();
