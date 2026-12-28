@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredAgileEntryImpl
-import PanZk.Zkvm.SolanaSquaredAgileEvalAux
+import PanZk.Zkvm.SolanaSquaredAgileEvalTms
 import PanZk.Zkvm.SolanaSquaredAgileAluWord
 import PanZk.Zkvm.SolanaSquaredAgileEntryDefer
 
@@ -19,7 +19,7 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl PanZk.
 open PanZk.Zkvm.SolanaSquared.Book
 open PanZk.Zkvm.SolanaSquared.Contract (withG_bwp bit_mask)
 open PanZk.Zkvm.ProofFission.Book (low high)
-open PanZk.ZkLean.AgileVerifier (Tm Fm Code bitsVal)
+open PanZk.ZkLean.AgileVerifier (Tm Tms Fm Code bitsVal)
 
 set_option autoImplicit false
 set_option maxRecDepth 8192
@@ -57,6 +57,8 @@ structure Once (mem : Heap) (sponge : SpongeRel) (p out : Word) : Prop where
     m.toNat = (mem p).2.toNat * a.toNat ∧ m.toNat < 2 ^ 61
   two : Two (mem p).1 → ∃ a b, StepsRead mem sponge (mem (p + 1#64)).1 a ∧ StepsRead mem sponge (mem (p + 1#64)).2 b ∧
     out = a + b + 1#64
+  terms : (mem p).1 = 18#64 → ∃ a b, StepsRead mem sponge (mem (p + 1#64)).1 a ∧
+    StepsRead mem sponge (mem (p + 1#64)).2 b ∧ out = a + b
   sig : (mem p).1 = 7#64 → ∃ a b c d, StepsRead mem sponge (mem (p + 1#64)).1 a ∧ StepsRead mem sponge (mem (p + 1#64)).2 b ∧
     StepsRead mem sponge (mem (p + 2#64)).1 c ∧ StepsRead mem sponge (mem (p + 2#64)).2 d ∧ out = 513#64 + a + b + c + d
 
@@ -229,7 +231,8 @@ theorem once_bwp : SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨2⟩ tr
   try dsimp only
   refine SemBWP.step (withG_bwp (fun (o : DW × W .u64) m => o.2.id < m)
     (fun o => ∃ a b, StepsRead mem sponge (mem (V p.id + 1#64)).1 a ∧ StepsRead mem sponge (mem (V p.id + 1#64)).2 b ∧
-      ((V isTmsC.id ||| V isLblC.id).getLsbD 0 = false → V o.2.id = a + b + 1#64))
+      ((V isTmsC.id ||| V isLblC.id).getLsbD 0 = false → V o.2.id = a + b + 1#64) ∧
+      ((V isTmsC.id).getLsbD 0 = true → V o.2.id = a + b))
     (by wlt) ?_) ?_
   · intro _ _ _ _ _ active
     bstep c ec
@@ -249,9 +252,11 @@ theorem once_bwp : SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨2⟩ tr
     have rb := hy t
     rw [(ec t).1, show p1.toConsPtr.id = p1.id from rfl, e1] at ra
     rw [(ec t).2, show p1.toConsPtr.id = p1.id from rfl, e1] at rb
-    refine ⟨_, _, ra, rb, fun off => ?_⟩
-    change V sb.id = _
-    rw [esb, ef, off, esum1, esum, z1]; rfl
+    refine ⟨_, _, ra, rb, fun off => ?_, fun on_ => ?_⟩
+    · change V sb.id = _
+      rw [esb, ef, off, esum1, esum, z1]; rfl
+    · change V sb.id = _
+      rw [esb, ef, BitVec.getLsbD_or, on_, ei, on_, esum]; rfl
   intro nBin _ _ _ ⟨_, _, hBin⟩
   try dsimp only
   refine SemBWP.step (withG_bwp (fun (o : DW × W .u64) m => o.2.id < m)
@@ -336,7 +341,7 @@ theorem once_bwp : SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨2⟩ tr
   simp only [bit_mask] at bisLit bisReg bisRd bisHash bisAdd bisMul bisOp bisSig bisExt bisTt bisEq bisAnd bisOr bisSet bisAss bisSeq bisLoop bisTmsN bisTmsC bisPrtN bisPrtC bisLblC
   simp only [List.foldl_cons, List.foldl_nil, BitVec.getLsbD_or, bisRd, bisHash, bisAdd, bisMul, bisOp, bisEq, bisAnd,
     bisOr, bisSet, bisAss, bisSeq, bisLoop, bisTmsC, bisLblC] at bBin bUn
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · have e := top.trans z0
     rw [esh] at e
     exact small_of_shift e
@@ -364,7 +369,7 @@ theorem once_bwp : SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨2⟩ tr
     rw [← v, u7, u6, u5, u4]
     simp only [bisLit, bisReg, bisExt, bUn, t] <;> rfl
   · unfold Two at h
-    obtain ⟨a, b, ra, rb, plain⟩ := hBin rfl (by
+    obtain ⟨a, b, ra, rb, plain, _⟩ := hBin rfl (by
       rcases h with h | h | h | h | h | h | h | h | h <;> (simp only [bBin, eh.1.trans h] <;> rfl))
     refine ⟨a, b, ra, rb, ?_⟩
     have v := plain (by
@@ -372,6 +377,12 @@ theorem once_bwp : SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨2⟩ tr
       rcases h with h | h | h | h | h | h | h | h | h <;> (simp only [bisTmsC, bisLblC, eh.1.trans h] <;> rfl))
     rw [← v, u7, u6, u5, u4, u3]
     rcases h with h | h | h | h | h | h | h | h | h <;> (simp only [bisLit, bisReg, bisExt, bUn, bBin, eh.1.trans h] <;> rfl)
+  · have t := eh.1.trans h
+    obtain ⟨a, b, ra, rb, _, terms⟩ := hBin rfl (by rw [bBin, t]; rfl)
+    refine ⟨a, b, ra, rb, ?_⟩
+    have v := terms (by rw [bisTmsC, t]; rfl)
+    rw [← v, u7, u6, u5, u4, u3]
+    simp only [bisLit, bisReg, bisExt, bUn, bBin, t] <;> rfl
   · have t := eh.1.trans h
     obtain ⟨a, b, c, d, ra, rb, rc, rd, v⟩ := hSig rfl (by rw [bisSig, t]; rfl)
     refine ⟨a, b, c, d, ra, rb, rc, rd, ?_⟩
@@ -410,6 +421,22 @@ private theorem twice {p s : Word} {x y : Nat} (h : StepsRead mem sponge p s) (t
   obtain ⟨a, b, ra, rb, e⟩ := (once_of h).two tag
   rw [e, sum_two (once_of ra).low (once_of rb).low, l ra, r rb]
 
+/-- Recover the counter from the AST result pair in this heap. -/
+theorem StepsRead.of_run {p fuel ret left : Word}
+    (run : BookSem agileBook mem sponge ⟨13#64, p, 0#64, fuel, ret, left, 0#64, []⟩) :
+    StepsRead mem sponge p (mem ret).2 := ⟨fuel, ret, left, run, rfl⟩
+
+/-- Each literal-index tape read in the wallet's views and translator
+costs three steps. The child tags are checked on the two pointers the
+accepted AST run actually traversed. -/
+theorem literal_read_cost {p fuel ret left : Word}
+    (run : BookSem agileBook mem sponge ⟨13#64, p, 0#64, fuel, ret, left, 0#64, []⟩)
+    (tag : (mem p).1 = 2#64) (tape : (mem (mem (p + 1#64)).1).1 = 0#64)
+    (index : (mem (mem (p + 1#64)).2).1 = 0#64) : (mem ret).2.toNat = 3 := by
+  exact twice (x := 1) (y := 1) (StepsRead.of_run run) (.inl tag)
+    (fun h => by rw [(once_of h).leaf (.inl tape)]; rfl)
+    (fun h => by rw [(once_of h).leaf (.inl index)]; rfl)
+
 theorem tm_counted : ∀ (t : Tm) {p s : Word}, TmAt mem p t → StepsRead mem sponge p s → s.toNat = tmSteps t
   | .lit _, _, _, h, r => by rw [(once_of r).leaf (.inl h.1)]; rfl
   | .reg _, _, _, h, r => by rw [(once_of r).leaf (.inr (.inl h.1))]; rfl
@@ -424,6 +451,40 @@ theorem tm_counted : ∀ (t : Tm) {p s : Word}, TmAt mem p t → StepsRead mem s
     rw [e, sum_sig (once_of ra).low (once_of rb).low (once_of rc).low (once_of rd).low, tm_counted a h.2.1 ra,
       tm_counted b h.2.2.1 rb, tm_counted c h.2.2.2.1 rc, tm_counted d h.2.2.2.2 rd]
     rfl
+
+/-- A cons contributes the cost of its term and its tail. Each typed
+term contributes at least one step, even though a cons adds no step. -/
+theorem tms_length_le {ts : Tms} {p s : Word} (shape : TmsAt mem p ts)
+    (read : StepsRead mem sponge p s) : tmsLength ts ≤ s.toNat := by
+  induction ts generalizing p s with
+  | nil => exact Nat.zero_le _
+  | cons t ts ih =>
+    obtain ⟨tag, head, tail⟩ := shape
+    obtain ⟨a, b, ra, rb, eq⟩ := (once_of read).terms tag
+    have ha := (once_of ra).low
+    have hb := (once_of rb).low
+    have pos : 1 ≤ a.toNat := by
+      rw [tm_counted t head ra]
+      cases t <;> simp only [tmSteps] <;> omega
+    have := ih tail rb
+    rw [tmsLength, eq, BitVec.toNat_add]
+    omega
+
+/-- A region 13 call on the same list precludes counter wrap in the
+initial mode-3 call, including on the translation used by Improve. -/
+theorem evalTms_exact {H : Comp} {Q : Asked} (hs : IsComp H Q sponge)
+    {ts : Tms} {p tb base out s : Word} (shape : TmsAt mem p ts)
+    (read : StepsRead mem sponge p s) (call : TmsCall mem sponge p tb base out) :
+    out.toNat = tmsLength ts ∧ tmsLength ts < 2 ^ 61 ∧
+    evalTable (bookInterp H Q) (evalTape mem tb) ts = outputTable mem base out.toNat ∧
+    ∀ i, evalTable (bookInterp H Q) (evalTape mem tb) ts i < 2 ^ 256 := by
+  have small := Nat.lt_of_le_of_lt (tms_length_le shape read) (once_of read).low
+  obtain ⟨count, _, eq, bound⟩ := evalTms_eval hs call shape
+  rw [Nat.mod_eq_of_lt (by omega)] at count
+  rw [count]
+  exact ⟨rfl, small, eq, bound⟩
+
+#assert_std_axioms StepsRead.of_run literal_read_cost tms_length_le evalTms_exact
 
 theorem fm_counted : ∀ (f : Fm) {p s : Word}, FmAt mem p f → StepsRead mem sponge p s → s.toNat = fmSteps f
   | .tt, _, _, h, r => by rw [(once_of r).leaf (.inr (.inr (.inr h)))]; rfl

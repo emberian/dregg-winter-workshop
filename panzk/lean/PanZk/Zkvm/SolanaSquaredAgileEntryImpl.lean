@@ -83,11 +83,14 @@ theorem boundRead_bwp {len one : W .u64} {v : DW} (z1 : V one.id = 1#64)
   exact ⟨_, _, _, e, hd t⟩
 
 set_option maxHeartbeats 2000000 in
-theorem openImplM_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u64}
+theorem openImplFields_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u64}
     (z0 : V zero.id = 0#64) (z1 : V one.id = 1#64) (hp : p.id < n) (hz : zero.id < n) (ho : one.id < n) :
     SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (openImplM p zero one)
-      (fun o n' _ => n ≤ n' ∧ (o.digest.Lt n' ∧ o.codePtr.id < n' ∧ o.rounds.id < n') ∧
-        (gVal = true → ImplOpened H Q mem sponge (V p.id) (o.digest.v V) (V o.codePtr.id) (V o.rounds.id))) := by
+      (fun o n' _ => n ≤ n' ∧ (o.digest.Lt n' ∧ o.codePtr.id < n' ∧ o.rounds.id < n' ∧ o.comPtr.id < n' ∧
+        o.viewPtr.id < n' ∧ o.invPtr.id < n') ∧
+        (gVal = true → ImplOpened H Q mem sponge (V p.id) (o.digest.v V) (V o.codePtr.id) (V o.rounds.id) ∧
+          V o.comPtr.id = (recAt mem (V p.id + 4#64)).a ∧ V o.viewPtr.id = (recAt mem (V p.id + 4#64)).b ∧
+          V o.invPtr.id = (recAt mem (V p.id + 4#64)).c)) := by
   unfold openImplM
   refine SemBWP.step (bwp_hashReadW (by wlt)) ?_
   rintro ⟨codePtr, vkPtr, rounds, boundBl⟩ _ _ _ ⟨_, _, _, _, _, h, _⟩
@@ -108,7 +111,7 @@ theorem openImplM_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u
   bfrag astRead_bwp z0 (by wlt) (by wlt) with inv ei
   bfrag astRead_bwp z0 (by wlt) (by wlt) with labels el
   bfrag chainM_bwp hs _ (by dlt) (by dall) with digest ed
-  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt, by wlt⟩, fun t => ?_⟩
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt, by wlt, by wlt, by wlt, by wlt⟩, fun t => ?_⟩
   obtain ⟨ha, hb, hc, hd⟩ := h t
   obtain ⟨ma, mb, mc, md⟩ := m t
   have ev := ev t
@@ -131,10 +134,20 @@ theorem openImplM_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u
   rw [mb] at view'
   rw [mc] at inv'
   rw [md] at labels'
+  refine ⟨?_, ma, mb, mc⟩
   refine ⟨ha, hc, _, _, _, _, _, _, _, ec t, vk', ?_, com', view', inv', labels', e⟩
   have e' := eb t
   rw [hd, ev] at e'
   exact e'
+
+theorem openImplM_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u64}
+    (z0 : V zero.id = 0#64) (z1 : V one.id = 1#64) (hp : p.id < n) (hz : zero.id < n) (ho : one.id < n) :
+    SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (openImplM p zero one)
+      (fun o n' _ => n ≤ n' ∧ (o.digest.Lt n' ∧ o.codePtr.id < n' ∧ o.rounds.id < n') ∧
+        (gVal = true → ImplOpened H Q mem sponge (V p.id) (o.digest.v V) (V o.codePtr.id) (V o.rounds.id))) := by
+  refine (openImplFields_bwp hs z0 z1 hp hz ho).weaken ?_
+  intro o _ _ _ ⟨le, ⟨hd, hc, hr, _⟩, h⟩
+  exact ⟨le, ⟨hd, hc, hr⟩, fun t => (h t).1⟩
 
 theorem SemBWP.both {α : Type} {body : SemM α} {P R : α → Nat → ESt → Prop}
     (a : SemBWP mem sponge CallOk V g gVal n es body P) (b : SemBWP mem sponge CallOk V g gVal n es body R) :
@@ -178,6 +191,6 @@ theorem openSteps_bwp {p zero one : W .u64} (z0 : V zero.id = 0#64) (hp : p.id <
 
 end
 
-#assert_std_axioms astSteps_bwp openSteps_bwp openImplM_bwp
+#assert_std_axioms astSteps_bwp openSteps_bwp openImplFields_bwp openImplM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Agile
