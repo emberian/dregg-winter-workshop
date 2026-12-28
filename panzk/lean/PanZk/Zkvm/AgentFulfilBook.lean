@@ -132,6 +132,28 @@ def checkAskContext (me req kpr : DW) (ep pl : U) : SemM DW := do
   let ctxDgPtr ← lit (cCtxOut + 11)
   readLinearD ctxDgPtr
 
+/-- Each path segment is encoded canonically. Keys have at most 32 bytes
+and zero padding. An array index fits the 32-bit stack field and carries
+no key bytes. In particular, a key cannot wrap the five-bit byte selector. -/
+def checkSegment (zero tag param : U) (key : DW) : SemM Unit := do
+  let one ← lit 1
+  let isKey ← tag === one
+  let isIdx ← tag === (← lit 2)
+  requireW (← isKey ||w isIdx)
+  withGuard isIdx (do
+    requireLeW param (← lit 0xffffffff)
+    sameD key (zD zero))
+  withGuard isKey (do
+    requireLeW param (← lit 32)
+    let whole ← shrW param 3
+    let tail ← lowW 3 param
+    let bound ← powW (← shlW tail 3) 0 6 one
+    for j in [0:4] do
+      let i ← lit j
+      let word := key.wires.getD j zero
+      withGuard (← i === whole) (requireLtW word bound)
+      withGuard (← whole <w i) (requireEqW word zero))
+
 /-- Hash `pathLen ≤ 8` `PathSeg` records at `pathPtr` (3 cells per segment: `(tag, param)`, `keyWords[0..3]`)
 into `path_dg`. -/
 def checkPathDigest (zero pathPtr pathLen : U) : SemM DW := do
@@ -143,6 +165,7 @@ def checkPathDigest (zero pathPtr pathLen : U) : SemM DW := do
     let head ← withGuard inRange (consReadW segPtr.toConsPtr)
     let keyPtr ← addKW segPtr 1#64
     let keyW ← withGuard inRange (readLinearD keyPtr)
+    withGuard inRange (checkSegment zero head.1 head.2 keyW)
     let segDg ← withGuard inRange (chainM z [⟨head.1, head.2, zero, zero⟩, keyW])
     let nextAcc ← withGuard inRange (hashD acc segDg)
     acc ← muxD inRange nextAcc acc
