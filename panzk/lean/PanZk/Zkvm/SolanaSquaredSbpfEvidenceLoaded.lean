@@ -124,10 +124,9 @@ theorem PublicReady.batch {S : Nat → Word} (h : PublicReady D A load S)
     have selected := deployed.resolve manifest r.layout.lookup r.layout.present
     have sparse := r.machine.checked.lift manifest.tabs r.machine.ran
     obtain ⟨i, st, loaded, clean⟩ := inputs.refusal y asks.1 endAt r selected sparse
-    obtain ⟨_, batch⟩ :=
-      (r.discharge (ev inst (initialRoot m ret)) proof nb bc hs hp sparse loaded inst pre asks.1).resolve_left clean
-    rw [r.effects.refusal.count, ← endAt]
-    exact ⟨_, .inr batch⟩
+    obtain ⟨_, batch⟩ := r.execution (ev inst (initialRoot m ret)) proof nb bc hs hp
+      sparse loaded clean inst pre _ asks.1 endAt
+    exact ⟨_, batch⟩
 
 theorem joinedAt_loaded {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)

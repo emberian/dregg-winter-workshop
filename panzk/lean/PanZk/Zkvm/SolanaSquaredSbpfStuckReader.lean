@@ -68,6 +68,16 @@ structure RefusedRun.Loaded (r : RefusedRun H Q mem sponge p claim next)
       some (.svm ((mem ((mem (r.advice.getD 6 0#64)).1 + 9#64)).1.toNat + 5000) none (wide emptyData)) →
     load v (wide r.effects.salt) = some i
 
+/-- The failure guard checked by the account walk applies to the exit
+in the loaded statement, with exactly its advice pointers and salt. -/
+theorem RefusedRun.Loaded.failedAt {r : RefusedRun H Q mem sponge p claim next}
+    {i : Invocation} {st : Stmt} (m : r.Loaded load i st) :
+    FailedAt H Q mem (keyAtSpec mem (r.advice.getD 4 0#64) 0#64)
+      r.effects.salt (headDgOf (r.advice.drop 12)) (r.advice.getD 2 0#64)
+      (r.advice.getD 6 0#64) st.exitCode claim := by
+  rw [← m.exit]
+  exact r.effects.refusal.failed
+
 /-- A concrete sparse call sufficient for this exact singleton discharge.
 The statement match equates fields of the statement checked by the sparse machine. -/
 theorem RefusedRun.discharge {E : Type} (be : Backend E) (proof : E) (nb : ¬ Book.Broken H Q)
@@ -81,14 +91,27 @@ theorem RefusedRun.discharge {E : Type} (be : Backend E) (proof : E) (nb : ¬ Bo
       inst acc (H acc claim) 1#64
         [.stuck root (keyAtSpec mem (r.advice.getD 4 0#64) 0#64)
           r.effects.salt (headDgOf (r.advice.drop 12)).d kCall proof] := by
-  have result := Eq.mp (congrArg (fun code =>
-    FailedAt H Q mem (keyAtSpec mem (r.advice.getD 4 0#64) 0#64)
-      r.effects.salt (headDgOf (r.advice.drop 12)) (r.advice.getD 2 0#64)
-      (r.advice.getD 6 0#64) code claim) m.exit) r.effects.refusal.failed
-  refine result.of_sparse be proof nb bc hs (even_of_and1 r.machine.checked.even) ran
+  refine m.failedAt.of_sparse be proof nb bc hs (even_of_and1 r.machine.checked.even) ran
     m.matchesStmt m.sized m.regs m.heap m.height ?_ (r.balance hs hp) m.image inst acc asked
   rw [← m.program, ← m.words, ← m.tape, ← m.stack, ← m.len, ← m.cu, ← m.count, ← m.exit]
   exact r.machine.root
+
+/-- Use the count read by region 25 and the endpoint of the public
+message walk. A sparse clash cannot be used to select a refund. -/
+theorem RefusedRun.execution {E : Type} (be : Backend E) (proof : E) (nb : ¬ Book.Broken H Q)
+    (bc : BookCfg H Q cfg) (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (r : RefusedRun H Q mem sponge p claim 0#64)
+    (ran : SparseLifted mem sponge (r.advice.getD 0 0#64) r.machine.ret)
+    {i : Invocation} {st : Stmt} (m : r.Loaded load i st)
+    (clean : ¬ SbpfChipletSound.Clash (compToH H) sponge (sparseBlocks st (compToH H) (dgToDig Dg.zero)))
+    (inst acc post : Dg) (asked : Q acc claim) (endAt : H acc claim = post) :
+    ∃ root : Dg, Closing.ExecutionBatch H Q (withRefusals H Q cfg load be)
+      inst acc post (mem 0#64).1
+        [.stuck root (keyAtSpec mem (r.advice.getD 4 0#64) 0#64)
+          r.effects.salt (headDgOf (r.advice.drop 12)).d kCall proof] := by
+  obtain ⟨root, batch⟩ := (r.discharge be proof nb bc hs hp ran m inst acc asked).resolve_left clean
+  rw [r.effects.refusal.count, ← endAt]
+  exact ⟨root, .inr batch⟩
 
 theorem readsRefusal_of_loaded {E : Type} (be : Dg → Dg → Backend E) (proof : E)
     (nb : ¬ Book.Broken H Q) (bc : BookCfg H Q cfg)
@@ -114,6 +137,7 @@ theorem inside_refusals_honest {E : Type} (be : Dg → Backend E)
       (fun k => withRefusals H Q cfg load (be k)) Says inst) law :=
   withRefusals_honest (be inst) zero
 
-#assert_std_axioms RefusedRun.balance RefusedRun.discharge readsRefusal_of_loaded inside_refusals_honest
+#assert_std_axioms RefusedRun.balance RefusedRun.Loaded.failedAt RefusedRun.discharge
+  RefusedRun.execution readsRefusal_of_loaded inside_refusals_honest
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
