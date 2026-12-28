@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A verified stretch starts at the accumulated digest of the original claims,
-//! including any left for another closing. Its one output counts transactions.
+//! including any left for another closing. Its outputs count transactions and name the root that the batch begins with.
 //! A descriptor here must prove the *joined* statement. A standalone execution
 //! trace, even one of the right ELF, is not a proof of any ledger claim.
 
@@ -12,11 +12,9 @@ use super::{
     fold::{Child, Keys, ROOMS},
     h,
     last_wire::LastWireProof,
+    sbpf_evidence_book::{ABI, outs},
 };
-use crate::{
-    sem_vm::{SemOutcome, StateAbi},
-    verifier_machine::Descriptor,
-};
+use crate::{sem_vm::SemOutcome, verifier_machine::Descriptor};
 
 pub const MAX_TRANSACTIONS: usize = 64;
 pub(super) const REGION: u64 = 20;
@@ -82,6 +80,8 @@ impl Stretch {
 pub struct Executed {
     engine: Engine,
     stretch: Stretch,
+    /// The root of the ledger that the child looked for deployed programs in: the first of the batch that takes it.
+    first: Root,
     proof: LastWireProof,
 }
 
@@ -91,16 +91,17 @@ impl Executed {
     pub fn new(engine: Engine, instance: Root, before: Root, claims: &[Claim], proof: LastWireProof) -> Result<Self, StepError> {
         let stretch = Stretch::for_claims(instance, before, claims)?;
         let s = &proof.statement;
-        if proof.program.state_abi() != Some(StateAbi { nargs: 4, nouts: 1 })
+        let first = s.outs.get(1..5).and_then(<[u64]>::first_chunk::<4>).copied();
+        if proof.program.state_abi() != Some(ABI)
             || s.outcome != SemOutcome::Ok
             || s.args != instance
             || s.pre_root != before
             || s.settled_root != stretch.after
-            || s.outs != [stretch.count as u64]
+            || first.is_none_or(|r| s.outs != outs(stretch.count as u64, &r))
         {
             return Err(StepError::Shape("different execution statement"));
         }
-        Ok(Self { engine, stretch, proof })
+        Ok(Self { engine, stretch, first: first.expect("checked above"), proof })
     }
 
     pub fn count(&self) -> usize {
@@ -115,6 +116,9 @@ impl Executed {
             .ok_or(StepError::Shape("missing batch instance"))?;
         if !self.stretch.follows(inst, &batch.claims, start) {
             return Err(StepError::Shape("executions do not follow the preceding claims"));
+        }
+        if batch.statement().pre_root != self.first {
+            return Err(StepError::Shape("executions of another state than the batch begins with"));
         }
         self.append_unchecked(keys, heap, names)
     }

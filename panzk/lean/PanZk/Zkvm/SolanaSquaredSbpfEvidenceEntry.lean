@@ -4,6 +4,7 @@ import PanZk.Zkvm.SolanaSquaredSbpfEvidenceNames
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceDirectory
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceTextDigest
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRoots
+import PanZk.Zkvm.SolanaSquaredSbpfEvidenceDeployedRecord
 
 /-! Entry 24 binds the opening, the directory, the byte slices of the
 manifest and the verified opcode tables to the same heap as the messages. -/
@@ -74,7 +75,6 @@ structure Manifest (mem : Heap) (sponge : SpongeRel) (inst : Dg) : Prop where
   logged : openingLogged sponge (heapWords mem 1#64 7) (heapWords mem 8#64 3)
   profile : (mem 11#64).1.toNat < 4
   features : (mem 11#64).2 = 0#64
-  positive : 0 < (mem 12#64).1.toNat
   bounded : (mem 12#64).1.toNat < 256
   start : (heapWords mem (mem 13#64).2 8).take 14 =
     (chainStart (heapWords mem 1#64 7) (mem 12#64).1).take 14
@@ -94,8 +94,20 @@ structure Manifest (mem : Heap) (sponge : SpongeRel) (inst : Dg) : Prop where
 
 variable {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {M : RegionPost}
 
-def EntryOk (mem : Heap) (sponge : SpongeRel) (M : RegionPost) : RegionPost := fun _ _ cs ret =>
-  Manifest mem sponge (dgAt cs 4) ∧ 0 < (mem 0#64).1.toNat ∧ (mem 0#64).1.toNat < 65 ∧
+/-- The four outputs after count are the root of the initial ledger.
+The argument to `begins` below is discharged by `bwp_begins`. -/
+def initialRoot (mem : Heap) (ret : Word) : Dg :=
+  let ptr := (mem (mem ret).2).2
+  ⟨(mem ptr).1, (mem (mem ptr).2).1, (mem (mem (mem ptr).2).2).1,
+    (mem (mem (mem (mem ptr).2).2).2).1⟩
+
+def Deployment (H : Comp) (Q : Asked) (mem : Heap) (root : Dg) : Prop :=
+  ∃ t : Top, root = chain H (t.high H) ∧ ChainIn H Q Dg.zero t.low ∧ ChainIn H Q Dg.zero (t.high H) ∧
+    ∀ j : Word, j.toNat < (mem 15#64).1.toNat →
+      InAccounts H Q t.accounts (laterKey mem (laterImage mem j)) (laterName mem (laterImage mem j))
+
+def EntryOk (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) (M : RegionPost) : RegionPost := fun _ _ cs ret =>
+  Deployment H Q mem (initialRoot mem ret) ∧ Manifest mem sponge (dgAt cs 4) ∧ 0 < (mem 0#64).1.toNat ∧ (mem 0#64).1.toNat < 65 ∧
   (mem (mem ret).2).1 = (mem 0#64).1 ∧
   M (mem 0#64).2 (mem 0#64).1 (dgAt cs 0).words (mem ret).1
 
@@ -108,10 +120,13 @@ private theorem tabs_checked {a b fi ret fo : Word}
 
 set_option maxHeartbeats 3000000 in
 set_option maxRecDepth 4000 in
-theorem entry_bwp (hp : MlDsaBook.IsPerm sponge)
+theorem entry_bwp {H : Comp} {Q : Asked} (hp : MlDsaBook.IsPerm sponge)
+    (beginsOk : ∀ {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt},
+      SemBWP mem sponge C V g true n es begins
+        (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ Deployment H Q mem (o.v V)))
     (sub : ∀ c, C c → BookSem sbpfEvidenceBook mem sponge c)
     (texts : Provides C 30 28 (TextOk mem sponge))
-    (messages : Provides C 25 4 M) : RegionBWP mem sponge C 8 entry (EntryOk mem sponge M) := by
+    (messages : Provides C 25 4 M) : RegionBWP mem sponge C 8 entry (EntryOk H Q mem sponge M) := by
   intro V es _ _ cs _ _ _ hv
   have pre : (dwAt 2).v V = dgAt cs 0 :=
     Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide))
@@ -153,12 +168,10 @@ theorem entry_bwp (hp : MlDsaBook.IsPerm sponge)
   bstep four vfour
   bstep profileTest profile
   bstep featuresTest features
-  bstep minTest minCount
   bstep limit vlimit
   bstep maxTest maxCount
   rw [v0, vfour] at profile
   rw [v1, vz] at features
-  rw [vz, v2] at minCount
   rw [v2, vlimit] at maxCount
   bstep a va
   bstep b vb
@@ -206,12 +219,21 @@ theorem entry_bwp (hp : MlDsaBook.IsPerm sponge)
   bstep cut vcut
   bstep lastTest lastByte
   rw [vcut, vbyte, idx_v (V := V) (i := 14) had (by omega), idx_v (V := V) (i := 14) start.2 (by omega), vh, vs0] at lastByte
+  bstep hasNames has
+  have bit : (V hasNames.id).getLsbD 0 = decide ((mem 12#64).1 ≠ 0#64) := by
+    rw [has, v2, maskOf_getLsbD_zero]
+  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
   bstep k36 v36
-  refine (bwp_callW (by wlt) (by wlt) (by wlt) (by simp)).step ?_
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) (by simp)).weaken ?_
   intro _ _ _ _ ⟨_, _, namesCall, _⟩
-  have nms := names_provides hp _ (sub _ (namesCall rfl)) rfl v36 rfl
-  dsimp only at nms
-  rw [vz, v5] at nms
+  have nms : ∀ j : Word, j.toNat < (mem 12#64).1.toNat → NamedAt mem sponge (mem 13#64).2 j := by
+    intro j hj
+    have ne : (mem 12#64).1 ≠ 0#64 := by
+      intro h; rw [h, show (0#64 : Word).toNat = 0 by decide] at hj; omega
+    have call := names_provides hp _ (sub _ (namesCall (by simp [bit, ne]))) rfl v36 rfl
+    dsimp only at call
+    rw [vz, v5] at call
+    exact call.2 j (Nat.zero_le _) hj
   refine bwp_tokenId.step ?_
   intro token _ _ _ ⟨_, bt, vt⟩
   bstep w32 v32
@@ -290,16 +312,24 @@ theorem entry_bwp (hp : MlDsaBook.IsPerm sponge)
   intro _ _ _ _ ⟨_, high⟩
   rw [vlastRow, vhi, vnext, v2, show vs V (List.replicate 4 ones) =
       List.replicate 4 0xffffffffffffffff#64 by simp [vs, vones]] at high
+  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
   bstep k37 v37
   bstep firstIx vix
   refine (bwp_callW (by wlt) (by wlt) (by wlt)
-    (fun w hw => by rw [(List.mem_replicate.mp hw).2]; omega)).step ?_
+    (fun w hw => by rw [(List.mem_replicate.mp hw).2]; omega)).weaken ?_
   intro dirRet _ _ _ ⟨_, _, dirCall, _⟩
-  have dir := directory_provides _ (sub _ (dirCall rfl)) rfl v37 (by simp)
-  dsimp only at dir
-  rw [List.map_replicate, vix, vz] at dir
-  have d0 := dir.1
-  rw [d0] at dir
+  have dir : DirectoryOk mem 1#64 0#64 Dg.zero.words 0#64 := by
+    by_cases no : (mem 12#64).1 = 0#64
+    · refine ⟨rfl, fun i lo hi => ?_⟩
+      rw [no, show (0#64 : Word).toNat = 0 by decide] at hi
+      rw [show (1#64 : Word).toNat = 1 by decide] at lo
+      omega
+    have d := directory_provides _ (sub _ (dirCall (by simp [bit, no]))) rfl v37 (by simp)
+    dsimp only at d
+    rw [List.map_replicate, vix, vz] at d
+    have d0 := d.1
+    rw [d0] at d
+    exact d
   have btab := drop_lt bl 6
   have ltab : (l.drop 6).length = 2 := by simp [ll]
   have tab0 := idx_lt btab (by omega) 0
@@ -315,21 +345,32 @@ theorem entry_bwp (hp : MlDsaBook.IsPerm sponge)
     rw [idx_v (V := V) (i := 1) (l.drop 6) (by omega), show vs V (l.drop 6) = (vs V l).drop 6 by simp [vs], vl]; rfl
   simp only [List.map_cons, List.map_nil, v29, vz, vt0, vt1] at tc
   have manifest : Manifest mem sponge (dgAt cs 4) :=
-    ⟨idSmall, chainSmall, ieq, logged, profile, features, minCount, maxCount,
-      startEq, lastByte, fun j hj => nms.2 j (Nat.zero_le _) hj,
+    ⟨idSmall, chainSmall, ieq, logged, profile, features, maxCount,
+      startEq, lastByte, nms,
       fun i hi => stopEq i (List.mem_range.mpr hi), ⟨_, _, digest, digestEq⟩,
       low, high, dir, tabs_checked tc⟩
+  refine SemBWP.step beginsOk ?_
+  intro root _ _ _ ⟨_, broot, deploy⟩
+  have ⟨ra, rb, rc, rd⟩ := broot
   bstep k25 v25
   refine (bwp_callW (by wlt) (by wlt) (by wlt) (wires_lt (dwAt_lt (by omega)))).step ?_
   intro post _ _ _ ⟨_, hpost, msg, _⟩
   have run := messages _ (msg rfl) rfl v25 rfl
   change M (V first.id) (V count.id) ((dwAt 2).v V).words (V post.id) at run
   rw [vf, vc, pre] at run
+  bstep o4 v4o
+  bstep o3 v3o
+  bstep o2 v2o
+  bstep o1 v1o
   bstep out vout
   bstep result vresult
   refine .pure fun _ _ _ => ?_
   have resultEq : mem (V result.id) = (V post.id, V out.id) := vresult
-  refine ⟨manifest, positive, bounded, ?_, ?_⟩
+  have rootEq : initialRoot mem (V result.id) = root.v V := by
+    simp only [initialRoot, resultEq, vout, W.fromConsPtr, v1o, v2o, v3o, v4o, DW.v]
+  refine ⟨?_, manifest, positive, bounded, ?_, ?_⟩
+  · change Deployment H Q mem (initialRoot mem (V result.id))
+    rwa [rootEq]
   · change (mem (mem (V result.id)).2).1 = _
     rw [resultEq, show (V post.id, V out.id).2 = V out.id from rfl, vout]
     exact vc

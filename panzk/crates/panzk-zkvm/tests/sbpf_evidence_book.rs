@@ -3,6 +3,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
     claim_run::{TOKEN, dg},
     crossing::marked,
+    deployed,
 };
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::{
@@ -10,9 +11,10 @@ use panzk_zkvm::{
     sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram},
     solana_slot::account_proof::AccountInfoSnapshot as Image,
     solana_squared::{
+        Account,
         evidence::{self, Aside, Chain, INSTRUCTION_UNITS, Instruction},
         step::{
-            Batch, Ledger,
+            self, Batch, Ledger,
             claims::Claim,
             closed::Opening,
             closing, fold,
@@ -223,13 +225,13 @@ fn roots_and_ordered_runs() {
     assert!(a.check_capture(cu, 0, &wrong_after).is_err());
 
     let runs = [a, b];
-    assert!(Stretch::new(&chain, BEFORE, &[], &[]).is_err());
-    assert!(Stretch::new(&chain, BEFORE, &runs, &[claims[1].clone(), claims[0].clone()]).is_err());
+    assert!(Stretch::new(&chain, &Ledger::default(), BEFORE, &[], &[]).is_err());
+    assert!(Stretch::new(&chain, &Ledger::default(), BEFORE, &runs, &[claims[1].clone(), claims[0].clone()]).is_err());
     let mut forged = claims.clone();
     if let Claim::Evidence { items, .. } = &mut forged[0] {
         items.remove(0);
     }
-    assert!(Stretch::new(&chain, BEFORE, &runs, &forged).is_err());
+    assert!(Stretch::new(&chain, &Ledger::default(), BEFORE, &runs, &forged).is_err());
 
     let counter = execute(&chain, &runs[..1], &claims[..1]);
     let token = execute(&chain, &runs[1..], &claims[1..]);
@@ -255,7 +257,7 @@ fn roots_and_ordered_runs() {
     assert!(accepted(inst, spliced(&chain, 1, &token_msg, &token_images, &none, &token, 131_072, 0x1_0000_0120)).is_some());
 
     let both = execute(&chain, &runs, &claims);
-    assert_eq!(both.statement.outs, [2]);
+    assert_eq!(both.statement.outs, sbpf_evidence_book::outs(2, &Ledger::default().root()));
     let swapped = execute(&chain, &[runs[1].clone(), runs[0].clone()], &[claims[1].clone(), claims[0].clone()]);
     assert_ne!(swapped.statement.settled_root, both.statement.settled_root);
 
@@ -273,7 +275,7 @@ fn roots_and_ordered_runs() {
 const BEFORE: [u64; 4] = [7; 4];
 
 fn execute(chain: &Chain, runs: &[PostedRun], claims: &[Claim]) -> SemExecution {
-    Stretch::new(chain, BEFORE, runs, claims).unwrap().execute(sbpf_evidence_book()).unwrap()
+    Stretch::new(chain, &Ledger::default(), BEFORE, runs, claims).unwrap().execute(sbpf_evidence_book()).unwrap()
 }
 
 /// The root that the book ends with on this advice, if it takes it.
@@ -469,7 +471,7 @@ fn left_by(body: &[u64], second: Image, fixed: bool, mark: Option<u64>) -> (Resu
     let lawful = PostedRun::reexecute(&chain, &message, &before, &aside).map(drop);
     let run = PostedRun::lawless(&chain, &message, &before, &aside).unwrap();
     let claim = run.claim(5);
-    let taken = Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
+    let taken = Stretch::new(&chain, &Ledger::default(), BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
     (lawful, taken)
 }
 
@@ -636,7 +638,7 @@ fn wallets_and_derived_addresses() {
         let lawful = PostedRun::reexecute(&chain, &message, &before, &Aside::default()).map(drop);
         let run = PostedRun::lawless(&chain, &message, &before, &Aside::default()).unwrap();
         let claim = run.claim(5);
-        let taken = Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
+        let taken = Stretch::new(&chain, &Ledger::default(), BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
         (lawful.is_ok(), taken)
     };
     // Both forms of the sign bit and many ordinates.
@@ -663,7 +665,7 @@ fn a_token_account_from_above_stays() {
         assert_eq!(PostedRun::reexecute(&chain, &message, &before, &aside).is_ok(), !came);
         let run = PostedRun::lawless(&chain, &message, &before, &aside).unwrap();
         let claim = run.claim(5);
-        assert_eq!(Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok(), !came, "came down: {came}");
+        assert_eq!(Stretch::new(&chain, &Ledger::default(), BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok(), !came, "came down: {came}");
     }
 }
 
@@ -697,6 +699,210 @@ fn a_changed_word_says_nothing_else() {
     assert!(refused > 500);
 }
 
+
+/// The name of a program that is deployed on a ledger: with zeros for its address.
+fn name_here(p: &Program) -> [u64; 4] {
+    step::short(&ProgramEntry::of(p).digest(&[0; 32]))
+}
+
+/// A ledger with a program that anybody deployed on it, and a message that calls it: `MOVER`'s code, whose accounts did not come down.
+struct Stranger {
+    chain: Chain,
+    /// Where the program is.
+    at: [u8; 32],
+    accounts: Vec<([u64; 4], Account)>,
+    before: Vec<Image>,
+    message: Vec<u8>,
+}
+
+impl Stranger {
+    fn new() -> Self {
+        Self::on(chain())
+    }
+
+    fn on(base: Chain) -> Self {
+        let program = elf::load_elf_bytes(&v0_elf(&mover())).deployed_here();
+        let home = deployed::home(&name_here(&program), 0);
+        let at = dsig_solana_wire::ledger_run::bytes(&home);
+        let chain = base.with_deployed([(at, program)].into_iter());
+        assert_eq!(chain.digest(), base.digest());
+        let h = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+        let own = |k, d| Image { lamports: 50_000_000, ..image(k, at, d) };
+        let before = vec![image(h, [0; 32], vec![]), own(FIRST, vec![3; 60]), own(SECOND, vec![5; 100])];
+        let ix = Instruction {
+            program: at,
+            accounts: vec![(FIRST, false, true), (SECOND, false, true), (h, true, false), (FIRST, false, true)],
+            data: 1234u64.to_le_bytes().to_vec(),
+        };
+        let message = evidence::message(&chain, 7, &h, &[ix]);
+        let accounts = before
+            .iter()
+            .map(|a| (dg(&a.pubkey), evidence::step_account(&Image { lamports: 0, ..a.clone() }).unwrap()))
+            .collect();
+        Self { chain, at, accounts, before, message }
+    }
+
+    fn inst(&self) -> [u64; 4] {
+        sbpf_evidence_book::opening(&self.chain).unwrap().instance()
+    }
+
+    /// The ledger before the deployment, with what the accounts hold.
+    fn ledger(&self, more: Vec<([u64; 4], Account)>) -> Ledger {
+        let l = Ledger::genesis([self.accounts.clone(), more].concat(), &[deployed::vk()]).unwrap();
+        let mut b = Batch::new(self.inst(), &l);
+        for a in &self.before {
+            b.deposit(dg(&a.pubkey), a.lamports).unwrap();
+        }
+        b.ledger().clone()
+    }
+
+    /// The same with some account at the program's address.
+    fn with(&self, vk: [u64; 4], name: [u64; 4], floor: Option<[u64; 4]>) -> Ledger {
+        let mut a = step::account(&vk, &name);
+        if let Account::Vk(v) = &mut a {
+            v.floor = floor.map(|f| step::wide(&f));
+        }
+        self.ledger(vec![(dg(&self.at), a)])
+    }
+
+    fn name(&self) -> [u64; 4] {
+        name_here(&self.chain.programs.deployed.last().unwrap().1)
+    }
+}
+
+/// The words of the state that `l` is at, and of what shows the account at `k` in it, put in the place of those that the advice `heap` has.
+fn moved_to(heap: &[u64], l: &Ledger, k: &[u64; 4]) -> Vec<u64> {
+    let words = |b: Vec<u8>| -> Vec<u64> { b.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect() };
+    let mut heap = heap.to_vec();
+    // The roots of the accounts, of what was done and of the registry; then the vault, the fees, the slot and the bonds.
+    let s = words(l.l1_opening());
+    heap[32..36].copy_from_slice(&l.root());
+    heap[36..44].copy_from_slice(&s[4..12]);
+    heap[44..50].copy_from_slice(&[s[13], l.inbox, s[12], s[14], s[15], 0]);
+    heap[50..54].copy_from_slice(&s[..4]);
+    if let Some(o) = l.account_opening(k) {
+        // After three digests: the record, how many trees, the siblings.
+        let o = words(o);
+        let table = 2 * heap[31] as usize;
+        heap.resize(heap.len().next_multiple_of(4), 0);
+        let sibs = heap.len() as u64 / 2;
+        heap.extend(&o[37..]);
+        heap.resize(heap.len() + 40, 0);
+        heap[table + 1..table + 4].copy_from_slice(&[sibs, o[12 + 9], o[36]]);
+        heap[table + 4..table + 8].copy_from_slice(&o[12 + 20..36]);
+    }
+    heap
+}
+
+/// A program that was deployed in an earlier batch is called: its record is in the state that the batch begins with, whose root the book says. Beside it each ledger that has not this program there.
+#[test]
+fn a_program_deployed_on_the_ledger() {
+    check_deployment(Stranger::new());
+    // The default custody network has no programs in its name. Repeat all the
+    // opening and refusal cases for a deployment made on that network.
+    let mut base = chain();
+    base.programs.deployed.clear();
+    check_deployment(Stranger::on(base));
+}
+
+fn check_deployment(s: Stranger) {
+    let home = dg(&s.at);
+    let inst = s.inst();
+    // Two batches: the deployment, and the call.
+    let empty = s.ledger(vec![]);
+    let mut first = Batch::new(inst, &empty);
+    assert_eq!(first.create(deployed::vk(), None, s.name(), 0).unwrap(), home);
+    first.run().unwrap();
+    let after = first.ledger().clone();
+    let run = PostedRun::reexecute(&s.chain, &s.message, &s.before, &Aside::default()).unwrap();
+    assert_ne!(run.after()[1..], s.before[1..]);
+    let mut second = Batch::new(inst, &after);
+    let payer = dg(&s.before[0].pubkey);
+    second.call(payer, 0, payer, run.transaction()).unwrap();
+    second.run().unwrap();
+    let claims = second.claims().to_vec();
+    let stretch = |l: &Ledger| Stretch::new(&s.chain, l, BEFORE, &[run.clone()], &claims);
+    let good = stretch(&after).unwrap().execute(sbpf_evidence_book()).unwrap();
+    assert_eq!(good.statement.outs, sbpf_evidence_book::outs(1, &after.root()));
+    println!("a deployed program: {:?}", SemTileCounts::of(&good));
+    let said = |heap: Vec<u64>| {
+        let x = sbpf_evidence_book().execute_with_args(24, 0, 0, &inst, 1 << 29, BEFORE, heap).ok()?;
+        (x.statement.outcome == SemOutcome::Ok).then_some((x.statement.settled_root, x.statement.outs))
+    };
+    let heap = &good.arena_words;
+    assert!(said(heap.clone()).is_some());
+
+    // The ledger's own code and the book, of each other state. In the first the record is there, with money in it.
+    let mut paid = Batch::new(inst, &after);
+    paid.deposit(home, 77).unwrap();
+    let far = [9, 9, 9, 9];
+    let another = deployed::home(&s.name(), 1);
+    let cases = [
+        ("the same program with more", paid.ledger().clone(), home, true),
+        ("another name", s.with(deployed::vk(), far, None), home, false),
+        ("another key", s.with(far, s.name(), None), home, false),
+        ("a floor", s.with(deployed::vk(), s.name(), Some(far)), home, false),
+        ("the record of another address", s.ledger(vec![(another, step::account(&deployed::vk(), &s.name()))]), another, false),
+        ("deployed by this very batch", empty, home, false),
+    ];
+    for (what, l, k, fine) in cases {
+        assert_eq!(stretch(&l).is_ok(), fine, "{what}");
+        let told = said(moved_to(heap, &l, &k));
+        assert_eq!(told.map(|t| t.1), fine.then(|| sbpf_evidence_book::outs(1, &l.root())), "{what}");
+    }
+
+    // One word of what every lane reads, and of what shows the program.
+    let p = 2 * heap[1] as usize;
+    let table = 2 * heap[31] as usize;
+    let sibs = 2 * heap[table + 1] as usize;
+    for (what, at) in [("the genesis program count", 24), ("the root", 32), ("the accounts", 50), ("the count", table + 2), ("how many trees", table + 3), ("what it holds", table + 4), ("a sibling", sibs + 5), ("the last sibling", sibs + 127),
+        ("no program was deployed", 30), ("which one is called", p + 11)] {
+        let mut heap = heap.clone();
+        heap[at] ^= 1;
+        assert!(said(heap).is_none(), "{what}");
+    }
+}
+
+/// A producer who says nothing of a deployed program that a message names would have the message write an account there. The ledger has another kind of account at the address, so no batch has that claim.
+#[test]
+fn a_deployed_program_is_no_account_of_a_message() {
+    let s = Stranger::new();
+    let h = s.before[0].pubkey;
+    let empty = s.ledger(vec![]);
+    let there = s.with(deployed::vk(), s.name(), None);
+    // The counter's message, with the program's address behind its own accounts.
+    let old = image(COUNTER, PROGRAM, [&h[..], &40u64.to_le_bytes()].concat());
+    let aside = Aside::from([(COUNTER, 1)].into_iter().collect::<evidence::Marks>());
+    let add = Instruction { program: PROGRAM, accounts: vec![(COUNTER, false, true), (h, true, false), (s.at, false, false)], data: vec![7] };
+    let message = evidence::message(&s.chain, 101, &h, &[add]);
+    let batch = |l: &Ledger, run: &PostedRun| {
+        let mut b = Batch::new(s.inst(), l);
+        b.arrive(dg(&COUNTER), old.lamports, dg(&h), marked(1, &PROGRAM, &old.data)).unwrap();
+        b.call(dg(&h), 0, dg(&h), run.transaction()).and_then(|()| b.run()).is_ok()
+    };
+    // Where it is known as a program, the message writes two accounts, on a ledger that has it.
+    let known = PostedRun::reexecute(&s.chain, &message, &[s.before[0].clone(), old.clone()], &aside).unwrap();
+    assert_eq!(known.transaction().writes.len(), 2);
+    let claim = known.claim(1);
+    let told = Stretch::new(&s.chain, &there, BEFORE, &[known.clone()], std::slice::from_ref(&claim)).unwrap().execute(sbpf_evidence_book()).unwrap();
+    assert!(batch(&there, &known));
+    // The producer's own word that this is no program leaves the book with an account that is not what the message has.
+    let keys = 2 * told.arena_words[2 * told.arena_words[1] as usize + 6] as usize;
+    let place = (0..4).find(|i| told.arena_words[keys + 8 * i + 6] != 0).unwrap();
+    let mut heap = told.arena_words.clone();
+    heap[keys + 8 * place + 6] = 0;
+    assert!(accepted(s.inst(), heap).is_none());
+    // Told as the chain's name alone has it, the message writes the address: fine where nothing is, and in no batch of a ledger that has the program.
+    let blind = s.chain.with_deployed(std::iter::empty());
+    let nothing = Image { lamports: 0, ..image(s.at, [0; 32], vec![]) };
+    let mut images = vec![s.before[0].clone(), old.clone(), nothing];
+    let order = evidence::ledger_accounts(&blind, &message, &[]).unwrap();
+    images.sort_by_key(|a| order.iter().position(|k| *k == a.pubkey));
+    let run = PostedRun::lawless(&blind, &message, &images, &aside).unwrap();
+    assert_eq!(run.transaction().writes.len(), 3);
+    assert!(batch(&empty, &run) && !batch(&there, &run));
+}
+
 #[test]
 #[ignore = "proves three LastWireProofs and checks closing::room() fit (~2m)"]
 fn proves_universal_room_and_fits_closing() {
@@ -711,21 +917,21 @@ fn proves_universal_room_and_fits_closing() {
     let cases: [(&str, SemExecution); 3] = [
         (
             "counter",
-            Stretch::new(&chain, before, &runs[..1], &claims[..1])
+            Stretch::new(&chain, &Ledger::default(), before, &runs[..1], &claims[..1])
                 .unwrap()
                 .execute(vm)
                 .unwrap(),
         ),
         (
             "token",
-            Stretch::new(&chain, before, &runs[1..], &claims[1..])
+            Stretch::new(&chain, &Ledger::default(), before, &runs[1..], &claims[1..])
                 .unwrap()
                 .execute(vm)
                 .unwrap(),
         ),
         (
             "both",
-            Stretch::new(&chain, before, &runs, &claims)
+            Stretch::new(&chain, &Ledger::default(), before, &runs, &claims)
                 .unwrap()
                 .execute(vm)
                 .unwrap(),
@@ -1061,7 +1267,7 @@ fn v0_callx_with_nonzero_text_offset_matches_solana() {
     }
     batch.call(dg(&h), 5_000_000, dg(&h), run.transaction()).unwrap();
     let claims = batch.claims().to_vec();
-    let exec = Stretch::new(&c, [9; 4], &[run], &claims)
+    let exec = Stretch::new(&c, &Ledger::default(), [9; 4], &[run], &claims)
         .unwrap()
         .execute(sbpf_evidence_book())
         .unwrap();

@@ -12,7 +12,8 @@ The first 24 regions run the sparse machine, each run with its own even cell bas
 table by physical row number (`sparseCallBook_noLook`), so the producers can start at later rows.
 
 `names` and `directory` read the programs of the chain out of its name, in the order of their addresses, so that
-an address is one of them or lies between two. The rest says what the run was of. `text` hashes the message's bytes, `run` parses them, `position` lays the
+an address is one of them or lies between two. A program that somebody deployed on the ledger later is not in that name: `deployed` finds its
+record in the state that the batch begins with, whose root is among the outputs, and `program` takes an address for one only where the directory has none. The rest says what the run was of. `text` hashes the message's bytes, `run` parses them, `position` lays the
 instruction's accounts out as Solana serializes them, `touches` compares every word that the machine touched
 with that layout, and `account` applies the rules for who may change what and makes the two leaves of each
 account. An account has one list of cells `(before, after)`: flags, address (4), owner (4), lamports,
@@ -418,9 +419,101 @@ def directory : SemM Wire := do
   else
     k 0
 
-/-- Where the program at the carried address is described, or zero. `arg0` is its entry, or the one before its place. -/
+/-! ### The programs that were deployed on the ledger
+
+The ledger has one account for each (`DeployedPrograms`), under one key that nobody signs for. Its commitment is the program's name with zeros in the place of the address. -/
+
+/-- The key of those accounts: the first words of the digest `solana-squared.vk.deployed-program/v1`. -/
+def deployedKey : Dg := ⟨0xb555e4a31dedf872#64, 0x16a8446eec38aed5#64, 0xa4a2eb72cf70ecec#64, 0x67fdab12b00eb52c#64⟩
+
+def constD (x : Dg) : SemM DW := do
+  return ⟨← constW x.a, ← constW x.b, ← constW x.c, ← constW x.d⟩
+
+/-- `n` levels of a tree from the leaf up, whose siblings are at `p`: what is left of the leaf's place, and the digest. -/
+def levelsM : Nat → Wire → Wire → DW → SemM (Wire × DW)
+  | 0, _, at_, v => pure (at_, v)
+  | n + 1, p, at_, v => do
+    let s ← readD p
+    let odd ← bit0W at_
+    let l ← muxD odd s v
+    let r ← muxD odd v s
+    let v' ← hashD l r
+    levelsM n (← atCell p 2) (← shrW at_ 1) v'
+
+/-- Four levels a lane: `arg0` is where the siblings are, `arg1` how many lanes there are from here on. Carried: the place of the leaf, as much as is left of it, the digest so far, and a zero, since the
+machine's regions call one named by a word of theirs with five. -/
+def climb : SemM Wire := do
+  let p ← arg0W
+  let n ← arg1W
+  let at_ ← carryInW 0
+  let z ← k 0
+  let (at', v) ← levelsM 4 p at_ (dwAt 3)
+  let n' ← n -w (← k 1)
+  sem_if (← neZeroW n') then do
+    callNextW (← k 43) (← atCell p 8) n' ([at'] ++ v.wires ++ [z])
+  else do
+    requireEqW at' z
+    return (← allocD v).fromHashPtr
+
+/-- A tree over an address, a lane: `arg0` is where its siblings are, `arg1` which digit of the place it is by. Carried: the place, and the digest at the leaf. The trees of the later digits come first, and
+each is the leaf of the one before (`Places.FoundIn`). The digest of the whole map. -/
+def under : SemM Wire := do
+  let p ← arg0W
+  let q ← arg1W
+  let at_ := dwAt 2
+  let u := dwAt 6
+  let z ← k 0
+  requireLtW q (← k 8)
+  let T ← readD (← callW (← k 43) p (← k 8) ([← digitM at_ q] ++ u.wires ++ [z]))
+  sem_if (← neZeroW q) then do
+    callNextW (← k 42) (← atCell p 64) (← q -w (← k 1)) (at_.wires ++ (← hashD (zeroD z) T).wires)
+  else
+    return (← allocD T).fromHashPtr
+
+/-- Where what shows deployed program `i` is, four cells: `(where it is described, siblings)`, `(count, how many trees)`, and what the account holds. -/
+def laterAt (i : Wire) : SemM (Wire × Wire) := do
+  let (m, table) ← consReadW (← k 15).toConsPtr
+  requireLtW i m
+  let (image, _) ← consReadW (← table +w (← shlW i 2)).toConsPtr
+  return (← table +w (← shlW i 2), image)
+
+/-- Deployed program `arg0`, from the first on: the accounts, whose root is carried, have its record at its address. What the account holds and its count are free. -/
+def deployed : SemM Wire := do
+  let i ← arg0W
+  let accounts := dwAt 2
+  let z ← k 0
+  let zero := zeroD z
+  let (m, _) ← consReadW (← k 15).toConsPtr
+  let (e, image) ← laterAt i
+  let l ← cellsM e 4
+  let image ← cellsM image 9
+  let name ← programName (zero.wires ++ image.drop 4)
+  let place ← hashD zero (headD image)
+  let x ← chainM place [← constD deployedKey, ⟨← k 5, idx l 2, z, z⟩, zero, headD name, headD (l.drop 4)]
+  let root ← readD (← callW (← k 42) (idx l 1) (← idx l 3 -w (← k 1)) (place.wires ++ x.wires))
+  sameD root accounts
+  let i' ← atCell i 1
+  sem_if (← i' <w m) then do
+    callNextW (← k 41) i' z accounts.wires
+  else
+    pure z
+
+/-- The root of the ledger that the batch begins with, at cell 16, and what it is of: the root of its accounts at cell 25. Every deployed program that is spoken of is in them. -/
+def begins : SemM DW := do
+  let z ← k 0
+  let l ← cellsM (← k 16) 11
+  let root := headD l
+  let accounts := headD (l.drop 18)
+  let low ← chainM (zeroD z) [accounts, headD (l.drop 4), ⟨idx l 12, idx l 13, z, z⟩]
+  sameD root (← chainM (zeroD z) [low, headD (l.drop 8), ⟨idx l 14, idx l 15, idx l 16, z⟩])
+  let (m, _) ← consReadW (← k 15).toConsPtr
+  let _ ← withGuard (← neZeroW m) (do callW (← k 41) z z accounts.wires)
+  return root
+
+/-- Where the program at the carried address is described, or zero. `arg0` is its entry in the directory, or the one before its place; there `arg1` may say which deployed program it is, from one on. -/
 def program : SemM Wire := do
   let r ← arg0W
+  let d ← arg1W
   let key := dwAt 2
   let (n, _) ← consReadW (← k 12).toConsPtr
   requireLeW r n
@@ -429,7 +522,13 @@ def program : SemM Wire := do
   let is ← sameDW here key
   let between ← (← ltD here key) &&w (← ltD key (headD (e.drop 6)))
   requireW (← is ||w between)
-  muxW is (idx e 4) (← k 0)
+  let later ← neZeroW d
+  impliesM later between
+  let other ← withGuard later (do
+    let (_, image) ← laterAt (← d -w (← k 1))
+    sameD key (headD (← cellsM image 2))
+    return image)
+  muxW later other (← muxW is (idx e 4) (← k 0))
 
 /-! ## Points of the curve -/
 
@@ -539,8 +638,7 @@ def timesRent (len : Wire) : SemM Wire := do
   (← fifteen +w (← shlW len 9)) +w (← shlW len 11)
 
 /-- One address of the message, `arg0`; `arg1` is where the run's advice is. Carried: the chain of the transaction's digest, the chain of the claim's; what the lamports before are more than
-those after; the cells that differ; where the invoked program's address is; and a zero, which makes its calls wider than any that the machine's
-regions make to one named by a word of theirs.
+those after; the cells that differ; where the invoked program's address is; and whether that program was deployed on the ledger, or zero.
 
 The first address pays and signs, and nobody else does. A program that the chain names, the System program and the bridge are no accounts of
 the ledger: a run sees them with one lamport and no data. -/
@@ -552,6 +650,7 @@ def account : SemM Wire := do
   let more_ ← carryInW 8
   let cnt ← carryInW 9
   let invoked ← readD (← carryInW 10)
+  let here ← neZeroW (← carryInW 11)
   let z ← k 0
   let one ← k 1
   let zero := zeroD z
@@ -565,6 +664,7 @@ def account : SemM Wire := do
   let (cells, _) ← consReadW rec_.toConsPtr
   let (mark, cameW) ← consReadW (← atCell rec_ 1).toConsPtr
   let (node, root) ← consReadW (← atCell rec_ 2).toConsPtr
+  let (later, _) ← consReadW (← atCell rec_ 3).toConsPtr
   let came ← bit0W cameW
   let mut b : Words := []
   let mut a : Words := []
@@ -577,7 +677,7 @@ def account : SemM Wire := do
   sameD (headD (b.drop 1)) key
   -- What it is, and what the message lets happen to it.
   let bridge ← bridgeId
-  let name ← callW (← k 34) node z key.wires
+  let name ← callW (← k 34) node later key.wires
   let isProgram ← (← neZeroW name) ||w (← (← sameDW key zero) ||w (← sameDW key bridge))
   let payer ← isZeroW i
   let writable ← payer ||w (← (← i +w ro) <w n)
@@ -605,7 +705,8 @@ def account : SemM Wire := do
   impliesM isProgram (← sameOwner &&w (← lam === lam'))
   impliesM payer none_
   -- An address with nothing that did not come down may be a program's account that lives above, unless it is a wallet's.
-  let bare ← (← ordinary &&w none_) &&w (← notW came)
+  -- A program that was deployed here has none above.
+  let bare ← (← (← ordinary &&w none_) &&w (← notW came)) &&w (← notW here)
   let _ ← withGuard bare (do callW (← k 39) root z key.wires)
   impliesM (← notW writable) (← lam === lam')
   impliesM (← notW own) (← sameOwner &&w (← lam <=w lam'))
@@ -619,10 +720,10 @@ def account : SemM Wire := do
   let stays ← (← isToken' &&w sameOwner) ||w (← (← sameDW owner' bridge) ||w (← sameDW owner' below))
   let gone ← (← (← isZeroW lam') &&w (← notW stays)) &&w ordinary
   impliesM gone (← len' <=w len)
-  -- An account that came down keeps the rent of its bytes, or what it had for as many.
+  -- An account that came down keeps the rent of its bytes, or what it had for as many. So does one of a program that was deployed here.
   let rent ← timesRent (← atCell len' 128)
   let keeps ← (← rent <=w lam') ||w (← (← len === len') &&w (← lam <=w lam'))
-  impliesM came (← (← none' ||w gone) ||w keeps)
+  impliesM (← came ||w (← own &&w here)) (← (← none' ||w gone) ||w keeps)
   -- The amounts of tokens, which the leaves have and the digests leave out.
   let ours ← (← isToken &&w (← notW came)) &&w ordinary
   trapWhenW (← (← sameDW owner (← token2022Id)) &&w (← notW came))
@@ -657,7 +758,7 @@ def account : SemM Wire := do
   let more' ← (← more_ +w lam) -w lam'
   let i' ← atCell i 1
   sem_if (← i' <w n) then
-    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10, z])
+    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10, ← carryInW 11])
   else do
     let c1 ← consAllocW (← allocD tx').fromHashPtr (← allocD claim').fromHashPtr
     return (← consAllocW c1.fromConsPtr (← consAllocW more' counted).fromConsPtr).fromConsPtr
@@ -868,7 +969,7 @@ def executionRoot (program words calls : DW) (stk len cu n z : Wire) : SemM DW :
 
 /-- One posted message of one instruction. The cells of its advice, at `arg0`: `(the sparse run's cells, the next message)`,
 `(slot, units)`, `(message, its bytes)`, `(accounts, segments)`, `(the last words of the input, the order of the addresses)`,
-`(the program's entry in the directory, _)`, and the digest of the transaction. -/
+`(the program's entry in the directory, which deployed one it is)`, and the digest of the transaction. -/
 def runOne : SemM Wire := do
   let p ← arg0W
   let remaining ← arg1W
@@ -918,7 +1019,7 @@ def runOne : SemM Wire := do
   let key ← keyAt msg programAt
   apartM key zero
   apartM key (← bridgeId)
-  let where_ ← callW (← k 34) (idx advice 10) z key.wires
+  let where_ ← callW (← k 34) (idx advice 10) (idx advice 11) key.wires
   requireW (← neZeroW where_)
   let image ← cellsM where_ 9
   -- Its input.
@@ -980,7 +1081,7 @@ def runOne : SemM Wire := do
   let tx0 ← chainM zero [← hashD salt zero]
   let claim0 ← chainM zero [tx, ⟨← k 10,z,z,z⟩]
   let (did, sums) ← consReadW (← callW (← k 31) z p
-    (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr, z])).toConsPtr
+    (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr, idx advice 11])).toConsPtr
   let (tx', claim') ← consReadW did.toConsPtr
   let (lost, differ) ← consReadW sums.toConsPtr
   sameD (← readD tx') tx
@@ -997,7 +1098,8 @@ def runOne : SemM Wire := do
 
 /-- The instance's opening, the programs of the chain and the opcode tables of versions 0 and 3. The key is common to all vaults
 and programs. Cell 11 on: `(profile, features)`, `(how many programs, where they are described)`, `(the directory, the text of the chain's name)`,
-the two tables. Advice begins at cell 16. -/
+the two tables, `(how many programs were deployed later, what shows them)`, and from cell 16 to 26 the state that the batch begins with (`begins`). Advice begins after them.
+The outputs are how many runs there are and the root of that state. -/
 def entry : SemM Wire := do
   let z ← k 0
   let (count,first) ← consReadW z.toConsPtr
@@ -1012,7 +1114,6 @@ def entry : SemM Wire := do
   let name := idx l 5
   requireLtW profile (← k 4)
   requireEqW (idx l 1) z
-  requireLtW z n
   requireLtW n (← k 256)
   -- The chain's name: its parts at their places in the text, and the digest of the text.
   let size ← (← shlW n 5) +w (← (← shlW n 4) +w (← shlW n 1))
@@ -1020,7 +1121,9 @@ def entry : SemM Wire := do
   let had ← cellsM name 8
   sameL (had.take 14) (start.2.take 14)
   requireEqW (← andW (idx had 14) (← k 255)) (idx start.2 14)
-  let _ ← callW (← k 36) z name
+  -- A ledger may have begun without programs. Its first deployment still opens under the ledger root.
+  let hasNames ← neZeroW n
+  let _ ← withGuard hasNames (do callW (← k 36) z name)
   let token ← tokenId
   let stop ← pack [(8,[← k 32]), (32,token.wires), (8,[← k 1]), (1,[profile]), (8,[← k 17]),
     (17,[← k 0xa0f, ← k 0x3ff0000000000000, ← k 50])]
@@ -1034,11 +1137,16 @@ def entry : SemM Wire := do
   sameL ((← cellsM (← entryAt z) 3).take 5) (List.replicate 5 z)
   let ones ← constW 0xffffffffffffffff#64
   sameL (← cellsM (← entryAt (← atCell n 1)) 2) (List.replicate 4 ones)
-  let _ ← callW (← k 37) (← k 1) z (List.replicate 4 z)
+  let _ ← withGuard hasNames (do callW (← k 37) (← k 1) z (List.replicate 4 z))
   let tabs := l.drop 6
   let _ ← callW (← k 29) z (idx tabs 0) [idx tabs 1]
+  let root ← begins
   let post ← callW (← k 25) first count (dwAt 2).wires
-  let out ← consAllocW count z
+  let o4 ← consAllocW root.d z
+  let o3 ← consAllocW root.c o4.fromConsPtr
+  let o2 ← consAllocW root.b o3.fromConsPtr
+  let o1 ← consAllocW root.a o2.fromConsPtr
+  let out ← consAllocW count o1.fromConsPtr
   return (← consAllocW post out.fromConsPtr).fromConsPtr
 
 def entrySrc : SemSrc := SemM.regionC 24 "evidence" 1 8 entry
@@ -1058,6 +1166,9 @@ def asksSrc : SemSrc := SemM.regionC 38 "asks" 1 0 asks
 def curveSrc : SemSrc := SemM.regionC 39 "curve" 1 4 curve
 def reducesSrc : SemSrc := SemM.regionC 40 "reduces" 1 8 reduces
 def directorySrc : SemSrc := SemM.regionC 37 "directory" 1 4 directory
+def deployedSrc : SemSrc := SemM.regionC 41 "deployed" 1 4 deployed
+def underSrc : SemSrc := SemM.regionC 42 "under" 1 8 under
+def climbSrc : SemSrc := SemM.regionC 43 "climb" 1 6 climb
 
 def sbpfEvidenceBook : SemBook :=
   { name := "solana_squared_sbpf_evidence"
@@ -1065,11 +1176,11 @@ def sbpfEvidenceBook : SemBook :=
     rootMode := .arenaHashPtr
     srcs := FpPcsLink.relocate 0 repeatedSparse ++
       [entrySrc, runOneSrc, touchesSrc, dataHeadSrc, dataBlockSrc, opTabBothSrc, textSrc, accountSrc, positionSrc,
-       distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc] }
+       distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc, deployedSrc, underSrc, climbSrc] }
 
 def emit (dir : String) : IO Unit := do
   IO.FS.createDirAll dir
-  Fold.writeBook dir sbpfEvidenceBook.name sbpfEvidenceBook ⟨4,1⟩
+  Fold.writeBook dir sbpfEvidenceBook.name sbpfEvidenceBook ⟨4,5⟩
 
 def main (args : List String) : IO Unit := do
   let dir := args.headD "../crates/panzk-zkvm/artifacts/sem_vm"

@@ -4,7 +4,7 @@
 //! proof is taken in by a closing of its own. The other claims keep their order.
 
 use super::super::{
-    Root, StepError, ZERO,
+    Ledger, Root, StepError, ZERO,
     claims::Claim,
     closing::{Shown, closing_book},
     fold::{Child, Keys},
@@ -22,6 +22,8 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct Evidence<'a> {
     pub chain: &'a Chain,
+    /// The ledger that the closed proof begins with, a fold's by its first batch: where a program is found that was deployed after the chain's name was made.
+    pub first: &'a Ledger,
     pub program: &'static SemVmProgram,
     pub room: &'a SemTileCounts,
 }
@@ -30,7 +32,7 @@ impl Evidence<'_> {
     /// The book's run on these executions if it fits the room. `None` where
     /// it is too large for one proof, and an error where the book refuses it.
     fn run(&self, before: Root, runs: &[PostedRun], claims: &[Claim]) -> Result<Option<SemExecution>, StepError> {
-        let exec = Stretch::new(self.chain, before, runs, claims)?.execute(self.program)?;
+        let exec = Stretch::new(self.chain, self.first, before, runs, claims)?.execute(self.program)?;
         Ok(SemTileCounts::of(&exec).fits(self.room).then_some(exec))
     }
 

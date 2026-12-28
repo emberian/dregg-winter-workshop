@@ -298,9 +298,9 @@ fn a_forced_run_of_the_counter_settles_by_its_last_proof() {
         let desc = Descriptor::from_bytes(&fs::read(desc_path).unwrap()).unwrap();
         keys = with_execution(keys, desc, None).unwrap();
         let mut r = SemTileCounts::of(
-            &Stretch::new(&chain, ZERO, &[run_7.clone()], &claims_10).unwrap().execute(evidence_vm).unwrap(),
+            &Stretch::new(&chain, &before_ledger, ZERO, &[run_7.clone()], &claims_10).unwrap().execute(evidence_vm).unwrap(),
         );
-        let exec_11 = Stretch::new(&chain, ZERO, &[run_8.clone()], &claims_11).unwrap().execute(evidence_vm).unwrap();
+        let exec_11 = Stretch::new(&chain, &before_ledger, ZERO, &[run_8.clone()], &claims_11).unwrap().execute(evidence_vm).unwrap();
         for (a, b) in r.activations.iter_mut().zip(&exec_11.activation_counts) {
             *a = (*a).max(*b);
         }
@@ -311,8 +311,8 @@ fn a_forced_run_of_the_counter_settles_by_its_last_proof() {
         sbpf_evidence_book::room()
     };
 
-    let child_10 = Stretch::new(&chain, ZERO, &[run_7], &claims_10).unwrap().prove(evidence_vm, &joined_room, [0x22; 32]).unwrap();
-    let child_11 = Stretch::new(&chain, ZERO, &[run_8], &claims_11).unwrap().prove(evidence_vm, &joined_room, [0x33; 32]).unwrap();
+    let child_10 = Stretch::new(&chain, &before_ledger, ZERO, &[run_7], &claims_10).unwrap().prove(evidence_vm, &joined_room, [0x22; 32]).unwrap();
+    let child_11 = Stretch::new(&chain, &before_ledger, ZERO, &[run_8], &claims_11).unwrap().prove(evidence_vm, &joined_room, [0x33; 32]).unwrap();
     let executed_10 = Executed::new(Engine::Sparse, inst, ZERO, &claims_10, child_10).unwrap();
     let executed_11 = Executed::new(Engine::Sparse, inst, ZERO, &claims_11, child_11).unwrap();
 

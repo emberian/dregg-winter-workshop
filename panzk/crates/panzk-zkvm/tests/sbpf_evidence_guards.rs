@@ -253,7 +253,7 @@ fn e05_to_e12_evidence_book_host_guards() {
 
     let taken = |chain: &Chain, run: PostedRun| {
         let claim = run.claim(0);
-        Stretch::new(chain, ZERO, &[run], &[claim]).is_ok_and(|s| s.execute(sbpf_evidence_book()).is_ok())
+        Stretch::new(chain, &Ledger::default(), ZERO, &[run], &[claim]).is_ok_and(|s| s.execute(sbpf_evidence_book()).is_ok())
     };
 
     // E06: the accounts are the message's, in its order, and the payer is a wallet of the System program.
@@ -320,7 +320,7 @@ fn e05_to_e12_evidence_book_host_guards() {
         other_chain.id[0] ^= 1;
         let claim = good_run.claim(0);
         assert!(
-            Stretch::new(&other_chain, ZERO, &[good_run.clone()], &[claim]).is_err(),
+            Stretch::new(&other_chain, &Ledger::default(), ZERO, &[good_run.clone()], &[claim]).is_err(),
             "cross-instance PostedRun must be rejected by Stretch::new"
         );
     }
@@ -332,7 +332,7 @@ fn e05_to_e12_evidence_book_host_guards() {
             imgs[0].lamports = lamports;
             let run = PostedRun::replay(&chain, &msg, &imgs, &aside, 0).expect("the host replays it");
             let claim = run.claim(0);
-            Stretch::new(&chain, ZERO, &[run], &[claim]).map(|_| ())
+            Stretch::new(&chain, &Ledger::default(), ZERO, &[run], &[claim]).map(|_| ())
         };
         assert!(with(imgs[0].lamports).is_ok());
         assert!(matches!(with((1 << 62) + 5_000), Err(StepError::Shape("invalid evidence"))));
@@ -578,7 +578,7 @@ fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
         let claims = one_batch.claims().to_vec();
         let child = one_batch.proving_tape().prove_child("open", [0x77; 32]).unwrap();
         let room = ev_room();
-        let evidence = Evidence { chain: &chain, program: sbpf_evidence_book(), room: &room };
+        let evidence = Evidence { chain: &chain, first: &before_ledger, program: sbpf_evidence_book(), room: &room };
         let close = |keys: &Keys, claims: &[step::claims::Claim], runs: &[(usize, PostedRun)]| {
             close_runs(keys, &evidence, &inst, claims, child.clone(), runs, || [0x78; 32])
         };
@@ -613,7 +613,7 @@ fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
 
     // Prove 2-claim stretch [claims[1], claims[2]] starting at non-zero prefix acc = h(ZERO, claims[0]).
     let acc1 = h(ZERO, claims[0].digest(&inst).unwrap());
-    let proof_12 = Stretch::new(&chain, acc1, &runs[1..3], &claims[1..3])
+    let proof_12 = Stretch::new(&chain, &before_ledger, acc1, &runs[1..3], &claims[1..3])
         .unwrap()
         .prove_default([0x22; 32])
         .unwrap();
@@ -633,7 +633,7 @@ fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
         assert!(Executed::new(Engine::Sparse, inst, acc1, &claims[1..3], bad_outcome).is_err());
 
         let mut bad_outs = proof_12.clone();
-        bad_outs.statement.outs = vec![1];
+        bad_outs.statement.outs[0] = 1;
         assert!(Executed::new(Engine::Sparse, inst, acc1, &claims[1..3], bad_outs).is_err());
 
         let mut bad_abi = step_child.proof.clone();
@@ -641,7 +641,7 @@ fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
         bad_abi.statement.args = inst.to_vec();
         bad_abi.statement.pre_root = acc1;
         bad_abi.statement.settled_root = proof_12.statement.settled_root;
-        bad_abi.statement.outs = vec![2];
+        bad_abi.statement.outs = proof_12.statement.outs.clone();
         assert!(Executed::new(Engine::Sparse, inst, acc1, &claims[1..3], bad_abi).is_err());
     }
 
@@ -659,7 +659,7 @@ fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
     assert_eq!(closed_tail.claims, vec![step_child.claims[0]]);
 
     // E22b: 2-claim Shown::Executed followed by Shown::Left must advance prove_run cursor by 2.
-    let proof_01 = Stretch::new(&chain, ZERO, &runs[0..2], &claims[0..2])
+    let proof_01 = Stretch::new(&chain, &before_ledger, ZERO, &runs[0..2], &claims[0..2])
         .unwrap()
         .prove_default([0x44; 32])
         .unwrap();

@@ -83,7 +83,7 @@ fn executions_beside_another_claim_are_closed_and_it_stays() {
     let claims = batch.claims().to_vec();
     let keys = Keys::read(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/verifier")).unwrap();
     let room = room();
-    let evidence = Evidence { chain: &chain, program: sbpf_evidence_book(), room: &room };
+    let evidence = Evidence { chain: &chain, first: seed.ledger(), program: sbpf_evidence_book(), room: &room };
     evidence.provable(&runs[0].1, 0).unwrap();
 
     let step = batch.proving_tape().prove_child("open", [1; 32]).unwrap();

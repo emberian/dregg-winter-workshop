@@ -3,15 +3,19 @@
 //! program in the chain's name, on any accounts of the ledger. One state child takes a
 //! nonempty contiguous range (`1..=64`) of the batch's typed evidence claims under one
 //! universal verifier key.
+//!
+//! A program that somebody deployed on the ledger ([`super::super::deployed`]) is not in the chain's name. The child finds its record in the state that the batch begins with, and says in its outputs
+//! which root that state has. The closing compares it with the first root of the batch it closes (Lean `Closing.firstRootM`), and nothing in a batch changes such a record (`DeployedPrograms.a_program_stays`).
 
 use std::sync::OnceLock;
 
 use super::super::{
     Digest,
+    Account as Kept,
     evidence::{self, Address, Aside, Chain, INSTRUCTION_UNITS},
 };
 use super::{
-    Batch, Ledger, Root, StepError, Transaction,
+    Batch, Ledger, Root, StepError, Transaction, record, short,
     claims::{Claim, EvItem},
     closed::Opening,
     h,
@@ -38,7 +42,10 @@ use dsig_solana_wire::{
 /// Shape directory name under `artifacts/sem_vm/verifier/`.
 pub const SHAPE: &str = "sbpf-evidence";
 
-/// The emitted joined sBPF evidence state book (`StateAbi { nargs: 4, nouts: 1 }`).
+/// Its outputs: how many runs, and the root of the ledger that the batch begins with.
+pub const ABI: StateAbi = StateAbi { nargs: 4, nouts: 5 };
+
+/// The emitted joined sBPF evidence state book.
 pub fn sbpf_evidence_book() -> &'static SemVmProgram {
     static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
     BOOK.get_or_init(|| {
@@ -46,7 +53,7 @@ pub fn sbpf_evidence_book() -> &'static SemVmProgram {
             "../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_sbpf_evidence.semstate"
         ))
         .expect("the emitted sBPF evidence book loads");
-        assert_eq!(b.state_abi(), Some(StateAbi { nargs: 4, nouts: 1 }));
+        assert_eq!(b.state_abi(), Some(ABI));
         b
     })
 }
@@ -105,6 +112,9 @@ pub fn room() -> SemTileCounts {
             4,   // 38: asks
             2,   // 39: curve
             8,   // 40: reduces
+            2,   // 41: deployed
+            2,   // 42: under
+            16,  // 43: climb
         ],
         arena_words: 10_240,
         hash_ops: 768,
@@ -191,7 +201,7 @@ fn op_table(version: SbpfVersion) -> Result<Vec<u64>, StepError> {
 pub fn opening(chain: &Chain) -> Result<Opening, StepError> {
     let deployed = &chain.programs.deployed;
     let names = |k: &Address| deployed.iter().filter(|p| p.0 == *k).count();
-    if !(1..=255).contains(&deployed.len())
+    if named(chain).count() > 255
         || deployed.iter().any(|(k, _)| names(k) != 1 || [[0; 32], [0xff; 32], evidence::BRIDGE_PROGRAM].contains(k))
         || chain.programs.token != TOKEN
         || chain.programs.rent != RENT
@@ -304,8 +314,16 @@ struct Account {
     mark: Option<u64>,
     /// Its entry among the chain's programs, or the one before its place.
     entry: u64,
+    /// Whether it is a program that was deployed on the ledger.
+    later: bool,
     /// For an address with nothing that did not come down: that it is a wallet's.
     point: Option<Vec<u64>>,
+}
+
+impl Account {
+    fn key(&self) -> Root {
+        std::array::from_fn(|i| self.cells[i + 1][0])
+    }
 }
 
 /// What the region `curve` reads of an address that is a point of the curve of Ed25519: a root of `(y² - 1)(d y² + 1)`, and the quotient and the
@@ -363,9 +381,14 @@ fn point(key: &Address) -> Option<Vec<u64>> {
     Some([root, q1, r1, q2, r2, q3, r3, q4, r4].concat())
 }
 
-/// The addresses of the chain's programs as they rise, with the place of each in the chain's name.
+/// The programs in the chain's name, in its order.
+fn named(chain: &Chain) -> impl Iterator<Item = &(Address, Program)> {
+    chain.programs.deployed.iter().filter(|p| !p.1.is_native())
+}
+
+/// Their addresses as they rise, with the place of each in the chain's name.
 fn directory(chain: &Chain) -> Vec<(Root, usize)> {
-    let mut d: Vec<_> = chain.programs.deployed.iter().enumerate().map(|(i, p)| (dg(&p.0), i)).collect();
+    let mut d: Vec<_> = named(chain).enumerate().map(|(i, p)| (dg(&p.0), i)).collect();
     d.sort_unstable();
     d
 }
@@ -385,6 +408,8 @@ pub struct PostedRun {
     /// The message's addresses in the order in which they rise.
     order: Vec<u64>,
     program_entry: u64,
+    /// The program's address, if it was deployed on the ledger.
+    later: Option<Root>,
     sparse: Vec<u64>,
 }
 
@@ -498,10 +523,10 @@ impl PostedRun {
                 };
                 let mark = aside.marks.get(k).copied();
                 let bare = !a.executable && a.owner == [0; 32] && a.data.is_empty() && mark.is_none();
-                Account { cells, first: first.unwrap_or(0) as u64, mark, entry: entry_of(k), point: bare.then(|| point(k)).flatten() }
+                Account { cells, first: first.unwrap_or(0) as u64, mark, entry: entry_of(k), later: chain.is_deployed_here(k), point: bare.then(|| point(k)).flatten() }
             });
             let last_words = std::iter::once(m.data.len() as u64).chain(words(&[m.data, &key].concat())).collect();
-            result = Some((io, accounts.collect(), last_words, entry_of(&key), exec.arena_words));
+            result = Some((io, accounts.collect(), last_words, (entry_of(&key), program.is_native().then(|| dg(&key))), exec.arena_words));
             if !lawful {
                 let left = |b: &Image| {
                     let a = &next.accounts[t.keys.iter().position(|k| *k == b.pubkey).expect("an account of the message")];
@@ -513,7 +538,7 @@ impl PostedRun {
             }
             Ok(next)
         });
-        let (io, accounts, last_words, program_entry, sparse) = match (result, &walked) {
+        let (io, accounts, last_words, (program_entry, later), sparse) = match (result, &walked) {
             (Some(r), _) => r,
             (None, Err(e)) => return Err(e.clone()),
             (None, Ok(_)) => return Err("did not execute a deployed program".into()),
@@ -556,17 +581,24 @@ impl PostedRun {
             accounts,
             order,
             program_entry,
+            later,
             sparse,
         })
     }
 
-    /// Lay the run's advice out behind `arena`. Where its eight cells are, and those of the sparse machine.
-    fn lay(&self, arena: &mut Vec<u64>, slot: u64) -> (usize, usize) {
+    /// The addresses in the message of programs that were deployed on the ledger.
+    fn deployed_here(&self) -> impl Iterator<Item = Root> + '_ {
+        self.accounts.iter().filter(|a| a.later).map(Account::key)
+    }
+
+    /// Lay the run's advice out behind `arena`, `later` being the deployed programs that it speaks of. Where its eight cells are, and those of the sparse machine.
+    fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root]) -> (usize, usize) {
+        let number = |k: &Root| later.iter().position(|x| x == k).map_or(0, |i| i as u64 + 1);
         let message = put(arena, words(&[&b"SSQPLD01"[..], &self.message].concat()));
         let cells: Vec<u64> = self.accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
         let points: Vec<u64> = self.accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
         let keys = self.accounts.iter().zip(&cells).zip(&points);
-        let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, 0, 0]).collect::<Vec<_>>());
+        let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, if a.later { number(&a.key()) } else { 0 }, 0]).collect::<Vec<_>>());
         let last_words = put(arena, self.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
         let mut start = 1;
         let mut segments = vec![0, 1, 0, self.indices.len() as u64];
@@ -588,7 +620,7 @@ impl PostedRun {
         let tx = self.transaction.digest();
         let at = put(
             arena,
-            [base, 0, slot, self.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, self.program_entry, 0]
+            [base, 0, slot, self.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, self.program_entry, self.later.as_ref().map_or(0, number)]
                 .into_iter()
                 .chain(tx),
         );
@@ -622,8 +654,14 @@ impl PostedRun {
     }
 }
 
+/// The outputs of the book.
+pub fn outs(count: u64, first: &Root) -> Vec<u64> {
+    [&[count][..], first].concat()
+}
+
 pub struct Stretch {
     instance: Root,
+    first: Root,
     before: Root,
     after: Root,
     count: u64,
@@ -633,8 +671,12 @@ pub struct Stretch {
 impl Stretch {
     /// Match each replay with one exact batch claim. The claim chain prefix
     /// is the caller's accumulation, including any non-execution claims.
+    ///
+    /// `first` is the ledger that the batch to be closed begins with, or for a fold its first batch. A program that was deployed after the chain's name was made is found there: one that this very
+    /// batch deploys is called from the next on.
     pub fn new(
         chain: &Chain,
+        first: &Ledger,
         before: Root,
         runs: &[PostedRun],
         claims: &[Claim],
@@ -645,22 +687,45 @@ impl Stretch {
         let opening = opening(chain)?;
         let instance = opening.instance();
         let count = runs.len() as u64;
-        // Sixteen cells that all runs share, then what they name.
+        // The cells that all runs share, then what they name.
         let mut arena = vec![count, 0];
         arena.extend(words(&opening.id));
         arena.extend(words(&opening.chain));
         arena.extend(words(step_book().book_digest()));
         assert_eq!(arena.len(), 22);
         arena.resize(32, 0);
-        let deployed = &chain.programs.deployed;
-        let images: Vec<u64> = deployed
-            .iter()
-            .flat_map(|(key, program)| {
-                let e = ProgramEntry::of(program);
-                [dg(key), e.shape(), e.code_root, e.ro_root].concat().into_iter().chain([e.stack_len, e.text_vaddr])
-            })
-            .collect();
-        let images = put(&mut arena, images);
+        arena.extend([first.root(), first.done.root(), first.registry.root()].as_flattened());
+        arena.extend([first.fees, first.inbox, first.vault, first.slot, first.bond_pool, 0]);
+        arena.extend(first.acc.root());
+        let image = |(key, program): &(Address, Program)| {
+            let e = ProgramEntry::of(program);
+            [&[dg(key), e.shape(), e.code_root, e.ro_root].concat()[..], &[e.stack_len, e.text_vaddr]].concat()
+        };
+        let images = put(&mut arena, named(chain).flat_map(image).collect::<Vec<_>>());
+        // The programs deployed later that these runs speak of, each with what shows it.
+        let mut later: Vec<Root> = Vec::new();
+        for k in runs.iter().flat_map(PostedRun::deployed_here) {
+            if !later.contains(&k) {
+                later.push(k);
+            }
+        }
+        let mut table = Vec::new();
+        for k in &later {
+            let program = chain.programs.deployed.iter().find(|p| dg(&p.0) == *k).ok_or(StepError::Shape("a deployed program that the chain has not"))?;
+            let Some(Kept::Vk(v)) = first.get(k) else {
+                return Err(StepError::Shape("a program that was not deployed when the batch began"));
+            };
+            if short(&v.vk) != dsig_solana_wire::deployed::vk() || v.floor.is_some() || short(&v.commitment) != short(&ProgramEntry::of(&program.1).digest(&[0; 32])) {
+                return Err(StepError::Shape("the ledger has another program at that address"));
+            }
+            let record = record(k, &Kept::Vk(v.clone())).ok_or(StepError::Shape("an account"))?;
+            let way = first.acc.way(k);
+            let sibs = put(&mut arena, way.trees.iter().rev().flat_map(|t| t.as_flattened().iter().copied()).collect::<Vec<_>>());
+            let at = put(&mut arena, image(program));
+            table.extend([at, sibs, record[2][1], way.trees.len() as u64]);
+            table.extend(record[5]);
+        }
+        let table = put(&mut arena, table);
         let mut entries = vec![0; 6];
         for (key, i) in directory(chain) {
             entries.extend(key);
@@ -669,7 +734,8 @@ impl Stretch {
         entries.extend([u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0]);
         let entries = put(&mut arena, entries);
         let name = put(&mut arena, words(&chain.name_text()));
-        arena[22..28].copy_from_slice(&[u64::from(chain.profile.id()), 0, deployed.len() as u64, images, entries, name]);
+        arena[22..28].copy_from_slice(&[u64::from(chain.profile.id()), 0, named(chain).count() as u64, images, entries, name]);
+        arena[30..32].copy_from_slice(&[later.len() as u64, table]);
         let mut after = before;
         let mut link = 1;
         let mut bases: Vec<(usize, SbpfVersion)> = Vec::with_capacity(runs.len());
@@ -687,7 +753,7 @@ impl Stretch {
                 c.digest(&instance)
                     .ok_or(StepError::Shape("invalid evidence"))?,
             );
-            let (at, base) = run.lay(&mut arena, *slot);
+            let (at, base) = run.lay(&mut arena, *slot, &later);
             arena[link] = at as u64;
             link = 2 * at + 1;
             bases.push((base, run.io.version));
@@ -703,6 +769,7 @@ impl Stretch {
         arena.resize(arena.len() + 40, 0);
         Ok(Self {
             instance,
+            first: first.root(),
             before,
             after,
             count,
@@ -711,7 +778,7 @@ impl Stretch {
     }
 
     pub fn execute(self, program: &SemVmProgram) -> Result<SemExecution, StepError> {
-        if program.state_abi() != Some(StateAbi { nargs: 4, nouts: 1 }) {
+        if program.state_abi() != Some(ABI) {
             return Err(StepError::Shape("wrong execution ABI"));
         }
         let exec = program.execute_with_args(
@@ -724,7 +791,7 @@ impl Stretch {
             self.arena,
         )?;
         let s = &exec.statement;
-        if s.outcome != SemOutcome::Ok || s.settled_root != self.after || s.outs != [self.count] {
+        if s.outcome != SemOutcome::Ok || s.settled_root != self.after || s.outs != outs(self.count, &self.first) {
             return Err(StepError::Refused);
         }
         Ok(exec)
@@ -835,7 +902,7 @@ fn full() -> Result<SemExecution, StepError> {
     )?;
     batch.call(dg(&holder), 5_000_000, dg(&holder), run.transaction())?;
     let claims = batch.claims().to_vec();
-    Stretch::new(&chain, [0; 4], &[run], &claims)?.execute(sbpf_evidence_book())
+    Stretch::new(&chain, &ledger, [0; 4], &[run], &claims)?.execute(sbpf_evidence_book())
 }
 
 /// What Lean's `panzk-verifier-emit --descriptor` reads of [`room`]'s proof shape.

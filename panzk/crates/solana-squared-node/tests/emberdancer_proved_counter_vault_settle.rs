@@ -796,7 +796,7 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
         "slot-6 verifier/sbpf-evidence/verifier.desc must be present"
     );
 
-    let joined_proof = Stretch::new(&chain, ZERO, &[run0.clone(), run1.clone()], &claims)
+    let joined_proof = Stretch::new(&chain, &genesis_ledger, ZERO, &[run0.clone(), run1.clone()], &claims)
         .expect("build 2-run JoinedEvidenceBook Stretch")
         .prove(evidence_vm, &joined_room, [0x22; 32])
         .expect("prove 2-run JoinedEvidenceBook child in universal slot-6 room");
@@ -844,7 +844,7 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
             .call(dg(&payer_pub), 0, dg(&payer_pub), run1.transaction())
             .unwrap();
         let wrong_claims = wrong_batch.claims().to_vec();
-        let wrong_joined = Stretch::new(&chain, ZERO, &[run_8, run1.clone()], &wrong_claims)
+        let wrong_joined = Stretch::new(&chain, &genesis_ledger, ZERO, &[run_8, run1.clone()], &wrong_claims)
             .unwrap()
             .prove(evidence_vm, &joined_room, [0x33; 32])
             .expect("prove valid slot-6 child for altered counter=8");
@@ -896,7 +896,7 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
     forged_child.holds().expect("the proof of the batch that says 8 holds");
     let forged_claims = forged.claims().to_vec();
     assert!(
-        Stretch::new(&chain, ZERO, &[run0.clone(), run1.clone()], &forged_claims).is_err(),
+        Stretch::new(&chain, &genesis_ledger, ZERO, &[run0.clone(), run1.clone()], &forged_claims).is_err(),
         "the evidence book has no run for the claim that says 8"
     );
     assert!(closing.run(&inst, &keys, &forged_child, &[Shown::Executed(&executed_good)]).is_err());

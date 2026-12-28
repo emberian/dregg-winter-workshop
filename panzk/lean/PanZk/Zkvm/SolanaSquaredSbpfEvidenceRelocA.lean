@@ -88,20 +88,32 @@ theorem reducesSrc_meta : reducesSrc.regionId = 40 ∧ reducesSrc.cost = 1 ∧ r
   have h := (semRegionC_no_slots 40 "reduces" 1 8 reduces).1
   unfold reducesSrc; rw [h]; exact ⟨rfl, rfl, rfl⟩
 
+theorem deployedSrc_meta : deployedSrc.regionId = 41 ∧ deployedSrc.cost = 1 ∧ deployedSrc.ncarry = 4 := by
+  have h := (semRegionC_no_slots 41 "deployed" 1 4 deployed).1
+  unfold deployedSrc; rw [h]; exact ⟨rfl, rfl, rfl⟩
+
+theorem underSrc_meta : underSrc.regionId = 42 ∧ underSrc.cost = 1 ∧ underSrc.ncarry = 8 := by
+  have h := (semRegionC_no_slots 42 "under" 1 8 under).1
+  unfold underSrc; rw [h]; exact ⟨rfl, rfl, rfl⟩
+
+theorem climbSrc_meta : climbSrc.regionId = 43 ∧ climbSrc.cost = 1 ∧ climbSrc.ncarry = 6 := by
+  have h := (semRegionC_no_slots 43 "climb" 1 6 climb).1
+  unfold climbSrc; rw [h]; exact ⟨rfl, rfl, rfl⟩
+
 /-- The regions of the book behind the machine's, in their order. -/
 def outerSrcs : List SemSrc :=
-  [entrySrc, runOneSrc, touchesSrc, dataHeadSrc, dataBlockSrc, opTabBothSrc, textSrc, accountSrc, positionSrc, distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc]
+  [entrySrc, runOneSrc, touchesSrc, dataHeadSrc, dataBlockSrc, opTabBothSrc, textSrc, accountSrc, positionSrc, distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc, deployedSrc, underSrc, climbSrc]
 
 theorem outerSrcs_meta : ∀ s ∈ outerSrcs,
-    24 ≤ s.regionId ∧ s.regionId ≤ 40 ∧ s.cost = 1 ∧ s.ncarry ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] := by
+    24 ≤ s.regionId ∧ s.regionId ≤ 43 ∧ s.cost = 1 ∧ s.ncarry ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] := by
   intro s hs
   have go : ∀ {x : SemSrc} {r c nc : Nat}, s = x → x.regionId = r → x.cost = c → x.ncarry = nc →
-      24 ≤ r → r ≤ 40 → c = 1 → nc ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] →
-      24 ≤ s.regionId ∧ s.regionId ≤ 40 ∧ s.cost = 1 ∧ s.ncarry ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] := by
+      24 ≤ r → r ≤ 43 → c = 1 → nc ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] →
+      24 ≤ s.regionId ∧ s.regionId ≤ 43 ∧ s.cost = 1 ∧ s.ncarry ∈ [8, 4, 7, 1, 30, 28, 12, 2, 6, 0] := by
     intro x r c nc heq hr hc hnc h1 h2 h3 h4
     rw [heq, hr, hc, hnc]; exact ⟨h1, h2, h3, h4⟩
   simp only [outerSrcs, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
+  rcases hs with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
   · exact go h entrySrc_meta.1 entrySrc_meta.2.1 entrySrc_meta.2.2 (by decide) (by decide) rfl (by decide)
   · exact go h runOneSrc_meta.1 runOneSrc_meta.2.1 runOneSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
   · exact go h touchesSrc_meta.1 touchesSrc_meta.2.1 touchesSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
@@ -119,11 +131,14 @@ theorem outerSrcs_meta : ∀ s ∈ outerSrcs,
   · exact go h asksSrc_meta.1 asksSrc_meta.2.1 asksSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
   · exact go h curveSrc_meta.1 curveSrc_meta.2.1 curveSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
   · exact go h reducesSrc_meta.1 reducesSrc_meta.2.1 reducesSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
+  · exact go h deployedSrc_meta.1 deployedSrc_meta.2.1 deployedSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
+  · exact go h underSrc_meta.1 underSrc_meta.2.1 underSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
+  · exact go h climbSrc_meta.1 climbSrc_meta.2.1 climbSrc_meta.2.2 (by decide) (by decide) rfl (by decide)
 
 /-- A region stands where its number says. -/
 theorem outerSrcs_at {s : SemSrc} (hs : s ∈ outerSrcs) : outerSrcs[s.regionId - 24]? = some s := by
   simp only [outerSrcs, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
+  rcases hs with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
   · rw [h, entrySrc_meta.1]; rfl
   · rw [h, runOneSrc_meta.1]; rfl
   · rw [h, touchesSrc_meta.1]; rfl
@@ -141,6 +156,9 @@ theorem outerSrcs_at {s : SemSrc} (hs : s ∈ outerSrcs) : outerSrcs[s.regionId 
   · rw [h, asksSrc_meta.1]; rfl
   · rw [h, curveSrc_meta.1]; rfl
   · rw [h, reducesSrc_meta.1]; rfl
+  · rw [h, deployedSrc_meta.1]; rfl
+  · rw [h, underSrc_meta.1]; rfl
+  · rw [h, climbSrc_meta.1]; rfl
 
 /-! ## Structural facts of `repeatedSparse` & `sbpfEvidenceBook` -/
 

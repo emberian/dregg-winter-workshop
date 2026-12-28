@@ -176,13 +176,16 @@ structure StretchOf (S : Nat → Word) (inst acc acc' : Dg) : Prop where
 def Righted (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys acc acc' : Dg) : Prop :=
   ∃ (ns : List Dg) (name : Dg) (base : Word), chain H ns = keys ∧ ChainIn H Q Dg.zero ns ∧ ns[rightsKey]? = some name ∧ Checked CallOk mem base name ∧ StretchOf (outOf mem base) inst acc acc'
 
-/-- A single checked execution descriptor consumed a nonempty stretch (slots 6 or 7). -/
+/-- The first root in the statement of the proof that this one closes, where the entry has it: cell `0` says which part of the heap that is (`CheckedBatch.first`). -/
+def firstRoot (mem : Heap) : Dg := dgS (outOf mem (mem 0#64).1) (nameWords + preAt)
+
+/-- A single checked execution descriptor consumed a nonempty stretch (slots 6 or 7). The state in which it looked for deployed programs is the one that the closed proof begins with. -/
 def Executed (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap) (inst keys acc post : Dg) : Prop :=
   ∃ (ns : List Dg) (name : Dg) (base : Word) (j : Nat) (count : Word),
     chain H ns = keys ∧ ChainIn H Q Dg.zero ns ∧ 5 < j ∧ j < 8 ∧ ns[j]? = some name ∧ Checked C mem base name ∧
     dgS (outOf mem base) (nameWords + preAt) = acc ∧ dgS (outOf mem base) (nameWords + instAt) = inst ∧
     dgS (outOf mem base) (nameWords + settledAt) = post ∧ outOf mem base (nameWords + outsAt) = count ∧
-    0 < count.toNat ∧ count.toNat < 65
+    0 < count.toNat ∧ count.toNat < 65 ∧ dgS (outOf mem base) (nameWords + (outsAt + 1)) = firstRoot mem
 
 /-- Claims from the chain `acc` to `acc'` that are shown together. -/
 def Stretch (H : Comp) (Q : Asked) (CallOk : SRec → Prop) (mem : Heap) (inst keys acc acc' : Dg) : Prop :=
@@ -713,6 +716,20 @@ theorem rights_bwp {es : ESt} :
     SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es rightsProg (fun o _ _ => Lane_ H Q book sponge mem V (V o.id)) :=
   rights_bwp_righted.weaken fun _ _ _ _ ⟨_, hr, walk⟩ => .stretch (.inr (.inl hr)) walk
 
+theorem firstRootM_bwp {n : Nat} {es : ESt} {CallOk : SRec → Prop} :
+    SemBWP mem sponge CallOk V g true n es firstRootM (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ o.v V = firstRoot mem) := by
+  unfold firstRootM
+  bstep zero h0
+  bstep bd h1
+  bstep h h2
+  bstep hd h3
+  bstep o h4
+  refine (fourM_bwp (by omega) nameWords preAt).weaken ?_
+  intro r _ _ _ ⟨_, lt, e⟩
+  have b : V bd.1.id = (mem 0#64).1 := by rw [h1.1]; show (mem (V zero.id)).1 = _; rw [h0]
+  have c : V hd.2.id = (mem ((mem 0#64).1 + 4#64)).2 := by rw [h3.2]; show (mem (V h.id)).2 = _; rw [h2, b]
+  exact ⟨by omega, lt, by rw [e, h4, b, c]; rfl⟩
+
 set_option maxHeartbeats 2000000 in
 /-- **The lane of an execution-evidence stretch**, retaining the explicit `Executed` stretch alongside the remaining `Walk`. -/
 theorem executed_bwp_executed {es : ESt} :
@@ -747,16 +764,22 @@ theorem executed_bwp_executed {es : ESt} :
   bstep top etop
   bstep u3 pos
   bstep u4 bound
+  refine SemBWP.step (fourM_bwp (by omega) nameWords (outsAt + 1)) ?_
+  intro state _ _ _ ⟨_, _, j5⟩
+  refine SemBWP.step firstRootM_bwp ?_
+  intro first _ _ _ ⟨_, _, hf⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e5⟩
   bstep q h5
   refine (nextM_bwp (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro r _ _ _ ⟨_, _, walk⟩
-  rw [hS] at j1 j2 j3 j4
+  rw [hS] at j1 j2 j3 j4 j5
   rw [elo, w1.2] at low
   rw [ehi, w1.2] at high
   rw [h0] at pos
   rw [etop] at bound
   exact ⟨post.v V, ⟨ns, name, base, _, V count.id, c1, c2, low, high, m, chk,
-    j1.symm.trans (e1 rfl), j2.symm.trans (e2 rfl), j3.symm, j4.symm, pos, bound⟩, walk⟩
+    j1.symm.trans (e1 rfl), j2.symm.trans (e2 rfl), j3.symm, j4.symm, pos, bound, j5.symm.trans ((e5 rfl).trans hf)⟩, walk⟩
 
 theorem executed_bwp {es : ESt} :
     SemBWP mem sponge (Known H Q book sponge mem) V ⟨22⟩ true 23 es (sbpfEvidenceProg takenM nextM)
@@ -1472,6 +1495,10 @@ theorem closingBook_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec) (hder :
     rw [← hret]
     exact key
 
+/-- What the lanes of the claims read as the first root of the closed proof is the root that this proof's own statement begins with. -/
+theorem ClosingRun.first {C : SRec → Prop} {mem : Heap} {pre inst keys left : Dg} {r : Word} (run : ClosingRun H Q C mem pre inst keys r left) : firstRoot mem = pre :=
+  run.starts
+
 /-- **A checked part of the heap holds a proof of the shape its name names.** Let `D` be the descriptor of a child `c`, and `name` its name. Then either
 the run read other words of that name, which are given; or the part holds the streams of a proof of the shape `c`, whose statement is what the run read. -/
 theorem checked_proof {mem : Heap} {dom : UInt8} {base : Word} {name : Dg}
@@ -1931,11 +1958,43 @@ theorem Executed.shown (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap
     (hns : ChainIn H Q Dg.zero ns) (joined : Joined H Q ev Says ns)
     (h : Executed H Q C mem inst (chain H ns) x x') :
     ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, EvidenceHeld H Q (ev inst) inst y := by
-  obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _⟩ := h
+  obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _, _⟩ := h
   obtain rfl : names = ns := chain_eq nb asked hns eq
   obtain ⟨ds, batch⟩ := joined j name (outOf mem base) lo hi slot (sound base name checked)
   rw [ledger, start, finish, size] at batch
   exact ⟨_, batch.hashed, batch.endAt, batch.evidence_shown⟩
+
+/-- What each registered execution descriptor states when the verifiers of evidence are told the state, too: `ev inst root` takes the runs of the programs in the chain's name, and of those that the ledger with this
+root has a record of. The child names the root in its outputs. -/
+def JoinedAt {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Dg → Backend E) (Says : Dg → (Nat → Word) → Prop) (ns : List Dg) : Prop :=
+  ∀ (j : Nat) (name : Dg) (S : Nat → Word), 5 < j → j < 8 → ns[j]? = some name → Says name S →
+    ∃ ds : List (Discharge E), EvidenceBatch H Q (ev (dgS S (nameWords + instAt)) (dgS S (nameWords + (outsAt + 1)))) (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
+      (dgS S (nameWords + settledAt)) (S (nameWords + outsAt)) ds
+
+/-- **Every run that a closing takes is of a program of the chain's name or of one that is on the ledger where the closed proof begins**: the stretch is of claims that are valid for the verifiers that are told the root `pre`
+of the closing's own statement. A program that is there stays as it is in every later state (`DeployedPrograms.a_program_stays`), so what is said of `pre` is so at each message. -/
+theorem Executed.shown_from_first (nb : ¬ Book.Broken H Q) {C C' : SRec → Prop} {mem : Heap} {ns : List Dg}
+    {E : Type} {ev : Dg → Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {pre inst inst' keys left x x' : Dg} {r : Word}
+    (run : ClosingRun H Q C' mem pre inst' keys r left) (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
+    (hns : ChainIn H Q Dg.zero ns) (joined : JoinedAt H Q ev Says ns) (h : Executed H Q C mem inst (chain H ns) x x') :
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, EvidenceHeld H Q (ev inst pre) inst y := by
+  obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _, root⟩ := h
+  obtain rfl : names = ns := chain_eq nb asked hns eq
+  obtain ⟨ds, batch⟩ := joined j name (outOf mem base) lo hi slot (sound base name checked)
+  rw [ledger, start, finish, size, root, run.first] at batch
+  exact ⟨_, batch.hashed, batch.endAt, batch.evidence_shown⟩
+
+/-- For verifiers `ev inst` that take every run that those told a root take, whatever the root, the descriptors state what `Joined` asks. -/
+theorem JoinedAt.joined {E : Type} {ev : Dg → Dg → Backend E} {ev' : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
+    (more : ∀ inst root tx slot fee items e, Discharge.ok (H := H) (ev inst root) (.evidence tx slot fee items e) = true → Discharge.ok (H := H) (ev' inst) (.evidence tx slot fee items e) = true)
+    (h : JoinedAt H Q ev Says ns) : Joined H Q ev' Says ns := fun j name S lo hi slot said => by
+  obtain ⟨ds, b⟩ := h j name S lo hi slot said
+  refine ⟨ds, { b with valid := List.all_eq_true.mpr fun d hd => ?_ }⟩
+  obtain ⟨tx, sl, fee, items, e, rfl⟩ := b.evidence d hd
+  exact more _ _ _ _ _ _ _ (List.all_eq_true.mp b.valid _ hd)
+
+/-- Verifiers that are not told the state take only runs of the programs in the chain's name. A descriptor that is right for them is right in every state. -/
+theorem Joined.at_any_root {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg} (h : Joined H Q ev Says ns) : JoinedAt H Q (fun inst _ => ev inst) Says ns := h
 
 /-- A stretch of claims is of legs that are shown or valid execution evidence under `ev`. -/
 theorem Stretch.shown (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap}
@@ -2044,6 +2103,6 @@ theorem executed_lane_executed (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
     exact ⟨post, he, .inr (.inr he)⟩
 
 #assert_std_axioms Walk.walked mem_blocksAt records_meet meets_of_bwp nextM_bwp left_bwp namedM_bwp takenM_bwp legM_bwp proved_bwp bound_bwp executed_bwp_executed executed_bwp executed_lane_executed traded_bwp done_bwp closingProg_bwp closingBook_is
-  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown joined_of_six_keys Executed.shown rights_bwp_righted rights_bwp rights_lane_righted rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
+  closingBook_known closingBook_run checked_proof tape_of_run tape_sound CheckedBatch.opening closing_is_closed ClosedAlong.compared closing_settles ByProof.shown Traded.shown Righted.shown Stretch.shown joined_of_six_keys Executed.shown Executed.shown_from_first JoinedAt.joined Joined.at_any_root ClosingRun.first firstRootM_bwp rights_bwp_righted rights_bwp rights_lane_righted rightsSay_of_run Shown_.held provenBackend_sigs provenBackend_proofs entered_bwp exited_bwp spanM_bwp below_bwp
 
 end PanZk.Zkvm.SolanaSquared.Closing

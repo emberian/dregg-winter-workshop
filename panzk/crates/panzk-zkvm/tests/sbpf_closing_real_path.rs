@@ -27,12 +27,12 @@ use panzk_zkvm::{
         evidence::{self, Aside, Chain, Instruction},
         solana_key,
         step::{
-            Batch, Ledger, StepError,
+            self, Batch, Ledger, StepError,
             closed::{Opening, custody_span::{CustodySpan, CustodySpanBook, custody_span_room}},
             closing::{ClosingBook, Shown, closing_book, descriptor},
-            fold::{Keys, ROOMS},
-            sbpf_closing::{Engine, Executed, with_execution},
-            sbpf_evidence_book::{PostedRun, Stretch},
+            fold::{Child, Keys, ROOMS, fold_book},
+            sbpf_closing::{Engine, Executed, mixed::{Evidence, close_runs}, with_execution},
+            sbpf_evidence_book::{PostedRun, ProgramEntry, Stretch},
         },
     },
     verifier_machine::Descriptor,
@@ -105,20 +105,20 @@ fn load_closing_book() -> &'static ClosingBook {
     closing_book()
 }
 
-fn load_keys_and_room(evidence_vm: &'static SemVmProgram, probe_runs: &[(&Chain, &PostedRun, &[panzk_zkvm::solana_squared::step::claims::Claim])]) -> (Keys, SemTileCounts) {
+fn load_keys_and_room(evidence_vm: &'static SemVmProgram, first: &Ledger, probe_runs: &[(&Chain, &PostedRun, &[panzk_zkvm::solana_squared::step::claims::Claim])]) -> (Keys, SemTileCounts) {
     let verifier_dir: PathBuf = std::env::var_os("SSQ_VERIFIER_DIR")
         .map(Into::into)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/verifier"));
     let keys = Keys::read(&verifier_dir).expect("read verifier descriptors");
     if let Some(desc_path) = std::env::var_os("SSQ_SBPF_EVIDENCE_DESC") {
         let mut room = SemTileCounts::of(
-            &Stretch::new(probe_runs[0].0, ZERO, &[probe_runs[0].1.clone()], probe_runs[0].2)
+            &Stretch::new(probe_runs[0].0, first, ZERO, &[probe_runs[0].1.clone()], probe_runs[0].2)
                 .unwrap()
                 .execute(evidence_vm)
                 .unwrap(),
         );
         for (chain, run, claims) in &probe_runs[1..] {
-            let exec = Stretch::new(chain, ZERO, &[(*run).clone()], claims)
+            let exec = Stretch::new(chain, first, ZERO, &[(*run).clone()], claims)
                 .unwrap()
                 .execute(evidence_vm)
                 .unwrap();
@@ -138,6 +138,73 @@ fn load_keys_and_room(evidence_vm: &'static SemVmProgram, probe_runs: &[(&Chain,
         "verifier/sbpf-evidence/verifier.desc or SSQ_SBPF_EVIDENCE_DESC must be present"
     );
     (keys, panzk_zkvm::solana_squared::step::sbpf_evidence_book::room())
+}
+
+/// A program that somebody deployed in one batch is called in the next, and the closing takes the proof of its run: alone, and over a fold that begins with the call. It takes no proof that
+/// looked for the program in another state than the one that the closed proof begins with, though the program is there too.
+#[test]
+fn closing_takes_a_deployed_program_from_the_state_it_begins_with() {
+    use dsig_solana_wire::{deployed, ledger_run::bytes};
+    let base = deployed_chain();
+    let program = base.programs.deployed[0].1.clone().deployed_here();
+    let name = step::short(&ProgramEntry::of(&program).digest(&[0; 32]));
+    let home = deployed::home(&name, 0);
+    let at = bytes(&home);
+    let chain = base.with_deployed([(at, program)].into_iter());
+    let inst = Opening { id: chain.id, chain: chain.digest() }.instance();
+    let payer = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+    let before = [image(payer, [0; 32], vec![]), image(COUNTER, at, [&payer[..], &3u64.to_le_bytes()].concat())];
+
+    let there = before.iter().map(|a| (dg(&a.pubkey), evidence::step_account(&Image { lamports: 0, ..a.clone() }).unwrap())).collect();
+    let mut seed = Batch::new(inst, &Ledger::genesis(there, &[deployed::vk()]).unwrap());
+    for a in &before {
+        seed.deposit(dg(&a.pubkey), a.lamports).unwrap();
+    }
+    let mut deploys = Batch::new(inst, seed.ledger());
+    assert_eq!(deploys.create(deployed::vk(), None, name, 0).unwrap(), home);
+    let ledger = deploys.ledger().clone();
+
+    let add = Instruction { program: at, accounts: vec![(COUNTER, false, true), (payer, true, false)], data: vec![7] };
+    let message = evidence::message(&chain, 101, &payer, &[add]);
+    let run = PostedRun::reexecute(&chain, &message, &before, &Aside::default()).unwrap();
+    assert_eq!(run.after()[1].data[32..], 10u64.to_le_bytes());
+    let mut calls = Batch::new(inst, &ledger);
+    calls.call(dg(&payer), 0, dg(&payer), run.transaction()).unwrap();
+    let claims = calls.claims().to_vec();
+
+    let vm = load_evidence_book();
+    let (keys, room) = load_keys_and_room(vm, &ledger, &[(&chain, &run, &claims)]);
+    let closing = load_closing_book();
+    let child = calls.proving_tape().prove_child("open", [0x54; 32]).unwrap();
+    let close = |first: &Ledger| close_runs(&keys, &Evidence { chain: &chain, first, program: vm, room: &room }, &inst, &claims, child.clone(), &[(0, run.clone())], || [0x51; 32]);
+    let (closed, left) = close(&ledger).expect("the deployed program's run closes its batch");
+    assert_eq!((closed.statement().pre_root, closed.statement().settled_root), (ledger.root(), calls.ledger().root()));
+    assert!(closed.claims.is_empty() && left.is_empty());
+    // The ledger before the deployment has no such program.
+    assert!(matches!(close(seed.ledger()), Err(StepError::Shape("a program that was not deployed when the batch began"))));
+
+    // The same program in a state with one lamport more: a valid proof, of another root.
+    let mut richer = Batch::new(inst, &ledger);
+    richer.deposit(home, 1).unwrap();
+    let prove = |l: &Ledger, seed| {
+        let proof = Stretch::new(&chain, l, ZERO, &[run.clone()], &claims).unwrap().prove(vm, &room, [seed; 32]).unwrap();
+        Executed::new(Engine::Sparse, inst, ZERO, &claims, proof).unwrap()
+    };
+    let here = prove(&ledger, 0x52);
+    let elsewhere = prove(richer.ledger(), 0x53);
+    assert!(closing.run_unchecked_executed(&inst, &keys, &child, &here).is_ok());
+    assert!(matches!(closing.run_unchecked_executed(&inst, &keys, &child, &elsewhere), Err(StepError::Refused)));
+    assert!(closing.run(&inst, &keys, &child, &[Shown::Executed(&elsewhere)]).is_err());
+
+    // Of a fold the first root is its first batch's.
+    let mut later = Batch::new(inst, calls.ledger());
+    later.tick();
+    let deployment = deploys.proving_tape().prove_child("open", [0x55; 32]).unwrap();
+    let later = later.proving_tape().prove_child("open", [0x56; 32]).unwrap();
+    let fold = |a: &Child, b: &Child, seed| fold_book().prove_child(&inst, &keys, &[a, b], [seed; 32]).unwrap();
+    assert!(closing.run(&inst, &keys, &fold(&child, &later, 0x57), &[Shown::Executed(&here)]).is_ok());
+    let from_before = fold(&deployment, &child, 0x58);
+    assert!(matches!(closing.run_unchecked_executed(&inst, &keys, &from_before, &here), Err(StepError::Refused)));
 }
 
 #[test]
@@ -222,13 +289,14 @@ fn closing_book_accepts_counter_and_refuses_altered_counter_child() {
     let evidence_vm = load_evidence_book();
     let (keys, joined_room) = load_keys_and_room(
         evidence_vm,
+        &before_ledger,
         &[(&chain, &run_7, &claims_10), (&chain, &run_8, &claims_11)],
     );
-    let child_10_proof = Stretch::new(&chain, ZERO, &[run_7], &claims_10)
+    let child_10_proof = Stretch::new(&chain, &before_ledger, ZERO, &[run_7], &claims_10)
         .unwrap()
         .prove(evidence_vm, &joined_room, [0x22; 32])
         .expect("prove valid joined child for counter=10");
-    let child_11_proof = Stretch::new(&chain, ZERO, &[run_8], &claims_11)
+    let child_11_proof = Stretch::new(&chain, &before_ledger, ZERO, &[run_8], &claims_11)
         .unwrap()
         .prove(evidence_vm, &joined_room, [0x33; 32])
         .expect("prove valid joined child for altered counter=11");

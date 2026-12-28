@@ -7,7 +7,8 @@ import PanZk.Zkvm.SolanaSquaredBook.Sound
 
 A descriptor at slot 6 or 7 must state the signed account join. The public
 input is the claim accumulator before the stretch and the ledger instance.
-The result is the accumulator after it and one word counting transactions.
+The result is the accumulator after it, one word counting transactions, and the root of the ledger under which it looked for the programs that somebody
+deployed there: the first root of the batch that is closed, since a program stays as it is (`DeployedPrograms.a_program_stays`).
 Both slots are excluded from the span lookup in Fold.keyM.
 -/
 
@@ -21,6 +22,16 @@ open PanZk.Zkvm.SolanaSquared.Fold
 set_option autoImplicit false
 
 def rSbpfEvidence : Nat := 20
+
+/-- The first root in the statement of the proof that is closed. The heap has one cell at an address, so what is read here at cell `0` and in that proof's out record are the words
+that the entry compared (`closingProg`). For a fold it is the root that its first batch begins with. -/
+def firstRootM : SemM DW := do
+  let zero ← constW 0#64
+  let bd ← consReadW (zero : W .u64).toConsPtr
+  let h ← addKW bd.1 4#64
+  let hd ← consReadW h.toConsPtr
+  let o ← bd.1 +w hd.2
+  fourM (fun i => wordM o (nameWords + i)) preAt
 
 /-- The two cells are exactly the child reference used by the orders lane.
 The verifier and continuation are supplied by the enclosing book. -/
@@ -43,6 +54,9 @@ def sbpfEvidenceProg (takeChild : W .u64 → DW → DW → SemM (W .u64))
   let top ← constW 65#64
   requireLtW zero count
   requireLtW count top
+  let state ← fourM (fun i => wordM o (nameWords + i)) (outsAt + 1)
+  let first ← firstRootM
+  sameD state first
   let q ← addKW p 2#64
   next q post (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
 
@@ -106,7 +120,7 @@ theorem EvidenceBatch.shown (batch : EvidenceBatch H Q be inst acc post count bu
     ∀ y ∈ bundle.map (Discharge.claim H inst), Held H Q be inst y :=
   fun y hy => (batch.evidence_shown y hy).held
 
-#assert_std_axioms sbpfEvidenceProg no_empty_execution execution_limit
+#assert_std_axioms firstRootM sbpfEvidenceProg no_empty_execution execution_limit
   EvidenceHeld.held EvidenceHeld.of_same_exec EvidenceBatch.evidence_shown EvidenceBatch.shown
 
 end PanZk.Zkvm.SolanaSquared.Closing
