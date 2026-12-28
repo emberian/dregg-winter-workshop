@@ -82,28 +82,27 @@ That starts thirteen processes:
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 
-## Look at it and stop it
+## Check it
 
 ```sh
 target/release/solana-squared localnet status --dir net
-target/release/solana-squared localnet down --dir net
 ```
 
-`status` fails when a process is not healthy. `down` stops exactly the processes whose PID files are in the directory.
+`status` fails if any process is unhealthy. Check that the nodes report the commit you built in the `build` field.
 
-**This network ends when you stop it.** Its Solana is in memory, and the nodes' logs are of that one. Start the next in a new directory, or make [one that stays](#a-network-that-stays).
-
-The directory has `network.toml` (the manifest that every node and wallet reads), one TOML file for each node, `keys/` with mode 0600, `wal/` with each node's log, and `cluster.toml` for [several machines](operating.md#several-machines).
+The directory has `network.toml` (the manifest that every node and wallet reads), one TOML file for each node, secret key files with mode 0600 under `keys/`, `wal/` with each node's log, and `cluster.toml` for [several machines](operating.md#several-machines).
 
 ## Use it
 
-Walk through what a user does, each step checked: two accounts, a deposit, a payment, and an exit that Solana pays.
+Keep the network running while you try a deposit, a payment between two accounts and an exit that Solana pays.
 
 ```sh
 target/release/solana-squared journey --dir net --payer-key net/keys/payer.key
 ```
 
-Or by hand:
+The last line is JSON. An empty `left_out` list means the journey also checked a shielded note, a single-use envelope and private orders. If you are finished, [stop the network](#stop-it).
+
+To use individual commands instead, supply the address and batch number in these examples.
 
 ```sh
 S=target/release/solana-squared
@@ -134,6 +133,18 @@ npm run build      # or the finished app, in `dist`
 ```
 
 The modules took half an hour to build, the first time.
+
+## Stop it
+
+From the repository root, run this when you have finished using the network.
+
+```sh
+target/release/solana-squared localnet down --dir net
+```
+
+`down` stops the processes identified by the PID files in `net/pids/`.
+
+**This network ends when you stop it.** Its Solana is in memory, and the nodes' logs are of that one. Start the next in a new directory, or make [one that stays](#a-network-that-stays).
 
 ## Bring an SPL token in and take it out
 
