@@ -2110,6 +2110,63 @@ fn strangers_have_few_proofs_checked_at_once() {
     assert!(fx.iter().any(|e| matches!(e, NodeEffect::Proofs(Event::Proved { by: 9, .. }))), "the network's own is taken");
 }
 
+/// Let both workers poll normally. Hold just the first L1 result and
+/// watch what the other worker actually proves as new payments arrive.
+#[test]
+fn a_spare_prover_certifies_payments_behind_a_held_settlement() {
+    use solana_squared_node::core::Task;
+    let c = proof_cluster(|_| ());
+    let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
+    s.held.extend([PeerId::Prover(0), PeerId::Prover(1)]);
+    s.until("deposit and settlement proofs", 30_000, |s| s.kept.len() == 2);
+    let at = s.kept.iter().position(|(_, o)| matches!(o, ProverOutput::L1TransparentSpan { first_seq: 0, last_seq: 0, .. })).unwrap();
+    let (original, held) = s.kept.remove(at);
+    let (spare, committee) = s.kept.pop().unwrap();
+    assert_ne!(original, spare);
+    assert!(matches!(committee, ProverOutput::OffchainStepBatch { seq: 0, .. }));
+    // Only the settlement worker stays busy. The other may pick up
+    // intervening work as well as these committee jobs.
+    s.run(5 * TICK);
+    assert_eq!(s.status("certified_seq"), None);
+    assert!(s.held.remove(&spare));
+    s.feed(spare, NodeIn::ProverCompleted(committee));
+    s.until("deposit certified", 10_000, |s| s.status("certified_seq") == Some(0));
+    let start = s.now;
+    let u = user(0);
+    for seq in 1..=3 {
+        // Include idle polls before the next request, without steering
+        // the worker toward any particular task or batch number.
+        s.run(5 * TICK);
+        let id = s.submit(s.pay(&u, recipient(0x51), SOL, 0));
+        s.until("payment certified", 10_000, |s| {
+            s.replies.contains_key(&id) && s.status("certified_seq") == Some(seq)
+        });
+        let receipt = s.receipt(id).unwrap();
+        assert_eq!(receipt.seq, seq);
+        assert!(s.kept.is_empty(), "the busy prover was lent another job");
+        assert!(s.proofs.iter().any(|e| matches!(e,
+            ProofEvent::Proved { by, task: Task::Committee(n) } if PeerId::Prover(*by) == spare && *n == seq)));
+        let v = s.sequencer().unwrap().view().unwrap();
+        assert_eq!(v.header.seq, seq);
+        assert_eq!(receipt.preconf_digest_hex, hex::encode(v.header.digest(&dsig_solana_wire::keccak::HostKeccak256)));
+        assert_eq!(v.state.ledger.get(&key_of(&address(&u))).unwrap().as_vk().unwrap().nonce, seq);
+        assert_eq!(s.vault().seq, 0);
+        println!("{} ms: {spare:?} certified payment {seq}, L1 still before deposit", s.now - start);
+    }
+    for event in &s.proofs {
+        if let ProofEvent::Proved { by, task } = event {
+            println!("accepted while the deposit waited: prover {by} {task:?}");
+        }
+    }
+    assert!(!s.proofs.iter().any(|e| matches!(e,
+        ProofEvent::Proved { task: Task::Alone(0), .. })));
+    s.feed(original, NodeIn::ProverCompleted(held));
+    s.until("the held deposit proof settles", 30_000, |s| s.vault().seq >= 1);
+    assert!(s.proofs.iter().any(|e| matches!(e,
+        ProofEvent::Proved { by, task: Task::Alone(0) } if PeerId::Prover(*by) == original)));
+    assert_eq!(s.status("certified_seq"), Some(3));
+}
+
 /// Where the vault takes proofs, a batch has two to be made, and two provers have them at once: the one for L1 waits for no certificate, and not for the committee's proof.
 #[test]
 fn a_batch_s_two_proofs_are_lent_at_once() {
