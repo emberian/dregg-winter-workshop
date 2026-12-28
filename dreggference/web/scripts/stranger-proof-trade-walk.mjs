@@ -30,6 +30,8 @@ if (env.WALK_REPORT) {
   assert.ok(!existsSync(env.WALK_REPORT), "choose a new WALK_REPORT path");
 }
 assert.ok(SITE, "DEMO_SITE names the network's front");
+// The visitor does not wait for it, and `onSolana` tells how long it took: a prover needs four minutes for a name's batch on a quiet machine, and half a minute for a trade's (2026-12-28).
+const NAME_PROOF = 1_200_000;
 const NODE = await readyNode(SITE, env.DEMO_NODE, T), FAULT = env.DEMO_L1_FAULT;
 if (shots) mkdirSync(shots, { recursive: true });
 const began = Date.now(), seconds = () => Number(((Date.now() - began) / 1000).toFixed(1)), walked = [], unwalked = {};
@@ -206,7 +208,7 @@ try {
   const names = net.names && await ask("/names"), state = await ask("/state");
   if (proved("name", !!names?.v2 && directoryProof(state, names.key_hex, "directoryV2"), names?.v2 ? "the directory's row is not l1_proof" : "nobody has set up the directory of this network")) {
     // Paid from the account like everything else here. The price, and to whom it goes, are the directory's.
-    const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), settled = await watchChange(NODE, "directoryV2", T), lease = names.v2.lease;
+    const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), settled = await watchChange(NODE, "directoryV2", Math.max(T, NAME_PROOF)), lease = names.v2.lease;
     const treasury = name58(Buffer.from(lease.treasury)), had = await lamports(treasury), price = BigInt(lease.lamports);
     payee = treasury;
     await stranger.go("apps/names");
@@ -243,7 +245,9 @@ try {
     });
     const { waited } = stranger;
     observed.accepted = seconds();
+    const from = Date.now();
     await settled();
+    const onSolana = Number(((Date.now() - from) / 1000).toFixed(1));
     observed.proof = seconds();
     await until("Solana pays the lease to the directory's treasury", async () => await lamports(treasury) === had + price);
     observed.treasury = seconds();
@@ -268,7 +272,7 @@ try {
     observed.found = seconds();
     await stranger.shot("3-name");
     await reader.shot("3-name-found");
-    step("name", { waited, observed, handle: name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
+    step("name", { waited, onSolana, observed, handle: name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
   }
 
   const house = first.books.find(b => b.house);
