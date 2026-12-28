@@ -242,3 +242,66 @@ fn a_crowded_batch_is_no_refusal() {
     assert_eq!(f.t.state.names.v2.machine.len(), 12);
     assert!(batches > 1, "the batch was not crowded");
 }
+
+/// Open the escrow witness from complete v3 records. No name, certificate,
+/// price, or alleged reason supplied beside the payload is trusted.
+#[test]
+fn custody_upload_opens_the_exact_paid_record_and_bad_certificate() {
+    use dsig_solana_wire::bridge_vault::{InboxRecordV3, INBOX_KIND_DEPOSIT, inbox_payload_hash_v3};
+    use step::closed::custody::{answered::{DirectoryOpening, advance}, decision::Reason};
+    let f = Forced::new();
+    let owner = owner_key(21);
+    let (key, mut op) = f.global(&owner, "alice", 0, 1);
+    let state = &f.t.state;
+    let env = &f.t.member.bound_names;
+    let d = &state.names.v2;
+    let before = DirectoryOpening {
+        directory: &d.machine,
+        meta: d.bound_meta(),
+        frame: env.frame(&state.names, &state.studio),
+    };
+    let post = |op: &Op| {
+        let (id, parts) = upload(&op.encode()).unwrap();
+        let mut posted: Vec<_> = (state.ledger.inbox..).zip(parts).map(|(seq, body)| {
+            let r = InboxRecordV3 {
+                seq, posted_slot: 44, mint: [0; 32], amount: 0, refund_to: [17; 32],
+                l2_recipient: oblivious_naming::ledger::ACCOUNT, kind: INBOX_KIND_DEPOSIT, decimals: 0,
+                payload_hash: inbox_payload_hash_v3(&HostKeccak256, &body), chain: [0; 32],
+            };
+            (r, body)
+        }).collect();
+        posted.last_mut().unwrap().0.amount = f.lease.lamports;
+        (id, posted)
+    };
+    let open = |items: &[(InboxRecordV3, Vec<u8>)]| v2::answer::open(env, &state.names, &state.ledger, before, &[], items);
+    // Already carrying escrow, an upload cannot spend a payer's signature too.
+    assert!(open(&post(&op).1).is_err());
+    let Op::Register { lease_payment, .. } = &mut op else { unreachable!() };
+    *lease_payment = None;
+    let (id, mut sent) = post(&op);
+    let got = open(&sent).unwrap();
+    assert_eq!(got.id, id);
+    assert!(got.answer.refusal.is_none());
+    assert_eq!(got.answer.directory.entry(&key).unwrap().owner_pin, owner_pin(&owner));
+    let paid = got.answer.exit.unwrap();
+    assert_eq!((paid.recipient, paid.amount), (f.lease.treasury, f.lease.lamports));
+    assert_eq!(got.answer.meta.mail_count, 1);
+    assert_eq!(got.answer.meta.mail_root, advance(step::ZERO, &sent.iter().map(|s| s.0.clone()).collect::<Vec<_>>()));
+    assert!(open(&sent[1..]).is_err());
+    sent[1].1[0] ^= 1;
+    assert!(open(&sent).is_err());
+    sent[1].1[0] ^= 1;
+    sent.swap(1, 2);
+    assert!(open(&sent).is_err());
+
+    let Op::Register { attestation: Some(token), .. } = &mut op else { unreachable!() };
+    let mut bytes = hex::decode(&*token).unwrap();
+    bytes[2_000] ^= 1;
+    *token = hex::encode(bytes);
+    let bad = open(&post(&op).1).unwrap().answer;
+    assert!(matches!(bad.refusal, Some(Reason::Certificate(_))));
+    assert!(bad.directory.entry(&key).is_none());
+    let refund = bad.exit.unwrap();
+    assert_eq!((refund.recipient, refund.amount), ([17; 32], f.lease.lamports));
+    assert_eq!(f.lamports(), i128::from(FUNDS));
+}

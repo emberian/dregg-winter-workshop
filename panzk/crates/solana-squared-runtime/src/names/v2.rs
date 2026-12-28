@@ -477,6 +477,44 @@ pub fn home(scope: &Hash) -> Digest {
     digest50_framed(b"solana-squared.directory-home/v3", &[scope])
 }
 
+pub mod answer;
+
+/// Open the owner signature and extract the exact certificate the bound
+/// directory program checks. Admission and the escrow witness share this
+/// decoder. Decoding alone never establishes that a certificate is valid.
+fn certificate(r: &od::Registration, message: &Digest, sig: &str, attest: Option<&str>) -> Result<Vec<u8>, String> {
+    use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
+    const SIGNED: usize = MLDSA44_PK_LEN + MLDSA44_SIG_LEN;
+    Ok(match r.mode {
+        od::Mode::ScopedSecret => {
+            if attest.is_some() { return Err("unexpected locator attestation".into()); }
+            let (owner, opening) = sig.split_at_checked(2 * SIGNED).ok_or("short principal signature")?;
+            owner_signed(&r.owner_pin, message, owner)?;
+            let opening = hex::decode(opening).map_err(err)?;
+            if opening.len() != SIGNED { return Err("the scope does not authorize this name".into()); }
+            let (pk, by) = opening.split_at(MLDSA44_PK_LEN);
+            od::NotarylessJudge::encode_scoped_secret(pk, by)
+        }
+        od::Mode::ScopedPublic => {
+            if attest.is_some() { return Err("unexpected locator attestation".into()); }
+            let raw_sig = hex::decode(sig).map_err(err)?;
+            if raw_sig.len() != SIGNED + 50 { return Err("the scope does not authorize this name".into()); }
+            let (pk, rest) = raw_sig.split_at(MLDSA44_PK_LEN);
+            let (by, path) = rest.split_at(MLDSA44_SIG_LEN);
+            if oblivious_naming::principal_pin(pk) != r.owner_pin { return Err("invalid principal signature".into()); }
+            od::NotarylessJudge::encode_scoped_public(pk, by, path.try_into().expect("50 bytes"))
+        }
+        od::Mode::GlobalHandle => {
+            let (owner, opening) = sig.split_at_checked(2 * SIGNED).ok_or("short principal signature")?;
+            owner_signed(&r.owner_pin, message, owner)?;
+            if !opening.is_empty() { return Err("unexpected scoped opening".into()); }
+            let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
+            od::NotarylessJudge::encode_global_handle(&token)
+        }
+        od::Mode::WebAttested => return Err("web registration requires the web receiver".into()),
+    })
+}
+
 fn registration(scope: &Hash, raw: &[u8]) -> Result<od::Registration, String> {
     let h = header(raw)?;
     let msg = registration_message(scope, raw);
@@ -745,8 +783,6 @@ impl State {
 
     /// Register a name, replace one whose lease lapsed long ago, or change a record.
     fn register(&mut self, scope: &Hash, came: Came, record: &str, sig: &str, attest: Option<&str>, edits: &mut Vec<RecordedEdit>) -> Result<(), String> {
-        use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
-        const SIGNED: usize = MLDSA44_PK_LEN + MLDSA44_SIG_LEN;
         let (forced, paid) = (came.forced(), came.paid());
         let raw = hex::decode(record).map_err(err)?;
         let h = header(&raw)?;
@@ -797,42 +833,18 @@ impl State {
             let stmt = r.statement(&dir_home, &top);
             if paid && r.mode != od::Mode::GlobalHandle { return Err("only global handles take a lease payment".into()); }
             // What the directory's program checks the registration by: a certificate over `stmt`, under the scope's key or of the committee.
-            let certificate = match r.mode {
-                od::Mode::ScopedSecret => {
-                    if attest.is_some() { return Err("unexpected locator attestation".into()); }
-                    let (owner, opening) = sig.split_at_checked(2 * SIGNED).ok_or("short principal signature")?;
-                    owner_signed(&r.owner_pin, &message, owner)?;
-                    let opening = hex::decode(opening).map_err(err)?;
-                    if opening.len() != SIGNED { return Err("the scope does not authorize this name".into()); }
-                    let (pk, by) = opening.split_at(MLDSA44_PK_LEN);
-                    od::NotarylessJudge::encode_scoped_secret(pk, by)
+            let certificate = certificate(&r, &message, sig, attest)?;
+            if r.mode == od::Mode::GlobalHandle {
+                let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
+                if !paid || h.lease_expiry <= self.machine.slot() || h.lease_expiry - self.machine.slot() > fee.slots {
+                    return Err("global lease requires a paid lease payment and a bounded term".into());
                 }
-                od::Mode::ScopedPublic => {
-                    if attest.is_some() { return Err("unexpected locator attestation".into()); }
-                    let raw_sig = hex::decode(sig).map_err(err)?;
-                    if raw_sig.len() != SIGNED + 50 { return Err("the scope does not authorize this name".into()); }
-                    let (pk, rest) = raw_sig.split_at(MLDSA44_PK_LEN);
-                    let (by, path) = rest.split_at(MLDSA44_SIG_LEN);
-                    if oblivious_naming::principal_pin(pk) != r.owner_pin { return Err("invalid principal signature".into()); }
-                    od::NotarylessJudge::encode_scoped_public(pk, by, path.try_into().expect("50 bytes"))
+                let token = &certificate[1..];
+                let params = setup.committee()?.ok_or("no issuance committee")?;
+                if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &stmt, token) {
+                    return Err("invalid global lease token".into());
                 }
-                od::Mode::GlobalHandle => {
-                    let (owner, opening) = sig.split_at_checked(2 * SIGNED).ok_or("short principal signature")?;
-                    owner_signed(&r.owner_pin, &message, owner)?;
-                    if !opening.is_empty() { return Err("unexpected scoped opening".into()); }
-                    let fee = setup.lease.as_ref().ok_or("global leases disabled")?;
-                    if !paid || h.lease_expiry <= self.machine.slot() || h.lease_expiry - self.machine.slot() > fee.slots {
-                        return Err("global lease requires a paid lease payment and a bounded term".into());
-                    }
-                    let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
-                    let params = setup.committee()?.ok_or("no issuance committee")?;
-                    if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &stmt, &token) {
-                        return Err("invalid global lease token".into());
-                    }
-                    od::NotarylessJudge::encode_global_handle(&token)
-                }
-                od::Mode::WebAttested => unreachable!("refused above"),
-            };
+            }
             if !judge.certifies(&top, &r, &certificate) {
                 return Err("the certificate does not authorize this name".into());
             }

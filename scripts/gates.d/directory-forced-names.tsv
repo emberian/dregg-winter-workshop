@@ -1,1 +1,2 @@
 directory-forced-names	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::forced::a_name_that_solanas_inbox_ordered_is_registered_under_proof book::tests::directory_l1_proof::forced::an_upload_that_registers_no_name_costs_nothing_and_stops_nothing book::tests::directory_l1_proof::forced::a_crowded_batch_is_no_refusal	heavy	GATE_GB=36	--test-threads=1
+directory-forced-names	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::forced::custody_upload_opens_the_exact_paid_record_and_bad_certificate	heavy	GATE_GB=24	--exact
