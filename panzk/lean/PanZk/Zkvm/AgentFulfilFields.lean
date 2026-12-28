@@ -100,7 +100,7 @@ theorem stmtField_bwp {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
   have hmEq : (rem + i) % 8 = (21 + offset + i) % 8 := by omega
   rw [hqEq, hmEq]
 
-private theorem arrBytes_slice_eq {mem : Heap} {qBase : Word} {w : List Word} (offset : Nat)
+theorem arrBytes_slice_eq {mem : Heap} {qBase : Word} {w : List Word} (offset : Nat)
     (hoff : 21 + offset + 32 ≤ 408)
     (hmatch : ∀ i, i < 32 →
       wordByte (w.getD (i / 8) 0#64) (i % 8) =
@@ -164,7 +164,7 @@ private theorem askOutput {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → P
   intro d _ _ _ ⟨_, bd, hd⟩
   exact ⟨by omega, bd, by rw [hd rfl, hp]; rfl⟩
 
-private theorem keccakOutput {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+theorem keccakOutput {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt} {p : U}
     {label : String} {fields : List (Nat × U)} {delimit : Bool} (hp : p.id < n) :
     SemBWP mem sponge CallOk V g true n es (keccak1 p label fields delimit)
