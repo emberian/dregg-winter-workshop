@@ -1665,12 +1665,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let has_pool = o.pool;
     // An entry names what each member's vote weighs, so a wallet that pins it counts stake as consensus and L1 do.
     let stakes = o.producers.iter().map(|s| s.checked_mul(MIN_BOND)).collect::<Option<Vec<_>>>().ok_or("a stake that is too large")?;
-    if has_pool && flow_ceremony::threshold(n as usize, &stakes).is_none() {
-        return Err(uneven(&o.producers, "private orders", "--no-pool"));
-    }
-    if defer_flow {
+    if has_pool || defer_flow {
         flow_ceremony::validate(n as usize, &stakes, has_pool)?;
         flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
+        if o.zero_leak_clearing && flow_ceremony::threshold(n as usize, &stakes).is_none() {
+            return Err("price-only clearing requires exactly one Flow seat per member".into());
+        }
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
     // What the relayer will bring of Solana is what the network is made to follow.

@@ -17,14 +17,13 @@ use dsig_solana_wire::finality::AnchorSeal;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, BlindBatch, Member, Phase, StandSnapshot};
-use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowEpochKey, FlowSeatSecret};
-use panzk_zkvm::solana_squared::flow_share_proof::FlowShareProver;
 use panzk_zkvm::solana_squared::flow_zero_leak::{ZeroLeakSeatSession, ZeroLeakSeatStock};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketColumn;
 use crate::slots::windows::{self, REPLENISH_AT, WIDTH, window};
 use panzk_zkvm::solana_squared::step::Root;
 
+use super::flow::{Deal, Holding, read_flow};
 use super::observer::Follower;
 use super::{
     BlindCert, Block, Chain, Common, Digest, Effects, HEADER_BYTES, Header, NodeEffect, PeerId, ReplayState, Strip, Value, Wal, WalRecord, WireMsg, cert_message, digest_of, json,
@@ -135,8 +134,7 @@ pub(super) struct Seat {
     tibe_active: BTreeMap<u64, ActiveTibeExtraction>,
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
-    flow: Option<FlowSeatSecret>,
-    flow_prover: Option<FlowShareProver>,
+    flow: Option<Holding>,
     flow_file: Option<PathBuf>,
     /// Single-use offline dealer-split preprocessing stock for `(t, N)` zero-leak clearing.
     flow_zl_stock: Option<ZeroLeakSeatStock>,
@@ -262,18 +260,6 @@ fn own(members: &mut BTreeMap<u64, Member>, epoch: u64) -> Result<&mut Member, S
     members.get_mut(&epoch).ok_or_else(|| format!("this member has no keys of epoch {epoch}"))
 }
 
-/// The share of `key` that member `index` has in the file `f`.
-fn read_flow(f: &Path, index: u32, key: &FlowEpochKey) -> Result<FlowSeatSecret, String> {
-    let mut b = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-    let of = FlowSeatSecret::from_bytes(&b);
-    b.fill(0);
-    let of = of.map_err(|e| format!("{}: {e:?}", f.display()))?;
-    if u32::from(of.seat) != index || !of.is_of(key) {
-        return Err(format!("{}: not this member's share of the network's flow key", f.display()));
-    }
-    Ok(of)
-}
-
 impl Seat {
     pub(super) fn open(c: &mut Common, cfg: &RoleConfig, index: u32, key: SigningKey, said: ReplayState) -> Result<Self, String> {
         // Who was given its seat later may not have the state yet that says so. It is the state's to say in which epochs it is a member, and it says nothing in the others.
@@ -292,7 +278,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, clock: Default::default(), calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, clock: Default::default(), calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -348,18 +334,10 @@ impl Seat {
             }));
         }
         // Orders are encrypted to the manifest's key in every epoch, so whoever has a share of it keeps that when the first epoch's secret is gone, and has it again when it starts.
-        if let (true, Some(f), Some(key)) = (first, &cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()))
+        if let (true, Some(f), Some(pool)) = (first, &cfg.flow_secret_file, c.env.pool.as_ref().filter(|p| p.flow_key.is_some()))
             && (seat.first_secret.exists() || f.exists())
         {
-            let of = read_flow(f, index, key)?;
-            if let Some(checks) = c.env.pool.as_ref().and_then(|p| p.flow_checks.as_ref()) {
-                let prover = of.share_prover(checks.first, checks.slots).map_err(|e| format!("{}: the key of this member's shares: {e:?}", f.display()))?;
-                if !prover.is_of(checks) {
-                    return Err(format!("{}: the manifest names another key of this member's shares than its secret makes", f.display()));
-                }
-                seat.flow_prover = Some(prover);
-            }
-            seat.flow = Some(of);
+            seat.flow = Some(read_flow(f, index, &Deal::of(pool)?)?);
             seat.flow_file = Some(f.clone());
         }
         if let (true, Some(f), Some(pool)) = (first, &cfg.flow_zl_prep_file, c.env.pool.as_ref().filter(|p| p.zero_leak_clearing))
@@ -621,7 +599,7 @@ impl Seat {
         self.tibe_preps.clear();
         self.tibe_active.clear();
         self.unwritten.clear();
-        (self.tickets, self.flow, self.flow_prover, self.flow_zl_stock, self.zero_leak) = (None, None, None, None, None);
+        (self.tickets, self.flow, self.flow_zl_stock, self.zero_leak) = (None, None, None, None);
         self.zero_leak_replies.clear();
         self.tickets_unwritten.clear();
         self.unlocked.clear();
@@ -1311,8 +1289,8 @@ impl Seat {
                 }
             }
         }
-        if of.sum.is_some() && self.flow.is_none() {
-            return Err("this member has no share of the key that the orders are encrypted to".into());
+        if of.sum.is_some() {
+            self.flow.as_ref().ok_or("this member has no Flow shares")?.check(&c.flow_at(seq, allow_before)?)?;
         }
         // A block that is on this member's chain was run before it came there ([`Common::runs`]), or a quorum has prevoted it.
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).filter(|_| c.chain.is_none()).cloned();
@@ -1447,6 +1425,9 @@ impl Seat {
     fn open_locked(&mut self, c: &mut Common, wal: &mut Wal, batch: &BlindBatch, lock: &BlindCert, public: &PayloadBytes) -> Result<(Gave, Option<String>), String> {
         let (seq, root) = (batch.lane.seq, batch.root());
         if let Some(was) = self.unlocked.get(&seq).filter(|u| u.root == root) {
+            if was.gave.flow.is_some() {
+                self.flow.as_ref().ok_or("missing Flow shares")?.check(&c.flow_at(seq, true)?)?;
+            }
             return Ok((was.gave.clone(), None));
         }
         let digest = PublicPart::digest(public.as_slice());
@@ -1473,7 +1454,7 @@ impl Seat {
         checked::none_waits()?;
         let zero_leak = c.env.pool.as_ref().is_some_and(|p| p.zero_leak_clearing);
         let (share, keys) = (
-            if zero_leak { Ok(None) } else { self.give_share(wal, seq, context, &of) },
+            if zero_leak { Ok(None) } else { self.give_share(c, wal, seq, context, &of) },
             self.give_keys(c, wal, seq, context, &of),
         );
         let mut lacks = share.as_ref().err().or(keys.as_ref().err()).cloned();
@@ -1873,30 +1854,12 @@ impl Seat {
         all
     }
 
-    /// This member's share of the sum of the orders of `of`, for batch `seq`, with the proof of it where its seat has a key for that. The log has the share under `digest` before it is returned, and has it
-    /// again for whoever asks again; under another digest it gives nothing at that number, and nothing of an order that was in a sum it opened at another.
-    fn give_share(&mut self, wal: &mut Wal, seq: u64, digest: [u8; 32], of: &Inputs) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, String> {
-        // Where the members have keys for it, the share is of the batch's slot and its proof goes with it. The proof is of the share alone, so the one in the log has the same again.
-        let prover = self.flow_prover.as_ref().filter(|p| p.covers(seq));
-        Ok(match (&of.sum, &self.flow) {
-            (Some(sum), Some(secret)) => {
-                let once: Vec<_> = of.once().copied().collect();
-                let share = wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &once, || {
-                    let share = match prover {
-                        Some(p) => secret.partial_decrypt_in_slot(p, sum, seq),
-                        None => secret.partial_decrypt(sum, seq),
-                    };
-                    share.map(|s| s.to_bytes()).map_err(|e| format!("a share of the orders' sum: {e:?}"))
-                })?;
-                if share == b"ZLMODE01" {
-                    return Err("batch already reserved for zero-leak clearing in WAL".into());
-                }
-                // A share that the log has from before the members had such keys is none of a slot. It opens the sum as well, and nothing proves it.
-                let proof = prover.and_then(|p| secret.prove_share(p, sum, &FlowBatchShare::from_bytes(&share).ok()?).ok()).map(|p| p.to_bytes());
-                Some((share, proof))
-            }
-            _ => None,
-        })
+    /// One release of every seat this member owns, under the lock's digest.
+    fn give_share(&mut self, c: &Common, wal: &mut Wal, seq: u64, digest: [u8; 32], of: &Inputs) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, String> {
+        let Some(sum) = &of.sum else { return Ok(None) };
+        let holding = self.flow.as_ref().ok_or("this member has no Flow shares")?;
+        let once: Vec<_> = of.once().copied().collect();
+        holding.give_share(&c.flow_at(seq, true)?, wal, &mut self.said, seq, digest, sum, &once).map(Some)
     }
 
     /// The same of its keys of the tickets of the envelopes of `of`, which it has no more after this.
@@ -2309,7 +2272,7 @@ impl Seat {
             let sum = of.sum.as_ref().ok_or("zero-leak round 0 without flow sum")?;
             let pool = c.env.pool.as_ref().filter(|p| p.zero_leak_clearing).ok_or("zero-leak clearing is not enabled on this network")?;
             let key = pool.flow_key.as_ref().ok_or("missing flow epoch key")?;
-            let secret = self.flow.as_ref().ok_or("this committee member holds no flow secret")?;
+            let secret = self.flow.as_ref().ok_or("this committee member holds no flow secret")?.price_secret(&c.flow_at(seq, true)?)?;
             if !roster.iter().any(|&s| u32::from(s) == self.index) {
                 return Err("seat not in zero-leak roster".into());
             }

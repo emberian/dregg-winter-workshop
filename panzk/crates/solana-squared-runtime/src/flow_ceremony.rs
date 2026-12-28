@@ -17,12 +17,12 @@ use panzk_zkvm::solana_squared::{
     },
     operator::roster_root,
 };
+use zeroize::Zeroizing;
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
+use crate::flow_member;
+pub(super) use crate::l1::clean::stake_epoch::{seating_for, threshold};
 use crate::slots::Seating;
-pub(super) use crate::l1::clean::stake_epoch::threshold;
-#[cfg(test)]
-pub(super) use crate::l1::clean::stake_epoch::seating_for;
 use crate::wire::{HexBytes, WireMsg};
 
 type Hash = [u8; 32];
@@ -31,14 +31,16 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 fn fault(e: Fault) -> String { format!("flow ceremony {e:?}") }
 fn io(e: std::io::Error) -> String { format!("flow ceremony I/O {e}") }
 
-pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), String> {
-    if threshold(n, stakes).is_none() {
-        return Err(super::uneven(stakes, "private orders", "--no-pool"));
-    }
+fn allocation(n: usize, stakes: &[u64], pool: bool) -> Result<Seating, String> {
     if !pool || !(1..=MAX_SEATS).contains(&n) {
         return Err(format!("flow requires a public pool and 1 to {MAX_SEATS} members"));
     }
-    Ok(())
+    seating_for(n, stakes).filter(|s| !s.seats.contains(&0))
+        .ok_or_else(|| format!("private orders require exact Flow seating within {MAX_SEATS} seats for these stakes"))
+}
+
+pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), String> {
+    allocation(n, stakes, pool).map(|_| ())
 }
 
 pub(super) fn window(batches: u64) -> Result<u32, String> {
@@ -46,22 +48,76 @@ pub(super) fn window(batches: u64) -> Result<u32, String> {
         .ok_or_else(|| "invalid Flow proof window".to_string())
 }
 
-fn store(keys: &Path, seat: FlowSeatSecret) -> Result<(), String> {
-    let path = keys.join(format!("committee-{}.flow.key", seat.seat));
-    write_private(&path, &seat.to_bytes().ok_or("flow share needs single-use pads")?)
+fn store(keys: &Path, owner: usize, seating: &Seating, shares: &[FlowSeatSecret]) -> Result<PathBuf, String> {
+    if shares.is_empty() || !shares.iter().map(|s| u32::from(s.seat)).eq(seating.of(owner as u32)) {
+        return Err(format!("incomplete Flow bundle for member {owner}"));
+    }
+    let path = keys.join(format!("committee-{owner}.flow.key"));
+    let bytes = Zeroizing::new(flow_member::encode(shares)?);
+    write_private(&path, &bytes)?;
+    Ok(path)
+}
+
+fn write_public(dir: &Path, public: &Public) -> Result<(), String> {
+    fs::write(dir.join("flow.public"), public.to_bytes()).map_err(io)?;
+    fs::write(dir.join("flow.digest"), hex::encode(public.digest())).map_err(io)
+}
+
+// A receiver publishes its bundle and the agreed public files together, only
+// after every receipt checked and every seat in the bundle activated.
+fn publish(out: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let parent = out.parent().ok_or("invalid Flow output directory")?;
+    let tmp = tempfile::Builder::new().prefix(".flow-").tempdir_in(parent).map_err(io)?;
+    write(tmp.path())?;
+    if out.try_exists().map_err(io)? {
+        return Err(format!("choose a new output directory, {} exists", out.display()));
+    }
+    fs::rename(tmp.path(), out).map_err(io)
 }
 
 fn public_keys(p: &Public) -> (String, String) {
     (hex::encode(p.key().to_bytes()), hex::encode(p.checks().to_bytes()))
 }
 
+fn report_seats(seating: &Seating) {
+    if seating.seats.iter().any(|&k| k != 1) {
+        eprintln!("Flow seat counts in member order {:?}, threshold {}", seating.seats, seating.threshold);
+    }
+}
+
+fn write_result(dir: &Path, public: &Public, manifest: &mut NetworkManifest) -> Result<(), String> {
+    write_public(dir, public)?;
+    if public.epoch() == 0 {
+        let pool = manifest.genesis_pool.as_mut().ok_or("missing pool")?;
+        let (key, checks) = public_keys(public);
+        pool.flow_epoch_key_hex = Some(key);
+        pool.flow_share_keys_hex = Some(checks);
+        manifest.save(dir.join("network.toml"))
+    } else {
+        fs::write(dir.join("flow.epoch"), public.key().to_bytes()).map_err(io)?;
+        fs::write(dir.join("flow.checks"), public.checks().to_bytes()).map_err(io)
+    }
+}
+
+fn checked_roster(manifest: &NetworkManifest) -> Result<(Vec<Hash>, Vec<u64>), String> {
+    let ids = manifest.member_pubkeys()?;
+    let stakes = manifest.stakes();
+    let handoff = manifest.handoff()?;
+    if handoff.instance != manifest.vault_address()? || handoff.committee_size as usize != ids.len()
+        || handoff.members_root != roster_root(&ids, &stakes)
+        || manifest.members.iter().enumerate().any(|(i, m)| m.index as usize != i)
+        || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+        || manifest.producers.as_ref().map(|p| p.keys()).transpose()?.is_some_and(|keys| keys != ids) {
+        return Err("flow roster differs from the manifest handoff".into());
+    }
+    manifest.step_chain()?;
+    Ok((ids, stakes))
+}
+
 /// Convenience for localnet, whose founder already makes and keeps every committee identity.
 pub(super) fn local(instance: Hash, stakes: &[u64], members: &[(SigningKey, Hash)], keys: &Path, batches: u64,
     fresh: impl FnMut(&str) -> Result<Hash, String>) -> Result<Option<(String, String)>, String> {
-    let n = members.len();
-    if n > MAX_SEATS { return Ok(None); }
-    let t = threshold(n, stakes).ok_or("no threshold for these stakes")?;
-    let seating = Seating { seats: vec![1; n], threshold: t as u32 };
+    let seating = allocation(members.len(), stakes, true)?;
     local_with_seating(instance, members, &seating, keys, batches, fresh)
 }
 
@@ -70,11 +126,8 @@ pub(super) fn local_with_seating(
     instance: Hash, members: &[(SigningKey, Hash)], seating: &Seating, keys: &Path, batches: u64,
     mut fresh: impl FnMut(&str) -> Result<Hash, String>,
 ) -> Result<Option<(String, String)>, String> {
-    let Some(total_seats) = seating.seats.iter().try_fold(0usize, |acc, &k| acc.checked_add(k as usize)) else {
-        return Ok(None);
-    };
-    if seating.seats.len() != members.len() || !(1..=MAX_SEATS).contains(&total_seats) {
-        return Ok(None);
+    if seating.seats.len() != members.len() || seating.seats.contains(&0) {
+        return Err("each Flow member must own at least one seat".into());
     }
     let ops = members.iter().enumerate().map(|(i, (key, _))| {
         Ok(Operator::new(key.clone(), fresh(&format!("flow operator {i}"))?))
@@ -116,10 +169,40 @@ pub(super) fn local_with_seating(
         let receipts = pending.iter().map(|s| s.receipt().to_vec()).collect::<Vec<_>>();
         Ok((transcript.finish(&receipts)?, pending))
     }).map_err(fault)?;
-    for p in pending { store(keys, p.activate(&public).map_err(fault)?)?; }
-    fs::write(keys.with_file_name("flow.public"), public.to_bytes()).map_err(io)?;
-    fs::write(keys.with_file_name("flow.digest"), hex::encode(public.digest())).map_err(io)?;
+    let shares = pending.into_iter().map(|p| p.activate(&public)).collect::<Result<Vec<_>, _>>().map_err(fault)?;
+    // The founder's keys directory already holds other credentials. Stage the
+    // entire deal first, then link without replacing any file, digest last.
+    let root = keys.parent().ok_or("missing Flow key directory parent")?;
+    let tmp = tempfile::Builder::new().prefix(".flow-").tempdir_in(root).map_err(io)?;
+    let mut files = Vec::new();
+    for owner in 0..members.len() {
+        let range = seating.of(owner as u32);
+        let src = store(tmp.path(), owner, seating, &shares[range.start as usize..range.end as usize])?;
+        files.push((src, keys.join(format!("committee-{owner}.flow.key"))));
+    }
+    write_public(tmp.path(), &public)?;
+    for name in ["flow.public", "flow.digest"] {
+        files.push((tmp.path().join(name), root.join(name)));
+    }
+    fs::create_dir_all(keys).map_err(io)?;
+    for (i, (src, dest)) in files.iter().enumerate() {
+        if let Err(e) = fs::hard_link(src, dest) {
+            for (_, installed) in &files[..i] {
+                let _ = fs::remove_file(installed);
+            }
+            return Err(format!("{}: {e}", dest.display()));
+        }
+    }
+    report_seats(seating);
     Ok(Some(public_keys(&public)))
+}
+
+fn board_threshold(n: usize, stakes: &[u64]) -> Result<usize, String> {
+    let seating = allocation(n, stakes, true)?;
+    if seating.seats.iter().any(|&k| k != 1) {
+        return Err("Flow public board requires an exact one-seat-per-member allocation. Use the exact TCP ceremony".into());
+    }
+    Ok(seating.threshold as usize)
 }
 
 /// Non-interactive subset-activating public-board exchange carrying authenticated Flow ceremony posts
@@ -154,6 +237,9 @@ impl BoardExchange {
         if !(1..=MAX_SEATS).contains(&n) || !(1..=n).contains(&threshold) || fault_bound.saturating_mul(3) >= n {
             return Err("invalid Flow public-board parameters".into());
         }
+        if threshold != board_threshold(n, &stakes)? {
+            return Err("Flow public-board threshold differs from the stake quorum".into());
+        }
         Ok(Self {
             instance,
             attempt,
@@ -170,15 +256,14 @@ impl BoardExchange {
     }
 
     pub fn from_manifest(manifest: &NetworkManifest, attempt: &str, previous: Option<&Public>) -> Result<Self, String> {
-        let ids = manifest.member_pubkeys()?;
-        let stakes = manifest.stakes();
+        let (ids, stakes) = checked_roster(manifest)?;
         validate(ids.len(), &stakes, manifest.genesis_pool.is_some())?;
         let handoff = manifest.handoff()?;
         let (first, batches) = match previous {
             Some(old) => (old.checks().first + u64::from(old.checks().slots), manifest.max_seqs_per_epoch),
             None => (0, manifest.first_epoch_seqs.unwrap_or(manifest.max_seqs_per_epoch)),
         };
-        let t = threshold(ids.len(), &stakes).ok_or("no threshold for these stakes")?;
+        let t = board_threshold(ids.len(), &stakes)?;
         Self::new(
             manifest.vault_address()?,
             *blake3::hash(attempt.as_bytes()).as_bytes(),
@@ -282,6 +367,9 @@ impl BoardExchange {
     }
 
     pub fn plan<'a>(&self, previous: Option<(&'a Public, Vec<u16>)>) -> Result<Plan<'a>, String> {
+        if self.threshold != board_threshold(self.ids.len(), &self.stakes)? {
+            return Err("Flow public-board threshold differs from the stake quorum".into());
+        }
         Plan::new_subset(
             self.instance,
             self.attempt,
@@ -309,6 +397,9 @@ impl BoardExchange {
         plan: &'a Plan<'a>,
         old_policy: Option<QuorumPolicy>,
     ) -> Result<(PublicBoard<'a>, Vec<BoardEvent>), String> {
+        if plan.recipients() != self.ids.len() || plan.threshold() != board_threshold(self.ids.len(), &self.stakes)? {
+            return Err("Flow public board requires a matching unit-seat plan".into());
+        }
         let receipt_policy = self.policy(self.ids.len(), self.fault_bound, &self.stakes)?;
         let dealer_policy = match old_policy {
             Some(p) => p,
@@ -361,7 +452,7 @@ pub(super) fn local_subset(
     fresh: impl Fn(&str) -> Result<Hash, String>,
 ) -> Result<(Public, Vec<Option<FlowSeatSecret>>, QuorumQual, Vec<u16>), String> {
     let n = members.len();
-    let t = threshold(n, stakes).ok_or("no threshold for these stakes")?;
+    let t = board_threshold(n, stakes)?;
     let slots = window(batches)?;
     let ops = members
         .iter()
@@ -426,16 +517,17 @@ pub(super) fn local_subset(
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
-    /// Serve one TCP exchange. Set old-dealers to the previous threshold for a reshare.
-    /// Set `--min-dealers` / `--cutoff-secs` to activate once `>= N - f` operators respond instead of aborting!
+    /// Serve one TCP exchange. Each operator brings its own checked allocation.
     Relay {
         #[arg(long)]
         listen: SocketAddr,
+        /// Number of receiving physical members, including those with multiple seats.
         #[arg(long)]
         seats: usize,
+        /// Number of distinct old owners contributing selected seats on rotation.
         #[arg(long, default_value_t = 0)]
         old_dealers: usize,
-        /// Minimum dealers required for subset activation (`0` = all seats / legacy exact relay).
+        /// Minimum dealers for the unit-seat subset relay. Leave at zero for exact dealing.
         #[arg(long, default_value_t = 0)]
         min_dealers: usize,
         /// Pre-boundary cutoff in seconds before subset activation proceeds with `>= min_dealers`.
@@ -453,10 +545,10 @@ pub enum Action {
         /// Unique attempt name agreed by all participants.
         #[arg(long)]
         attempt: String,
-        /// Write this member's key and the common subset-activated `flow.public` / `flow.digest` to a new directory.
+        /// Write the common subset-activated public files to a new directory.
         #[arg(long)]
         out_dir: PathBuf,
-        /// Committee Ed25519 key for this receiving seat (optional: omit to run external verifier / finalizer only).
+        /// Optionally check that this member is active in the public result.
         #[arg(long)]
         identity: Option<PathBuf>,
         /// Optional pinned `flow.public` of the preceding epoch for subset-activating resharing.
@@ -466,7 +558,7 @@ pub enum Action {
         #[arg(long, requires = "previous")]
         pin: Option<String>,
     },
-    /// Join as one new seat (--identity) or one old dealer (--old-share).
+    /// Join as one receiving operator (--identity) or one old owner (--old-share).
     Join {
         /// The receiving roster's manifest, with its vault address and committee identities.
         #[arg(long)]
@@ -476,7 +568,7 @@ pub enum Action {
         /// Unique attempt name agreed by all participants. Change it on every retry.
         #[arg(long)]
         attempt: String,
-        /// Committee Ed25519 key for this receiving seat.
+        /// Committee Ed25519 key for all seats of this receiving operator.
         #[arg(long, required_unless_present = "old_share", conflicts_with = "old_share", requires = "out_dir")]
         identity: Option<PathBuf>,
         /// Write only this member's key and the common public result to a new directory.
@@ -488,10 +580,10 @@ pub enum Action {
         /// Digest agreed when the preceding epoch was installed, in hex.
         #[arg(long, requires = "previous")]
         pin: Option<String>,
-        /// Selected old seats in increasing order, comma separated.
+        /// Exactly the old threshold of virtual seat numbers in increasing order, comma separated.
         #[arg(long, value_delimiter = ',', requires = "previous")]
         quorum: Vec<u16>,
-        /// Old dealer role only. Path to this old seat's private committee-I.flow.key.
+        /// Old dealer only. Supply this owner's complete committee-I.flow.key once.
         #[arg(long, requires = "previous", conflicts_with = "out_dir")]
         old_share: Option<PathBuf>,
     },
@@ -536,20 +628,14 @@ impl Action {
                     (p, cands, pol)
                 });
                 let (public, qual, active) = exchange.finalize(prev_arg)?;
-                if out_dir.exists() { return Err(format!("choose a new output directory, {} exists", out_dir.display())); }
-                fs::create_dir_all(&out_dir).map_err(io)?;
-                fs::write(out_dir.join("flow.public"), public.to_bytes()).map_err(io)?;
-                fs::write(out_dir.join("flow.digest"), hex::encode(public.digest())).map_err(io)?;
-                if parent.is_none() {
-                    let pool = manifest.genesis_pool.as_mut().ok_or("missing pool")?;
-                    let (key, checks) = public_keys(&public);
-                    pool.flow_epoch_key_hex = Some(key);
-                    pool.flow_share_keys_hex = Some(checks);
-                    manifest.save(out_dir.join("network.toml"))?;
-                }
                 if let Some(id_path) = identity {
-                    let _ = load_ed25519_signing_key(id_path)?;
+                    let id = load_ed25519_signing_key(id_path)?.verifying_key().to_bytes();
+                    if !active.iter().any(|&i| exchange.ids.get(usize::from(i)) == Some(&id)) {
+                        return Err("identity has no active Flow receipt".into());
+                    }
                 }
+                if let Some(parent) = out_dir.parent() { fs::create_dir_all(parent).map_err(io)?; }
+                publish(&out_dir, |stage| write_result(stage, &public, &mut manifest))?;
                 println!(
                     "Subset-activated Flow epoch {}  qual={} active={}  digest={}",
                     public.epoch(),
@@ -560,58 +646,56 @@ impl Action {
                 Ok(())
             }
             Self::Join { network, relay, attempt, identity, out_dir, previous, pin, quorum, old_share } => {
-                let mut manifest = NetworkManifest::load(network)?;
-                let ids = manifest.member_pubkeys()?;
-                validate(ids.len(), &manifest.stakes(), manifest.genesis_pool.is_some())?;
-                manifest.step_chain()?;
-                let handoff = manifest.handoff()?;
-                if handoff.instance != manifest.vault_address()? || handoff.committee_size as usize != ids.len()
-                    || handoff.members_root != roster_root(&ids, &manifest.stakes())
-                    || manifest.members.iter().enumerate().any(|(i, m)| m.index as usize != i) {
-                    return Err("flow roster differs from the manifest handoff".into());
+                if identity.is_some() == old_share.is_some() || identity.is_some() != out_dir.is_some() {
+                    return Err("use --identity with --out-dir or --old-share alone".into());
                 }
+                if previous.is_some() != pin.is_some() || previous.is_none() != quorum.is_empty()
+                    || (old_share.is_some() && previous.is_none()) {
+                    return Err("resharing requires --previous, --pin and --quorum together".into());
+                }
+                let mut manifest = NetworkManifest::load(network)?;
+                let (ids, stakes) = checked_roster(&manifest)?;
+                let seating = allocation(ids.len(), &stakes, manifest.genesis_pool.is_some())?;
+                if manifest.genesis_pool.as_ref().is_some_and(|p| p.zero_leak_clearing)
+                    && seating.seats.iter().any(|&k| k != 1) {
+                    return Err("price-only clearing requires exactly one Flow seat per member".into());
+                }
+                let instance = manifest.vault_address()?;
                 if attempt.is_empty() { return Err("give this attempt a name".into()); }
                 let parent = previous.map(|path| {
                     let pin = decode_hex_exact("pin", pin.as_deref().ok_or("missing previous digest")?)?;
                     Public::from_bytes(pin, &read_bounded(&path)?).map_err(fault)
                 }).transpose()?;
                 let (first, batches) = match &parent {
-                    Some(old) => (old.checks().first + u64::from(old.checks().slots), manifest.max_seqs_per_epoch),
+                    Some(old) => {
+                        check_quorum(instance, old, &quorum)?;
+                        (old.checks().first + u64::from(old.checks().slots), manifest.max_seqs_per_epoch)
+                    }
                     None => (0, manifest.first_epoch_seqs.unwrap_or(manifest.max_seqs_per_epoch)),
                 };
                 let role = if let Some(path) = old_share {
-                    let mut bytes = read_bounded(&path)?;
-                    let old = FlowSeatSecret::from_bytes(&bytes);
-                    bytes.fill(0);
-                    Role::Old(old.map_err(|e| format!("old seat {e:?}"))?)
+                    Role::Old(old_deals(&path, parent.as_ref().ok_or("missing previous epoch")?, &quorum)?)
                 } else {
                     let identity = load_ed25519_signing_key(identity.ok_or("missing identity")?)?;
-                    let seat = ids.iter().position(|k| *k == identity.verifying_key().to_bytes()).ok_or("identity outside roster")?;
+                    let owner = ids.iter().position(|k| *k == identity.verifying_key().to_bytes()).ok_or("identity outside roster")?;
                     let out = out_dir.as_ref().ok_or("missing output directory")?;
                     if out.exists() { return Err(format!("choose a new output directory, {} exists", out.display())); }
-                    Role::New(seat as u16, Operator::new(identity, super::fresh_secret()?))
+                    Role::New(owner, Operator::new(identity, super::fresh_secret()?))
                 };
-                let threshold = threshold(ids.len(), &manifest.stakes()).ok_or("no threshold for these stakes")?;
                 let session = Session {
-                    instance: manifest.vault_address()?, ids, attempt: *blake3::hash(attempt.as_bytes()).as_bytes(),
-                    first, slots: window(batches)?, threshold,
+                    instance, ids, attempt: *blake3::hash(attempt.as_bytes()).as_bytes(),
+                    first, slots: window(batches)?, seating,
                     previous: parent.as_ref().map(|p| (p, quorum)),
                 };
-                if let Some((public, seat)) = session.join(relay, role)? {
+                if let Some((public, owner, shares)) = session.join(relay, role)? {
                     let dir = out_dir.ok_or("missing output directory")?;
-                    fs::create_dir(&dir).map_err(io)?;
-                    store(&dir.join("keys"), seat)?;
-                    fs::write(dir.join("flow.public"), public.to_bytes()).map_err(io)?;
-                    fs::write(dir.join("flow.digest"), hex::encode(public.digest())).map_err(io)?;
-                    if parent.is_none() {
-                        let pool = manifest.genesis_pool.as_mut().ok_or("missing pool")?;
-                        let (key, checks) = public_keys(&public);
-                        pool.flow_epoch_key_hex = Some(key);
-                        pool.flow_share_keys_hex = Some(checks);
-                        manifest.save(dir.join("network.toml"))?;
-                    } else {
-                        fs::write(dir.join("flow.epoch"), public.key().to_bytes()).map_err(io)?;
-                        fs::write(dir.join("flow.checks"), public.checks().to_bytes()).map_err(io)?;
+                    publish(&dir, |stage| {
+                        store(&stage.join("keys"), owner, &session.seating, &shares)?;
+                        write_result(stage, &public, &mut manifest)
+                    })?;
+                    report_seats(&session.seating);
+                    if session.seating.seats.iter().any(|&k| k != 1) {
+                        eprintln!("Flow member {owner} holds seats {:?} (end exclusive)", session.seating.of(owner as u32));
                     }
                     println!("Compare and pin this Flow digest before installing the epoch  {}", hex::encode(public.digest()));
                 }
@@ -628,10 +712,50 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn check_quorum(instance: Hash, old: &Public, quorum: &[u16]) -> Result<(), String> {
+    if old.instance() != instance { return Err("previous Flow key is for another vault".into()); }
+    if quorum.len() != old.key().threshold_weight as usize
+        || !quorum.windows(2).all(|w| w[0] < w[1])
+        || quorum.iter().any(|&i| old.checks().keys.get(usize::from(i)).is_none_or(|k| *k == [0; 32])) {
+        return Err(format!("--quorum needs exactly {} active old virtual seats in increasing order", old.key().threshold_weight));
+    }
+    Ok(())
+}
+
+/// The pinned parent authenticates each old dealer by its Flow signing key
+/// and prover root. The receiving roster need not have the same owners.
+fn old_deals(path: &Path, old: &Public, quorum: &[u16]) -> Result<Vec<FlowSeatSecret>, String> {
+    let mut file = fs::File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    // A private bundle can exceed one network frame. Above ten seats a
+    // deal holds full pads for at least a third of all seats at the strict
+    // threshold. Three frames therefore bound even an entire roster's pads.
+    if len == 0 || len > (3 * MAX_FRAME) as u64 {
+        return Err("invalid old Flow bundle length".into());
+    }
+    // Allocate once so even a partial read or a decoding error wipes the bytes.
+    let mut bytes = Zeroizing::new(vec![0u8; len as usize]);
+    file.read_exact(&mut bytes).map_err(io)?;
+    if file.read(&mut *Zeroizing::new([0u8; 1])).map_err(io)? != 0 {
+        return Err("old Flow bundle changed while reading".into());
+    }
+    let mut shares = flow_member::decode(&bytes)?;
+    drop(bytes);
+    let checks = old.checks();
+    for share in &shares {
+        if !share.is_of(old.key()) || !share.share_prover(checks.first, checks.slots)
+            .is_ok_and(|p| p.is_of(checks)) {
+            return Err(format!("old seat {} does not match the pinned Flow key and checks", share.seat));
+        }
+    }
+    shares.retain(|s| quorum.binary_search(&s.seat).is_ok());
+    if shares.is_empty() { return Err("old owner has no seat in --quorum".into()); }
+    Ok(shares)
+}
 
 enum Role {
-    New(u16, Operator),
-    Old(FlowSeatSecret),
+    New(usize, Operator),
+    Old(Vec<FlowSeatSecret>),
 }
 
 struct Session<'a> {
@@ -640,59 +764,111 @@ struct Session<'a> {
     attempt: Hash,
     first: u64,
     slots: u32,
-    threshold: usize,
+    seating: Seating,
     previous: Option<(&'a Public, Vec<u16>)>,
 }
 
 impl Session<'_> {
-    fn join(&self, addr: SocketAddr, role: Role) -> Result<Option<(Public, FlowSeatSecret)>, String> {
-        let n = self.ids.len();
-        let mut stream = socket(TcpStream::connect_timeout(&addr, Duration::from_secs(30)).map_err(io)?)?;
+    fn join(&self, addr: SocketAddr, role: Role) -> Result<Option<(Public, usize, Vec<FlowSeatSecret>)>, String> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(30)).map_err(io)?;
+        let mut stream = Peer::new(stream, Instant::now() + TIMEOUT)?;
         match &role {
             Role::New(i, op) => {
-                stream.write_all(&[0, *i as u8]).map_err(io)?;
+                if self.seating.seats.iter().all(|&k| k == 1) {
+                    stream.write_all(&[0, *i as u8]).map_err(io)?;
+                } else {
+                    stream.write_all(&[2, *i as u8, self.seating.seats[*i] as u8]).map_err(io)?;
+                }
                 send(&mut stream, &op.registration())?;
             }
-            Role::Old(old) => stream.write_all(&[1, old.seat as u8]).map_err(io)?,
+            Role::Old(old) => {
+                // Route by the first selected seat. One socket can send several
+                // separate deals, including a non-contiguous subset of a bundle.
+                let first = old.first().ok_or("no old dealer seats")?.seat as u8;
+                if old.len() == 1 {
+                    stream.write_all(&[1, first]).map_err(io)?;
+                } else {
+                    stream.write_all(&[3, first, old.len() as u8]).map_err(io)?;
+                }
+            }
         }
         let roster = self.ids.iter().map(|&id| {
             Member::verify(id, &read(&mut stream, 2048)?).map_err(fault)
         }).collect::<Result<Vec<_>, String>>()?;
-        let plan = Plan::new(self.instance, self.attempt, self.first, self.slots,
-            self.threshold, roster, self.previous.clone()).map_err(fault)?;
+        // Only our checked manifest determines the expansion. The signed plan
+        // binds each repeated identity and transport key in virtual seat order.
+        let plan = Plan::new_seated(self.instance, self.attempt, self.first, self.slots,
+            self.seating.threshold as usize, &self.seating.seats, roster, self.previous.clone()).map_err(fault)?;
         match role {
-            Role::Old(secret) => {
-                send(&mut stream, &plan.reshare(&secret, super::fresh_secret()?).map_err(fault)?)?;
+            Role::Old(shares) => {
+                for secret in shares {
+                    let entropy = Zeroizing::new(super::fresh_secret()?);
+                    send(&mut stream, &plan.reshare(&secret, *entropy).map_err(fault)?)?;
+                }
                 Ok(None)
             }
-            Role::New(seat, op) => {
-                if self.previous.is_none() { send(&mut stream, &plan.deal(seat, &op).map_err(fault)?)?; }
+            Role::New(owner, op) => {
+                let seats = self.seating.of(owner as u32);
+                if self.previous.is_none() {
+                    for seat in seats.clone() {
+                        send(&mut stream, &plan.deal(seat as u16, &op).map_err(fault)?)?;
+                    }
+                }
                 let deals = receive(&mut stream, plan.dealers().len(), plan.frame_limit())?;
                 let transcript = plan.collect(&deals).map_err(fault)?;
-                let pending = transcript.receive(seat, &op).map_err(fault)?;
-                send(&mut stream, pending.receipt())?;
-                let receipts = receive(&mut stream, n, MAX_RECEIPT)?;
+                let pending = seats.map(|seat| transcript.receive(seat as u16, &op))
+                    .collect::<Result<Vec<_>, _>>().map_err(fault)?;
+                for p in &pending { send(&mut stream, p.receipt())?; }
+                let receipts = receive(&mut stream, plan.recipients(), MAX_RECEIPT)?;
                 let public = transcript.finish(&receipts).map_err(fault)?;
-                let secret = pending.activate(&public).map_err(fault)?;
-                Ok(Some((public, secret)))
+                let shares = pending.into_iter().map(|p| p.activate(&public))
+                    .collect::<Result<Vec<_>, _>>().map_err(fault)?;
+                Ok(Some((public, owner, shares)))
             }
         }
     }
 }
 
-fn socket(s: TcpStream) -> Result<TcpStream, String> {
-    s.set_nonblocking(false).map_err(io)?;
-    s.set_read_timeout(Some(TIMEOUT)).map_err(io)?;
-    s.set_write_timeout(Some(TIMEOUT)).map_err(io)?;
-    Ok(s)
+// Bound waiting across all routes and frames, including short reads/writes.
+// A new seat in a bundle must not restart the timeout.
+struct Peer {
+    stream: TcpStream,
+    deadline: Instant,
 }
 
-fn send(stream: &mut TcpStream, frame: &[u8]) -> Result<(), String> {
+impl Peer {
+    fn new(stream: TcpStream, deadline: Instant) -> Result<Self, String> {
+        stream.set_nonblocking(false).map_err(io)?;
+        Ok(Self { stream, deadline })
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "Flow exchange deadline elapsed"))
+    }
+}
+
+impl Read for Peer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Peer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.stream.flush() }
+}
+
+fn send(stream: &mut Peer, frame: &[u8]) -> Result<(), String> {
     if frame.len() > MAX_FRAME { return Err("flow frame too large".into()); }
     stream.write_all(&(frame.len() as u32).to_le_bytes()).and_then(|_| stream.write_all(frame)).map_err(io)
 }
 
-fn read(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, String> {
+fn read(stream: &mut Peer, max: usize) -> Result<Vec<u8>, String> {
     let mut len = [0; 4];
     stream.read_exact(&mut len).map_err(io)?;
     let n = u32::from_le_bytes(len) as usize;
@@ -702,19 +878,20 @@ fn read(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, String> {
     Ok(frame)
 }
 
-fn receive(stream: &mut TcpStream, count: usize, max: usize) -> Result<Vec<Vec<u8>>, String> {
+fn receive(stream: &mut Peer, count: usize, max: usize) -> Result<Vec<Vec<u8>>, String> {
     (0..count).map(|_| read(stream, max)).collect()
 }
 
-fn broadcast(peers: &mut [TcpStream], messages: &[Vec<u8>]) -> Result<(), String> {
+fn broadcast(peers: &mut [Peer], messages: &[Vec<u8>]) -> Result<(), String> {
     for peer in peers {
         for message in messages { send(peer, message)?; }
     }
     Ok(())
 }
 
-/// The two routing bytes only select a socket. Every client checks the actual signer against
-/// its own roster, and the previous Flow signing keys identify the old dealers.
+/// Each route carries one registration per receiver and one deal or receipt
+/// per contributing seat. The optional count only controls framing here.
+/// Clients independently check the signed seat numbers against their own plan.
 pub(super) fn relay_once(listener: TcpListener, n: usize, old_dealers: usize) -> Result<(), String> {
     // It has no manifest, and carries public and encrypted messages alone. Each operator that joins looks at the stakes itself.
     validate(n, &[], true)?;
@@ -726,7 +903,7 @@ pub(super) fn relay_once(listener: TcpListener, n: usize, old_dealers: usize) ->
     while new.len() + old.len() < n + old_dealers {
         if Instant::now() >= deadline { return Err("flow registration deadline elapsed".into()); }
         let mut stream = match listener.accept() {
-            Ok((s, _)) => socket(s)?,
+            Ok((s, _)) => Peer::new(s, deadline)?,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -735,30 +912,51 @@ pub(super) fn relay_once(listener: TcpListener, n: usize, old_dealers: usize) ->
         };
         let mut route = [0; 2];
         stream.read_exact(&mut route).map_err(io)?;
-        let [role, i] = route;
+        let [tag, i] = route;
+        let (role, count) = match tag {
+            0 | 1 => (tag, 1),
+            2 | 3 => {
+                let mut count = [0];
+                stream.read_exact(&mut count).map_err(io)?;
+                (tag - 2, usize::from(count[0]))
+            }
+            _ => return Err("unexpected flow route".into()),
+        };
         let group = match role {
             0 if usize::from(i) < n => &mut new,
             1 if usize::from(i) < MAX_SEATS && old.len() < old_dealers => &mut old,
             _ => return Err("unexpected flow route".into()),
         };
-        if group.insert(i, stream).is_some() { return Err(format!("duplicate flow route {role}/{i}")); }
+        if group.insert(i, (stream, count)).is_some() { return Err(format!("duplicate flow route {role}/{i}")); }
     }
     let old_routes = old.keys().copied().collect::<Vec<_>>();
-    let mut seats = new.into_values().collect::<Vec<_>>();
-    let mut old = old.into_values().collect::<Vec<_>>();
+    let (mut seats, counts): (Vec<_>, Vec<_>) = new.into_values().unzip();
+    let (mut old, old_counts): (Vec<_>, Vec<_>) = old.into_values().unzip();
+    for group in [&counts, &old_counts] {
+        if group.contains(&0) || group.iter().sum::<usize>() > MAX_SEATS {
+            return Err("invalid Flow route counts".into());
+        }
+    }
     // A routing failure names the socket only. Only verified frames establish a signer.
-    let inputs = |sockets: &mut [TcpStream], phase: &str, routes: &[u8], max| {
-        sockets.iter_mut().enumerate().map(|(i, s)| {
-            read(s, max).map_err(|e| format!("{phase} on route {}: {e}", routes.get(i).copied().unwrap_or(i as u8)))
-        }).collect::<Result<Vec<_>, String>>()
+    let inputs = |sockets: &mut [Peer], phase: &str, routes: &[u8], counts: &[usize], max| {
+        let mut messages = Vec::new();
+        for (i, s) in sockets.iter_mut().enumerate() {
+            for _ in 0..counts[i] {
+                messages.push(read(s, max).map_err(|e| {
+                    format!("{phase} on route {}: {e}", routes.get(i).copied().unwrap_or(i as u8))
+                })?);
+            }
+        }
+        Ok::<_, String>(messages)
     };
-    let registrations = inputs(&mut seats, "registration", &[], 2048)?;
+    let registrations = inputs(&mut seats, "registration", &[], &vec![1; n], 2048)?;
     broadcast(&mut seats, &registrations)?;
     broadcast(&mut old, &registrations)?;
-    let dealers = if old.is_empty() { &mut seats } else { &mut old };
-    let packets = inputs(dealers, "deal", &old_routes, MAX_FRAME)?;
+    let (dealers, deals) = if old.is_empty() { (&mut seats, &counts) } else { (&mut old, &old_counts) };
+    let packets = inputs(dealers, "deal", &old_routes, deals, MAX_FRAME)?;
     broadcast(&mut seats, &packets)?;
-    let receipts = inputs(&mut seats, "receipt", &[], MAX_RECEIPT)?;
+    drop(packets);
+    let receipts = inputs(&mut seats, "receipt", &[], &counts, MAX_RECEIPT)?;
     broadcast(&mut seats, &receipts)
 }
 
@@ -776,6 +974,7 @@ pub(super) fn relay_once_subset(
         return Err("invalid subset relay parameters".into());
     }
     listener.set_nonblocking(true).map_err(io)?;
+    let cutoff = cutoff.min(TIMEOUT);
     let deadline = Instant::now() + cutoff;
     let mut new = std::collections::BTreeMap::new();
     let mut old = std::collections::BTreeMap::new();
@@ -788,7 +987,7 @@ pub(super) fn relay_once_subset(
             return Err(format!("flow subset relay cutoff elapsed with only {}/{min_dealers} seats", new.len()));
         }
         let mut stream = match listener.accept() {
-            Ok((s, _)) => socket(s)?,
+            Ok((s, _)) => Peer::new(s, deadline)?,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -801,6 +1000,7 @@ pub(super) fn relay_once_subset(
         }
         let [role, i] = route;
         let group = match role {
+            2 | 3 => return Err("non-unit Flow allocation requires the exact relay (omit --min-dealers)".into()),
             0 if usize::from(i) < n => &mut new,
             1 if usize::from(i) < MAX_SEATS && old.len() < old_dealers => &mut old,
             // Drop unexpected/unauthenticated routes instead of aborting the relay.
@@ -814,19 +1014,22 @@ pub(super) fn relay_once_subset(
     }
     let mut seats = new.into_values().collect::<Vec<_>>();
     let mut old = old.into_values().collect::<Vec<_>>();
-    let collect_best_effort = |sockets: &mut [TcpStream], max: usize| -> Vec<Vec<u8>> {
+    let collect_best_effort = |sockets: &mut [Peer], max: usize| -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        let deadline = Instant::now() + cutoff;
         for s in sockets.iter_mut() {
-            let _ = s.set_read_timeout(Some(cutoff));
+            s.deadline = deadline;
             if let Ok(frame) = read(s, max) {
                 out.push(frame);
             }
         }
         out
     };
-    let broadcast_quorum = |peers: &mut [TcpStream], messages: &[Vec<u8>], min_delivered: usize, phase: &str| -> Result<(), String> {
+    let broadcast_quorum = |peers: &mut [Peer], messages: &[Vec<u8>], min_delivered: usize, phase: &str| -> Result<(), String> {
         let mut delivered = 0usize;
+        let deadline = Instant::now() + cutoff;
         for peer in peers.iter_mut() {
+            peer.deadline = deadline;
             let mut ok = true;
             for message in messages {
                 if send(peer, message).is_err() {
@@ -857,4 +1060,241 @@ pub(super) fn relay_once_subset(
     let receipts = collect_best_effort(&mut seats, MAX_RECEIPT);
     if receipts.len() < min_dealers { return Err("insufficient receipts before cutoff".into()); }
     broadcast_quorum(&mut seats, &receipts, min_dealers, "receipts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{GeneratedCluster, KeygenOptions, generate_with_flow};
+    use dreggference_wire::pool5::DrgPool5Note;
+    use panzk_zkvm::solana_squared::{
+        flow_curve::{FlowBatchAggregate, FlowOrderSpec, FlowSide, encrypt_flow_limit_order,
+            flow_escrow_app_tag, reconstruct_excess_demand, sum_flow_batch},
+        flow_keeper::{FlowPayee, flow_terms},
+        flow_share_proof::verify_flow_share,
+    };
+
+    fn deferred(dir: PathBuf, producers: Vec<u64>) -> GeneratedCluster {
+        let options = KeygenOptions {
+            producers, seats: 20, tickets: 0, max_seqs: 2, first_epoch: Some(2),
+            max_rounds: 1, ticket_bits: 1,
+            // Keep the same vault while changing the entire receiving roster.
+            drawn: Some([42; 32]),
+            ..KeygenOptions::new(dir)
+        };
+        let made = generate_with_flow(&options, false, true).unwrap();
+        assert!(made.manifest.genesis_pool.as_ref().unwrap().flow_key().unwrap().is_none());
+        assert!(!fs::read_dir(&made.keys_dir).unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".flow.key")));
+        made
+    }
+
+    fn bundle(round: &Path, i: usize) -> PathBuf {
+        round.join(format!("{i}/keys/committee-{i}.flow.key"))
+    }
+
+    fn exchange(made: &GeneratedCluster, round: &Path, previous: Option<(&Path, &Seating, &[u16])>) -> Public {
+        fs::create_dir(round).unwrap();
+        let n = made.manifest.members.len();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = listener.local_addr().unwrap();
+        let join = |i: usize, old_share: Option<PathBuf>| Action::Join {
+            network: made.network.clone(), relay,
+            attempt: if previous.is_none() { "genesis" } else { "rotate" }.into(),
+            identity: old_share.is_none().then(|| made.keys_dir.join(format!("committee-{i}.ed25519.key"))),
+            out_dir: old_share.is_none().then(|| round.join(i.to_string())),
+            previous: previous.map(|(dir, _, _)| dir.join("0/flow.public")),
+            pin: previous.map(|(dir, _, _)| fs::read_to_string(dir.join("0/flow.digest")).unwrap()),
+            quorum: previous.map_or_else(Vec::new, |(_, _, q)| q.to_vec()),
+            old_share,
+        };
+        let mut actions = (0..n).map(|i| join(i, None)).collect::<Vec<_>>();
+        if let Some((dir, seating, quorum)) = previous {
+            for i in 0..seating.seats.len() {
+                if seating.of(i as u32).any(|s| quorum.contains(&(s as u16))) {
+                    actions.push(join(i, Some(bundle(dir, i))));
+                }
+            }
+            assert!(actions.len() - n < quorum.len(), "several distinct deals on one old connection");
+            assert!(actions.len() - n < seating.seats.len(), "at least one old owner away");
+        }
+        let old = actions.len() - n;
+        std::thread::scope(|s| {
+            let server = s.spawn(move || relay_once(listener, n, old));
+            let clients = actions.into_iter().rev().map(|action| {
+                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || action.run()).unwrap()
+            }).collect::<Vec<_>>();
+            for client in clients { client.join().unwrap().unwrap(); }
+            server.join().unwrap().unwrap();
+        });
+        let pin = fs::read_to_string(round.join("0/flow.digest")).unwrap();
+        let state = fs::read(round.join("0/flow.public")).unwrap();
+        let public = Public::from_bytes(decode_hex_exact("pin", &pin).unwrap(), &state).unwrap();
+        for i in 0..n {
+            let dir = round.join(i.to_string());
+            assert_eq!(fs::read_to_string(dir.join("flow.digest")).unwrap(), pin);
+            assert_eq!(fs::read(dir.join("flow.public")).unwrap(), state);
+            assert_eq!(fs::read_dir(dir.join("keys")).unwrap().count(), 1);
+            assert!(bundle(round, i).is_file());
+            if previous.is_none() {
+                let net = NetworkManifest::load(dir.join("network.toml")).unwrap();
+                let pool = net.genesis_pool.unwrap();
+                assert_eq!(pool.flow_key().unwrap().as_ref(), Some(public.key()));
+                assert_eq!(pool.flow_share_keys_hex.unwrap(), hex::encode(public.checks().to_bytes()));
+            } else {
+                assert_eq!(fs::read(dir.join("flow.epoch")).unwrap(), public.key().to_bytes());
+                assert_eq!(fs::read(dir.join("flow.checks")).unwrap(), public.checks().to_bytes());
+            }
+        }
+        public
+    }
+
+    // Open with proved contributions only. Each owner reads one private file.
+    fn open(round: &Path, public: &Public, seating: &Seating, sum: &FlowBatchAggregate) {
+        let checks = public.checks();
+        let seq = checks.first;
+        let mut replies = Vec::new();
+        for i in 0..seating.seats.len() {
+            let path = bundle(round, i);
+            #[cfg(unix)] {
+                use std::os::unix::fs::PermissionsExt as _;
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let bytes = Zeroizing::new(fs::read(&path).unwrap());
+            let shares = flow_member::decode(&bytes).unwrap();
+            assert_eq!(bytes.starts_with(b"FLOWSEC3"), seating.seats[i] == 1);
+            assert!(shares.iter().map(|s| u32::from(s.seat)).eq(seating.of(i as u32)));
+            for secret in shares {
+                assert!(secret.is_of(public.key()));
+                let prover = secret.share_prover(seq, checks.slots).unwrap();
+                assert!(prover.is_of(checks));
+                let reply = secret.partial_decrypt_in_slot(&prover, sum, seq).unwrap();
+                let proof = secret.prove_share(&prover, sum, &reply).unwrap();
+                assert!(verify_flow_share(checks, sum, &reply, &proof));
+                replies.push(reply);
+            }
+        }
+        let need = seating.threshold as usize;
+        assert_eq!((public.key().num_seats(), public.key().threshold_weight), (replies.len(), need as u64));
+        assert!(reconstruct_excess_demand(public.key(), sum, seq, &replies[..need - 1]).is_err());
+        let curve = reconstruct_excess_demand(public.key(), sum, seq, &replies[..need]).unwrap();
+        assert_eq!(curve.buy_demand_by_tick[60], 55);
+    }
+
+    #[test]
+    fn flow_ceremony_tcp_rejects_a_changed_allocation_or_repeated_receipt() {
+        // Keep both identities, threshold, seat count and attempt unchanged.
+        // A different assignment must still change the signed plan.
+        for change_allocation in [true, false] {
+            let keys = [1, 2].map(|i| SigningKey::from_bytes(&[i; 32]));
+            let session = Session {
+                instance: [1; 32], ids: keys.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+                attempt: [2; 32], first: 0, slots: 1,
+                seating: Seating { seats: vec![3, 1], threshold: 3 }, previous: None,
+            };
+            let receiver = Operator::new(keys[0].clone(), [3; 32]);
+            let other = Operator::new(keys[1].clone(), [4; 32]);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::scope(|s| {
+                let client = std::thread::Builder::new().stack_size(16 << 20)
+                    .spawn_scoped(s, || session.join(addr, Role::New(0, receiver))).unwrap();
+                let mut peer = Peer::new(listener.accept().unwrap().0, Instant::now() + TIMEOUT).unwrap();
+                let mut route = [0; 3];
+                peer.read_exact(&mut route).unwrap();
+                assert_eq!(route, [2, 0, 3]);
+                let regs = [read(&mut peer, 2048).unwrap(), other.registration()];
+                let roster = session.ids.iter().zip(&regs).map(|(&id, r)| {
+                    send(&mut peer, r).unwrap();
+                    Member::verify(id, r).unwrap()
+                }).collect();
+                let seats = if change_allocation { [1, 3] } else { [3, 1] };
+                let plan = Plan::new_seated(session.instance, session.attempt, 0, 1, 3, &seats, roster, None).unwrap();
+                let mut deals = receive(&mut peer, 3, plan.frame_limit()).unwrap();
+                deals.push(plan.deal(3, &other).unwrap());
+                for d in &deals { send(&mut peer, d).unwrap(); }
+                if !change_allocation {
+                    let receipts = receive(&mut peer, 3, MAX_RECEIPT).unwrap();
+                    for i in [0, 1, 2, 0] { send(&mut peer, &receipts[i]).unwrap(); }
+                }
+                drop(peer);
+                let error = client.join().unwrap().err().unwrap();
+                assert!(error.contains(if change_allocation { "WrongRound" } else { "Duplicate(0)" }), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    fn flow_ceremony_no_partial_output_or_board_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("first");
+        assert!(publish(&out, |dir| {
+            write_private(&dir.join("keys/committee-0.flow.key"), &[0; 8])?;
+            Err("late write failed".into())
+        }).is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        fs::create_dir(&out).unwrap();
+        assert!(publish(&out, |_| Ok(())).is_err());
+        assert!(out.is_dir());
+        let stakes = vec![30, 25, 20, 15, 10];
+        let ids = (0..5u8).map(|i| [i; 32]).collect();
+        assert!(BoardExchange::new([1; 32], [2; 32], 0, 1, 4, ids, stakes, 1)
+            .err().unwrap().contains("one-seat-per-member"));
+    }
+
+    #[test]
+    fn flow_ceremony_weighted_tcp_reshare_to_equal_owners() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let made = deferred(dir.join("weighted"), vec![30, 25, 20, 15, 10]);
+            let seating = seating_for(5, &made.manifest.stakes()).unwrap();
+            assert!(seating.seats[0] > 1);
+            assert!(BoardExchange::from_manifest(&made.manifest, "denied", None)
+                .err().unwrap().contains("one-seat-per-member"));
+            let first = dir.join("first");
+            let old = exchange(&made, &first, None);
+            let venue = [0x47; 32];
+            let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 55, limit_tick: 60 };
+            let payee = FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [3; 24] };
+            let note = DrgPool5Note {
+                amount: 55, owner_root: [4; 32], asset_id: [5; 32], salt: [6; 24],
+                app_tag: flow_escrow_app_tag(&venue, &flow_terms(&spec, &payee), 1),
+            };
+            let (ct, _) = encrypt_flow_limit_order(old.key(), venue, spec, 1, note, payee, &[12; 32]).unwrap();
+            let sum = sum_flow_batch(&[ct]);
+            open(&first, &old, &seating, &sum);
+
+            // Skip seat 1 inside the first owner's bundle. Only selected
+            // seats deal, even when some of their siblings remain offline.
+            let quorum = (0..old.key().num_seats() as u16).filter(|&i| i != 1)
+                .take(seating.threshold as usize).collect::<Vec<_>>();
+            let mut duplicate = quorum.clone();
+            duplicate[1] = duplicate[0];
+            assert!(check_quorum(old.instance(), &old, &duplicate).is_err());
+            assert!(check_quorum(old.instance(), &old, &quorum[1..]).is_err());
+            assert!(old_deals(&bundle(&first, 4), &old, &quorum).err().unwrap().contains("no seat"));
+            // A wrong credential in an unselected position invalidates the
+            // owner's entire input, even when selected seat zero is valid.
+            let bytes = Zeroizing::new(fs::read(bundle(&first, 0)).unwrap());
+            let mut mixed = flow_member::decode(&bytes).unwrap();
+            mixed[1] = mixed[0].clone();
+            mixed[1].seat = 1;
+            let invalid = dir.join("wrong-owner.key");
+            write_private(&invalid, &Zeroizing::new(flow_member::encode(&mixed).unwrap())).unwrap();
+            assert!(old_deals(&invalid, &old, &quorum).err().unwrap().contains("old seat 1"));
+            drop(mixed);
+            drop(bytes);
+            let equal = deferred(dir.join("equal"), vec![]);
+            assert_eq!(equal.manifest.vault_address().unwrap(), old.instance());
+            let next = dir.join("next");
+            let new = exchange(&equal, &next, Some((&first, &seating, &quorum)));
+            assert_eq!(new.epoch(), old.epoch() + 1);
+            assert_eq!((new.checks().first, new.checks().slots), (2, 2));
+            assert_eq!(new.key().b_agg, old.key().b_agg);
+            assert_eq!(new.key().matrix_seed, old.key().matrix_seed);
+            assert_ne!(new.key().seat_pubkeys[0], old.key().seat_pubkeys[0]);
+            open(&next, &new, &Seating { seats: vec![1; 4], threshold: 3 }, &sum);
+        }).unwrap().join().unwrap();
+    }
 }

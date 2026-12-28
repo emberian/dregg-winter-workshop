@@ -29,10 +29,30 @@ pub struct Seals {
     /// Any other producer goes down when it has shown the seats the lock of a batch with something sealed in it.
     all_but: Option<PeerId>,
     died: Option<(PeerId, u64)>,
+    /// Opt in for the weighted restart test only.
+    flow: Option<FlowTrace>,
+}
+
+#[derive(Default)]
+struct FlowTrace {
+    first: Option<(u64, Vec<u8>)>,
+    receipt: Option<PublicPart>,
 }
 
 impl Seals {
     pub fn sent(&mut self, from: PeerId, to: PeerId, msg: &WireMsg) {
+        if let Some(trace) = &mut self.flow {
+            match msg {
+                WireMsg::TicketReleaseReply { member: 0, seq, flow_share_hex: Some(_), flow_proof_hex: Some(_), .. } => {
+                    trace.first.get_or_insert_with(|| (*seq, serde_json::to_vec(msg).unwrap()));
+                }
+                WireMsg::CertifySettledBatch { at_seq, sequencing, .. }
+                    if trace.receipt.is_none() && trace.first.as_ref().is_some_and(|(seq, _)| at_seq == seq) => {
+                    trace.receipt = Some(PublicPart::from_bytes(&sequencing.public_hex).unwrap());
+                }
+                _ => {}
+            }
+        }
         let PeerId::Committee(m) = from else { return };
         let WireMsg::TicketReleaseReply { seq, member, flow_share_hex, tickets_hex, seal_vote_hex, .. } = msg else { return };
         if flow_share_hex.is_none() && tickets_hex.is_none() && seal_vote_hex.is_none() {
@@ -633,9 +653,8 @@ fn was_away_and_is_sent_a_used_ticket(two_gear: bool) {
     assert!(blocks(&s) > was + 10 && refused == 0, "nothing is locked any more");
 }
 
-/// A producer starts again with a locked batch of two private orders that it has not opened. Until it has, it says to nobody that no batch pays them.
-#[test]
-fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
+/// Lock a real pair of admitted orders, losing all release replies.
+fn locked_flow() -> Sim {
     let mut s = Sim::staked(&PUBLIC, 96, None, 16);
     let p = PeerId::Producer;
     s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
@@ -660,6 +679,58 @@ fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
         (from..k.locked()).any(|q| k.block(q).and_then(|b| n.body(&b.batch)).is_some_and(|b| !PublicPart::from_bytes(&b.public).unwrap().flow_items.is_empty()))
     };
     s.until("a lock of their sum", 400_000, locked);
+    s
+}
+
+/// Three operators of 70 stake open. Another three of 65 cannot. The
+/// first operator restarts with its release on disk and no producer has
+/// seen that release. Its full answer must survive, byte for byte.
+#[test]
+fn weighted_flow_consumes_extra_seats_after_member_restart() {
+    use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, reconstruct_excess_demand};
+    let mut s = locked_flow();
+    s.seals.flow = Some(FlowTrace::default());
+    let got_reply = |s: &Sim| s.seals.flow.as_ref().unwrap().first.is_some();
+    s.until("a complete member reply", 60_000, got_reply);
+    let before = s.seals.flow.as_mut().unwrap().first.take().unwrap();
+    let owner = PeerId::Committee(0);
+    s.nodes.insert(owner, None);
+    s.up(owner);
+    s.until("the restarted member replies again", 60_000, got_reply);
+    let after = s.seals.flow.as_ref().unwrap().first.as_ref().unwrap();
+    assert!(before == *after, "the restarted member changed its signed reply");
+    let seq = before.0;
+
+    // Only operators 0,1,3 can reach a producer. Their extra seats
+    // are necessary even if every physical operator were counted once.
+    s.weather.clears();
+    s.weather.takes(&super::scenario::Step::Keeps { who: [2, 4].map(PeerId::Committee).to_vec(), ms: 1 << 40 });
+    s.until("the quorum clears both orders", 240_000, |s| {
+        s.seals.flow.as_ref().unwrap().receipt.is_some()
+            && s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.seq == seq && c.filled == 2)
+    });
+    let public = s.seals.flow.take().unwrap().receipt.unwrap();
+    let env = s.producer(0).env();
+    let pool = env.pool.as_ref().unwrap();
+    let seats = pool.flow_seating.as_ref().unwrap();
+    let key = pool.flow_key.as_ref().unwrap();
+    let owned = |i| seats.of(i).len();
+    assert!(owned(0) + owned(1) + owned(4) < seats.threshold as usize);
+    let expected: Vec<_> = [0, 1, 3].into_iter().flat_map(|m| seats.of(m)).collect();
+    assert!(seats.threshold > 5 && expected.len() >= seats.threshold as usize);
+    let rows: Vec<_> = public.flow_shares_hex.iter().map(|b| FlowBatchShare::from_bytes(b).unwrap()).collect();
+    assert!(rows.iter().map(|x| u32::from(x.seat)).eq(expected));
+    let (sum, _) = solana_squared_node::inputs::sum_of(env, &public).unwrap().unwrap();
+    assert!(reconstruct_excess_demand(key, &sum, seq, &rows[..3]).is_err());
+    let demand = reconstruct_excess_demand(key, &sum, seq, &rows).unwrap();
+    assert!(demand.clearable_volume_at(50) > 0);
+}
+
+/// A producer starts again with a locked batch of two private orders that it has not opened. Until it has, it says to nobody that no batch pays them.
+#[test]
+fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
+    let mut s = locked_flow();
+    let p = PeerId::Producer;
     s.run(1_000);
     s.nodes.insert(p(2), None);
     s.up(p(2));

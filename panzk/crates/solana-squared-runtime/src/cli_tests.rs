@@ -1197,21 +1197,51 @@ fn flow_ceremony_over_tcp_installs_one_seat_and_reshares_with_a_dealer_absent() 
     }
 }
 
-/// As many members open a sum as every quorum of the stake has, and no third of the stake opens one. Where no number does both, no key is made, by keygen or by the ceremony, and it says so.
+/// Check every coalition against the raw vote, including equality at
+/// two thirds. A count alone cannot distinguish the two triples with
+/// weights 30+25+20 and 30+25+10.
 #[test]
 fn whoever_locks_by_stake_opens_the_sums_and_no_third_does() {
     use panzk_zkvm::solana_squared::flow_curve::FlowEpochKey;
-    for (stakes, opens) in [(&[70, 5, 5, 5, 5, 5, 5][..], None), (&[60, 10, 10, 10, 10], None), (&[30, 25, 20, 15, 10], Some(3)), (&[40, 25, 20, 10, 5], Some(3)), (&[30, 25, 25, 20], Some(3)), (&[], Some(3))] {
-        let n = stakes.len().max(4);
-        assert_eq!((flow_ceremony::threshold(n, stakes), flow_ceremony::validate(n, stakes, true).is_ok()), (opens, opens.is_some()), "{stakes:?}");
+    let check = |stakes: &[u64]| {
+        let n = stakes.len();
+        let total: u64 = stakes.iter().sum();
+        let seats = flow_ceremony::seating_for(n, stakes).expect("an exact allocation");
+        assert!(flow_ceremony::validate(n, stakes, true).is_ok());
+        assert!(seats.strict_quorum(stakes, total));
+        for mask in 0..1usize << n {
+            let selected = (0..n).filter(|i| mask & (1 << i) != 0);
+            let weight = selected.clone().map(|i| stakes[i]).sum::<u64>();
+            let shares = selected.map(|i| seats.seats[i]).sum::<u32>();
+            assert_eq!(shares >= seats.threshold, 3 * weight > 2 * total, "{stakes:?} {mask:b} {seats:?}");
+        }
+        seats
+    };
+    for stakes in [&[70, 5, 5, 5, 5, 5, 5][..], &[60, 10, 10, 10, 10], &[30, 25, 20, 15, 10],
+                   &[40, 25, 20, 10, 5], &[30, 25, 25, 20], &[40, 30, 30], &[2, 1, 1, 1, 1]] {
+        let allocation = check(stakes);
+        assert_eq!(flow_ceremony::threshold(stakes.len(), stakes).is_some(), allocation.seats.iter().all(|&x| x == 1));
+    }
+    assert_eq!(flow_ceremony::threshold(4, &[]), Some(3));
+    for bad in [vec![1, 2], vec![0, 1, 1, 1], vec![u64::MAX, 1, 1, 1]] {
+        assert!(flow_ceremony::seating_for(4, &bad).is_none());
     }
     let tmp = tempfile::tempdir().unwrap();
     let of = |name: &str, producers: &[u64], pool, tickets| KeygenOptions { producers: producers.to_vec(), seats: 20, pool, tickets, ..small(tmp.path().join(name)) };
     let made = generate_cluster_configs(&of("public", &[30, 25, 20, 15, 10], true, 256)).unwrap().manifest;
-    let key = FlowEpochKey::from_bytes(&hex::decode(made.genesis_pool.unwrap().flow_epoch_key_hex.unwrap()).unwrap()).unwrap();
-    assert_eq!((key.threshold_weight, key.num_seats(), made.ticket_slab.unwrap().threshold), (3, 5, 3));
+    let key = FlowEpochKey::from_bytes(&hex::decode(made.genesis_pool.as_ref().unwrap().flow_epoch_key_hex.as_ref().unwrap()).unwrap()).unwrap();
+    let allocation = check(&[30, 25, 20, 15, 10]);
+    assert_eq!(key.threshold_weight, u64::from(allocation.threshold));
+    assert_eq!(key.num_seats(), allocation.seats.iter().sum::<u32>() as usize);
+    assert_eq!(crate::book::PoolEnv::of(&made).unwrap().unwrap().flow_seating, Some(allocation));
+    assert_eq!(made.ticket_slab.as_ref().unwrap().roots_hex.len(), 5);
+    let mut wrong = made;
+    let mut changed = key;
+    changed.threshold_weight -= 1;
+    wrong.genesis_pool.as_mut().unwrap().flow_epoch_key_hex = Some(hex::encode(changed.to_bytes()));
+    assert!(crate::book::PoolEnv::of(&wrong).is_err());
     let whale = [60, 10, 10, 10, 10];
-    assert!(generate_cluster_configs(&of("pool", &whale, true, 0)).unwrap_err().contains("private orders"));
+    assert!(generate_cluster_configs(&of("pool", &whale, true, 0)).is_ok());
     assert!(generate_cluster_configs(&of("tickets", &whale, false, 256)).unwrap_err().contains("envelopes"));
     assert!(generate_cluster_configs(&of("neither", &whale, false, 0)).is_ok());
 }
@@ -1231,17 +1261,23 @@ fn flow_ceremony_scales_over_10_seats_and_unequal_stake_seating() {
         assert_eq!(MAX_SEATS, 128);
         let tmp = tempfile::tempdir().unwrap();
 
-        // 1) Skewed unequal-stake 27-member and 32-member committees find valid Seating <= 128 seats!
+        // The former fixtures admitted some coalitions below two thirds.
+        // Refuse them when the exact allocation exceeds the seat budget.
+        // Then exercise both committee sizes with representable weights.
         let stakes_27: Vec<u64> = (0..27u64).map(|i| if i < 3 { 80 } else if i < 10 { 35 } else { 15 }).collect();
+        assert!(flow_ceremony::seating_for(27, &stakes_27).is_none());
+        let stakes_27: Vec<u64> = (0..27u64).map(|i| if i < 3 { 80 } else if i < 10 { 40 } else { 20 }).collect();
         let seating_27 = flow_ceremony::seating_for(27, &stakes_27).expect("27-member unequal-stake seating");
         assert!(seating_27.seats.iter().sum::<u32>() as usize <= MAX_SEATS);
         let total_27: u64 = stakes_27.iter().sum();
-        assert!(seating_27.opens(&stakes_27, total_27) && seating_27.shut(&stakes_27, total_27));
+        assert!(seating_27.strict_quorum(&stakes_27, total_27));
 
         let stakes_32: Vec<u64> = (0..32u64).map(|i| if i < 4 { 70 } else if i < 12 { 30 } else { 12 }).collect();
+        assert!(flow_ceremony::seating_for(32, &stakes_32).is_none());
+        let stakes_32: Vec<u64> = (0..32u64).map(|i| if i < 4 { 72 } else if i < 12 { 36 } else { 12 }).collect();
         let seating_32 = flow_ceremony::seating_for(32, &stakes_32).expect("32-member unequal-stake seating");
         let total_32: u64 = stakes_32.iter().sum();
-        assert!(seating_32.opens(&stakes_32, total_32) && seating_32.shut(&stakes_32, total_32));
+        assert!(seating_32.strict_quorum(&stakes_32, total_32));
         let keys_32_dir = tmp.path().join("keys-32");
         fs::create_dir_all(&keys_32_dir).unwrap();
         let members_32: Vec<_> = (0..32u8).map(|i| (SigningKey::from_bytes(&[i + 1; 32]), [i + 100; 32])).collect();
@@ -1268,8 +1304,15 @@ fn flow_ceremony_scales_over_10_seats_and_unequal_stake_seating() {
         let (ct, _) = encrypt_flow_limit_order(&epoch_key, venue, spec, 1, note, payee, &[0x44; 32]).unwrap();
         let sum = sum_flow_batch(&[ct]);
         let need = epoch_key.threshold_weight as usize;
-        let shares: Vec<_> = (0..need).map(|i| {
-            let sec = FlowSeatSecret::from_bytes(&fs::read(keys_32_dir.join(format!("committee-{i}.flow.key"))).unwrap()).unwrap();
+        let seats: Vec<_> = (0..32).flat_map(|i| {
+            let bytes = zeroize::Zeroizing::new(fs::read(keys_32_dir.join(format!("committee-{i}.flow.key"))).unwrap());
+            let group = crate::flow_member::decode(&bytes).unwrap();
+            assert!(group.iter().map(|s| u32::from(s.seat)).eq(seating_32.of(i)));
+            assert!(crate::flow_member::decode(&bytes[..bytes.len() - 1]).is_err());
+            group
+        }).collect();
+        assert_eq!(seats.len(), s_total);
+        let shares: Vec<_> = seats.iter().take(need).map(|sec| {
             let prover = sec.share_prover(0, 2).unwrap();
             let sh = sec.partial_decrypt_in_slot(&prover, &sum, 0).unwrap();
             let prf = sec.prove_share(&prover, &sum, &sh).unwrap();

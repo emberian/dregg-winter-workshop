@@ -143,13 +143,15 @@ pub enum WalRecord {
         zoda_da_root: [u8; 32],
         vote_wire: Vec<u8>,
     },
-    /// Validator `4,096 B` `FlowBatchShare` partial decryption for `(log_seq, venue_id)`,
-    /// durably appended (`SignsOnce`) AFTER verifying `> 2/3` Witness `Seal` and BEFORE transmitting the share.
+    /// One physical member's complete release for a locked sum. `share_wire` is
+    /// all its consecutive, signed FLOWSHR1 rows (one for a singleton), or
+    /// ZLMODE01 for price-only clearing. Proofs are deterministic from the
+    /// logged rows, slot secrets and locked sum. Never log a prefix separately.
     FlowShareRelease {
         log_seq: u64,
         venue_id: [u8; 32],
         batch_digest: [u8; 32],
-        /// The escrow notes of the orders in the sum.
+        /// The escrow notes and spent nullifiers of all orders in the sum.
         orders: Vec<[u8; 32]>,
         share_wire: Vec<u8>,
     },
@@ -1180,7 +1182,7 @@ impl Wal {
         Ok(vote_wire)
     }
 
-    /// `SignsOnce` WAL-before-release guard for validator `4,096 B` `FlowBatchShare` partial decryptions.
+    /// `SignsOnce` WAL-before-release guard for a member's entire Flow contribution.
     /// Appends and `fsync`s [`WalRecord::FlowShareRelease`] BEFORE any partial decryption leaves the node.
     pub fn record_flow_share_once(
         &mut self,

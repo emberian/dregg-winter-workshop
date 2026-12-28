@@ -1,0 +1,1 @@
+flow-weighted	solana-squared-runtime	lib	-	cli::flow_ceremony::tests:: flow_member::tests:: core::flow::tests::	light	RUST_MIN_STACK=16777216	--test-threads=1

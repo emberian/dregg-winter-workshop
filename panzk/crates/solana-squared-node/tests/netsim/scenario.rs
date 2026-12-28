@@ -234,13 +234,14 @@ pub enum Wrong {
 /// What somebody has who gives something else than its node does: the member's key, its share of the flow key, and the batches whose lock it was shown.
 pub struct Hands {
     pub key: SigningKey,
-    pub flow: Option<Box<FlowSeatSecret>>,
+    pub flow: Vec<FlowSeatSecret>,
     pub shown: BTreeMap<u64, BlindBatch>,
 }
 
 impl Hands {
     pub fn new(key: SigningKey, flow: Option<Vec<u8>>) -> Self {
-        Hands { key, flow: flow.map(|b| Box::new(FlowSeatSecret::from_bytes(&b).unwrap())), shown: BTreeMap::new() }
+        let flow = flow.map(|b| solana_squared_node::flow_member::decode(&zeroize::Zeroizing::new(b)).unwrap()).unwrap_or_default();
+        Hands { key, flow, shown: BTreeMap::new() }
     }
 
     /// Something is sent to it.
@@ -262,11 +263,17 @@ impl Hands {
             b
         };
         let share = flow_share_hex.map(|h| {
-            let was = FlowBatchShare::from_bytes(&hex::decode(&h).unwrap()).unwrap();
-            // Its own signed share, of a sum that nobody asked for.
+            let mut rows = hex::decode(&h).unwrap();
+            assert_eq!(rows.len(), self.flow.len() * FlowBatchShare::WIRE_BYTES);
+            // Keep a valid prefix and bend only this member's final seat.
+            let last = rows.last_chunk_mut::<{ FlowBatchShare::WIRE_BYTES }>().unwrap();
+            let was = FlowBatchShare::from_bytes(last).unwrap();
             let mut sum = FlowBatchAggregate { venue_id: was.venue_id, order_count: 2, u_sum: [was.d_share; FLOW_RANK], w_sum: was.d_share };
             sum.u_sum[0][0] = [1, 1];
-            self.flow.as_ref().expect("a member with a share").partial_decrypt(&sum, seq).unwrap().to_bytes()
+            let secret = self.flow.last().expect("a member with a share");
+            assert_eq!(secret.seat, was.seat);
+            last.copy_from_slice(&secret.partial_decrypt(&sum, seq).unwrap().to_bytes());
+            rows
         });
         let (release, slots, tickets) = (release_wire_hex.map(bent), slot_key_hex.map(bent), tickets_hex.map(bent));
         let given = Given::sign(&self.key, &self.shown[&seq], member, release, slots, encode_opens(share.as_deref(), tickets.as_deref()));

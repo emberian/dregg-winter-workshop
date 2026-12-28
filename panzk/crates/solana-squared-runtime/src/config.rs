@@ -835,7 +835,8 @@ impl NetworkManifest {
         let flow = self.genesis_pool.as_ref()
             .and_then(|g| g.flow_epoch_key_hex.as_ref().map(|key| (g, key)))
             .map(|(g, key)| -> Result<_, String> {
-                g.flow_key()?;
+                let flow = g.flow_key()?.ok_or("missing Flow key")?;
+                crate::flow_member::checked_seating(&flow, self.members.len(), &self.stakes(), 0)?;
                 let l = panzk_zkvm::solana_squared::flow_keeper::FlowLadder::around(g.pool_lamports, g.pool_tokens);
                 Ok(serde_json::json!({ "epochKey": key.to_ascii_lowercase(), "base": l.base.to_string(), "step": l.step.to_string(), "size": l.size.to_string(), "keeper": "sequencer" }))
             }).transpose()?;

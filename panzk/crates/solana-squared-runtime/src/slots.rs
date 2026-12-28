@@ -119,6 +119,19 @@ impl Seating {
         self.least(stakes).get(self.threshold as usize).copied().flatten().is_none_or(|s| 3 * u128::from(s) > u128::from(total))
     }
 
+    /// Both directions matter. A coalition holding enough shares must
+    /// account for strictly over two thirds of all stake, and every voting
+    /// quorum must be able to open. Include stake outside the roster.
+    pub fn strict_quorum(&self, stakes: &[u64], total: u64) -> bool {
+        let Some(n) = self.seats.iter().try_fold(0u32, |a, b| a.checked_add(*b)) else { return false };
+        if n >= 2048 || self.threshold < 2 || self.threshold > n || 3 * (n - self.threshold) >= n
+            || self.seats.contains(&0) || self.seats.len() != stakes.len() || total == 0
+            || stakes.iter().try_fold(0u64, |a,b| a.checked_add(*b)).is_none_or(|x| x > total)
+        { return false; }
+        self.opens(stakes, total) && self.least(stakes)[self.threshold as usize]
+            .is_some_and(|w| 3 * u128::from(w) > 2 * u128::from(total))
+    }
+
     /// The seats of `member`.
     pub fn of(&self, member: u32) -> std::ops::Range<u32> {
         let first = self.seats.iter().take(member as usize).sum();

@@ -233,7 +233,12 @@ pub(crate) const NO_PAD: &str = "this network takes no private order any more: w
 /// locked and never opened, and it would be the last.
 pub(crate) fn opens_sums_at(env: &Env, seq: u64) -> bool {
     let Some(p) = &env.pool else { return true };
-    p.flow_key.as_ref().is_none_or(|k| k.opens_any_batch() || p.flow_checks.as_ref().is_none_or(|c| c.covers(seq)))
+    // Even a one-seat owner in a weighted deal needs a proof. Small deals
+    // may have unlimited pads, but their committed proof window still ends.
+    if p.flow_seating.as_ref().is_some_and(|s| s.seats.iter().any(|&n| n != 1)) {
+        return !p.zero_leak_clearing && p.flow_checks.as_ref().is_some_and(|k| k.covers(seq));
+    }
+    p.flow_key.as_ref().is_none_or(|k| k.opens_any_batch() || p.flow_checks.as_ref().is_some_and(|c| c.covers(seq)))
 }
 
 /// The sum of the orders that `p` names, and their escrow notes.

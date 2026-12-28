@@ -98,14 +98,8 @@ impl EpochKeys {
         }
         self.flow.check_shape().map_err(crate::book::why)?;
         let flow_n = self.flow.num_seats();
-        let flow_weight: u128 = self.flow.seat_weights.iter().map(|&x| u128::from(x)).sum();
-        let flow_ok = if stakes.is_empty() && passive == 0 && flow_n == n {
-            self.flow.seat_weights == vec![1; n] && self.flow.threshold_weight == u64::from(roster.quorum)
-        } else {
-            (1..=panzk_zkvm::solana_squared::flow_handover::ceremony::MAX_SEATS).contains(&flow_n)
-                && u128::from(self.flow.threshold_weight) * 3 > flow_weight * 2
-        };
-        if !flow_ok
+        let flow_seating = crate::flow_member::checked_seating(&self.flow, n, &stakes, passive)?;
+        if (stakes.is_empty() && self.flow.threshold_weight != u64::from(roster.quorum))
             || (self.checks.first, self.checks.slots, self.checks.keys.len()) != (numbers.start, slots, flow_n)
         {
             return Err("flow keys do not cover the custody epoch".into());
@@ -117,7 +111,7 @@ impl EpochKeys {
         {
             return Err("window setup does not bind the active slab and keys".into());
         }
-        Ok(Epoch { keys: self, tickets, windows, local: None, files: vec![] })
+        Ok(Epoch { keys: self, tickets, windows, flow_seating, local: None, files: vec![] })
     }
 }
 
@@ -127,13 +121,14 @@ pub struct Local {
     pub member: u32,
     pub tickets: tickets::Keys,
     pub rounds: RoundBook,
-    pub flow: FlowSeatSecret,
+    pub flow: Vec<FlowSeatSecret>,
     pub master: GgmTicketMaster,
     pub tree: L1WindowSeatTree,
     pub files: Vec<PathBuf>,
 }
 
 pub struct Epoch {
+    flow_seating: crate::slots::Seating,
     pub(crate) keys: EpochKeys,
     pub(crate) tickets: Tickets,
     pub(crate) windows: L1WindowEpoch,
@@ -180,14 +175,20 @@ impl Epoch {
         let slab = &self.keys.slab;
         if self.local.is_some() || i >= self.keys.members.len() || local.master.member() != i || local.master.epoch() != self.number()
             || local.tree.member() != i || local.tree.root() != self.windows.keys().roots[i]
-            || local.flow.seat as usize != i || !local.flow.is_of(&self.keys.flow)
-            || !local.flow.share_prover(checks.first, checks.slots).map_err(crate::book::why)?.is_of(checks)
+            || !local.flow.iter().map(|s| u32::from(s.seat)).eq(self.flow_seating.of(local.member))
             || (local.rounds.keys.setup.id, &local.rounds.keys.roots) != (self.keys.rounds.setup.id, &self.keys.rounds.roots)
             || self.keys.rounds.roots.get(&local.member) != Some(&local.rounds.seeds.root())
             || !local.tickets.has(slab.epoch) || local.tickets.differs(&self.tickets).is_some()
             || local.tickets.lacks(&self.tickets).is_some()
         {
             return Err("member secrets do not match the agreed custody keys".into());
+        }
+        for share in &local.flow {
+            if !share.is_of(&self.keys.flow)
+                || !share.share_prover(checks.first, checks.slots).map_err(crate::book::why)?.is_of(checks)
+            {
+                return Err("member Flow secrets do not match the custody keys".into());
+            }
         }
         self.files = local.files.drain(..).map(SecretFile::at).collect::<Result<_, _>>()?;
         self.local = Some(local);
@@ -294,6 +295,7 @@ impl Env {
         }
         let pool = self.pool.as_mut().ok_or("no flow pool")?;
         pool.flow_key = Some(epoch.keys.flow.clone());
+        pool.flow_seating = Some(epoch.flow_seating.clone());
         pool.flow_checks = Some(epoch.keys.checks.clone());
         let draining = over.into_iter().map(|e| Draining::new(e, h.total, h.epoch)).collect();
         let c = self.custody.insert(Custody { active: epoch, next: VecDeque::new(), draining });
@@ -394,6 +396,7 @@ impl Env {
             let mut over: Vec<Epoch> = c.next.drain(..=at).collect();
             let now = over.pop().expect("found above");
             pool.flow_key = Some(now.keys.flow.clone());
+            pool.flow_seating = Some(now.flow_seating.clone());
             pool.flow_checks = Some(now.keys.checks.clone());
             let was = std::mem::replace(&mut c.active, now);
             c.draining.extend([was].into_iter().chain(over).map(|e| Draining::new(e, h.total, h.epoch)));

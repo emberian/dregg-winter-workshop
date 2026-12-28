@@ -31,9 +31,8 @@ use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote, VoteCount};
 use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk, Usage, quote};
 use panzk_zkvm::solana_squared::operator::Bond;
-use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
-use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowError, flow_share_signing_message, reconstruct_excess_demand};
+use panzk_zkvm::solana_squared::flow_curve::{FlowBatchShare, FlowError, reconstruct_excess_demand};
 use panzk_zkvm::solana_squared::flow_zero_leak::{CoordStep, ZeroLeakClearingCert, ZeroLeakCoordinator, ZeroLeakSeatReply, ZeroLeakSeatStock};
 use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::samasika::Win;
@@ -513,9 +512,9 @@ struct Sealed {
     // recovery an unfinished flight gathers both again from checked votes.
     seal: Option<(SealWire, Vec<u64>)>,
     told: BTreeSet<u16>,
-    /// What each member gave: its share, and its keys of the tickets in their order.
-    shares: BTreeMap<u32, FlowBatchShare>,
-    proofs: BTreeMap<u32, FlowShareProof>,
+    /// Indexed by physical member. Each entry is its entire verified
+    /// range, so a seat number can never mark another member as answered.
+    shares: BTreeMap<u32, Vec<FlowBatchShare>>,
     given: BTreeMap<u32, Vec<Release>>,
     opening: TicketOpenings,
     /// Zero-depth-leak clamped price-only clearing state (when `PoolEnv::zero_leak_clearing == true`).
@@ -655,11 +654,15 @@ impl Sealed {
         let zero_leak_mode = c.env.pool.as_ref().is_some_and(|p| p.zero_leak_clearing);
         Ok(Some(Sealed {
             opening, of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(),
-            shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(),
+            shares: BTreeMap::new(), given: BTreeMap::new(),
             zero_leak_mode, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None,
             zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(),
             zero_leak_retries: 0,
         }))
+    }
+
+    fn share_count(&self) -> usize {
+        self.shares.values().map(Vec::len).sum()
     }
 
     /// Whether member `i` has answered with all that it has to give.
@@ -1458,7 +1461,7 @@ impl Sequencer {
             // Batches whose inputs the members sealed before anything of them was opened, and how long that took last.
             "inputs": json!({
                 "opened": self.opens.0, "last_ms": self.opens.1,
-                "opening": self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()).map(|s| json!({ "orders": s.of.orders.len(), "envelopes": s.of.envelopes.len(), "shares": s.shares.len(), "keys": s.given.len(), "lacks": self.shut(c) })),
+                "opening": self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()).map(|s| json!({ "orders": s.of.orders.len(), "envelopes": s.of.envelopes.len(), "shares": s.share_count(), "keys": s.given.len(), "lacks": self.shut(c) })),
             }),
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
@@ -1888,9 +1891,6 @@ impl Sequencer {
             if keeper_cap_hex.is_none() && c.env.keeps_caps() {
                 return Err(crate::book::ASKS_A_KEEPER.into());
             }
-            if !crate::inputs::opens_sums_at(&c.env, self.head.seq) {
-                return Err(crate::inputs::NO_PAD.into());
-            }
         }
         if let Some(n) = intent_of(&action).filter(|n| self.summed.contains(n)) {
             // Whoever lost the answer sends the order again, and the batch that opened it may still be on its way to L1: it hears what that batch did for it, with those who wait there.
@@ -1901,6 +1901,11 @@ impl Sequencer {
                 return Ok(());
             }
             return Err(SHUT.into());
+        }
+        // An already opened order follows its own settlement, even if
+        // the proof window has since closed to new submissions.
+        if matches!(action, MempoolAction::FlowCurveOrder { .. }) {
+            c.flow_at(self.head.seq, false)?;
         }
         if matches!(action, MempoolAction::SealedGgEnvelope { .. }) {
             let (t, e) = c.tickets.as_ref().zip(envelope_of(&action)).ok_or("not an envelope, or this network takes none under tickets that are used once")?;
@@ -2125,7 +2130,7 @@ impl Sequencer {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let mut public = self.public(c, by, d.items().len(), d.deposits())?;
         // Those that wait when the last pad is used run out.
-        public.flow_items = if crate::inputs::opens_sums_at(&c.env, self.head.seq) { d.flow_items(&c.env, &self.summed) } else { vec![] };
+        public.flow_items = if c.flow_at(self.head.seq, false).is_ok() { d.flow_items(&c.env, &self.summed) } else { vec![] };
         // No member votes for more ([`crate::inputs::sealed_of`]). The others wait for the next batch.
         public.flow_items.truncate(MOST_ORDERS);
         if let Some(t) = &c.tickets {
@@ -2281,6 +2286,16 @@ impl Sequencer {
         }
         let by = c.sealers(c.header_before(seq))?;
         by.is_vote(&s.signed, &vote)?;
+        // Check the whole answer before recording any Flow seat or input
+        // vote. A good prefix does not survive a bad last proof.
+        let rows = match (&s.of.sum, s.zero_leak_mode, g.share.as_deref(), g.proof.as_deref()) {
+            (Some(sum), false, Some(raw), proof) => Some(c.flow_at(seq, true)?.verify(member, seq, sum, raw, proof)?),
+            // A member can return just its seal and ticket keys. A missing
+            // contribution counts for no Flow seats and does not discard
+            // those independent answers. A proof by itself is invalid.
+            (_, _, None, None) => None,
+            _ => return Err("unexpected Flow contribution".into()),
+        };
         let mut out = vec![];
         // The program reads Ed25519 signatures. A roster of more seats than those can be of signs with keys that it does not read.
         if let AnchorVote::Ed25519 { seat, voter_pk, sig } = &vote
@@ -2295,25 +2310,8 @@ impl Sequencer {
         if s.seal.is_none() {
             s.seal = quorum;
         }
-        if !s.zero_leak_mode
-            && let (Some(raw), Some(sum)) = (&g.share, &s.of.sum)
-        {
-            let x = FlowBatchShare::from_bytes(raw).map_err(|e| format!("a share: {e:?}"))?;
-            let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).and_then(|k| k.seat_pubkeys.get(usize::from(x.seat))).ok_or("a share of nobody's")?;
-            if u32::from(x.seat) != member || x.log_seq != seq || !signed_by(key, &flow_share_signing_message(&x.venue_id, x.log_seq, x.seat, &x.d_share), &x.signature) {
-                return Err("a share of another member, or of another batch".into());
-            }
-            // Inside the committed window only a proved share counts. A bad retry cannot displace a good share, and the keys of tickets in this answer are independent.
-            if let Some(keys) = c.env.pool.as_ref().and_then(|p| p.flow_checks.as_ref()).filter(|k| k.covers(seq)) {
-                if let Some(p) = g.proof.as_deref().and_then(|b| FlowShareProof::from_bytes(b).ok())
-                    && verify_flow_share(keys, sum, &x, &p)
-                {
-                    s.proofs.insert(member, p);
-                    s.shares.insert(member, x);
-                }
-            } else {
-                s.shares.insert(member, x);
-            }
+        if let Some(rows) = rows {
+            s.shares.entry(member).or_insert(rows);
         }
         if let Some(raw) = g.tickets.as_deref().filter(|_| !s.of.envelopes.is_empty()) {
             let all = tickets::decode_releases(raw).ok_or("not tickets' keys")?;
@@ -2329,9 +2327,28 @@ impl Sequencer {
     /// The members' shares that open the sum of the orders of batch `seq`, if enough are here.
     fn opens_sum(c: &Common, s: &Sealed, seq: u64) -> Result<Option<Vec<wire::HexBytes>>, String> {
         let Some(sum) = &s.of.sum else { return Ok(None) };
-        let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).ok_or("no flow key")?;
-        // One member may have signed a share that is none. The others' open the sum without it.
-        let shares = opening_shares(s.shares.values(), key.sharing_degree(), |l| reconstruct_excess_demand(key, sum, seq, l).is_ok());
+        let deal = c.flow_at(seq, true)?;
+        let degree = deal.key.sharing_degree();
+        if s.share_count() <= degree {
+            return Ok(None);
+        }
+        // A seal alone says nothing about which members gave usable rows.
+        // Reweigh those owners exactly once, even if the table has moved.
+        let by = c.sealers(c.header_before(seq))?;
+        if !by.reached(s.shares.keys().copied()) {
+            return Ok(None);
+        }
+        let rows: Vec<_> = s.shares.values().flatten().cloned().collect();
+        let opens = |l: &[FlowBatchShare]| reconstruct_excess_demand(deal.key, sum, seq, l).is_ok();
+        let shares = if deal.proofs(seq)?.is_some() {
+            // Use every checked row, including rows past the threshold.
+            // Never search subsets of a physical member's contribution.
+            opens(&rows).then_some(rows)
+        } else {
+            // Only legacy one-seat deals can lack proof keys. A signed
+            // but bad share there cannot block the other members.
+            opening_shares(rows.iter(), degree, |l| by.reached(l.iter().map(|x| u32::from(x.seat))) && opens(l))
+        };
         Ok(shares.map(|l| l.iter().map(|x| x.to_bytes().into()).collect()))
     }
 
@@ -2442,8 +2459,8 @@ impl Sequencer {
         }
         if s.of.sum.is_some() {
             let need = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).map_or(0, |k| k.sharing_degree() + 1);
-            if s.shares.len() < need {
-                out.push(format!("{need} members' shares open its private orders: those of members {:?} are here", s.shares.keys().collect::<Vec<_>>()));
+            if !s.zero_leak_mode && s.share_count() < need {
+                out.push(format!("{need} Flow seats open its private orders: {} from members {:?} are here", s.share_count(), s.shares.keys().collect::<Vec<_>>()));
             }
         }
         for (i, e) in s.of.envelopes.iter().enumerate() {
@@ -6026,7 +6043,7 @@ mod tests {
             let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, deposits: vec![vec![0xab; 64].into()], ..Default::default() }.to_bytes()).unwrap();
             assert_eq!(signed.vault, crate::anchor::batch_domain(&c.env.instance));
             let of = Inputs { sum: None, orders: vec![], notes: vec![], envelopes: vec![] };
-            let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), zero_leak_mode: false, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None, zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(), zero_leak_retries: 0 };
+            let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), given: BTreeMap::new(), zero_leak_mode: false, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None, zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(), zero_leak_retries: 0 };
             let key = load_ed25519_signing_key(made.keys_dir.join("committee-1.ed25519.key")).unwrap();
             let vote = |of: &AnchorSeal| AnchorVote::Ed25519 { seat: 1, voter_pk: key.verifying_key().to_bytes(), sig: key.sign(&of.to_bytes()).to_bytes() };
             let gives = |s: &mut Sealed, from: u32, v: &AnchorVote| Sequencer::counts(c, s, seq, from, Gave { seal: Some(v.to_bytes()), ..Gave::default() });
@@ -6300,7 +6317,6 @@ mod tests {
             seal: None,
             told: BTreeSet::new(),
             shares: BTreeMap::new(),
-            proofs: BTreeMap::new(),
             given: BTreeMap::new(),
             zero_leak_mode: true,
             sealed_voters: BTreeSet::new(),

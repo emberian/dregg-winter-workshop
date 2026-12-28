@@ -2575,8 +2575,10 @@ pub enum WireMsg {
         /// The member's signature of the batch and all it gives for it (`slots::Given::message`). An answer without one counts for nothing.
         #[serde(default)]
         signature_hex: Option<String>,
-        /// What the lock opens of the public part that was shown with it: `FlowBatchShare::to_bytes`, its `FlowShareProof::to_bytes` where the manifest has the members' keys for that, and
-        /// `tickets::encode_releases`. A share is signed by its seat, and a ticket's keys are checked against the member's column.
+        /// All the member's consecutive Flow seats, in order. Concatenate the fixed-width
+        /// `FlowBatchShare::to_bytes` rows under one `Given` signature. The proof field
+        /// concatenates one `FlowShareProof::to_bytes` per row in the same order (equal
+        /// width within a window). A one-seat reply keeps both original encodings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flow_share_hex: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

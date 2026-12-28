@@ -20,6 +20,8 @@ pub struct PoolEnv {
     /// The prices of the pool's flow curve.
     pub ladder: FlowLadder,
     pub flow_key: Option<FlowEpochKey>,
+    /// Owner of each (unit-weight) Flow share, in genesis roster order.
+    pub flow_seating: Option<crate::slots::Seating>,
     /// The members' keys by which their shares of a sum are checked, where the manifest has them.
     pub flow_checks: Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>,
     /// True when flow clearing runs the `(t, N)` zero-depth-leak clamped price-only MPC instead of full 256-tick `flow_shares_hex`.
@@ -113,6 +115,19 @@ impl PoolEnv {
                 shielded = candidate;
             }
         }
+        let flow_key = g.flow_key()?;
+        let flow_checks = g.flow_share_keys()?;
+        if flow_key.as_ref().is_some_and(|k| !k.opens_any_batch()) && flow_checks.is_none() {
+            return Err("a finite Flow deal needs its committed proof window".into());
+        }
+        let flow_seating = flow_key.as_ref().map(|key| {
+            crate::flow_member::checked_seating(key, m.members.len(), &m.stakes(), 0)
+        }).transpose()?;
+        if flow_seating.as_ref().is_some_and(|s| s.seats.iter().any(|&w| w > 1))
+            && (g.zero_leak_clearing || flow_checks.is_none())
+        {
+            return Err("weighted Flow requires sum clearing and committed share checks".into());
+        }
         Ok(Some(PoolEnv {
             amm: PoolKey { terms, asset: g.usd_asset },
             shielded,
@@ -122,8 +137,9 @@ impl PoolEnv {
             faucet: decode_hex_exact("faucet_pubkey_hex", &g.faucet_pubkey_hex)?,
             pays: [FAUCET_PAYS[0].min(g.faucet_lamports), FAUCET_PAYS[1].min(g.faucet_tokens)],
             ladder: FlowLadder::around(g.pool_lamports, g.pool_tokens),
-            flow_key: g.flow_key()?,
-            flow_checks: g.flow_share_keys()?,
+            flow_key,
+            flow_seating,
+            flow_checks,
             zero_leak_clearing: g.zero_leak_clearing,
             proved: Self::proved_of(g)?,
         }))

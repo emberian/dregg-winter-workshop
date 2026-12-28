@@ -389,7 +389,7 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             .map(|(i, ((tkeys, flow, wmaster), rbook))| {
                 let tree = L1WindowSeatTree::build(&wsetup, &wmaster, 4, first_slab, 1).unwrap();
                 wkeys.roots.push(tree.root());
-                Local { member: i as u32, tickets: tkeys, rounds: rbook, flow, master: wmaster, tree, files: vec![] }
+                Local { member: i as u32, tickets: tkeys, rounds: rbook, flow: vec![flow], master: wmaster, tree, files: vec![] }
             })
             .collect();
         {

@@ -170,9 +170,13 @@ A `FAIL` gives a nonzero exit. Use `status --manifest rollout/network.toml` for 
 
 ## Deal the Flow key on separate hosts
 
-For a pool with up to 128 members, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.
+For a pool with up to 128 Flow shares, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.
 
-The following example uses four seats. Three can open an order sum. All four must finish setup. Use a private TCP network and agree on a fresh attempt name. One host runs a relay, which sees public proofs and encrypted shares.
+Count operators for `--seats`. Each operator joins once. The ceremony assigns each a consecutive range of shares and prints that range, starting at zero and excluding the upper endpoint. It keeps one share per operator when a count gives exactly the same quorums as the stake vote. Otherwise it looks for an allocation of at most 128 shares in which a group can open a sum exactly when its operators hold **more than two thirds** of the stake. Setup stops if it cannot find one. Changing the weights can require a fresh ceremony.
+
+Each operator installs one file containing all its shares. Keep the file intact. When any operator holds several shares, use the full relay exchange. The board and subset relay do not provide this setup. These networks require a share proof for every seat, so they take new orders only within the committed batch window. Plan a new deal before the window runs out. Opening a sum reveals the aggregate demand and supply curves.
+
+The following example uses four equally weighted operators. Three can open an order sum. All four must finish setup. Use a private TCP network and agree on a fresh attempt name. One host runs a relay, which sees public proofs and encrypted shares.
 
 ```sh
 solana-squared flow-ceremony relay --listen 10.0.0.1:7040 --seats 4
@@ -189,7 +193,7 @@ Compare the printed digest across operators through an independent channel. Only
 
 ### Reshare to the next committee
 
-Choose a quorum of old seats in increasing order. The receiving manifest must name the same vault and the agreed receiving roster. Here old seats 0, 1 and 3 each run an old dealer process. All four receiving seats run a new process. A returning operator runs both concurrently. Use the independently agreed previous digest for `PIN`.
+For `--quorum`, list exactly the old threshold of **share numbers** in increasing order. For `--old-dealers`, count **operators** that hold one or more of those numbers. Each such operator runs one old-dealer process with its complete file, even when only some of its shares are selected. The receiving manifest must name the same vault and the agreed receiving roster. Here old seats 0, 1 and 3 each run an old dealer process. All four receiving seats run a new process. A returning operator runs both concurrently. Use the independently agreed previous digest for `PIN`.
 
 ```sh
 solana-squared flow-ceremony relay --listen 10.0.0.1:7040 --seats 4 --old-dealers 3

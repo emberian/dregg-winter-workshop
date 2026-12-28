@@ -159,7 +159,7 @@ impl Plan {
         let locals = secrets.into_iter().zip(books).enumerate().map(|(i, ((tickets, flow, master, files), rounds))| {
             let tree = L1WindowSeatTree::build(&setup, &master, 4, windows.first_slab, 1).unwrap();
             windows.roots.push(tree.root());
-            Local { member: i as u32, tickets, rounds, flow, master, tree, files }
+            Local { member: i as u32, tickets, rounds, flow: vec![flow], master, tree, files }
         }).collect();
         Self { keys, windows, locals, owners, files, registrations }
     }

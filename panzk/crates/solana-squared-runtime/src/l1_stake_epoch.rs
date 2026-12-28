@@ -10,7 +10,6 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::flow_curve::FlowKeyDeal;
 use panzk_zkvm::solana_squared::flow_handover::ceremony::{MAX_SEATS, Member, Operator, Plan, Public};
 use panzk_zkvm::solana_squared::operator::{Step, signed_by, voting_stakes};
-use panzk_zkvm::solana_squared::slot_encrypt::opens;
 
 use crate::l1::{L1Rpc, VaultClient};
 use crate::slots::Seating;
@@ -18,38 +17,55 @@ use crate::terms::{next_entry_of_staked, step_of_staked};
 
 type Key = [u8; 32];
 
-/// How many of the `n` members open a sum of orders, each with one share: more than two thirds of them, or, where they vote for `stakes`, as many as every quorum of the stake has. `None`: with
-/// these stakes no number of equal shares opens for every quorum and for no third.
+/// A single share per operator works exactly when the lightest quorum by
+/// count holds over two thirds and the heaviest smaller set does not.
+/// Averaging all subsets of each size shows that the only possible count
+/// is floor(2n/3) + 1. Do not use the weaker ticket condition here.
 pub(crate) fn threshold(n: usize, stakes: &[u64]) -> Option<usize> {
-    if stakes.is_empty() { Some(FlowKeyDeal::default_supermajority_threshold(n)) } else { opens(n, 0, stakes) }
-}
-
-/// Derive a sound Flow `Seating` (`1..=MAX_SEATS` virtual seats) for `n` operators with optional
-/// unequal stakes: unit seats when `threshold(n, stakes)` exists, or `Seating::by_stake` (up to
-/// [`MAX_SEATS`]) so every `> 2/3` stake quorum opens and no `<= 1/3` stake coalition opens.
-pub(crate) fn seating_for(n: usize, stakes: &[u64]) -> Option<Seating> {
     if !(1..=MAX_SEATS).contains(&n) {
         return None;
     }
-    if let Some(t) = threshold(n, stakes) {
-        return Some(Seating {
-            seats: vec![1; n],
-            threshold: t as u32,
-        });
+    let t = FlowKeyDeal::default_supermajority_threshold(n);
+    if stakes.is_empty() {
+        return Some(t);
     }
-    if stakes.len() != n {
+    if stakes.len() != n || stakes.contains(&0) {
         return None;
     }
-    let total = stakes.iter().try_fold(0u64, |acc, s| acc.checked_add(*s))?;
-    for cap in (n as u32).max(16)..=(MAX_SEATS as u32) {
-        if let Some(s) = Seating::by_stake(cap, stakes) {
-            let sum = s.seats.iter().try_fold(0usize, |acc, &k| acc.checked_add(k as usize))?;
-            if (1..=MAX_SEATS).contains(&sum)
-                && u64::from(s.threshold) * 2 > sum as u64
-                && s.opens(stakes, total)
-                && s.shut(stakes, total)
-            {
-                return Some(s);
+    let mut sorted = stakes.to_vec();
+    sorted.sort_unstable();
+    let sum = |xs: &[u64]| xs.iter().map(|&x| u128::from(x)).sum::<u128>();
+    let twice = 2 * sum(&sorted);
+    (3 * sum(&sorted[..t]) > twice && 3 * sum(&sorted[n - (t - 1)..]) <= twice).then_some(t)
+}
+
+/// The same deterministic allocation at keygen, handover and startup.
+/// Prefer single shares, then small proportional allocations. Rounding only
+/// proposes candidates. The two stake inequalities are checked over *all*
+/// coalitions by Seating::least. If proportional weights fit, the exact
+/// integer allocation occurs at the sum of the weights divided by their gcd.
+/// This bounded search can refuse a roster even if another encoding exists.
+pub(crate) fn seating_for(n: usize, stakes: &[u64]) -> Option<Seating> {
+    if !(1..=MAX_SEATS).contains(&n) || (!stakes.is_empty() && (stakes.len() != n || stakes.contains(&0))) {
+        return None;
+    }
+    let total = stakes.iter().try_fold(0u64, |a, b| a.checked_add(*b))?;
+    if let Some(t) = threshold(n, stakes) {
+        return Some(Seating { seats: vec![1; n], threshold: t as u32 });
+    }
+    let den = u128::from(total);
+    for scale in n..=MAX_SEATS {
+        for bias in [den / 2, 0, den - 1] {
+            let seats: Vec<u32> = stakes.iter().map(|&w| {
+                ((u128::from(w) * scale as u128 + bias) / den).max(1) as u32
+            }).collect();
+            let count = seats.iter().sum::<u32>();
+            if count as usize > MAX_SEATS || count as usize == n {
+                continue;
+            }
+            let allocation = Seating { seats, threshold: 2 * count / 3 + 1 };
+            if allocation.strict_quorum(stakes, total) {
+                return Some(allocation);
             }
         }
     }

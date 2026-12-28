@@ -52,6 +52,7 @@ pub mod credentials;
 pub mod crosschain_solver;
 pub mod demo_seed;
 pub mod flow_claim;
+pub mod flow_member;
 pub mod deploy;
 pub mod placement;
 pub mod doors;

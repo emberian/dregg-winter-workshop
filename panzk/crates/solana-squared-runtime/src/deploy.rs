@@ -1150,7 +1150,8 @@ mod tests {
         let slab = network.ticket_slab.as_ref().expect("multi-seat ticket_slab");
         assert_eq!(slab.roots_hex.len(), 5);
         let flow_key = network.genesis_pool.as_ref().expect("pool").flow_key().unwrap().expect("multi-seat flow_epoch_key");
-        assert_eq!(flow_key.seat_pubkeys.len(), 5);
+        let allocation = crate::flow_member::checked_seating(&flow_key, 5, &network.stakes(), 0).unwrap();
+        assert!(flow_key.num_seats() > 5);
         crate::onion::OnionRoute::of(&network).expect("multi-seat 2-hop seat-vouched relays");
         for n in &h.m.nodes {
             let unit = fs::read_to_string(h.path(&format!("out/units/solana-squared-{}.service", n.unit_name))).unwrap();
@@ -1175,9 +1176,10 @@ mod tests {
             let c = h.config(&n.unit_name);
             let flow_file = c.flow_secret_file.as_ref().expect("committee flow_secret_file");
             assert!(flow_file.exists(), "missing {}", flow_file.display());
-            let secret = panzk_zkvm::solana_squared::flow_curve::FlowSeatSecret::from_bytes(&fs::read(flow_file).unwrap()).unwrap();
-            assert_eq!(u32::from(secret.seat), n.member_index.unwrap());
-            assert!(secret.is_of(&flow_key));
+            let bytes = zeroize::Zeroizing::new(fs::read(flow_file).unwrap());
+            let group = crate::flow_member::decode(&bytes).unwrap();
+            assert!(group.iter().map(|s| u32::from(s.seat)).eq(allocation.of(n.member_index.unwrap())));
+            assert!(group.iter().all(|s| s.is_of(&flow_key)));
             let master = crate::config::load_secret_32(c.member_master_seed_file.as_ref().unwrap()).unwrap();
             crate::tickets::Keys::open(&tickets, &handoff, n.member_index.unwrap(), &master, &Default::default()).unwrap();
         }
