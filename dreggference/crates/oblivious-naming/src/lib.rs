@@ -3799,6 +3799,7 @@ pub mod silent_preonboard;
 pub mod toprf;
 pub mod tree;
 pub mod vpir;
+pub mod web;
 mod wire;
 pub use wire::MAX_TX_BYTES;
 pub use persistence::{PetnameSnapshotError, PETNAME_SNAPSHOT_MAX_BYTES};

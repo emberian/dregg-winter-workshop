@@ -35,6 +35,7 @@ mod tests;
 mod ticket;
 pub mod v4;
 
+pub use crate::web::identity_of as web_identity_of;
 pub use ticket::*;
 pub use v4::{PublicParams as ToprfPublicParams, Seat as ToprfSeat, Share as ToprfSeatShare};
 
@@ -110,7 +111,7 @@ impl ToprfBlindState {
     fn of(p: &ToprfPublicParams, scope: &[u8], input: &[u8], inner: v4::BlindState) -> Self {
         Self {
             scope: v4::scope_tag(scope),
-            web: scope.starts_with(b"WEB:").then(|| web_identity(scope, input)),
+            web: scope.starts_with(b"WEB:").then(|| crate::web::identity(scope, input)),
             epoch: p.epoch(),
             inner,
         }
@@ -180,10 +181,6 @@ impl GlobalToken {
     }
 }
 
-fn web_identity(scope: &[u8], handle: &[u8]) -> [u8; 32] {
-    tshake32(&[b"DRGNAME/WEB/IDENTITY/v1", &(scope.len() as u64).to_le_bytes(), scope, handle])
-}
-
 fn web_key(identity: &[u8; 32], tag: &Digest50) -> Digest50 {
     clamp_digest50_open_domain(tshake50(&[b"DRGNAME/WEB/LOCATOR/v1", identity, tag]))
 }
@@ -191,7 +188,7 @@ fn web_key(identity: &[u8; 32], tag: &Digest50) -> Digest50 {
 /// A site can authorize keys only under its own locator. Revealing the
 /// lookup tag to a verifier does not reveal the independent encryption key.
 pub fn web_name_key(origin: &str, handle: &str, tag: &Digest50) -> Digest50 {
-    web_key(&web_identity(format!("WEB:{origin}").as_bytes(), handle.as_bytes()), tag)
+    web_key(&web_identity_of(origin, handle), tag)
 }
 
 pub struct ToprfClient;
