@@ -114,6 +114,8 @@ mod ledgers;
 mod one_network;
 #[path = "multi_node/legacy_claims.rs"]
 mod legacy_claims;
+#[path = "multi_node/flow_operators.rs"]
+mod flow_operators;
 mod engine {
     pub use panzk_zkvm::solana_squared::operator;
 }
@@ -375,7 +377,7 @@ fn trades_in_the_open(n: &Net) {
 }
 
 /// Two wallets cross at the gateway: the first order waits, for nobody opens the sum of one, and the second clears both.
-fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl Fn() -> Value) {
+fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl Fn() -> Value) -> u64 {
     let usd = PoolEnv::of(n.m()).unwrap().expect("a pool").amm.asset;
     let sk = [0x43; 32];
     let other = Notes { sk, wallet: Wallet::from_seed(&[0x94; 32], &pool5_pk_prf(&sk)) };
@@ -439,6 +441,7 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
     // One buys and the other sells, and each finds its payment by scanning.
     let paid: Vec<String> = has(&other, NATIVE).iter().filter(|c| !had.contains(c)).map(hex::encode).collect();
     assert!(has(w, usd).len() > 1 && !paid.is_empty() && (sold["waits"] == true || paid.iter().any(|c| c == text(&sold["money"]))), "{sold} {paid:?}");
+    seq
 }
 
 /// A ticket and an envelope under it, by HTTP: the slab is the one that `/network` names, and what holds nothing is opened and says so.

@@ -501,10 +501,16 @@ impl Action {
     pub fn run(self) -> Result<(), String> {
         match self {
             Self::Relay { listen, seats, old_dealers, min_dealers, cutoff_secs } => {
+                let listener = TcpListener::bind(listen).map_err(io)?;
+                // With port zero, announce the bound endpoint. A readiness probe would
+                // itself take a place in this one-shot exchange.
+                if listen.port() == 0 {
+                    writeln!(std::io::stdout().lock(), "{}", listener.local_addr().map_err(io)?).map_err(io)?;
+                }
                 if min_dealers > 0 {
-                    relay_once_subset(TcpListener::bind(listen).map_err(io)?, seats, old_dealers, min_dealers, Duration::from_secs(cutoff_secs))
+                    relay_once_subset(listener, seats, old_dealers, min_dealers, Duration::from_secs(cutoff_secs))
                 } else {
-                    relay_once(TcpListener::bind(listen).map_err(io)?, seats, old_dealers)
+                    relay_once(listener, seats, old_dealers)
                 }
             }
             Self::Board { network, board_dir, attempt, out_dir, identity, previous, pin } => {
