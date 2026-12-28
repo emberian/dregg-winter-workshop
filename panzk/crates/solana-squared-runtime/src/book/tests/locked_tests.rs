@@ -175,26 +175,43 @@ fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
     let mut s = Sealed::new(None, 1);
     let idle = Arc::new(Brain::load(Brain::letters().parts().0.to_vec(), vec![]).unwrap());
     let terms = agent::Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 2, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None, beacon: agent::Beacon { depth: 6, roots: vec![[1, 2, 3, 4]] } };
-    let makes = |brain: Option<BrainWire>| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(idle.digest()).to_bytes()), number: 0, brain };
+    let create = |mind: &Mind, brain: Option<BrainWire>, number| MempoolAction::AgentCreate {
+        terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number, brain,
+    };
+    let installed = crate::agent::rebalancer().unwrap();
+    assert_ne!(idle.digest(), installed.digest());
+    assert!(s.t.state.brains.is_empty() && s.t.state.agents.is_empty());
     let (slbc, slrn) = idle.parts();
     let brings = BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
-    s.t.sequencer.world.agents.brains.insert(idle.digest(), idle.clone());
-    let (without, with) = (s.public(vec![makes(None)]), s.public(vec![makes(Some(brings))]));
-    let a = s.locked(&without, &[]);
-    assert!(a.results[0].as_ref().unwrap_err().contains("a brain that the network does not have"), "{:?}", a.results);
-    // On L1ZkProof, Mind::Vk is refused by name and leaves no remembered brain in state, while a
-    // Mind::Reflex SovereignBook agent is admitted deterministically under its boundKey with 0 Floor claims.
-    let b = s.locked(&with, &[]);
-    assert!(b.results[0].as_ref().unwrap_err().contains("has a reflex"), "{:?}", b.results);
-    assert!(s.t.sequencer.world.agents.brains.is_empty() && s.t.member.world.agents.brains.is_empty());
-    let reflex_create = s.public(vec![MempoolAction::AgentCreate {
-        terms_hex: hex::encode(terms.to_bytes()),
-        mind_hex: hex::encode(crate::agent::answers(128, 100).to_bytes()),
-        number: 1,
-        brain: None,
-    }]);
-    let b_reflex = s.locked(&reflex_create, &[]);
-    assert!(b_reflex.results[0].is_ok(), "{:?}", b_reflex.results);
+
+    // Only the proposer remembers the stale brain, afresh for each replay.
+    // An unknown pin and plain circuit bytes fail at different admission checks.
+    for (brain, reason) in [
+        (None, "no room or no installed brain for this pin"),
+        (Some(brings), "comes with its verifier.desc"),
+    ] {
+        assert!(s.t.member.world.agents.brain(&idle.digest()).is_none());
+        s.t.sequencer.world.agents.brains.insert(idle.digest(), idle.clone());
+        let public = s.public(vec![create(&Mind::Vk(idle.digest()), brain, 0)]);
+        let a = s.locked(&public, &[]);
+        assert!(a.results[0].as_ref().unwrap_err().contains(reason), "{:?}", a.results);
+        assert!(a.after.brains.is_empty() && a.after.agents.is_empty());
+        assert!(s.t.sequencer.world.agents.brains.is_empty() && s.t.member.world.agents.brains.is_empty());
+    }
+
+    // Both registered kinds create a proof-bound account without a floor claim.
+    let host = &s.t.member.world.agents;
+    let reflex = host.shape.unwrap();
+    let brain = host.brain_shape.unwrap();
+    assert_ne!(reflex, brain);
+    for (mind, shape) in [(crate::agent::answers(128, 100), reflex), (Mind::Vk(installed.digest()), brain)] {
+        let key = crate::agent::home(&terms, &mind, 1, Some(shape));
+        let public = s.public(vec![create(&mind, None, 1)]);
+        let a = s.locked(&public, &[]);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert_eq!(a.after.agents[&key].agent.mind, mind);
+        assert!(a.batch.claims().is_empty());
+    }
 }
 
 /// A blind order pays for the trace bits of what it holds, a payload of its own kind as an action.

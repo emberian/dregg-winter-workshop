@@ -2,7 +2,7 @@
 //! One letter, one episode, two asset deliveries and one Soonvar promise.
 use super::*;
 use panzk_zkvm::solana_squared::{
-    Deposit, agent::{Amount, AssetCap, Does, Letter, Mind, Move, Opening, Rule, Whom, store_key}, basket_market::Store,
+    Deposit, evidence::Proof, agent::{Amount, AssetCap, Does, Letter, Mind, Move, Opening, Rule, Whom, store_key}, basket_market::Store,
 };
 use solana_squared_node::{
     agent::{DESK_LAMPORTS, home, shown}, book::Draft, markets::holding,
@@ -25,9 +25,11 @@ impl Pair {
     }
 
     fn episode_batch(&mut self, entries: &[Entry], actions: Vec<MempoolAction>) -> Vec<Value> {
+        let moves = actions.iter().filter(|a| matches!(a, MempoolAction::AgentMove { .. })).count();
         let a = self.batch(entries, actions);
         let proofs: Vec<_> = a.proofs.iter().map(|proof|
             decode_claim_proof(&encode_claim_proof(proof).unwrap()).unwrap()).collect();
+        assert_eq!(proofs.iter().filter(|p| matches!(p, Proof::Agent(_))).count(), moves);
         self.member.prepare(a.batch.claims().iter().zip(&proofs)).unwrap();
         assert!(step::claims::stripped(&self.member.world, &self.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
         a.results.into_iter().map(Result::unwrap).collect()
@@ -77,10 +79,7 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     let network = m.cipherclerk_network_json().unwrap();
     assert_eq!(network["settledBy"], "proof");
     assert!(network.get("agents").is_none());
-    for replica in [&mut n.maker, &mut n.member] {
-        assert!(replica.proved && replica.claimless);
-        replica.claimless = false;
-    }
+    assert!(network.get("agentBrainShape").is_none() && network.get("agentBrainPin").is_none());
     let cfg = m.genesis_markets.as_ref().unwrap();
     let (a, b) = (cfg.goods[0].asset, cfg.goods[1].asset);
     let house = load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap();
@@ -89,7 +88,6 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     let deposit = |(to, amount)| Entry { of: Deposit::value(amount, solana_key(&to)), brings: vec![] };
     let mut funding = cfg.deposits().unwrap();
     funding.push(m.genesis_agent.as_ref().unwrap().deposit().unwrap());
-    n.episode_batch(&funding.into_iter().map(deposit).collect::<Vec<_>>(), vec![]);
 
     let template = n.state.agents.values().next().unwrap();
     let mut terms = template.terms.clone();
@@ -104,6 +102,20 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     let make = MempoolAction::AgentCreate {
         terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 42, brain: None,
     };
+    // The unmodified proof environment must refuse this very agent.
+    let mut draft = Draft::new(&mut n.maker, &n.state, &[]).unwrap();
+    let why = draft.offer(&mut n.maker, make.clone().into()).unwrap_err();
+    assert!(why.contains("manifest names no proof of an agent's moves"), "{why}");
+
+    // Switch only these in-memory replicas to native evidence. Leaving
+    // proved set would still require a proof for each unshaped leg.
+    for replica in [&mut n.maker, &mut n.member] {
+        assert!(replica.proved && replica.claimless);
+        assert!(replica.world.agents.shape.is_none() && replica.world.agents.brain_shape.is_none());
+        replica.claimless = false;
+        replica.proved = false;
+    }
+    n.episode_batch(&funding.into_iter().map(deposit).collect::<Vec<_>>(), vec![]);
     let account = |number| MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(addr(&alice))), commitment: COMMITMENT,
         number, signer_pubkey_hex: Some(hex::encode(addr(&alice))) };
     n.episode_batch(&[], vec![make, account(0), account(b)]);
