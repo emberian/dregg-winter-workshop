@@ -182,6 +182,9 @@ EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
 STAGE_SEED_CMD="${STAGE_SEED_CMD:-}"
 PLAYWRIGHT_NODE_MODULES="${PLAYWRIGHT_NODE_MODULES:-$HOME/tools/playwright/node_modules}"
 PLAYWRIGHT_SHOTS="${PLAYWRIGHT_SHOTS:-}"
+# The seconds that an act of the visitor's test may take, apart from what waits for Solana to check a proof, and the acts that `acts` tests.
+VISITOR_LIMIT="${SSQ_VISITOR_LIMIT:-60}"
+ACTS="${SSQ_ACTS:-launch studio agent}"
 # The two browser gates import TypeScript and Vite 7: Node 22.18 or later, and `npm ci` done in dreggference/web beside the scripts.
 NODE_BIN="${SSQ_NODE:-node}"
 
@@ -193,7 +196,7 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   deploy        From nothing to a staged network that passed its gates: files of the release, network,
-                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, journey, maker, playwright and stranger. What is
+                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, journey, maker, visitor and acts. What is
                 done is not done again, so after a break the same command goes on. It never swaps.
                 What follows `--` goes to `bootstrap`.
   teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` all SOL
@@ -227,10 +230,12 @@ Subcommands:
                 SSQ_REFILL_KEY, within SSQ_REFILL_LAMPORTS_A_DAY in any 24 hours. `swap` writes it down as a timer,
                 `solana2-refill.timer`, and does not switch it on.
   journey       Check accounts and exits. Flow and tickets depend on the manifest.
-  playwright    Run `dreggference/web/scripts/demo-flow-e2e.mjs` in real Chromium
-                with unpacked wallet-ext against the staged front & onion gateway.
-  stranger      Run `dreggference/web/scripts/stranger-journey-e2e.mjs` in a blank
-                incognito Chromium browser (zero extension) against the staged front.
+  visitor       The test that decides: `dreggference/web/scripts/visitor.mjs`, two blank browsers through everything
+                that the overview offers, against the staged front. Red names the act that did not come to its end. The seconds
+                of each act are in net-<rev>/visitor.json. The funder sends the visitor 0.2 SOL on Devnet.
+  acts          The browser tests of what else the page offers: a token launched and traded, a piece minted in the
+                studio and given away by a name, a letter to an agent. SSQ_ACTS names them (default: "launch studio agent").
+                What they make stays on the network. `swap` does not ask for them.
   sync-manifest Export public `dreggference/web/ops/network/devnet.toml` and update
                 `dreggference/web/ops/network/devnet.json` from `net-<rev>/network.toml`.
   swap          Cut over live `net-fi`, `bin/current`, `web/current`, units
@@ -256,7 +261,7 @@ Subcommands:
 
 Safety Flags:
   --dry-run                   Default. Print planned commands/configs; mutate nothing.
-  --execute-stage             Allow executing staging commands (`program`..`playwright`).
+  --execute-stage             Allow executing staging commands (`program`..`acts`).
   --confirm-public-cutover    Required with `--execute-stage` for `swap`, `upgrade` and `back`.
 
 Options:
@@ -1439,7 +1444,7 @@ cmd_stage() {
       return
     fi
     # Whatever a gate said was of another front, page or binary.
-    rm -f -- "$NET_DIR/.stage-id" "$NET_DIR/.playwright-ok" "$DONE/stranger"
+    rm -f -- "$NET_DIR/.stage-id" "$NET_DIR/.visitor-ok" "$DONE"/act-*
     stop_staged ssqnew-front ssqnew-explorer ssqnew-faucet
   fi
 
@@ -1637,9 +1642,9 @@ net, binary, web, app = map(pathlib.Path, [net, binary, web, app])
 front = tomllib.loads((net / "front-stage.toml").read_text())
 if front["web_root"] != str(web) or front["bind_addr"] != bind or not (web / "index.html").is_file():
     sys.exit("the staged front must serve the selected web release")
-files = [binary, net / "node.env", *net.glob("*.toml"), app / "scripts/demo-flow-e2e.mjs",
-         app / "scripts/demo-checks.mjs", app / "wallet-ext/build.mjs"]
-for root in [web, app / "wallet-ext/src", app / "src/wasm"]:
+files = [binary, net / "node.env", *net.glob("*.toml"), app / "scripts/visitor.mjs",
+         app / "scripts/first-visit-funding.mjs", app / "scripts/demo-checks.mjs"]
+for root in [web]:
     files.extend(f for f in root.rglob("*") if f.is_file())
 for path in sorted(files):
     with path.open("rb") as f:
@@ -1657,480 +1662,50 @@ check_gate_tools() {
   [[ -d "$PLAYWRIGHT_NODE_MODULES/playwright" ]] || die "no Playwright in $PLAYWRIGHT_NODE_MODULES: name its node_modules in PLAYWRIGHT_NODE_MODULES"
 }
 
-cmd_playwright() {
-  local script="$REPO_ROOT/dreggference/web/scripts/demo-flow-e2e.mjs"
-  local stage_url="http://$STAGE_BIND_ADDR" onion_url="http://$STAGE_ONION_GW_ADDR" identity
-  local stamp="$NET_DIR/.playwright-ok"
-  if [[ "$EXECUTE" == 1 ]]; then
-    rm -f -- "$stamp"
-    [[ -n "$WEB_TAG" ]] || die "playwright requires --web"
-    check_gate_tools
-    identity="$(gate_identity "$WEB_TAG")"
-    printf '%s\n' "$identity" | cmp -s - "$NET_DIR/.stage-id" || die "restart stage with the selected release"
-    check_front "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR"
-    require_active ssqnew-relay-first ssqnew-relay-second ssqnew-onion-gateway ssqnew-front
-  fi
-  (( ${#EXTRA_ARGS[@]} == 0 )) || die "release gate does not accept forwarded arguments"
-  local pw_args=("$NODE_BIN" "$script" --stage-url "$stage_url" --node-url "$stage_url/node" --onion-url "$onion_url")
-  if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then pw_args+=(--shots "$PLAYWRIGHT_SHOTS"); fi
-  if [[ "$EXECUTE" == 1 ]]; then
-    NODE_PATH="$PLAYWRIGHT_NODE_MODULES" "${pw_args[@]}"
-    gate_identity "$WEB_TAG" | cmp -s - <(printf '%s\n' "$identity") || die "release changed during gate"
-    printf '%s\n' "$identity" | write_file_or_preview "$stamp" 600
-  else
-    printf '[dry-run] %s\n' "$(quote_cmd "${pw_args[@]}")"
-  fi
+# What every browser test of the staged network asks before it begins.
+check_staged_page() {
+  [[ -n "$WEB_TAG" ]] || die "$SUBCMD requires --web"
+  check_gate_tools
+  gate_identity "$WEB_TAG" | cmp -s - "$NET_DIR/.stage-id" || die "restart stage with the selected release"
+  check_front "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR"
 }
 
-cmd_stranger() {
-  local script="$REPO_ROOT/dreggference/web/scripts/stranger-journey-e2e.mjs"
-  local stage_url="http://$STAGE_BIND_ADDR"
-  local sw_args=("$NODE_BIN" "$script" --site "$stage_url" --node "$stage_url/node" --require-flow)
-  if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then
-    sw_args+=(--shots "$PLAYWRIGHT_SHOTS")
-  fi
-  sw_args+=(${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
-
-  if [[ "$EXECUTE" -eq 1 ]]; then
-    check_gate_tools
-    [[ -r "$script" ]] || die "missing incognito stranger Playwright script: $script"
-    NODE_PATH="$PLAYWRIGHT_NODE_MODULES" STAGE_URL="$stage_url" "${sw_args[@]}"
-    is_done stranger
-    note "Incognito zero-extension stranger journey passed against $stage_url"
-  else
-    printf '[dry-run] NODE_PATH=%s STAGE_URL=%s %s\n' \
-      "$PLAYWRIGHT_NODE_MODULES" "$stage_url" "$(quote_cmd "${sw_args[@]}")"
-  fi
-}
-
-# The units of the public network are this script's: every one that the swap starts is written by it, from `bin/current` and `net-fi`.
-# A host that ran earlier releases has units and drop-ins that name other binaries (a front at `bin/door`, a faucet at `bin/faucet`,
-# a sequencer held to one build by a drop-in), and a network started on those runs the old programs.
-render_node_unit() {
-  cat <<EOF
-[Unit]
-Description=Solana² Devnet node %i
-Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=exec
-EnvironmentFile=${DEPLOY_DIR}/net-fi/node.env
-ExecStart=${DEPLOY_DIR}/bin/current/solana-squared node --config ${DEPLOY_DIR}/net-fi/%i.toml
-Restart=always
-RestartSec=2
-TimeoutStopSec=30
-LimitNOFILE=65536
-MemoryMax=${NODE_MEMORY_MAX}
-UMask=0077
-NoNewPrivileges=true
-StandardOutput=append:${DEPLOY_DIR}/net-fi/logs/%i.log
-StandardError=append:${DEPLOY_DIR}/net-fi/logs/%i.log
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-# NAME DESCRIPTION WITH_NODE_ENV ARGUMENTS...: a service of the public network beside its nodes.
-render_side_unit() {
-  local name="$1" what="$2" env="$3"
-  shift 3
-  cat <<EOF
-[Unit]
-Description=Solana² Devnet: ${what}
-After=network-online.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=exec
-EOF
-  if [[ "$env" == 1 ]]; then printf 'EnvironmentFile=%s/net-fi/node.env\n' "$DEPLOY_DIR"; fi
-  if [[ "$name" == front ]]; then printf 'Environment=%s\n' "$FRONT_ENV"; fi
-  cat <<EOF
-ExecStart=${DEPLOY_DIR}/bin/current/solana-squared $*
-Restart=always
-RestartSec=2
-LimitNOFILE=65536
-MemoryMax=2G
-UMask=0077
-NoNewPrivileges=true
-StandardOutput=append:${DEPLOY_DIR}/net-fi/logs/${name}.log
-StandardError=append:${DEPLOY_DIR}/net-fi/logs/${name}.log
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-# The explorer's index is the staged one, beside the network it is of: an index of the network before would answer for this one.
-install_public_units() {
-  local r1_addr="$1" r1_key="$2" r2_addr="$3" door_addr="$4" net="$DEPLOY_DIR/net-fi"
-  render_node_unit | write_file_or_preview "$UNITS/solana2@.service" 644
-  render_side_unit front "the site and the node's public door" 0 front --config "$net/front.toml" \
-    | write_file_or_preview "$UNITS/solana2-front.service" 644
-  render_side_unit faucet "test lamports for accounts that ask" 1 faucet --network "$net/network.toml" --key-file "$net/keys/faucet.key" \
-    --ledger "$net/faucet-paid.txt" --bind-addr "$PUBLIC_FAUCET_ADDR" --here 20000000 --above 3000000 --daily 50 \
-    | write_file_or_preview "$UNITS/solana2-faucet.service" 644
-  render_side_unit explorer "the explorer's index" 1 explorer --network "$net/network.toml" --data "$net/explorer" --bind-addr "$PUBLIC_EXPLORER_ADDR" \
-    | write_file_or_preview "$UNITS/solana2-explorer.service" 644
-  render_relay_unit "second" "$r2_addr" "$door_addr" "$r1_key" | write_file_or_preview "$UNITS/solana2-relay-second.service" 644
-  render_relay_unit "first" "$r1_addr" "$r2_addr" "" | write_file_or_preview "$UNITS/solana2-relay-first.service" 644
-  local watch_args=() maker_args=()
-  maker_command "$net"
-  render_side_unit maker "a private order that stands for visitors" 1 "${maker_args[@]}" \
-    | sed 's/^Restart=always$/Restart=on-failure\nRestartForceExitStatus=SIGTERM/; s/^RestartSec=2$/RestartSec=30/; s/^MemoryMax=2G$/MemoryMax=4G/' \
-    | write_file_or_preview "$UNITS/solana2-maker.service" 644
-  write_tell_file
-  watch_command "$net"
-  render_side_unit watch "a watch over the network" 1 "${watch_args[@]}" \
-    | if somebody_is_told; then sed 's/^StartLimitIntervalSec=0$/&\nOnFailure=solana2-watch-died.service/'; else cat; fi \
-    | write_file_or_preview "$UNITS/solana2-watch.service" 644
-  if somebody_is_told; then
-    render_watch_died_unit "$DEPLOY_DIR/bin/current/solana-squared" "$net/logs/watch.log" "${watch_args[@]}" \
-      | write_file_or_preview "$UNITS/solana2-watch-died.service" 644
-  fi
-  install_refill_units "$net"
-  printf '[Service]\nMemoryMax=%s\n' "$PROVER_MEMORY_MAX" \
-    | write_file_or_preview "$UNITS/solana2@prover-0.service.d/memory.conf" 644
-}
-
-render_relay_unit() {
-  local which="$1" bind_addr="$2" next_addr="$3" ingress_key="${4:-}"
-  local extra=""
-  [[ -n "$ingress_key" ]] && extra=" --ingress-key $ingress_key"
-  cat <<EOF
-[Unit]
-Description=Solana² Devnet HORNET relay (${which})
-Wants=network-online.target
-After=network-online.target
-StartLimitIntervalSec=0
-
-[Service]
-Type=exec
-ExecStart=${DEPLOY_DIR}/bin/current/solana-squared onion-relay --key-file ${DEPLOY_DIR}/net-fi/keys/relay-${which}.key --bind-addr ${bind_addr} --next ${next_addr}${extra}
-Restart=always
-RestartSec=2
-LimitNOFILE=65536
-MemoryMax=1G
-UMask=0077
-NoNewPrivileges=true
-StandardOutput=append:${DEPLOY_DIR}/net-fi/logs/relay-${which}.log
-StandardError=append:${DEPLOY_DIR}/net-fi/logs/relay-${which}.log
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-prepare_manifest() {
-  local dir="$1"
-  "$BIN" manifest --manifest "$NET_DIR/network.toml" --out "$dir/devnet.toml"
-  cp "$PUBLISH/devnet.json" "$dir/devnet.json"
-  python3 -I - "$dir/devnet.toml" "$dir/devnet.json" "$PUBLIC_URL" <<'PY'
-import json, sys, tomllib
-
-ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-def b58(hex_s):
-    raw = bytes.fromhex(hex_s.strip())
-    n = int.from_bytes(raw, "big")
-    out = []
-    while n > 0:
-        n, r = divmod(n, 58)
-        out.append(ALPHABET[r])
-    pad = len(raw) - len(raw.lstrip(b"\x00"))
-    return ("1" * pad) + "".join(reversed(out))
-
-manifest_path, json_path, public_url = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(manifest_path, "rb") as f:
-    m = tomllib.load(f)
-with open(json_path, "r", encoding="utf-8") as f:
-    doc = json.load(f)
-
-ex = m.get("execution", {})
-room_raw = str(ex.get("room", "open"))
-room_name, _, key_keccak = room_raw.partition(":")
-if m["light_client_url"] != public_url or m["sequencer_url"] != public_url:
-    sys.exit("manifest does not point at the public front")
-ssq = doc.setdefault("solana_squared", {})
-for stale in ("relays", "exit_verifier", "producers", "stake_program_id", "decider_program_id", "force_window"):
-    ssq.pop(stale, None)
-custody = m.get("custody")
-if custody:
-    ssq["stake_program_id"] = b58(bytes(custody["stake"]).hex())
-    ssq["decider_program_id"] = b58(bytes(custody["decider"]).hex())
-    ssq["force_window"] = custody["force_window"]
-elif m.get("genesis_pool"):
-    ssq["exit_verifier"] = b58(m["genesis_pool"]["exit_verifier_hex"])
-ssq["tickets"] = m["ticket_slab"]["tickets"]
-ssq["name"] = m.get("name", ssq.get("name", "Solana² Devnet"))
-ssq["rpc"] = m.get("l1_rpc_url", "https://api.devnet.solana.com")
-ssq["program_id"] = b58(m["program_id_hex"])
-if m.get("trampoline_program_id_hex"):
-    ssq["trampoline_program_id"] = b58(m["trampoline_program_id_hex"])
-ssq["vault"] = b58(m["vault_address_hex"])
-ssq["token_mint"] = b58(m["dregg_mint_hex"])
-ssq["operator"] = b58(m["operator_pubkey_hex"])
-ssq["committee"] = [b58(mem["ed25519_pubkey_hex"]) for mem in m.get("members", [])]
-if m.get("producers", {}).get("list"):
-    ssq["producers"] = [
-        {"pubkey": b58(p["ed25519_pubkey_hex"]), "stake": p["stake"]}
-        for p in m["producers"]["list"]
-    ]
-ssq["execution"] = {
-    "mode": ex.get("mode", "l1-zk-proof"),
-    "room": room_name,
-    **({"key_keccak256": key_keccak} if key_keccak else {}),
-}
-ssq["profile"] = m.get("profile", "everyday80")
-ssq["lease_slots"] = m.get("lease_slots")
-ssq["unbond_slots"] = m.get("unbond_slots")
-ssq["wind_slots"] = m.get("wind_slots")
-ssq["ticket_bits"] = m.get("ticket_bits")
-ssq["chain"] = m.get("chain_digest_hex")
-ssq["instance"] = m.get("step_instance_hex")
-ssq["anchor"] = m.get("handoff_hex")
-ssq["node"] = m.get("public_url") or public_url
-ssq["first_epoch_batches"] = m.get("first_epoch_seqs")
-ssq["epoch_batches"] = m.get("max_seqs_per_epoch")
-if m.get("relays"):
-    ssq["relays"] = {
-        "first_seat": m["relays"]["first"]["seat"],
-        "second_seat": m["relays"]["second"]["seat"],
-    }
-
-with open(json_path, "w", encoding="utf-8") as f:
-    json.dump(doc, f, indent=2)
-    f.write("\n")
-PY
-}
-
-# Replace files and links by rename in the destination directory. The services
-# are stopped across the set of pointer changes. Each original is kept for back.
-replace_file() {
-  local tmp
-  tmp="$(mktemp "$2.next.XXXXXXXX")"
-  cp -p -- "$1" "$tmp"
-  mv -Tf -- "$tmp" "$2"
-}
-
-replace_link() {
-  ln -s -- "$1" "$2.next.$$"
-  mv -Tf -- "$2.next.$$" "$2"
-}
-
-publish_manifest() {
-  replace_file "$1/devnet.toml" "$PUBLISH/devnet.toml"
-  replace_file "$1/devnet.json" "$PUBLISH/devnet.json"
-}
-
-cmd_sync_manifest() (
-  if [[ "$EXECUTE" == 0 ]]; then
-    run_cmd "$BIN" manifest --manifest "$NET_DIR/network.toml" --out "$NET_DIR/export-preview/devnet.toml"
-    note "validate both exports before publishing to $PUBLISH"
+cmd_visitor() {
+  local stage_url="http://$STAGE_BIND_ADDR" stamp="$NET_DIR/.visitor-ok" identity
+  (( ${#EXTRA_ARGS[@]} == 0 )) || die "the visitor's test takes no arguments"
+  local args=("$NODE_BIN" "$REPO_ROOT/dreggference/web/scripts/visitor.mjs" --site "$stage_url" --report "$NET_DIR/visitor.json" --limit "$VISITOR_LIMIT")
+  if [[ -n "$PLAYWRIGHT_SHOTS" ]]; then args+=(--shots "$PLAYWRIGHT_SHOTS"); fi
+  if [[ "$EXECUTE" != 1 ]]; then
+    printf '[dry-run] NODE_PATH=%s VISITOR_FUNDER_KEY=%s VISITOR_SOLANA=%s %s\n' "$PLAYWRIGHT_NODE_MODULES" "$FUNDER_KEY" "$SOLANA_CMD" "$(quote_cmd "${args[@]}")"
     return
   fi
-  local dir
-  dir="$(mktemp -d "$NET_DIR/.export.XXXXXXXX")"
-  trap 'rm -rf -- "$dir"' EXIT
-  prepare_manifest "$dir"
-  cp -p "$PUBLISH/devnet.toml" "$dir/old.toml"
-  trap 'replace_file "$dir/old.toml" "$PUBLISH/devnet.toml"; rm -rf -- "$dir"' EXIT
-  publish_manifest "$dir"
-  trap - EXIT
-  rm -rf -- "$dir"
-)
-
-active_units() {
-  systemctl --user --no-pager --plain --no-legend --type=service,timer --state=active list-units 'solana2*' | awk '{print $1}'
+  rm -f -- "$stamp"
+  check_staged_page
+  identity="$(cat "$NET_DIR/.stage-id")"
+  NODE_PATH="$PLAYWRIGHT_NODE_MODULES" VISITOR_FUNDER_KEY="$FUNDER_KEY" VISITOR_SOLANA="$SOLANA_CMD" "${args[@]}" || die "a visitor does not get through"
+  gate_identity "$WEB_TAG" | cmp -s - <(printf '%s\n' "$identity") || die "release changed during the test"
+  printf '%s\n' "$identity" | write_file_or_preview "$stamp" 600
 }
 
-# The unit files and drop-in directories of the public network, and the links by which some of them start with the machine: services by one target, and the refill's timer by the other.
-public_unit_paths() {
-  [[ -d "$UNITS" ]] || return 0
-  find "$UNITS" -mindepth 1 -maxdepth 1 -name 'solana2*' ! -name '*.tmp.*' ! -name '*.next.*' -printf '%f\n' | LC_ALL=C sort
-}
-public_wants() {
-  [[ -d "$UNITS" ]] || return 0
-  find "$UNITS" -mindepth 2 -maxdepth 2 -type l -path '*.target.wants/solana2*' -printf '%P\n' | LC_ALL=C sort
-}
-
-# Units and boot links of the release that is leaving go into the rollback directory, never away: `back` and a failed swap put the saved ones in their place.
-set_aside_units() {
-  local to file
-  to="$(mktemp -d "$BACKUP/set-aside.XXXXXXXX")"
-  mkdir "$to/units" "$to/wants"
-  while IFS= read -r file; do
-    mv -- "$UNITS/$file" "$to/units/$file"
-  done < <(public_unit_paths)
-  while IFS= read -r file; do
-    mkdir -p "$to/wants/${file%/*}"
-    mv -- "$UNITS/$file" "$to/wants/$file"
-  done < <(public_wants)
-}
-
-snapshot() {
-  local file
-  for file in net-fi bin/current bin/door web/current; do
-    [[ -L "$DEPLOY_DIR/$file" ]] || die "expected a symlink at $DEPLOY_DIR/$file"
+cmd_acts() {
+  local stage_url="http://$STAGE_BIND_ADDR" web="$REPO_ROOT/dreggference/web/scripts" act args
+  [[ "$EXECUTE" != 1 ]] || check_staged_page
+  for act in $ACTS; do
+    case "$act" in
+      launch) args=("$NODE_BIN" "$web/launch-walk.mjs") ;;
+      studio|agent) args=("$NODE_BIN" --test --test-reporter=spec "--test-name-pattern=^$act:" "$web/demo-journeys.test.mjs") ;;
+      *) die "unknown act $act in SSQ_ACTS: launch, studio or agent" ;;
+    esac
+    if [[ "$EXECUTE" != 1 ]]; then
+      printf '[dry-run] DEMO_ONLY=%s DEMO_SITE=%s %s\n' "$act" "$stage_url" "$(quote_cmd "${args[@]}")"
+    elif was_done "act-$act"; then
+      note "act $act: done before"
+    else
+      ( cd "$REPO_ROOT/dreggference/web" && NODE_PATH="$PLAYWRIGHT_NODE_MODULES" DEMO_ONLY="$act" DEMO_SITE="$stage_url" DEMO_NODE="$stage_url/node" DEMO_PATIENCE_MS=900000 "${args[@]}" ) || die "the act $act did not come to its end"
+      is_done "act-$act"
+      note "act $act: green"
+    fi
   done
-  mkdir -p "$BACKUP/bin" "$BACKUP/web"
-  for file in net-fi bin/current bin/door web/current; do
-    readlink "$DEPLOY_DIR/$file" > "$BACKUP/$file"
-  done
-  active_units > "$BACKUP/services"
-  cp -p "$PUBLISH"/devnet.{toml,json} "$BACKUP/"
-  cp -p "$NET_DIR/sequencer.toml" "$BACKUP/"
-  mkdir -p "$BACKUP/units" "$BACKUP/wants"
-  while IFS= read -r file; do
-    [[ ! -L "$UNITS/$file" ]] || die "unexpected linked unit: $file"
-    cp -a -- "$UNITS/$file" "$BACKUP/units/$file"
-  done < <(public_unit_paths)
-  while IFS= read -r file; do
-    mkdir -p "$BACKUP/wants/${file%/*}"
-    cp -a -- "$UNITS/$file" "$BACKUP/wants/$file"
-  done < <(public_wants)
-  touch "$BACKUP/ready"
-}
-
-# The network that ran before a swap, going on beside the new one. Its units have names of their own, so that nothing that goes over `solana2*` takes them for this network's,
-# and name its directory and its binaries themselves, for `net-fi` and `bin/current` are the new network's. The same node must never run twice, for two of it would sign twice:
-# its units under the old names are stopped before these start, and these before the old ones start again.
-before_units() {
-  systemctl --user --no-pager --plain --no-legend --all list-units 'ssqbefore*' | awk '{print $1}'
-  if [[ -d "$UNITS/default.target.wants" ]]; then find "$UNITS/default.target.wants" -maxdepth 1 -name 'ssqbefore*' -printf '%f\n'; fi
-}
-
-stop_before() {
-  local unit
-  while IFS= read -r unit; do
-    if [[ -n "$unit" ]]; then systemctl --user stop "$unit"; systemctl --user --quiet disable "$unit"; fi
-  done < <(before_units | LC_ALL=C sort -u)
-  if [[ -d "$UNITS" ]]; then find "$UNITS" -mindepth 1 -maxdepth 1 -name 'ssqbefore*' -exec rm -r -- {} +; fi
-  systemctl --user daemon-reload
-}
-
-# Asked before anything is stopped: the old network's directory, and that nothing of it stands in the new one's way.
-check_before() {
-  local old
-  [[ -z "$(before_units)" ]] || die "a network stands at /before already: \`end-before\` ends it"
-  [[ -n "$KEEP_BEFORE" ]] || return 0
-  old="$(realpath -e "$DEPLOY_DIR/net-fi")"
-  [[ -s "$DEPLOY_DIR/web/$KEEP_BEFORE/index.html" ]] || die "no page $DEPLOY_DIR/web/$KEEP_BEFORE for the network at /before"
-  [[ -f "$UNITS/solana2@.service" ]] || die "the network that runs has no unit solana2@.service to go on by"
-  ! grep -lE '/(net-fi|bin/(current|door))/' "$old"/*.toml "$old/node.env" >&2 || die "these files of the old network name links that the swap changes"
-  python3 -I - "$old" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR" "$NET_DIR" <<'PY'
-import glob, sys, tomllib
-old, *new, net = sys.argv[1:]
-addr = lambda u: u.split("//")[-1].rstrip("/")
-f = tomllib.load(open(old + "/front.toml", "rb"))
-binds = lambda d: {t["bind_addr"] for t in (tomllib.load(open(p, "rb")) for p in glob.glob(d + "/*.toml") if not p.rsplit("/", 1)[1].startswith("front")) if "bind_addr" in t}
-used = binds(old) | ({addr(f["explorer"])} if f.get("explorer") else set())
-both = used & (set(new) | binds(net))
-if both:
-    sys.exit(f"the network that goes on at /before listens at {', '.join(sorted(both))}, and so would the new one: choose other addresses")
-PY
-}
-
-# From the units that `set_aside_units` saved. Its faucet does not come along, and Solana's RPC is asked for its wallets by the new network's faucet, which is on the same cluster.
-start_before() {
-  local old="$1" vault file name to unit units=() n
-  while IFS= read -r file; do
-    case "$file" in solana2@.service|solana2@*.service.d|solana2-explorer.service|solana2-explorer.service.d|solana2-relay-*) ;; *) continue ;; esac
-    to="$UNITS/ssqbefore${file#solana2}"
-    cp -a -- "$BACKUP/units/$file" "$to"
-    while IFS= read -r name; do
-      python3 -I - "$name" "$old" "$DEPLOY_DIR" "$(cat "$BACKUP/bin/current")" "$(cat "$BACKUP/bin/door")" <<'PY'
-import pathlib, re, sys
-p, old, deploy, current, door = sys.argv[1:]
-p = pathlib.Path(p)
-t = p.read_text()
-t = re.sub(r"[^\s=:]*/net-fi/", lambda _: old + "/", t)
-t = re.sub(r"[^\s=:]*/bin/(current|door)/", lambda m: f"{deploy}/bin/{current if m[1] == 'current' else door}/", t)
-p.write_text(re.sub(r"(?m)^(Description=)(.*)$", r"\1\2 (the network before, at /before)", t))
-PY
-    done < <(find "$to" -type f)
-  done < <(ls "$BACKUP/units")
-  systemctl --user daemon-reload
-  while IFS= read -r unit; do
-    case "$unit" in solana2@*.service|solana2-explorer.service|solana2-relay-*.service) units+=("ssqbefore${unit#solana2}") ;; esac
-  done < "$BACKUP/services"
-  systemctl --user --quiet enable "${units[@]}"
-  systemctl --user start "${units[@]}"
-  for unit in "${units[@]}"; do
-    if [[ "$unit" == ssqbefore@* ]]; then n="${unit#ssqbefore@}"; wait_http "http://$(read_manifest_field "$old/${n%.service}.toml" bind_addr "")/ready" ready; fi
-  done
-}
-
-# What the public front has of it, or, with no OLD, nothing any more.
-front_before() {
-  python3 -I - "$NET_DIR/front.toml" "${1:-}" "$DEPLOY_DIR/web/$KEEP_BEFORE" "http://$PUBLIC_FAUCET_ADDR" <<'PY'
-import json, os, sys, tomllib
-p, old, web, solana = sys.argv[1:]
-mark = "\n# The network before this one goes on here, for those who have something in it.\n"
-t = open(p).read().split(mark)[0].rstrip("\n") + "\n"
-if old:
-    f = tomllib.load(open(old + "/front.toml", "rb"))
-    a = {"at": "/before", "web_root": web, "node": f["node"], "solana": solana, **{k: f[k] for k in ("others", "explorer", "follower", "sequencer") if f.get(k)}}
-    t += mark + "[[also]]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in a.items())
-tomllib.loads(t)
-open(p + ".next", "w").write(t)
-os.chmod(p + ".next", 0o644)
-os.replace(p + ".next", p)
-PY
-}
-
-cmd_end_before() {
-  if [[ "$EXECUTE" == 0 ]]; then note "stop and disable: $(before_units | LC_ALL=C sort -u | tr '\n' ' ')and take /before out of $DEPLOY_DIR/net-fi/front.toml. Nothing is deleted but the units"; return; fi
-  [[ "$CONFIRM_PUBLIC_CUTOVER" == 1 ]] || die "end-before requires --confirm-public-cutover"
-  [[ "$DEPLOY_DIR/net-fi" -ef "$NET_DIR" ]] || die "revision is not current"
-  stop_before
-  front_before
-  systemctl --user restart solana2-front
-  check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
-}
-
-restore_release() {
-  local file current unit restore=()
-  [[ -f "$BACKUP/ready" ]] || die "missing complete snapshot at $BACKUP"
-  stop_before
-  front_before
-  current="$(active_units)"
-  while IFS= read -r unit; do
-    if [[ -n "$unit" ]]; then systemctl --user stop "$unit"; fi
-  done <<<"$current"
-  for file in net-fi bin/current bin/door web/current; do
-    replace_link "$(cat "$BACKUP/$file")" "$DEPLOY_DIR/$file"
-  done
-  set_aside_units
-  mkdir -p "$UNITS"
-  cp -a -- "$BACKUP/units/." "$UNITS/"
-  cp -a -- "$BACKUP/wants/." "$UNITS/"
-  replace_file "$BACKUP/sequencer.toml" "$NET_DIR/sequencer.toml"
-  publish_manifest "$BACKUP"
-  systemctl --user daemon-reload
-  while IFS= read -r unit; do
-    [[ -z "$unit" ]] || restore+=("$unit")
-  done < "$BACKUP/services"
-  if (( ${#restore[@]} )); then
-    systemctl --user start "${restore[@]}"
-    # The one that comes back answers where its own front has it, which need not be where this release has its services.
-    upgrade_load_live_front "$DEPLOY_DIR/net-fi"
-    for unit in "${restore[@]}"; do
-      case "$unit" in
-        solana2@*.service)
-          file="${unit#solana2@}"
-          wait_http "http://$(read_manifest_field "$DEPLOY_DIR/net-fi/${file%.service}.toml" bind_addr "")/ready" ready ;;
-        solana2-front.service) wait_http "http://$PUBLIC_BIND_ADDR/node/network" ;;
-        # What ran before may be older than these two paths, and then it says 404 there: it answers, which is all that is asked.
-        solana2-faucet.service) wait_answer "http://$PUBLIC_FAUCET_ADDR/ready" ;;
-        solana2-explorer.service) wait_answer "http://$PUBLIC_EXPLORER_ADDR/health" ;;
-      esac
-    done
-    require_active "${restore[@]}"
-  fi
-  mv "$BACKUP/ready" "$BACKUP/restored"
 }
 
 cmd_swap() {
@@ -2158,7 +1733,7 @@ cmd_swap() {
 
   if [[ "$EXECUTE" -eq 0 ]]; then
     note "DRY-RUN public cutover plan (pass --execute-stage --confirm-public-cutover to execute):"
-    note "  1. Verify $DEPLOY_DIR/web/$web/index.html, $NET_DIR/.playwright-ok, and prepare public manifests"
+    note "  1. Verify $DEPLOY_DIR/web/$web/index.html, $NET_DIR/.visitor-ok, and prepare public manifests"
     note "  2. Stop staged ssqnew-* units (down + unstage)"
     note "  3. Save links, manifests, unit files and all active services into $DEPLOY_DIR/swap-$REV.was"
     note "  4. Stop all active solana2 units, including any legacy services"
@@ -2179,7 +1754,7 @@ cmd_swap() {
   if [[ -d "$BACKUP" && ! -e "$BACKUP/ready" ]]; then mv -T -- "$BACKUP" "$BACKUP.unused.$(date -u +%Y%m%dT%H%M%SZ)"; fi
   [[ ! -e "$BACKUP" ]] || die "a swap of this release stands, or was broken off: \`back\` puts back what $BACKUP has"
   [[ "$BIN" -ef "$DEPLOY_DIR/bin/$BIN_TAG/solana-squared" ]] || die "public binary differs from staged binary"
-  gate_identity "$web" | cmp -s - "$NET_DIR/.playwright-ok" || die "missing or stale gate for $web"
+  gate_identity "$web" | cmp -s - "$NET_DIR/.visitor-ok" || die "no visitor has got through this release as it is staged now: run \`visitor\`"
   check_before
   local old_net=""
   [[ -z "$KEEP_BEFORE" ]] || old_net="$(realpath -e "$DEPLOY_DIR/net-fi")"
@@ -3871,18 +3446,13 @@ cmd_deploy() {
   # Before the maker stands: the journey's two orders are each other's, and a third would be summed with them.
   if was_done journey; then note "== journey: done before"; else step journey cmd_journey; fi
   step maker cmd_maker
-  if [[ "$EXECUTE" == 1 ]] && cmp -s "$NET_DIR/.stage-id" "$NET_DIR/.playwright-ok"; then
-    note "== playwright: this release passed before"
+  if [[ "$EXECUTE" == 1 ]] && cmp -s "$NET_DIR/.stage-id" "$NET_DIR/.visitor-ok"; then
+    note "== visitor: this release passed before"
   else
     step maker-stands wait_for_maker
-    step playwright cmd_playwright
+    step visitor cmd_visitor
   fi
-  if was_done stranger; then
-    note "== stranger: done before"
-  else
-    step maker-stands wait_for_maker
-    step stranger cmd_stranger
-  fi
+  step acts cmd_acts
   note "staged and through its gates: $NET_DIR at http://$STAGE_BIND_ADDR. The public site is as it was. \`swap\` changes it, and \`teardown\` takes this away"
 }
 
@@ -4074,8 +3644,8 @@ case "$SUBCMD" in
   maker)      cmd_maker ;;
   refill)     cmd_refill ;;
   journey)    cmd_journey ;;
-  playwright)    cmd_playwright ;;
-  stranger)      cmd_stranger ;;
+  visitor)       cmd_visitor ;;
+  acts)          cmd_acts ;;
   sync-manifest) cmd_sync_manifest ;;
   swap)          cmd_swap ;;
   end-before)    cmd_end_before ;;

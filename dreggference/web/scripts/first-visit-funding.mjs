@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { getJson } from "./demo-checks.mjs";
 import { sol, units } from "../src/format.ts";
 
 const deposit = 100_000_000n;
+
+const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxkrZBG";
+
+/** A deployment's test on Devnet: the operator's key, which VISITOR_FUNDER_KEY names, sends the visitor 0.2 SOL with the `solana` program at VISITOR_SOLANA. On no other cluster. */
+export async function fundOnDevnet(net, address, env = process.env, run = promisify(execFile)) {
+  if (!env.VISITOR_FUNDER_KEY) return false;
+  const genesis = await getJson(net.rpc, { method: "POST", redirect: "error", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getGenesisHash" }) });
+  assert.equal(genesis, DEVNET, "VISITOR_FUNDER_KEY pays on Devnet alone");
+  await run(env.VISITOR_SOLANA || "solana", ["--url", net.rpc, "--keypair", env.VISITOR_FUNDER_KEY, "transfer", "--allow-unfunded-recipient", "--commitment", "confirmed", address, "0.2"], { timeout: 120_000 });
+  return true;
+}
 
 // browser-network grants SOL inside the ledger only. The standalone demo
 // supplies both balances. Never request funds on a visitor-supplied network.
@@ -38,8 +52,8 @@ export async function visitDeposit({ page, site, net, address, lamports, until, 
     const value = await balance(here);
     return value.endsWith(" SOL") && units(value.slice(0, -4).replaceAll(",", ""), 9);
   });
-  if (await lamports(address) === 0 && await fundVisit(site, net, address)) {
-    await until("the local airdrop is confirmed", async () => await lamports(address) >= 200_000_000);
+  if (await lamports(address) === 0 && (await fundVisit(site, net, address) || await fundOnDevnet(net, address))) {
+    await until("the visitor's own SOL is there", async () => await lamports(address) >= 200_000_000);
   }
   const had = await lamports(address);
   assert.ok(BigInt(had) > deposit, "The first visit needs SOL on the deposit address as well as the ledger grant");

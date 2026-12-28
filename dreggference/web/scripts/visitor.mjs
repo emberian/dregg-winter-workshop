@@ -21,7 +21,17 @@ assert.ok(SITE, "Name the site with --site.");
 if (shots) mkdirSync(shots, { recursive: true });
 const NODE = SITE + "/node", net = await getJson(NODE + "/network"), status = await getJson(NODE + "/status");
 assert.ok(net.settledBy === "proof" && net.oneTime && net.notes, "a visitor's network is settled by proof, with one-time keys and private notes");
-const lamports = async who => (await getJson(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [who, { commitment: "confirmed" }] }) })).value;
+const asksSolana = async who => (await getJson(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [who, { commitment: "confirmed" }] }) })).value;
+/** A Solana of this machine answers every look. A public one is asked once a second, for it soon refuses whoever asks more often. */
+const near = /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(net.rpc + "/"), looked = new Map();
+const lamports = async who => {
+  if (near) return await asksSolana(who);
+  const last = looked.get(who);
+  if (last && Date.now() - last.at < 1_000) return last.has;
+  const has = await asksSolana(who).catch(e => { if (last && /429|Too many/i.test(e.message)) return last.has; throw e; });
+  looked.set(who, { at: Date.now(), has });
+  return has;
+};
 const browser = await chromium.launch(), acts = [], people = [];
 const report = more => { const r = { site: SITE, commit: status.build, mark: MARK, acts, ...more }; if (arg("--report")) writeFileSync(arg("--report"), JSON.stringify(r, null, 1) + "\n"); return r; };
 

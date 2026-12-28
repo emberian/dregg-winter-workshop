@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fundVisit } from "./first-visit-funding.mjs";
+import { fundOnDevnet, fundVisit } from "./first-visit-funding.mjs";
 
 test("only the local browser network can supply the visitor's deposit funds", async t => {
   const dir = mkdtempSync(join(tmpdir(), "visit-funding-"));
@@ -26,4 +26,17 @@ test("only the local browser network can supply the visitor's deposit funds", as
   assert.equal(await fundVisit(site, net, "visitor", env), true);
   assert.deepEqual(requested, [{ url: net.rpc, redirect: "error", jsonrpc: "2.0", id: 1,
     method: "requestAirdrop", params: ["visitor", 200_000_000] }]);
+});
+
+test("a deployment's key pays a visitor on Devnet and on no other cluster", async t => {
+  const net = { rpc: "https://devnet.example" }, env = { VISITOR_FUNDER_KEY: "/keys/funder.json", VISITOR_SOLANA: "/bin/solana" }, ran = [];
+  const run = async (...a) => { ran.push(a); };
+  let genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: genesis }));
+  assert.equal(await fundOnDevnet(net, "visitor", {}, run), false);
+  await assert.rejects(fundOnDevnet(net, "visitor", env, run), /Devnet alone/);
+  assert.deepEqual(ran, []);
+  genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxkrZBG";
+  assert.equal(await fundOnDevnet(net, "visitor", env, run), true);
+  assert.deepEqual(ran.map(a => [a[0], a[1].slice(-2)]), [["/bin/solana", ["visitor", "0.2"]]]);
 });
