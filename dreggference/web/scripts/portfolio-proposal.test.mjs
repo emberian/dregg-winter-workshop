@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { proposalFor, readProposal } from "../src/lib/portfolio_proposal.ts";
+import { opening } from "../wallet-ext/src/portfolio-proof.ts";
+import { proposalPositions, proposalFor, readProposal } from "../src/lib/portfolio_proposal.ts";
 import { planPair, portfolioMarkets } from "../wallet-ext/src/portfolio.ts";
 
 const id = i => Buffer.alloc(32, i).toString("hex");
@@ -86,4 +87,33 @@ test("refuse either closed, ambiguous, unsupported or missing issuer even with a
       assert.throws(() => readProposal(path, net, copy), /issuer/);
     }
   }
+});
+
+test("a reusable proposal locates each matching public escrow after closing without reopening funding", () => {
+  const { path, m, plan } = fixture();
+  const row = i => ({ ...opening(plan, payer, claimant, id(i), m.marginShape), proofMode: "l1_proof" });
+  const one = row(91), two = row(92);
+  m.marginPositions = [one, two];
+  const both = [one.address, two.address].sort();
+  assert.deepEqual(proposalPositions(path, net, m), both);
+  m.slot = "91";
+  for (const v of m.bearerPartitions) v.resolution = "equal_split_at_deadline";
+  assert.throws(() => readProposal(path, net, m), /closed/);
+  assert.deepEqual(proposalPositions(path, net, m), both);
+  m.bearerPartitions.reverse();
+  Object.assign(m.bearerPartitions[0], { resolution: "resolved", prices: ["0","101"], feed: { ...m.bearerPartitions[0].feed, value: "25" } });
+  assert.deepEqual(proposalPositions(path, net, m), both);
+  assert.deepEqual(proposalPositions(path, net, { ...m, marginPositions: [one, two, { ...one }] }), [two.address]);
+  assert.deepEqual(proposalPositions(path, { ...net, instance: id(90) }, m), []);
+  assert.deepEqual(proposalPositions(path + ".extra", net, m), []);
+  assert.deepEqual(proposalPositions(path, net, { ...m, bearerPartitions: [...m.bearerPartitions, m.bearerPartitions[0]] }), []);
+  for (const change of [
+    { claimant: payer }, { payer: id(90) }, { address: id(29) }, { proofMode: "unproved" },
+    { posted: "1" }, { systemHex: id(9) }, { vkHex: id(9) }, { termsHex: id(9) }, { positionSalt: id(28) },
+    { shapeHex: id(17) }, { coef: [["1","0"],["0","-1"]] }, { markets: [...one.markets].reverse() },
+  ]) {
+    assert.deepEqual(proposalPositions(path, net, { ...m, marginPositions: [{ ...one, ...change }, two] }), [two.address]);
+  }
+  m.bearerPartitions[0].name = "renamed";
+  assert.deepEqual(proposalPositions(path, net, m), []);
 });

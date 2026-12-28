@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Index, Show, createMemo, createSignal } from "solid-js";
 import type { Desk } from "./market_instruments";
-import { readProposal, type Proposal } from "../lib/portfolio_proposal";
+import { proposalPositions, readProposal, type Proposal } from "../lib/portfolio_proposal";
 import { ProposalTerms, ShareProposal } from "./portfolio_proposal";
 import { matchesHall } from "../lib/partition_open";
 import { Funding, Positions, SharedPosition, portfolioOwner } from "./portfolio_actions";
@@ -69,8 +69,17 @@ function SharedProposal(p: { desk: Desk; address: string; owner: string | undefi
     try { return readProposal(p.address, p.desk.chain.network(), p.desk.all); }
     catch (e) { return { error: said(e) }; }
   });
+  const matches = createMemo(() => proposalPositions(p.address, p.desk.chain.network(), p.desk.all));
   return <Panel title="Two-market proposal" class="market-desk margin-desk">
-    <Show when={bad(proposal())}>{e => <p role="alert">{e()}</p>}</Show>
+    <Show when={matches().length > 0}>
+      <h3>Positions with these terms</h3>
+      <p>The node lists these escrow addresses for the same participants and terms. Check Activity for settlement before funding again. Each address is a separate position.</p>
+      <ul class="rows"><For each={matches()}>{address => <li>
+        <a href={"#/markets/portfolio/" + base58(address)}>View position {base58(address)}</a>
+      </li>}</For></ul>
+      <Show when={bad(proposal())}><p role="status">Funding is closed. Open a position to check its payments.</p></Show>
+    </Show>
+    <Show when={!matches().length && bad(proposal())}>{e => <p role="alert">{e()}</p>}</Show>
     <Show when={good(proposal())}>{q => <>
       <ProposalTerms proposal={q()} />
       <Results plan={q().plan} desk={p.desk} owner={p.owner} proposal={q()} />

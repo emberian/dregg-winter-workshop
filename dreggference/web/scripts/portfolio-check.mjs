@@ -224,6 +224,9 @@ try {
       window.portfolio.changed = on => set(m => ({ ...m, slot: String(Number(m.slot) + 1),
         bearerPartitions: [{ ...bearerPartitions[1], deadline: on ? "91" : "90" }, bearerPartitions[0]],
       }));
+      window.portfolio.expired = rows => set(m => ({ ...m, slot: "91", marginPositions: rows,
+        bearerPartitions: bearerPartitions.map(v => ({ ...v, resolution: "equal_split_at_deadline" })),
+      }));
       window.portfolio.enable();
       if (!proposal.author) set(m => ({ ...m, bearerPartitions: [...bearerPartitions].reverse() }));
       changeBalance(proposal.author ? "0" : "5253");
@@ -498,6 +501,17 @@ async function walkProposal(browser, origin, page, errors, setup, beneficiary) {
   assert.deepEqual(row.markets.map(base58), ids);
   assert.deepEqual(row.coef, [["-2","1"],["0","-1"]]);
   assert.deepEqual([base58(row.payer), base58(row.claimant), row.posted], [payer, beneficiary, "253"]);
+  await receiver.evaluate(row => window.portfolio.expired([row]), row);
+  const listed = panel.getByRole("link", { name: "View position " + base58(row.address), exact: true });
+  await listed.waitFor();
+  assert.equal(await listed.getAttribute("href"), "#/markets/portfolio/" + base58(row.address));
+  assert.equal(await check.count(), 0);
+  assert.equal(await approve.count(), 0);
+  await receiver.evaluate(row => window.portfolio.expired([row, row]), row);
+  await panel.getByText(/missing, ambiguous or closed/).waitFor();
+  assert.equal(await listed.count(), 0);
+  assert.deepEqual(await calls(), { quotes: 4, approvals: 1, posts: 1 });
   await receiver.close();
+  console.log("PASS expired proposal finds the matching public escrow, duplicate address refused, no second payment");
   console.log("PASS pre-escrow claimant to fresh payer, reversed listings, both expiries, independent address, wrong network, proof refusal, stale review, wallet.wasm and one recorded POST");
 }
