@@ -74,7 +74,7 @@ export function PartitionOpen(p: Desk & { refresh: () => void }) {
           <label>Reporter feed
             <select value={feed()} onChange={e => { reset(); choose(choices().find(v => v.feed.address === e.currentTarget.value)); }}>
               <option value="">Choose a feed</option>
-              <For each={choices()}>{v => <option value={v.feed.address}>Slot {v.publicationSlot} · {short(base58(v.feed.address))}</option>}</For>
+              <For each={choices()}>{v => <option value={v.feed.address} selected={feed() === v.feed.address}>Slot {v.publicationSlot} · {short(base58(v.feed.address))}</option>}</For>
             </select>
           </label>
           <Field name="Cutoff" value={cut()} set={cutoff} numeric help="A whole number in the reporters’ units." />
@@ -103,7 +103,7 @@ export function PartitionOpen(p: Desk & { refresh: () => void }) {
           ["Below " + r().cut, "First claim pays " + sol(r().q)],
           [r().cut + " or above", "Second claim pays " + sol(r().q)],
         ]} />
-        <p>The other claim pays zero. If publication fails or the proof misses slot {r().deadline}, each set pays {sol(r().failurePrices[0]!)} to the first claim and {sol(r().failurePrices[1]!)} to the second.</p>
+        <p>The other claim pays zero. If publication fails or the issuer has no resolution before slot {r().deadline}, each set pays {sol(r().failurePrices[0]!)} to the first claim and {sol(r().failurePrices[1]!)} to the second from that slot onward.</p>
         <Go of={create} name="Open public market" busy="Waiting for the node…" disabled={!selected() || busy() || create.state().is === "unconfirmed"} />
         <Show when={create.state().is === "unconfirmed"}>
           <Go of={find} name="Check the listing" quiet disabled={busy()} />

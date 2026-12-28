@@ -348,6 +348,61 @@ try {
       bid.querySelector(".go button").click(); await tick();
       check("the public bid uses the hall account", calls.at(-1)?.join("/") === "bid/" + address + "/1/1/10000000");
       dispose();
+
+      // A visitor without a wallet opens a second market. The bidder follows
+      // its exact link on the same template and must never bid in the first hall.
+      const { base58: encode } = await import("/wallet-ext/src/wire.ts");
+      const feed = "37".repeat(32), reporters = ["38","39","40"].map(x => x.repeat(32));
+      const source = { ...listing, participantOpened: false, q: "1000", opens: "14", prices: null,
+        feed: { address: feed, reporters, rule: "two_of_three", time: "15", value: null },
+        failurePrices: ["500", "500"], resolution: "awaiting_publication" };
+      const approved = { basisOf: listing.basisOf, feed, reporters, publicationSlot: "15", rule: "two_of_three",
+        address: "41".repeat(32), hall: "42".repeat(32), proofMode: "l1_proof",
+        q: "100000001", cut: "251", closes: "15", deadline: "65", failurePrices: ["50000000","50000001"] };
+      const fresh = { ...source, participantOpened: true, name: "At least 251", address: approved.address,
+        cut: approved.cut, q: approved.q, opens: approved.closes, deadline: approved.deadline,
+        failurePrices: approved.failurePrices, hall: { ...source.hall, address: approved.hall, closes: approved.closes } };
+      const writes = [], book = { ...snapshot, bearerPartitions: [source], venueProofs: [...snapshot.venueProofs] };
+      const desk = { ...mixed, node: () => ({
+        markets: async () => structuredClone(book),
+        marketQuote: async ({ venue, terms }) => ({ ...approved, cut: String(terms.cut.n), rule: venue === "open_partition" ? approved.rule : "" }),
+        market: async act => {
+          writes.push(act);
+          book.bearerPartitions.push(fresh);
+          book.venueProofs.push({ venue: "hall", address: approved.hall, proofMode: approved.proofMode },
+            { venue: "claims", address: approved.address, proofMode: approved.proofMode });
+          return approved;
+        },
+      }) };
+      dispose = render(() => Markets({ chain: desk, session: { ...session, me: () => undefined, view: () => undefined },
+        kind: "new", address: "", at: "", tools: () => null }), root);
+      await tick();
+      const form = () => el('[aria-label="Public binary market"]');
+      const confirm = () => el('[aria-label="Confirm permanent terms"]');
+      const edit = (i, x) => input(form().querySelectorAll("input")[i], x);
+      edit(0, "250"); edit(1, "0.100000001");
+      form().querySelector("button").click(); await tick();
+      check("the draft quotes without opening", confirm()?.innerText.includes("0.050000001 SOL") && !writes.length);
+      edit(0, approved.cut); await tick();
+      check("changing the cutoff invalidates approval", !confirm());
+      advance(batches() + 1); await tick();
+      check("new snapshots keep the chosen reporter feed", form().querySelector("select").value === feed);
+      form().querySelector("button").click(); await tick();
+      confirm().querySelector("button").click(); await tick();
+      const link = el('[aria-label="Market listed"] a')?.getAttribute("href");
+      check("one reviewed opening yields the exact hall link", writes.length === 1 && writes[0].act === "open_partition" &&
+        writes[0].terms.feed === feed && writes[0].terms.cut.n === 251n && writes[0].terms.q.n === 100000001n &&
+        link === "#/markets/claims/" + encode(approved.basisOf) + "/hall/" + encode(approved.hall));
+      dispose();
+      dispose = render(() => Markets({ chain: desk, session, kind: "claims", address: approved.basisOf,
+        at: link.split("/").slice(-2).join("/"), tools: () => null }), root);
+      await tick();
+      const halls = root.querySelectorAll('[aria-label="Public partition hall"]');
+      check("the link shows only the new hall", halls.length === 1 && halls[0].innerText.includes(encode(approved.address)));
+      input(halls[0].querySelectorAll("input")[1], "0.01");
+      halls[0].querySelector(".go button").click(); await tick();
+      check("the second visitor bids in the new hall", calls.at(-1)?.join("/") === "bid/" + approved.hall + "/1/1/10000000");
+      dispose();
     }
 
     // About keeps lookups and frozen exits accessible through every registration state.
