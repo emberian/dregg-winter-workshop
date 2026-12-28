@@ -175,6 +175,33 @@ export async function waitForSettlement(url, batches, timeout = 300_000) {
   });
 }
 
+// A browser can lose its receipt after submission. The shared localnet's
+// only prover may still be working on that batch when the next visitor
+// asks for an account. Run after contexts close, preserving the failed test.
+export function failedJourneyCleanup(env, timeout) {
+  const site = "http://localhost:" + (Number(env.DEMO_BASE) + 90);
+  const url = env.DEMO_NODE;
+  if (env.DEMO_ONLY || !env.DEMO_NET_DIR || env.DEMO_SITE !== site || url !== site + "/node") return () => {};
+  let waitedAt;
+  return t => t.after(async () => {
+    try {
+      const status = await getJson(url + "/status", { redirect: "error" });
+      assert.equal(status.settled_by, "proof", "settlement mode changed");
+      const { certified_seq: last, l1_seq: next } = status;
+      assert.ok(Number.isSafeInteger(last) && last >= 0 && Number.isSafeInteger(next) && next >= 0, "missing batch positions");
+      // Snapshot the last certificate once. Do not chase the maker or
+      // charge each subsequent failure for the same stalled L1 position.
+      if (next > last || next === waitedAt) return;
+      waitedAt = next;
+      t.diagnostic("Failed journey left certified batches " + next + " through " + last + " awaiting L1");
+      await waitForSettlement(url, BigInt(last) + 1n, timeout);
+      t.diagnostic("L1 settled through batch " + last);
+    } catch (e) {
+      t.diagnostic("Settlement cleanup after failure: " + e.message);
+    }
+  });
+}
+
 // Solid changes the accessible name while busy and after a payment. Keep
 // the actual sibling so a renamed or disabled button cannot hide the result.
 export async function clickOutcome(button, timeout) {

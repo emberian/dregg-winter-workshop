@@ -11,7 +11,7 @@ import { nextReads } from "./market-responses.mjs";
 import { flowQuote, flowLimit } from "../src/flow-order.ts";
 import { networkOf } from "../wallet-ext/src/wallet.ts";
 import { units } from "../wallet-ext/src/wire.ts";
-import { recordNode, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { recordNode, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode, failedJourneyCleanup } from "./demo-checks.mjs";
 
 test("wallet approval matches the minimum and asset and note amounts retain base units", () => {
   const review = "Submit a shielded flow order\nGives at most\n0.005 SOL, of a shielded note\nFor at least\n1038090 base units of asset 7 where it is filled whole";
@@ -101,6 +101,48 @@ test("live journeys require proof settlement in the sealed venues room", () => {
   assert.throws(() => proofNetwork({ ...net, settledBy: "committee" }, manifest, status));
   assert.throws(() => proofNetwork(net, { ...manifest, vault_address_hex: "other" }, status));
   assert.throws(() => proofNetwork(net, manifest, { settled_by: "committee" }));
+});
+
+const local = { DEMO_BASE: "26000", DEMO_NET_DIR: "net", DEMO_SITE: "http://localhost:26090", DEMO_NODE: "http://localhost:26090/node" };
+
+test("failed journey waits through the last certified batch without following later work", async t => {
+  const messages = [], reads = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    reads.push(url);
+    return Response.json({ ok: { settled_by: "proof", certified_seq: reads.length === 1 ? 24 : 27, l1_seq: reads.length < 3 ? 24 : 25 } });
+  });
+  const after = failedJourneyCleanup(local, 5_000);
+  let cleanup;
+  after({ after: f => { cleanup = f; }, diagnostic: m => messages.push(m) });
+  assert.equal(reads.length, 0);
+  await cleanup();
+  assert.deepEqual(reads, Array(3).fill(local.DEMO_NODE + "/status"));
+  assert.match(messages.at(-1), /settled through batch 24/);
+});
+
+test("failed journey leaves filtered and external runs alone and waits only once at a stalled L1 position", async t => {
+  const messages = [], run = { after: f => f(), diagnostic: m => messages.push(m) };
+  let reads = 0, next = 24, mode = "proof";
+  t.mock.method(globalThis, "fetch", async () => {
+    reads++;
+    return Response.json({ ok: { settled_by: mode, certified_seq: 24, l1_seq: next } });
+  });
+  for (const change of [{ DEMO_ONLY: "name" }, { DEMO_NET_DIR: undefined }, { DEMO_NODE: "https://example.invalid/node" }, { DEMO_BASE: "25000" }])
+    await failedJourneyCleanup({ ...local, ...change }, 1)(run);
+  assert.equal(reads, 0);
+  const after = failedJourneyCleanup(local, 1);
+  await after(run);
+  assert.match(messages.at(-1), /timed out/);
+  assert.equal(reads, 2);
+  await after(run);
+  assert.equal(reads, 3);
+  next = 25;
+  await after(run);
+  assert.equal(reads, 4);
+  mode = "committee";
+  await after(run);
+  assert.match(messages.at(-1), /settlement mode changed/);
+  assert.ok(!messages.some(m => m.startsWith("L1 settled")));
 });
 
 test("owner collection needs the pinned custody circuit in the room and the vault", () => {

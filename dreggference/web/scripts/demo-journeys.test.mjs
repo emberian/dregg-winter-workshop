@@ -25,12 +25,13 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { address32, base58 } from "../wallet-ext/src/wire.ts";
-import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, swapAnswer, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, swapAnswer, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, failedJourneyCleanup, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
 const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("forced") || only?.includes("solana_programs") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
+const afterFailure = failedJourneyCleanup(env, T);
 if (shots) mkdirSync(shots, { recursive: true });
 // Run spl_crossing alone with the custody verifier. The normal venues vault has no SPL reserve.
 const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
@@ -117,10 +118,13 @@ function row(name, does, options = {}) {
   const id = name.split(":")[0];
   test(name, { skip: !runs(id), ...options }, async t => {
     const all = [];
+    let completed = false;
     try {
       await does(t, (who, has) => visitor(t, who, all, has));
+      completed = true;
       if (all.length) await waitForSettlement(NODE, (await ask("/state")).batches, T);
     } catch (e) {
+      if (!completed && all.length) afterFailure(t);
       for (const v of all) {
         const text = await v.page.locator("main").innerText({ timeout: 2_000 }).catch(() => "(the page was closed)");
         if (shots) await v.page.screenshot({ path: join(shots, `${id}-${v.who}-failed.png`), fullPage: true }).catch(() => undefined);
@@ -993,7 +997,12 @@ const check = (script, ...args) => new Promise((done, failed) => {
 });
 const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--minutes", String(T / 60_000)];
 /** `lacks` says what this network or site has not, and then the row is skipped. */
-const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]), timeout: 4 * T }, async t => { const no = await lacks(); if (no) return t.skip(no); await run(); });
+const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]), timeout: 4 * T }, async t => {
+  const no = await lacks();
+  if (no) return t.skip(no);
+  try { await run(); }
+  catch (e) { afterFailure(t); throw e; }
+});
 /** The network that the site itself has under `at`. */
 const served = async at => (await fetch(SITE + at + "/node/network").then(r => r.json()).catch(() => undefined))?.ok;
 const elsewhere = async () => (await served(""))?.vault !== net.vault && "the site does not have this network at /node";
