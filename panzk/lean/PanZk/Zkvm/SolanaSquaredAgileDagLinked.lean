@@ -1,8 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredAgileDefer
-import PanZk.Zkvm.BoundSetSound
+import PanZk.Zkvm.SolanaSquaredAgileDeferredFields
 import PanZk.Zkvm.SolanaSquaredPool5FlowClearTransition
-import PanZk.Zkvm.SolanaSquaredAgileDagReceipts
 import PanZk.ZkLean.ShardedReceiver
 import PanZk.ZkLean.ZkLeanTraceSound
 
@@ -30,17 +28,6 @@ open PanZk.ZkLean.HolographicEnv
 set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 2000000
-
-/-- Materialize the permutation once per block when evaluating the
-receiver. The proof and the public statement use Agile's original hash. -/
-def block : Sponge64 := fun x =>
-  words (BoundSet.compress ⟨x.1, x.2.1, x.2.2.1, x.2.2.2.1⟩
-    ⟨x.2.2.2.2.1, x.2.2.2.2.2.1, x.2.2.2.2.2.2.1, x.2.2.2.2.2.2.2⟩)
-
-theorem block_eq : block = hashBlock := by
-  unfold block
-  rw [BoundSet.compress_eq]
-  rfl
 
 def entry (t : Trace) := recOfVals (entryRecord.map t.entry)
 

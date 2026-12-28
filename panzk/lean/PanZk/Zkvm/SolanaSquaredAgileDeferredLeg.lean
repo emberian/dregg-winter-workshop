@@ -16,49 +16,30 @@ namespace PanZk.Zkvm.SolanaSquared.Agile.Dag.Receiver
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState PanZk.Zkvm.SemVmLinks
 open PanZk.Zkvm.SolanaSquared.Book
-open PanZk.Zkvm.SolanaSquared.Contract (comp asked B nm)
+open PanZk.Zkvm.SolanaSquared.Contract (comp asked B)
 open PanZk.Zkvm.SolanaSquared.Fold (dgS instAt outsAt)
 open PanZk.Zkvm.SolanaSquared.AgileWrap (Outer Inner Room hashBlock queried selected)
 open PanZk.Zkvm.SolanaSquared.BoundStateTrace (state record)
 open PanZk.Zkvm.SolanaSquared.RvCfgWrap (compression childStatement)
 open PanZk.Zkvm.TransparentDuplex (realSponge)
-open PanZk.ZkLean.SemVmBook (Sponge64)
-open PanZk.ZkLean.KernelPrelude (bitsE)
 open PanZk.ZkLean.AgileVerifier
-open PanZk.ZkLean.AgileVerifierEnv (portsE lblsE codeE tmsE tmE fmE)
 open PanZk.ZkLean.SemVmBookSound (EnvEntry)
 
 set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 2000000
 
-abbrev AccountId := PanZk.ZkLean.AgileVerifier.Identity
-
-/-- The book stores the exit and round count as words in commitments.
-Only the corresponding goal expressions use an index constructor. -/
-def identityName (H : Sponge64) (id : AccountId) : Dg :=
-  chain (comp H) [nm H (portsE id.ports), ⟨w64 id.exit, 0#64, 0#64, 0#64⟩, nm H (lblsE id.permitted)]
-
-def verifierName (H : Sponge64) (v : Impl) : Dg :=
-  chain (comp H) [nm H (codeE v.code), nm H (tmsE v.vk), ⟨w64 v.rounds, 0#64, 0#64, 0#64⟩,
-    nm H (bitsE v.bound), nm H (tmE v.com), nm H (tmsE v.view), nm H (fmE v.inv), nm H (lblsE v.labels)]
-
-def heldWith (H : Sponge64) (m : Heap) (force : Dg) (w : Impl) (amount : Word) : Dg :=
-  chain (comp H) (heldBlocks (comp H force (verifierName H w))
-    (B m 0) (B m 2) amount (B m 1).b (B m 1).c)
-
-def heldName (H : Sponge64) (m : Heap) (v w : Impl) (amount : Word) : Dg :=
-  heldWith H m (verifierName H v) w amount
-
-/-- The same private fields must explain the two public commitments.
-The closing leg's signed lamport gain fixes the post-state bounty. -/
-def checkAccount (m : Heap) (id : AccountId) (im w new : Impl) (post : Dg) (d0 left : Word) : Bool :=
-  decide (id.exit < 2^64) && decide (im.rounds < 2^64) && (w.rounds == 0) && (new.rounds == 0) &&
-  (B m 22 == verifierName block im) && (B m 23 == verifierName block w) &&
-  ((left.toNat : Int) == (B m 1).a.toNat + d0.toInt) && (post == heldName block m new w left)
-
 variable {mem : Heap} {base : Word} {pre post tx key inst : Dg} {d0 d1 nonce slot left : Word}
 variable {t parent : Trace} {id : AccountId} {im w new : Impl} {args reg : Dg}
+
+/-- Keep the actual query relation and dictionary for interpreting both
+programs whose step counts determined the reward. -/
+structure CountSource (t : Trace) (im new : Impl) : Prop where
+  oldReg : Ast.RegCode im.code
+  newReg : Ast.RegCode new.code
+  force : B (heapOf t.arena) 22 = verifierName hashBlock im
+  compression : IsComp (comp hashBlock) (asked (queried (state entryId t))) (state entryId t).spongeRel
+  dictionary : Ast.Dict hashBlock (queried (state entryId t)) (heapOf t.arena)
 
 /-- The account debits exactly the prize. The finder in the certificate is
 the counterparty in the transaction (in either ordering). The other
@@ -69,7 +50,7 @@ def Paid (t : Trace) (pre post tx key inst : Dg) (nonce slot d0 d1 left : Word) 
   let q := queried T
   pre = heldName hashBlock m im w (B m 1).a ∧ post = heldName hashBlock m new w left ∧
   B m 8 = tx ∧ (B m 9).a = nonce ∧ (B m 9).b = slot ∧ B m 10 = key ∧ B m 11 = inst ∧
-  Agreed hashBlock q m pre post d0 ∧ d1 = 0#64 ∧
+  Agreed hashBlock q m pre post d0 ∧ d1 = 0#64 ∧ CountSource t im new ∧
   ∃ next ptr prize, Deferred hashBlock q m T.spongeRel (record t).carry (record t).ret next ptr prize ∧
     post = heldWith hashBlock m next w left ∧
     left.toNat + prize = (B m 1).a.toNat ∧ d0.toInt = -(prize : Int)
@@ -81,7 +62,8 @@ theorem paid_of_move (e : AgileWrap.Evidence (selected (Closing.outOf mem base))
     (account : checkAccount (heapOf t.arena) id im w new post d0 left = true) :
     Paid t pre post tx key inst nonce slot d0 d1 left im w new := by
   simp only [checkAccount, block_eq, Bool.and_eq_true, beq_iff_eq] at account
-  obtain ⟨⟨⟨⟨_, force⟩, written⟩, balance⟩, after⟩ := account
+  obtain ⟨⟨⟨⟨bounds, force⟩, written⟩, balance⟩, after⟩ := account
+  obtain ⟨⟨⟨⟨⟨⟨regOld, regNew⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := bounds
   obtain ⟨before, returned, _, fields⟩ := e.leg gain place
   obtain ⟨next, ptr, prize, h⟩ := e.action.defers tag
   obtain ⟨bounty, g, done, remEq, debit⟩ := h.after
@@ -97,8 +79,13 @@ theorem paid_of_move (e : AgileWrap.Evidence (selected (Closing.outOf mem base))
   rw [force, written] at old
   have agreed := h.agreed
   rw [before, returned, first] at agreed
+  have hs := AgileWrap.trace_comp e.checked
+  obtain ⟨_, _, dictRun⟩ := e.action.dictionary
+  have dictOk : Ast.Dict hashBlock (queried (state entryId t)) (heapOf t.arena) :=
+    dictRun.apply (P := fun _ => Ast.Dict hashBlock (queried (state entryId t)) (heapOf t.arena))
+      fun _ _ => (Ast.dictM_bwp hs).weaken fun _ _ _ _ result => result.2.2
   exact ⟨old, after, fields.1, fields.2.1, fields.2.2.1, fields.2.2.2.1, fields.2.2.2.2, agreed,
-    second.symm.trans (done.published.2 2 0#64 rfl), next, ptr, prize, h, installed, by omega, debit'⟩
+    second.symm.trans (done.published.2 2 0#64 rfl), ⟨checked_registers regOld, checked_registers regNew, force, hs, dictOk⟩, next, ptr, prize, h, installed, by omega, debit'⟩
 
 /-- The closing program selects both the output and the registered proof.
 All openings use the very same child trace. The history starts from a
@@ -192,7 +179,7 @@ theorem Paid.installed (paid : Paid t pre post tx key inst nonce slot d0 d1 left
       (verifierName hashBlock new) ptr prize ∧ d0.toInt = -(prize : Int)) ∨
     (∃ other, other ≠ verifierName hashBlock new ∧ post = heldWith hashBlock m other w left ∧
       post = heldName hashBlock m new w left) := by
-  obtain ⟨_, want, _, _, _, _, _, _, _, next, ptr, prize, h, actual, _, debit⟩ := paid
+  obtain ⟨_, want, _, _, _, _, _, _, _, _, next, ptr, prize, h, actual, _, debit⟩ := paid
   by_cases same : next = verifierName hashBlock new
   · subst next
     exact .inl ⟨ptr, prize, h, debit⟩
@@ -271,7 +258,7 @@ theorem Paid.settled (paid : Paid t pre post tx key inst nonce slot d0 d1 left i
   have accepts := two_leg_checked ran writes pair distinct old
   rw [matchLeg] at accepts
   refine ⟨recipient, accepts, ?_⟩
-  obtain ⟨_, _, _, _, _, _, _, _, noAsset, _, _, prize, _, _, remaining, debit⟩ := paid
+  obtain ⟨_, _, _, _, _, _, _, _, noAsset, _, _, _, prize, _, _, remaining, debit⟩ := paid
   obtain ⟨_, _, l, written, l', emptyWrites, moves, balancedFlow, _, rfl⟩ := clear_some (exec_clears ran).2
   rw [writes, writeAll] at emptyWrites
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj emptyWrites)
