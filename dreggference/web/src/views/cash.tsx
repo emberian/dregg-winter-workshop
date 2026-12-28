@@ -10,6 +10,7 @@ import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, som
 import type { Session } from "../session";
 import type { Entry } from "../../wallet-ext/src/ledger";
 import { Unconfirmed, type Cleared, type ClearedFlow } from "../../wallet-ext/src/node";
+import { invoiceHolding } from "../lib/invoice_note";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
@@ -53,6 +54,15 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
   const count = (native: boolean) => notesOf(native).length;
   const shown = () => session.showing() && session.view() !== undefined;
   const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n && BigInt(l.tokens) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
+  // Keep the normal wallet disclosure rules. Recompute from the
+  // wallet's own view after consent, and drop old matches on a new head.
+  const selected = createMemo(() => {
+    const target = kind === "balance" && eyes() === "mine" && session.invoiceNote?.();
+    if (!target || !session.showing() || session.elsewhere()) return;
+    const n = chain.network(), s = chain.link().is === "up" ? chain.state() : undefined;
+    return invoiceHolding(target, session.view(), { holder: session.me()?.address, vault: n?.vault, anchor: n?.anchor,
+      batches: s?.batches, commitment: s?.commitment, showing: session.showing() });
+  });
   const show = doing(session.show);
   const mergeSol = doing(() => session.act(x => x.mergeNotes("0")));
   const mergeToken = doing(() => {
@@ -134,8 +144,17 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
         <Show when={trade()}><p><a href={notesURL()}>Trade with private notes</a></p></Show>
       <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes">
         <Discovery chain={chain} session={session} />
+        <Show when={selected()}>{found =>
+          <div class="notice">
+            <p role="status">Saved invoice · {found().text}</p>
+            <Show when={found().note?.spent === false}>
+              <p>Pay privately lets the wallet choose an eligible note for the amount you enter.</p>
+            </Show>
+            <button type="button" class="text" onClick={() => session.selectInvoiceNote(undefined)}>Clear selection</button>
+          </div>
+        }</Show>
         <Switch fallback={<><Tabs name="Whose eyes" of={[["mine", "What you see"], ["all", "What everybody sees"]]} value={eyes()} set={setEyes} />
-          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><details><summary>Commitment</summary><Copy text={n.commitment} what="the note's commitment" /></details></li>}</For></ul>
+          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><Show when={selected()?.note === n}><span>From this invoice</span></Show><details><summary>Commitment</summary><Copy text={n.commitment} what="the note's commitment" /></details></li>}</For></ul>
           <Show when={count(true) > 2}><Go of={mergeSol} name={`Merge ${count(true)} SOL notes`} busy="Merging notes…" quiet /></Show>
           <Show when={count(false) > 2}><Go of={mergeToken} name={`Merge ${count(false)} ${TOKEN} notes`} busy="Merging notes…" quiet /></Show></Show></>}>
           <Match when={bad(session.view()?.batch)}>{error => <p class="banner" role="alert">Couldn’t verify notes. {error()}</p>}</Match>

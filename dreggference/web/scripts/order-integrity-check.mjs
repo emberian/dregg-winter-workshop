@@ -609,6 +609,46 @@ try {
     }
     dispose();
 
+    // The extension requires permission to see notes. The embedded wallet
+    // already lives on the page. Both must match only the exact commitment.
+    {
+      const { Cash } = await import("/src/views/cash.tsx");
+      const n = { asset: "0", commitment: "ac".repeat(32), amount: "2000001", leafIndex: "4", spent: false };
+      const other = { ...n, commitment: "bd".repeat(32), leafIndex: "3" };
+      const [target, choose] = createSignal({ commitment: n.commitment, amount: n.amount, landing: 6,
+        holder: "here", vault: "test", anchor: "test-anchor" });
+      const [revealed, reveal] = createSignal(false), [seq, move] = createSignal(6);
+      const [walletSeq, refresh] = createSignal(6);
+      const [spent, mark] = createSignal(false);
+      const used = { ...n, spent: true };
+      const network = { ...chain, light: () => undefined, network: () => ({ vault: "test", anchor: "test-anchor" }),
+        state: () => ({ batches: String(seq() + 1), commitment: "head" + seq(), of: { asset: "7777", records: [] } }) };
+      const recipient = { ...session, hasExtension: () => true, invoiceNote: target, selectInvoiceNote: choose, showing: revealed,
+        show: async () => { reveal(true); }, trouble: () => undefined, waits: () => false, unsaved: () => false,
+        view: () => ({ ...session.view(), batch: { seq: String(walletSeq()), postState: "head" + walletSeq() },
+          waiting: [], notes: revealed() ? [other, spent() ? used : n] : [] }) };
+      dispose = render(() => Cash({ chain: network, session: recipient, kind: "balance", at: "add" }), root);
+      const findButton = name => [...root.querySelectorAll("button")].find(b => b.textContent.trim() === name);
+      const marked = () => [...root.querySelectorAll("ul.notes li")].filter(x => x.textContent.includes("From this invoice"));
+      check("following an invoice keeps extension notes hidden", !revealed() && !root.innerText.includes("Saved invoice") && !!findButton("Show my notes"));
+      findButton("Show my notes").click(); await tick();
+      check("only the exact invoice matches a same-size note", marked().length === 1 && marked()[0].textContent.includes("note 4") &&
+        root.innerText.includes("listed as unspent") && !location.hash.includes(n.commitment));
+      move(7);
+      check("advancing without a fresh opening drops the match", !marked().length && !root.innerText.includes("listed as unspent"));
+      mark(true); refresh(7);
+      check("fresh wallet reading can report that same note spent", marked().length === 1 && root.innerText.includes("listed as spent"));
+      findButton("Clear selection").click(); await tick();
+      check("clearing keeps the wallet view and drops the selection", !marked().length && root.querySelectorAll("ul.notes li").length === 2);
+      dispose();
+      reveal(false);
+      choose({ holder: "here", vault: "test", anchor: "test-anchor", commitment: n.commitment, amount: n.amount, landing: 6 });
+      dispose = render(() => Cash({ chain: network, session: { ...recipient, hasExtension: () => false }, kind: "balance", at: "add" }), root);
+      await tick();
+      check("the embedded wallet still opens its own notes", revealed() && marked().length === 1);
+      dispose();
+    }
+
     const queued = [{ at: Date.now(), id: "queued", status: "done", seq: "100", detail: "", title: "Withdrawal" }];
     update(100, 97);
     dispose = render(() => Toasts({ chain: { ...chain, status, settles: explorer.settles },

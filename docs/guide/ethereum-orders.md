@@ -27,6 +27,8 @@ The preview sends nothing. Obtain the separate billing signature and verify the 
 
 After reopening the same wallet, return to the drawer and expand **Check saved note**. Enter your independently trusted Solana RPC for the pinned network. Leave **Landing batch** blank and choose **Check note credit**. The wallet searches up to 128 recent batches after the request, starting with the newest. You can also enter a specific batch to check only that payment. A successful check links to the batch and shows the transaction digest. The node sees the box and batches you read. This requires a direct connection.
 
+Choose **Open in Your notes** to find the same payment in the wallet. If your notes are hidden, choose **Show my notes** only if you want this page to see them. The wallet matches the note commitment and amount and reports its spent status at the batch shown. The selection stays in this tab and clears when you disconnect. **Pay privately** lets the wallet choose an eligible note for each payment.
+
 A verified credit means this wallet can open the exact native note from the first use of the box. The check requires the original handle, owner, record version, payment key and notes account. It checks both legs and the fee against the batch and opens the box under the finalized vault. A reused box, changed directory entry, missing record or unavailable history leaves the check inconclusive. Check promptly. The V3 reader follows up to 128 later headers and the earlier vault format keeps a limited digest history.
 
 The source expiry applies to the order. A later note check cannot establish when or whether an escrow was funded, filled or settled. The credit also says nothing about whether the note has since been spent.

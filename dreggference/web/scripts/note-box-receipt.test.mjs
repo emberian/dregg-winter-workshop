@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { base58, hex } from "../wallet-ext/src/wire.ts";
 import { sealedIn, storeKey } from "../wallet-ext/src/vault.ts";
+import { invoiceHolding } from "../src/lib/invoice_note.ts";
 import { firstLanding, namedInvoice } from "../src/lib/named_invoice.ts";
 import { checkBox, checkCredit, checkLanding, checkRoot, recentLanding, owned, published, remember, reopen, track, tracked } from "../src/lib/note_box_receipt.ts";
 
@@ -176,4 +177,26 @@ test("discovery stays inside the request and search window and refuses incomplet
     current = false;
     return { ...b(i), steps: [tx] };
   }, () => assert.ok(current, "recipient changed")), /recipient changed/);
+});
+
+test("invoice selection follows only the same wallet, commitment, value and current checked batch after consent", () => {
+  const target = { holder, vault: network.vault, anchor: network.anchor, commitment: record.commitment, amount: "8000001", landing: 10 };
+  const here = { ...target, commitment: h(39), batches: "12", showing: true };
+  const batch = { seq: "11", postState: here.commitment };
+  const note = { commitment: record.commitment, asset: "0", amount: target.amount, leafIndex: "4", spent: false };
+  const other = { ...note, commitment: h(44) };
+  const view = { batch, notes: [other, note] };
+  const read = (changes, state) => invoiceHolding(target, { ...view, ...changes }, { ...here, ...state });
+  for (const change of [{ holder: h(41) }, { vault: h(42) }, { anchor: h(43) }, { showing: false }])
+    assert.equal(read({}, change), undefined);
+  assert.equal(read().note, note);
+  assert.match(read().text, /Note 4 .*unspent.*batch 11/);
+  assert.match(read({ notes: [{ ...note, spent: true }] }).text, /as spent/);
+  for (const notes of [[other], [note, note], [{ ...note, asset: "7777" }], [{ ...note, amount: "8000000" }]])
+    assert.equal(read({ notes }).note, undefined);
+  assert.equal(read({ batch: { error: "not verified" } }).note, undefined);
+  assert.equal(read({}, { batches: "13" }).note, undefined);
+  assert.equal(read({}, { commitment: h(56) }).note, undefined);
+  assert.equal(read({ batch: { ...batch, seq: "9" } }, { batches: "10" }).note, undefined);
+  assert.match(read({ notes: [], recordsWhole: false }).text, /missing part/);
 });

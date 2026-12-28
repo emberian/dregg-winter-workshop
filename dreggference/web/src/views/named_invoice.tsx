@@ -11,14 +11,14 @@ import type { Session } from "../session";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Sheet, doing } from "../ui";
 
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
-type Props = { session: Session; chain: Chain };
+type Props = { session: Session; chain: Chain; close?: () => void };
 
 export function InvoiceDrawer(p: Props) {
   const [open, setOpen] = createSignal(false);
   return <>
     <button type="button" onClick={() => setOpen(true)}>Build a bridge invoice</button>
     <Sheet title="Request a private note" open={open()} close={() => setOpen(false)}>
-      <Builder {...p} />
+      <Builder {...p} close={() => setOpen(false)} />
     </Sheet>
   </>;
 }
@@ -245,8 +245,16 @@ function Receipt(p: Props & { row: Tracked }) {
         help={`Optional. Leave blank to search the last ${RECENT_BATCHES} batches since this request.`} />
       <Go of={check} name="Check note credit" busy={batch().trim() ? "Checking the wallet and vault…" : "Searching recent batches…"} />
       <Show when={check.state().is === "done" && verified()}>{credit =>
-        <Facts of={[["Payment", <a href={"#/network/batch/" + credit().seq}>Batch {credit().seq}</a>],
-          ["Transaction", <Copy text={credit().tx} what="landing transaction" />]]} />
+        <>
+          <Facts of={[["Payment", <a href={"#/network/batch/" + credit().seq}>Batch {credit().seq}</a>],
+            ["Transaction", <Copy text={credit().tx} what="landing transaction" />]]} />
+          <a href="#/you/notes" onClick={event => {
+            if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            p.session.selectInvoiceNote({ holder: t.holder, vault: t.network.vault, anchor: t.network.anchor,
+              commitment: t.record.commitment, amount: r.lamports, landing: credit().seq });
+            p.close?.();
+          }}>Open in Your notes</a>
+        </>
       }</Show>
     </div>
   </details>;

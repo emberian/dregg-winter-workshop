@@ -8,6 +8,7 @@ import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
 import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
+import type { InvoiceNote } from "./lib/invoice_note";
 import { addressGate } from "./lib/own_account";
 import { NamingClient } from "./lib/naming_client";
 import type { LookupTarget, Person } from "./lib/naming_book";
@@ -122,6 +123,7 @@ export function createSession(chain: Chain) {
   const withOrder = (activity: Entry[], order: Entry) => activity.some(e => e.id === order.id)
     ? activity.map(e => e.id === order.id ? order : e) : [order, ...activity];
   const [saved, setSaved] = createSignal(localStorage.getItem(SAVED));
+  const [invoiceNote, selectInvoiceNote] = createSignal<InvoiceNote>();
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
   /** The last admission that left the wallet, for a door or beside a spend. */
   const [handed, setHanded] = createSignal<string>();
@@ -181,7 +183,7 @@ export function createSession(chain: Chain) {
     reading = ledger = listsOf = ports = undefined;
     seen = ""; paying = false; payable.clear();
     batch(() => {
-      setRegistering(undefined); setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
+      selectInvoiceNote(undefined); setRegistering(undefined); setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
       setElsewhere(undefined); setHanded(undefined); setWaits(false); setPasskeyed(false); setOpening(false); setWallets([]);
     });
   }
@@ -535,7 +537,7 @@ export function createSession(chain: Chain) {
       linkWatchers.add(read);
       return () => { linkWatchers.delete(read); };
     },
-    moved, act, actEntry, ledger: mine,
+    moved, act, actEntry, ledger: mine, invoiceNote, selectInvoiceNote,
     /** The same where a wallet is open, and otherwise a reader that signs nothing. */
     anyLedger: any,
     /** The wallets of three devices that this browser keeps, and the way to work them. What is kept is read again after each act. */
