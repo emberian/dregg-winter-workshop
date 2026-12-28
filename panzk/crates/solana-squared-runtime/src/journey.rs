@@ -174,6 +174,14 @@ fn unhex(v: &Value) -> Result<Vec<u8>, String> {
     hex::decode(v.as_str().ok_or("not a text")?).map_err(|e| e.to_string())
 }
 
+fn account_opening(v: &Value) -> Result<(Account, Opening), String> {
+    let bytes = unhex(&v["account_hex"])?;
+    let mut rest = &bytes[..];
+    let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("not an account")?;
+    let opening = Opening::from_bytes(&unhex(&v["opening_hex"])?).ok_or("not an opening")?;
+    Ok((account, opening))
+}
+
 /// A user: an address of L1, and an account here under one-time keys, at the address those make. Those a vault of any kind takes, and an Ed25519 key only one that takes its committee's word.
 struct User {
     address: [u8; 32],
@@ -379,13 +387,10 @@ impl Journey {
 
     fn checked_account(&self, v: &Value, key: Root) -> Result<Account, String> {
         let handoff = self.m.handoff()?;
-        let bytes = unhex(&v["account_hex"])?;
-        let mut rest = &bytes[..];
-        let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("not an account")?;
+        let (account, opening) = account_opening(v)?;
         let seq = num(&v["seq"])?;
         let (header, (cert, availability), _) = self.served(seq)?;
         if header.seq != seq { return Err("the opening and its header name different batches".into()); }
-        let opening = Opening::from_bytes(&unhex(&v["opening_hex"])?).ok_or("not an opening")?;
         let walk = crate::terms::read_steps(&unhex(&v["walk_hex"])?).ok_or("not hand-overs")?;
         light_verify(&handoff, &LightProof { walk, header, cert, availability, opening }, &key, &account).map_err(|e| format!("the light proof: {e:?}"))?;
         Ok(account)
@@ -545,6 +550,82 @@ fn verify_light_package(handoff: &Handoff, package: &[u8]) -> Result<Header, Str
     Ok(header)
 }
 
+/// The wallet must have seen this shield and at least the certified
+/// batch count observed after the payment. Its records are checked below
+/// by opening the expected note and locating it in the replayed account.
+fn check_shield_scan(state: &Value, pool: &PoolEnv, scanned: &Header, seq: u64, next: u64) -> Result<(), String> {
+    let batches = num(&state["batches"])?;
+    if scanned.seq < seq || batches < next || scanned.seq.checked_add(1) != Some(batches) {
+        return Err(format!("wallet scan at header {} ({batches} batches) does not cover shield {seq} and {next} certified batches", scanned.seq));
+    }
+    if unhex(&state["commitment"])? != scanned.post_state || unhex(&state["of"]["account"])? != pool.notes_address {
+        return Err("wallet scan names another ledger or notes account".into());
+    }
+    if state["of"]["recordsWhole"] != true {
+        return Err("the wallet scan has incomplete payment records".into());
+    }
+    Ok(())
+}
+
+/// The account response already includes the certified header and its sample.
+/// Check the opening against that exact header, without fetching a batch body.
+fn checked_notes_account(handoff: &Handoff, pool: &PoolEnv, v: &Value) -> Result<(Header, Root), String> {
+    let header = verify_light_package(handoff, &unhex(&v["package_hex"])?)?;
+    if num(&v["seq"])? != header.seq || unhex(&v["key_hex"])? != pool.notes_address {
+        return Err("the notes opening names another batch or account".into());
+    }
+    let (account, opening) = account_opening(v)?;
+    if opening.root(&pool.notes, &account).as_ref().map(wide) != Some(header.post_state) {
+        return Err("the notes account does not open under the certified header".into());
+    }
+    let commitment = account.as_vk().and_then(|a| narrow(&a.commitment)).ok_or("not a notes account commitment")?;
+    let claimed = decode_hex_exact::<32>("notes commitment", v["commitment_hex"].as_str().ok_or("no notes commitment")?)?;
+    if claimed != address_of(&commitment) {
+        return Err("the notes commitment differs from the account opening".into());
+    }
+    Ok((header, commitment))
+}
+
+/// The two GETs can straddle a batch. Only different heights warrant another
+/// read. Never repeat the shield, or retry a failed proof or matching-head replay.
+const SHIELD_READ_ATTEMPTS: usize = 3;
+
+fn check_shield_history(
+    handoff: &Handoff, pool: &PoolEnv, inst: Root, mut newest: Header, (at, cm): (u32, [u8; 32]),
+    mut get: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<(), String> {
+    let path = format!("/light/account/{}", hex::encode(pool.notes_address));
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let notes = get("/light/notes")?;
+        let proof = get(&path)?;
+        let told: Told = serde_json::from_value(notes).map_err(|e| format!("/light/notes: {e}"))?;
+        let history = History::of(&told)?;
+        let (header, commitment) = checked_notes_account(handoff, pool, &proof)?;
+        if header.seq == newest.seq && header != newest {
+            return Err("conflicting certified headers at the same batch".into());
+        }
+        // Told counts batches. Header numbers start at zero.
+        let batches = header.seq.checked_add(1).ok_or("notes account batch count overflow")?;
+        if history.seq != batches {
+            if attempt == SHIELD_READ_ATTEMPTS {
+                return Err(format!("shield read still disagrees after {attempt} attempts (batch counts: history {}, certified account {batches})", history.seq));
+            }
+            if header.seq > newest.seq { newest = header; }
+            continue;
+        }
+        if header.seq < newest.seq {
+            return Err(format!("notes account at batch {} precedes certified batch {}", header.seq, newest.seq));
+        }
+        let verified = history.account(pool, inst, &commitment)?;
+        if verified.find(&cm) != Some(at) {
+            return Err("the shielded note is absent at its scanned position in certified history".into());
+        }
+        return Ok(());
+    }
+}
+
 /// Bind an oblivious `/v1/oblivious/l1-snapshot` response to the pinned committee handoff:
 /// checks `light_hex` signature + ZODA sample and asserts `vault_hex` (`V_SEQ`, `V_STATE`, `V_LAST_BATCH`) matches that certified header.
 fn verify_oblivious_l1_snapshot_payload(handoff: &Handoff, v: &Value, min_settled_gt: u64) -> Result<(u64, usize, usize), String> {
@@ -656,7 +737,7 @@ impl Journey {
             let a = account.as_vk().ok_or("not an account of a key")?;
             from.keys.turn(a, 0)?.shields(&inst, pool_env.notes, (&note, &rec), SHIELD_FEE, slot)
         })?;
-        self.certified()?;
+        let (next, _) = self.certified()?;
         is("alice after shield", self.holds(from)?, before_bal - needed)?;
 
         // Verify the shielded note appears in certified `/state` and `/light/notes` matches the certified account commitment.
@@ -665,17 +746,13 @@ impl Journey {
             let s = self.ask("/state", None)?;
             Ok((s["of"]["recordsWhole"] != false).then_some(s))
         })?;
-        verify_light_package(&self.m.handoff()?, &crate::net::state_light::decode(&state, |p| self.ask(p, None))?)?;
+        let handoff = self.m.handoff()?;
+        let scanned = verify_light_package(&handoff, &crate::net::state_light::decode(&state, |p| self.ask(p, None))?)?;
+        check_shield_scan(&state, pool_env, &scanned, seq, next)?;
         let (mine, _) = to.scan(&state, pool_env.amm.asset)?;
-        let found = mine.iter().find(|(_, o)| o.note.commitment() == note.commitment());
-        if found.is_none_or(|(_, o)| o.note.amount != amount) {
-            return Err("shielded DRGPOOL5 note was not found in certified /state records".into());
-        }
-        let told: Told = serde_json::from_value(self.ask("/light/notes", None)?).map_err(|e| format!("/light/notes: {e}"))?;
-        let history = History::of(&told)?;
-        let notes_acct = self.ask(&format!("/light/account/{}", hex::encode(address_of(&pool_env.notes))), None)?;
-        let notes_cm = key_of(&decode_hex_exact::<32>("notes commitment", notes_acct["commitment_hex"].as_str().ok_or("no notes commitment")?)?);
-        history.account(pool_env, inst, &notes_cm)?;
+        let (at, _) = mine.iter().find(|(_, o)| o.note.commitment() == note.commitment() && o.note.amount == amount)
+            .ok_or("shielded DRGPOOL5 note was not found in certified /state records")?;
+        check_shield_history(&handoff, pool_env, inst, scanned, (*at, note.commitment()), |path| self.ask(path, None))?;
         Ok((seq, note.commitment()))
     }
 
@@ -1191,6 +1268,8 @@ mod tests {
     use panzk_zkvm::solana_squared::batch::publish;
     use panzk_zkvm::solana_squared::operator::Certificate;
     use panzk_zkvm::solana_squared::step::Ledger;
+
+    mod shield_read;
 
     /// The fee is that of the note which the order's admission proves.
     #[test]
