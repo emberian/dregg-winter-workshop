@@ -4,7 +4,12 @@
 //! nor makes a decision about an unopened input.
 
 use super::*;
-use dsig_solana_wire::bridge_vault::{InboxRecordV3, inbox_payload_hash_v3};
+use crate::book::{DeskState, Env};
+use dsig_binfield::BinZkProfile;
+use dsig_solana_wire::bridge_vault::{
+    ExitV3, INBOX_KIND_DEPOSIT, InboxRecordV3, inbox_chain_link_v3, inbox_payload_hash_v3,
+};
+use step::claims::Claim;
 use dsig_solana_wire::keccak::HostKeccak256;
 use step::closed::custody::{answered::{advance, DirectoryOpening}, decision::Answer};
 use step::closing::directory::Frame;
@@ -13,6 +18,8 @@ use step::closing::directory::Frame;
 pub struct Opened {
     pub id: Hash,
     pub answer: Answer,
+    /// The exact DRGNAM02 bytes emitted by Uploads::take.
+    pub operation: Vec<u8>,
     pub record: Vec<u8>,
     pub registration: od::Registration,
     pub certificate: Vec<u8>,
@@ -92,5 +99,95 @@ pub fn open(
     let mut answer = Answer::decoded(before, env.pins, env.descs.cred_desc.digest(), &judge, last, &registration, &cert).map_err(err)?;
     answer.meta.mail_root = advance(prior, std::slice::from_ref(last));
     answer.frame.directory = Frame::directory_leaf(&answer.directory, answer.meta.commitment());
-    Ok(Opened { id, answer, record: raw, registration, certificate: cert })
+    Ok(Opened { id, answer, operation: payload, record: raw, registration, certificate: cert })
+}
+
+/// Input to a native registration claim. A producer may supply this to a
+/// reader, but the reader always reconstructs it from its own environment,
+/// the previous directory and the vault's ordered records.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeInput {
+    pub profile: BinZkProfile,
+    pub instance: Root,
+    pub pre: Root,
+    pub id: Hash,
+    pub operation: Vec<u8>,
+    pub record: Vec<u8>,
+    pub registration: od::Registration,
+    pub statement: Digest,
+    pub certificate: Vec<u8>,
+    pub deposit: InboxRecordV3,
+    pub salt: Root,
+    pub exit: Option<ExitV3>,
+    pub claim: Claim,
+}
+
+/// One contiguous native slice ending in one complete name. The predecessor
+/// chain comes from the reader's state and the end must come independently
+/// from the vault. The transaction is built on a private batch. Its claimed
+/// leg still requires the directory's proof before it can close.
+pub struct NativeSlice<'a> {
+    pub env: &'a Env,
+    pub state: &'a DeskState,
+    pub before: DirectoryOpening<'a>,
+    pub history: &'a [(InboxRecordV3, Vec<u8>)],
+    pub current: &'a [(InboxRecordV3, Vec<u8>)],
+    pub end_chain: Hash,
+}
+
+impl NativeSlice<'_> {
+    fn prepare(&self) -> Result<(NativeInput, Answer, Batch), String> {
+        let state = self.state;
+        if Names::scope(&self.env.inst) != *state.names.here() {
+            return Err("wrong registration instance".into());
+        }
+        let mut batch = Batch::new(self.env.inst, &state.ledger);
+        let mut chain = state.inbox_chain;
+        for (r, _) in self.current {
+            if r.seq != batch.ledger().inbox || r.kind != INBOX_KIND_DEPOSIT || r.decimals != 0
+                || r.mint != [0; 32] || r.l2_recipient != ledger::ACCOUNT
+            {
+                return Err("expected consecutive native directory deposits".into());
+            }
+            chain = inbox_chain_link_v3(
+                &HostKeccak256, &chain, r.seq, r.posted_slot, &r.mint, r.amount, &r.refund_to,
+                &r.l2_recipient, r.kind, r.decimals, &r.payload_hash,
+            );
+            if r.chain != chain {
+                return Err("wrong directory inbox link".into());
+            }
+            batch.deposit_back(key_of(&r.l2_recipient), r.amount, key_of(&r.refund_to)).map_err(err)?;
+        }
+        if chain != self.end_chain {
+            return Err("wrong directory inbox endpoint".into());
+        }
+        let deposit = self.current.last().ok_or("missing registration deposit")?.0;
+        let env = &self.env.bound_names;
+        let Opened { id, answer, operation, record, registration, certificate } =
+            open(env, &state.names, &state.ledger, self.before, self.history, self.current)?;
+        let statement = registration.statement(&env.home, &env.toprf_key_commit);
+        let tx = answer.transaction().map_err(err)?;
+        batch.transaction(&tx).map_err(err)?;
+        let [claim] = batch.claims() else { return Err("expected one directory leg".into()) };
+        let input = NativeInput {
+            profile: self.env.profile(), instance: self.env.inst, pre: state.ledger.root(),
+            id, operation, record, registration, statement, certificate, deposit,
+            salt: tx.salt, exit: answer.exit, claim: claim.clone(),
+        };
+        Ok((input, answer, batch))
+    }
+
+    pub fn input(&self) -> Result<NativeInput, String> {
+        Ok(self.prepare()?.0)
+    }
+
+    /// Return only the locally validated decision and draft. A different
+    /// profile, record, payment or claim is a replay error, never a refund.
+    pub fn replay(&self, supplied: &NativeInput) -> Result<(Answer, Batch), String> {
+        let (expected, answer, batch) = self.prepare()?;
+        if *supplied != expected {
+            return Err("registration input differs from the checked inbox and directory leg".into());
+        }
+        Ok((answer, batch))
+    }
 }

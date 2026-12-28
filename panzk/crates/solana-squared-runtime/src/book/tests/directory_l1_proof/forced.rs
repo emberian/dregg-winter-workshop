@@ -247,7 +247,9 @@ fn a_crowded_batch_is_no_refusal() {
 /// price, or alleged reason supplied beside the payload is trusted.
 #[test]
 fn custody_upload_opens_the_exact_paid_record_and_bad_certificate() {
-    use dsig_solana_wire::bridge_vault::{InboxRecordV3, INBOX_KIND_DEPOSIT, inbox_payload_hash_v3};
+    use dsig_solana_wire::bridge_vault::{InboxRecordV3, INBOX_KIND_DEPOSIT, inbox_chain_link_v3, inbox_payload_hash_v3};
+    use dsig_binfield::BinZkProfile;
+    use v2::answer::NativeSlice;
     use step::closed::custody::{answered::{DirectoryOpening, advance}, decision::Reason};
     let f = Forced::new();
     let owner = owner_key(21);
@@ -271,6 +273,14 @@ fn custody_upload_opens_the_exact_paid_record_and_bad_certificate() {
             (r, body)
         }).collect();
         posted.last_mut().unwrap().0.amount = f.lease.lamports;
+        let mut chain = state.inbox_chain;
+        for (r, _) in &mut posted {
+            chain = inbox_chain_link_v3(
+                &HostKeccak256, &chain, r.seq, r.posted_slot, &r.mint, r.amount, &r.refund_to,
+                &r.l2_recipient, r.kind, r.decimals, &r.payload_hash,
+            );
+            r.chain = chain;
+        }
         (id, posted)
     };
     let open = |items: &[(InboxRecordV3, Vec<u8>)]| v2::answer::open(env, &state.names, &state.ledger, before, &[], items);
@@ -287,6 +297,68 @@ fn custody_upload_opens_the_exact_paid_record_and_bad_certificate() {
     assert_eq!((paid.recipient, paid.amount), (f.lease.treasury, f.lease.lamports));
     assert_eq!(got.answer.meta.mail_count, 1);
     assert_eq!(got.answer.meta.mail_root, advance(step::ZERO, &sent.iter().map(|s| s.0.clone()).collect::<Vec<_>>()));
+    // The reader has its own profile and ledger. The native claim pays
+    // once from the final inbox entry, with no debit of the local payer.
+    let slice = NativeSlice {
+        env: &f.t.sequencer, state, before, history: &[], current: &sent, end_chain: sent.last().unwrap().0.chain,
+    };
+    let input = slice.input().unwrap();
+    assert_eq!((input.id, input.profile), (id, f.t.member.profile()));
+    assert_eq!(input.operation, op.encode());
+    assert_eq!(input.record, got.record);
+    // The exact lowercase serde form and the two independent wire
+    // authorizations modeled by DirectoryEditChild.RegistrationUpload.
+    let Op::Register { signature, attestation: Some(token), .. } = &op else { unreachable!() };
+    let encoded = format!(
+        r#"DRGNAM02{{"op":"register","record":"{}","signature":"{signature}","attestation":"{token}"}}"#,
+        hex::encode(&input.record),
+    );
+    assert_eq!(input.operation, encoded.as_bytes());
+    assert_eq!(input.registration.ciphertext_digest, dsig_realcrypto::sha256::sha256(&input.record));
+    assert_eq!(input.certificate, od::NotarylessJudge::encode_global_handle(&hex::decode(token).unwrap()));
+    assert_eq!(input.statement, v2::locator_message(&f.scope, &f.top, &got.record).unwrap());
+    assert_eq!(input.exit, Some(paid));
+    let reader = NativeSlice { env: &f.t.member, ..slice };
+    let (checked, draft) = reader.replay(&input).unwrap();
+    assert!(checked.refusal.is_none());
+    assert_eq!(draft.claims(), std::slice::from_ref(&input.claim));
+    assert_eq!(draft.deposits().len(), sent.len());
+    assert_eq!(draft.exits().len(), 1);
+    assert_eq!((draft.exits()[0].to, draft.exits()[0].n), (key_of(&paid.recipient), paid.amount));
+    assert_eq!(draft.ledger().vault, state.ledger.vault);
+    assert_eq!(draft.ledger().inbox, input.deposit.seq + 1);
+    assert_eq!(input.salt, got.answer.meta.mail_root);
+    assert_eq!(net(&draft.ledger().get(&f.from).unwrap().holds(), NATIVE), i128::from(FUNDS));
+    assert!(draft.ledger().is_done(&checked.transaction().unwrap().digest()));
+    let changed = |mut other: v2::answer::NativeInput, edit: fn(&mut v2::answer::NativeInput)| {
+        edit(&mut other);
+        assert!(reader.replay(&other).is_err());
+    };
+    changed(input.clone(), |i| i.instance[0] ^= 1);
+    changed(input.clone(), |i| i.id[0] ^= 1);
+    changed(input.clone(), |i| i.operation.push(b' '));
+    changed(input.clone(), |i| i.record[12] ^= 1);
+    changed(input.clone(), |i| i.registration.owner_pin[0] ^= 1);
+    changed(input.clone(), |i| i.certificate[2000] ^= 1);
+    changed(input.clone(), |i| i.statement[0] ^= 1);
+    changed(input.clone(), |i| i.profile = match i.profile {
+        BinZkProfile::Standard128 => BinZkProfile::Everyday80,
+        _ => BinZkProfile::Standard128,
+    });
+    changed(input.clone(), |i| i.deposit.refund_to[0] ^= 1);
+    changed(input.clone(), |i| i.exit.as_mut().unwrap().recipient[0] ^= 1);
+    changed(input.clone(), |i| i.exit.as_mut().unwrap().amount += 1);
+    changed(input.clone(), |i| i.salt[0] ^= 1);
+    changed(input.clone(), |i| {
+        let step::claims::Claim::Leg { tx, .. } = &mut i.claim else { panic!("missing payment leg") };
+        tx[0] ^= 1;
+    });
+    let mut other_chain = reader.end_chain;
+    other_chain[0] ^= 1;
+    assert!(NativeSlice { end_chain: other_chain, ..reader }.replay(&input).is_err());
+    let mut wrong_payment = sent.clone();
+    wrong_payment.last_mut().unwrap().0.refund_to[0] ^= 1;
+    assert!(NativeSlice { current: &wrong_payment, ..reader }.input().is_err());
     assert!(open(&sent[1..]).is_err());
     sent[1].1[0] ^= 1;
     assert!(open(&sent).is_err());
@@ -298,8 +370,19 @@ fn custody_upload_opens_the_exact_paid_record_and_bad_certificate() {
     let mut bytes = hex::decode(&*token).unwrap();
     bytes[2_000] ^= 1;
     *token = hex::encode(bytes);
-    let bad = open(&post(&op).1).unwrap().answer;
-    assert!(matches!(bad.refusal, Some(Reason::Certificate(_))));
+    let (_, refused) = post(&op);
+    let refusal = NativeSlice {
+        env: &f.t.member, state, before, history: &[], current: &refused, end_chain: refused.last().unwrap().0.chain,
+    };
+    let returned = refusal.input().unwrap();
+    assert!(refusal.replay(&input).is_err());
+    let (bad, refund_batch) = refusal.replay(&returned).unwrap();
+    assert_ne!(returned.salt, input.salt);
+    assert_ne!(returned.claim, input.claim);
+    assert_eq!(refund_batch.exits()[0].to, key_of(&returned.deposit.refund_to));
+    assert!(matches!(bad.refusal, Some(Reason::Certificate(
+        step::closed::custody::decision::BadCertificate::Primary(_)
+    ))));
     assert!(bad.directory.entry(&key).is_none());
     let refund = bad.exit.unwrap();
     assert_eq!((refund.recipient, refund.amount), ([17; 32], f.lease.lamports));
