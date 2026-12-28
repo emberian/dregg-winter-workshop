@@ -322,7 +322,8 @@ test("required keeper disclosure needs approval and a durable draft before any p
   faults.skipDraft = false;
   wallet.ask = async kind => { assert.equal(kind, "intent"); return undefined; };
   await assert.rejects(swap(ledger), /declined/);
-  assert.equal(seen.jobs, 0);
+  // The proof began while the review was shown. It went nowhere, and is not used for the next order.
+  assert.equal(seen.jobs, 1);
   assert.equal(posts.length, 0);
   assert.equal([...kept.keys()].some(k => /^(pending-flow|flow-receipts)\//.test(k)), false);
 });

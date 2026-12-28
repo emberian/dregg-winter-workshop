@@ -997,6 +997,15 @@ export class Wallet {
     if ((kind === "transaction" || kind === "custody") && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
+    // A private order's proof takes seconds. In the wallet's own page it begins while the user reads the review that it is made for. It leaves this wallet only with their approval of that very
+    // text, and is dropped without it.
+    const ahead = kind === "submitFlowOrder" && review.refused === null && (this.own || origin === OWN) ? (() => {
+      const signed = this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown: review.shown, random: random() } }), job = this.core.takeJob();
+      if (!job) throw new Error("No flow proof was prepared.");
+      const proved = this.prove(job);
+      proved.catch(() => {});
+      return { signed, proved };
+    })() : undefined;
     try {
       // An order that cleared is settled without another question, in the wallet's own page: the user approved whom it pays and at what limit, and this names nobody else and spends nothing.
       const shown = kind === "settleFlowOrder" && review.refused === null && (this.own || origin === OWN) ? review.shown : await this.ask<string>("intent", {
@@ -1103,7 +1112,7 @@ export class Wallet {
           ...(cachedAcc ? { account: cachedAcc } : {}),
           links: [...cachedLinks, ...newlySignedLinks],
         } as Record<string, unknown>;
-      })) : authorize(), job = this.core.takeJob();
+      })) : ahead ? ahead.signed : authorize(), job = ahead ? undefined : this.core.takeJob();
       if (detection) {
         const attach = (asset: string, paid: { record: { ciphertext: string } }) => {
           const { blob } = detection.reader.call({ mirror: { deposit: { suffix: detection.suffix, asset, paid } } });
@@ -1112,10 +1121,10 @@ export class Wallet {
         if (signed.paid) attach("0", signed.paid as Parameters<typeof attach>[1]);
         if (signed.returned) for (const [asset, paid] of signed.returned as Parameters<typeof attach>[]) attach(asset, paid);
       }
-      if (!job && (kind === "submitFlowOrder" || kind === "settleFlowOrder")) throw new Error("No flow proof was prepared.");
-      if (!job) return signed;
+      if (!job && !ahead && kind === "settleFlowOrder") throw new Error("No flow proof was prepared.");
+      if (!job && !ahead) return signed;
       let proved: Uint8Array;
-      if (nameV2) {
+      if (nameV2 && job) {
         const enc = new TextEncoder(), metaBytes = enc.encode(JSON.stringify(nameV2));
         const wrapped = new Uint8Array(12 + metaBytes.length + job.length);
         wrapped.set(enc.encode("DRGNV2J1"));
@@ -1132,7 +1141,7 @@ export class Wallet {
         }
         return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
       }
-      proved = await this.prove(job);
+      proved = await (ahead ? ahead.proved : this.prove(job!));
       if (kind === "payWordSettle") return { ...signed, settlement: hex(proved) };
       if (kind === "frozenExit") {
         return { ...signed, provedNotes: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown>[] };
