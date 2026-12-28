@@ -114,6 +114,7 @@ export function PartitionOpen(p: Desk & { refresh: () => void }) {
     <p>The node lists both accounts. This confirms the listing at the node. L1 settlement is separate.</p>
     <Facts of={[["Issuer", base58(r().address)], ["Hall", base58(r().hall)], ["Cutoff", r().cut], ["Set price", sol(r().q)]]} />
     <p><a class="button" href={hallLink(r().basisOf, r().hall)}>View or share this hall</a></p>
+    <p><a href="#/markets/portfolio">Plan a two-market payout</a></p>
     <button type="button" class="text" onClick={reset}>Open another market</button>
   </Panel>}</Show>;
 }

@@ -17,6 +17,7 @@ import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Pan
 import { hallLink, matchesHall } from "../lib/partition_open";
 import { isPortfolioMarket } from "../../wallet-ext/src/portfolio";
 import { ClaimsView } from "./claims";
+import { PortfolioPage } from "./portfolio";
 import { MarketInstruments } from "./market_instruments";
 import { WayOut } from "./way_out";
 
@@ -62,6 +63,7 @@ export function Markets(p: {
   // disappears. Keep the form bound to this exact selection on batch refresh.
   const available = (a: All) => {
     switch (kind) {
+      case "portfolio":
       case "new": return true;
       case "clmm": return a.clmm.address === address;
       case "book": return a.books.some(b => b.address === address);
@@ -123,6 +125,10 @@ export function Markets(p: {
       <Match when={m() && !available(m()!)}>
         <p class="empty" role="status">This venue is unavailable. <a href="#/markets">View current markets</a></p>
       </Match>
+      <Match when={kind === "portfolio" && m()}>{x =>
+        <PortfolioPage address={address} desk={{ chain, session, claim: undefined, get all() { return x(); },
+          get refreshing() { return refreshing(); }, refresh: () => void refetch() }} />
+      }</Match>
       <Match when={observation()} keyed>{({ market, feed }) => <>
         <Show when={refreshing()}><p role="status">Showing the last observation reported by this node.</p></Show>
         <div class="columns">

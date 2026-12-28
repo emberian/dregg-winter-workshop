@@ -28,7 +28,7 @@ try {
   }));
   await page.route(u => u.origin !== origin, r => r.abort());
   await page.goto(origin + "/test");
-  const beneficiary = await page.evaluate(async () => {
+  const setup = async handoff => {
     const { MarketInstruments, render, createSignal } = await import("/src/views/market_instruments.tsx");
     const { Ledger } = await import("/wallet-ext/src/ledger.ts");
     const { Node, Unanswered, actionJson } = await import("/wallet-ext/src/node.ts");
@@ -37,9 +37,10 @@ try {
     const { planPair, portfolioMarkets } = await import("/wallet-ext/src/portfolio.ts");
     const key = i => i.toString(16).padStart(2, "0").repeat(32);
     const pay = key(8), claimant = key(7), mode = "l1_proof";
+    const here = handoff?.owner ?? pay, signingKey = here === claimant ? key(15) : key(13);
     const bearerPartitions = [1, 2].map(i => ({
       address: key(i), basisOf: key(10), name: "Index " + i, legs: ["Low", "High"], q: "101", cut: String(10*i),
-      prices: null, proofMode: mode, deadline: "85", publicationSlot: "80", resolution: "awaiting_publication",
+      prices: null, proofMode: mode, deadline: i === 1 ? "85" : "90", publicationSlot: "80", resolution: "awaiting_publication",
       hall: { closes: "20", address: key(i + 20) },
       feed: { address: key(3), time: "80", value: null, rule: "two_of_three", reporters: [4, 5, 6].map(key) },
     }));
@@ -50,35 +51,43 @@ try {
     const state = () => ({ slot: markets().slot, commitment: key(12), batches: markets().slot, light: "00",
       l1Proved: true, venueProofs: markets().venueProofs });
     const seq = () => String(Number(markets().slot) - 1);
-    const status = () => ({ settled_by: "proof", batches: Number(markets().slot) });
+    const [fresh, current] = createSignal(true);
+    const status = () => ({ settled_by: fresh() ? "proof" : "committee", batches: Number(markets().slot) });
     const chain = { state, status, network: () => net, light: () => ({ postState: key(12), seq: seq() }),
       runs: () => ({ markets: true }), url: () => location.origin, link: () => ({ is: "up" }) };
     const [balance, changeBalance] = createSignal("5151");
-    const owner = () => ({ seq: seq(), nonce: markets().slot === "4" ? "5" : "6", lamports: balance(), under: key(13), mine: true, plain: false,
+    const owner = () => ({ seq: seq(), nonce: markets().slot === "4" ? "5" : "6", lamports: balance(), under: signingKey, mine: true, plain: false,
       commitment: "01" + "00".repeat(49) });
     const journal = new Map(), calls = { quotes: 0, approvals: 0, posts: 0 };
     let last, corrupt = false;
     const wallet = {
       account: { publicKey: key(19), address: base58(key(19)) },
-      oneTimeKey: async () => key(13), network: async () => net, lists: () => journal,
+      oneTimeKey: async () => signingKey, network: async () => net, lists: () => journal,
       core: { call(r) {
-        if (r.accountAt) return pay;
+        if (r.accountAt) return here;
         if (r.verifyLight) return chain.light();
-        if (r.verifyAccount) return r.verifyAccount.account.address === pay ? owner() :
+        if (r.verifyAccount) return r.verifyAccount.account.address === here ? owner() :
           { ...owner(), mine: false, under: key(15) };
         throw Error("Unknown wallet operation");
       } },
       async approve({ update }) {
         calls.approvals++;
         const q = last.expected, f = update.what.margin.fund;
-        if (markets().slot === "81") {
+        if (update.maxFee !== update.fee) throw Error("Wrong fee limit");
+        if (handoff) {
+          const receive = update.what.margin.receive;
+          if (here !== claimant || f || receive.escrow !== handoff.row.address ||
+              JSON.stringify(receive.markets) !== JSON.stringify([key(1), key(2)]) ||
+              update.lamports !== 101n || update.fee !== 0n || update.until !== 111n ||
+              update.salt !== q.salt || q.keys.length !== 4) throw Error("Wrong first release");
+        } else if (markets().slot === "81") {
           const receive = update.what.margin.receive;
           if (f || receive.escrow !== q.home || receive.markets !== null || update.lamports !== 51n ||
               update.fee !== 0n || update.salt !== q.salt || q.keys.length !== 2) throw Error("Wrong pickup");
         } else if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
             update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt) throw Error("Wrong approval");
-        return { auth: ["aabb"], uses: [{ account: pay, digest: q.message_hex, nonce: q.nonce }],
-          change: null, tx: q.tx, until: q.until, from: pay, to: q.home };
+        return { auth: ["aabb"], uses: [{ account: here, digest: q.message_hex, nonce: q.nonce }],
+          change: null, tx: q.tx, until: q.until, from: here, to: q.home };
       },
     };
     Object.assign(Node.prototype, {
@@ -87,6 +96,15 @@ try {
       async marketQuote({ venue, order }) {
         calls.quotes++;
         const a = order.action;
+        if (handoff) {
+          if (venue !== "margin" || a.do !== "release" || a.only !== "claim" ||
+              a.escrow_hex !== handoff.row.address || markets().slot !== "90") throw Error("Wrong claim");
+          last = portfolioOrder("proof", state(), markets(), net.instance, here, owner(), {
+            kind: "release", escrow: handoff.row.address, only: "claim",
+          });
+          if (actionJson(order) !== actionJson(last.order)) throw Error("Wrong first release order");
+          return last.expected;
+        }
         if (markets().slot === "81") {
           if (venue !== "margin" || a.do !== "release" || a.only !== "refund") throw Error("Wrong share");
           last = portfolioOrder("proof", state(), markets(), net.instance, pay, owner(), {
@@ -115,6 +133,22 @@ try {
     const session = { ledger: () => ledger, actEntry: run => run(ledger), me: () => wallet.account,
       accountKey: () => ledger.here(), elsewhere: () => false, view: () => ({ account: owner() }) };
     window.portfolio = {
+      // A public listing only. No payer storage, signed order or prior review.
+      listing() {
+        const { address, claimant, payer, posted, coef, markets, positionSalt, termsHex, systemHex,
+          vkHex, shapeHex, separableCollateral, savings, proofMode, lockedLamports } = last.expected;
+        return { address, claimant, payer, posted, coef, markets, positionSalt, termsHex, systemHex, vkHex, shapeHex,
+          separableCollateral, savings, proofMode, lockedLamports, settled: false, paidAlone: null,
+          liabilityOwed: null, excessCollateralRefund: null };
+      },
+      current,
+      record(slot, duplicate = false) {
+        const row = slot === "90" ? { ...handoff.row, liabilityOwed: "101", excessCollateralRefund: "51" } : handoff.row;
+        set(m => ({ ...m, slot, marginShape: key(11), marginPositions: duplicate ? [row, row] : [row],
+          bearerPartitions: bearerPartitions.map(v => ({ ...v, resolution: "equal_split_at_deadline" })),
+          venueProofs: [...venueProofs, { venue: "polytopeMargin", address: row.address, proofMode: mode }],
+        }));
+      },
       mature() {
         changeBalance("0");
         const escrow = { ...last.expected, paidAlone: "claim", lockedLamports: "51", liabilityOwed: "101",
@@ -128,10 +162,20 @@ try {
       enable: () => set(m => ({ ...m, marginShape: key(11) })), changeBalance,
       corrupt: on => { corrupt = on; }, calls, activity: () => ledger.activity(),
     };
+    if (handoff) {
+      const { PortfolioPage } = await import("/src/views/portfolio.tsx");
+      changeBalance("0");
+      window.portfolio.record("85");
+      const address = location.hash.split("/").at(-1);
+      const desk = { chain, session, get all() { return markets(); }, refresh() {} };
+      render(() => PortfolioPage({ desk, address }), document.querySelector("main"));
+      return;
+    }
     render(() => MarketInstruments({ chain, session, enabled: true, get all() { return markets(); },
       claim: key(10), hallRoute: "hall/" + base58(key(21)), refresh() {} }), document.querySelector("main"));
     return base58(claimant);
-  });
+  };
+  const beneficiary = await page.evaluate(setup);
   const button = name => page.getByRole("button", { name, exact: true });
   await button("Portfolio margin").click();
   const panel = page.getByRole("region", { name: "Plan a two-market payout" });
@@ -182,10 +226,65 @@ try {
   assert.equal(seen.entry.venuePayment.cost, "152");
   assert.equal(seen.entry.venuePayment.fee, "5000");
   assert.ok(!("signature_hex" in seen.entry.venuePayment));
+  const row = await page.evaluate(() => window.portfolio.listing());
+  const { base58 } = await import("../wallet-ext/src/wire.ts");
+  const link = "#/markets/portfolio/" + base58(row.address);
+  assert.equal(await panel.getByRole("link", { name: "Check this position" }).getAttribute("href"), link);
+  // Independent browsers read an explicitly synthetic listing. Nothing in
+  // this recording asserts that a node accepted or settled either payment.
+  for (const [owner, path] of [["ff".repeat(32), link], [row.claimant, link + "x"], [row.claimant, link]]) {
+    const guest = await browser.newPage({ viewport: { width: 390, height: 850 } });
+    guest.on("pageerror", e => errors.push(e.message));
+    await guest.route(origin + "/test", r => r.fulfill({
+      contentType: "text/html", body: '<link rel="stylesheet" href="/src/style.css"><main></main>',
+    }));
+    await guest.route(u => u.origin !== origin, r => r.abort());
+    await guest.goto(origin + "/test" + path);
+    await guest.evaluate(setup, { owner, row });
+    const position = guest.getByRole("region", { name: "Public position" });
+    const check = position.getByRole("button", { name: "Check payment" });
+    if (path !== link) {
+      await position.getByText(/position is unavailable/).waitFor();
+      assert.equal(await position.getByRole("button").count(), 0);
+    } else if (owner !== row.claimant) {
+      await guest.getByRole("button", { name: /Copy your Solana² account/ }).waitFor();
+      await position.getByText(/Only the named claimant/).waitFor();
+      await guest.evaluate(() => window.portfolio.record("90"));
+      assert.equal(await check.count(), 0);
+    } else {
+      await position.getByRole("heading", { name: /^Claim ·/ }).waitFor();
+      await position.getByText(/Deadline slot 85 · Equal split/).waitFor();
+      await position.getByText(/Deadline slot 90 · Pending/).waitFor();
+      await position.getByText(/Waiting for both outcomes/).waitFor();
+      assert.equal(await check.count(), 0);
+      await guest.evaluate(() => window.portfolio.record("90", true));
+      await position.getByText(/position is unavailable/).waitFor();
+      await guest.evaluate(() => { window.portfolio.current(false); window.portfolio.record("90"); });
+      await position.getByText(/need current L1 proof/).waitFor();
+      assert.equal(await check.count(), 0);
+      await guest.evaluate(() => window.portfolio.current(true));
+      await check.click();
+      await position.getByRole("button", { name: "Approve receipt of 0.000000101 SOL" }).click();
+      await position.getByText(/payment may still enter a batch/).waitFor();
+      const receipt = await guest.evaluate(async () => ({ ...window.portfolio.calls, entries: await window.portfolio.activity() }));
+      assert.equal(receipt.approvals, 1);
+      assert.equal(receipt.posts, 1);
+      assert.equal(receipt.entries.length, 1);
+      assert.equal(receipt.entries[0].status, "unconfirmed");
+      assert.equal(receipt.entries[0].venuePayment.account, row.claimant);
+      assert.equal(receipt.entries[0].venuePayment.venue, row.address);
+      assert.equal(receipt.entries[0].venuePayment.cost, "-101");
+      assert.equal(receipt.entries[0].venuePayment.fee, "0");
+    }
+    if (path !== link || owner !== row.claimant)
+      assert.deepEqual(await guest.evaluate(() => window.portfolio.calls), { quotes: 0, approvals: 0, posts: 0 });
+    await guest.close();
+  }
   // The deposit subsequently appeared, and the claimant has already
   // collected. The payer can pick up the remainder with an empty balance.
   await page.evaluate(() => window.portfolio.mature());
   const positions = page.getByRole("region", { name: "Your public positions" });
+  assert.equal(await positions.getByRole("link", { name: "View position" }).getAttribute("href"), link);
   await button("Check payment").click();
   await button("Approve receipt of 0.000000051 SOL").click();
   await positions.getByText(/payment may still enter a batch/).waitFor();
@@ -196,7 +295,7 @@ try {
   assert.equal(pickup.entry.venuePayment.cost, "-51");
   assert.equal(pickup.entry.venuePayment.fee, "0");
   assert.deepEqual(errors, []);
-  console.log("PASS portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
+  console.log("PASS synthetic recording, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
 } catch (e) {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page) console.error(await page.evaluate(() => ({

@@ -2,7 +2,7 @@
 import { For, Index, Show, createMemo, createSignal } from "solid-js";
 import type { Desk } from "./market_instruments";
 import { matchesHall } from "../lib/partition_open";
-import { Funding, Positions, portfolioOwner } from "./portfolio_actions";
+import { Funding, Positions, SharedPosition, portfolioOwner } from "./portfolio_actions";
 import { planPair, portfolioMarkets, units, type PortfolioPlan, type RangeMarket } from "../../wallet-ext/src/portfolio";
 import { base58, count, said, short, sol } from "../format";
 import { Choice, Copy, Facts, Field, Panel, bad, good } from "../ui";
@@ -59,9 +59,33 @@ function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined
   </>;
 }
 
-export function PortfolioPlanner(p: { desk: Desk }) {
-  const markets = createMemo(() => portfolioMarkets(p.desk.all));
+export function PortfolioPage(p: { desk: Desk; address: string }) {
   const owner = portfolioOwner(p.desk);
+  return <>
+    <Show when={p.desk.refreshing}><p role="status">Updating markets. Payments are paused.</p></Show>
+    <div inert={!!p.desk.refreshing} class="market-desk">
+      <p>Network · {p.desk.chain.network()?.name} · Slot {p.desk.all.slot}</p>
+      <Show when={owner()} fallback={<p><a href="#/you">Open your account</a> to find your positions or collect a payment.</p>}>
+        {key => <Facts of={[["Your Solana² account", <Copy text={base58(key())} what="your Solana² account" />]]} />}
+      </Show>
+      <Show when={p.address} fallback={<>
+        <p><a href="#/markets/new">Open a public binary market</a></p>
+        <Planner desk={p.desk} owner={owner()} />
+      </>}>{address => <>
+        <SharedPosition desk={p.desk} owner={owner()} address={address()} />
+        <p><a href="#/markets/portfolio">View all your positions</a></p>
+      </>}</Show>
+    </div>
+  </>;
+}
+
+export function PortfolioPlanner(p: { desk: Desk }) {
+  const owner = portfolioOwner(p.desk);
+  return <Planner desk={p.desk} owner={owner()} />;
+}
+
+function Planner(p: { desk: Desk; owner: string | undefined }) {
+  const markets = createMemo(() => portfolioMarkets(p.desk.all));
   const initial = p.desk.hallRoute
     ? markets().find(m => m.issuer?.basisOf === p.desk.claim && m.issuer?.hall && matchesHall(p.desk.hallRoute!, m.issuer.hall.address))
     : markets().find(m => m.issuer && m.issuer.basisOf === p.desk.claim) ??
@@ -79,7 +103,7 @@ export function PortfolioPlanner(p: { desk: Desk }) {
     catch (e) { return { error: said(e) }; }
   });
   return <>
-    <Positions desk={p.desk} owner={owner()} />
+    <Positions desk={p.desk} owner={p.owner} />
     <Panel class="market-desk margin-desk" title="Plan a two-market payout" side={<small>Amounts in SOL</small>}>
     <Show when={markets().length >= 2} fallback={<p class="empty">Two open range markets are needed for a local comparison. This node lists {markets().length} with usable terms.</p>}>
       <p>Enter negative units to pay on an outcome, positive units to offset payments, or zero to leave it out. These entries don’t buy or sell claims.</p>
@@ -116,7 +140,7 @@ export function PortfolioPlanner(p: { desk: Desk }) {
         </div>
         <div>
           <Show when={bad(result())}>{e => <p role="alert">{e()}</p>}</Show>
-          <Show when={good(result())}>{v => <Results plan={v()} desk={p.desk} owner={owner()} />}</Show>
+          <Show when={good(result())}>{v => <Results plan={v()} desk={p.desk} owner={p.owner} />}</Show>
         </div>
       </div>
     </Show>

@@ -516,6 +516,10 @@ function App() {
           </Tagged>
         </Match>
         <Match when={place() === "apps" && kind() === "names"}><Names chain={chain} session={session} at={address()} /></Match>
+        <Match when={place() === "markets" && kind() === "portfolio"}>
+          <h1>Portfolio margin</h1>
+          <TradeCash chain={chain} session={session} kind="portfolio" address={at().slice("portfolio/".length)} />
+        </Match>
         <Match when={place() === "markets" && at() === "new" && !chain.runs().markets}>
           <h1>Claim markets are unavailable on this network</h1>
         </Match>
@@ -557,6 +561,7 @@ function App() {
         <Match when={catalog() && (!at() || registered() && !address())}>
           <div class="section-head"><h1>{place() === "apps" ? "Apps" : "Markets"}</h1>
             <Show when={place() === "markets"}><nav class="actions">
+              <Show when={chain.runs().markets}><a href="#/markets/portfolio">Portfolio margin</a></Show>
               <a href="#/network/chains">Followed chains</a>
               <a href="#/network/sealed">Sealed orders</a>
               <a href="#/markets/interchain">Interchain</a>
