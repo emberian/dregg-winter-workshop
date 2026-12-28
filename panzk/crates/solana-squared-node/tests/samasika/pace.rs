@@ -57,6 +57,8 @@ pub(super) struct Pace {
     pub away_until: u64,
     /// Nothing that is to be checked early gets to L1: so it is where nobody asks for it.
     pub never_early: bool,
+    /// Use the one-tick proof room, where an early check cannot cut a direct run short.
+    pub one_tick: bool,
     /// Producers that say that they settle, and whose settlements come to nothing.
     pub never: BTreeSet<PeerId>,
     /// Producers that know nothing of the word: none reaches them, and they give none.
@@ -64,6 +66,12 @@ pub(super) struct Pace {
 }
 
 impl Pace {
+    /// A successful early check still occupying this producer's L1 worker.
+    pub(super) fn checking_early(&self, p: PeerId, now: u64) -> bool {
+        matches!(self.hands.get(&p).and_then(|h| h.at.as_ref()),
+            Some((L1Action::PrepareTrustlessProof { .. }, until)) if now < *until)
+    }
+
     /// Whether `p` looks at L1 now: each does once a second, and not all at once.
     pub fn looks(&self, p: PeerId, now: u64) -> bool {
         now % 1_000 == if let PeerId::Producer(i) = p { 200 * u64::from(i) } else { 0 }
@@ -213,7 +221,10 @@ pub(super) fn run(name: &str, batches: u64, every_ms: u64, on_the_way: impl FnMu
 
 pub(super) fn paced(name: &str, batches: u64, every_ms: u64, pace: Pace, mut on_the_way: impl FnMut(&mut Sim)) -> Ran {
     let dir = tempfile::tempdir().unwrap();
-    let o = KeygenOptions { two_gear: true, lease_slots: 9_000, drawn: Some([57; 32]), provers: 3, ..options(&[30, 25, 20, 15, 10], 256, 16, dir.path()) };
+    let mut o = KeygenOptions { two_gear: true, lease_slots: 9_000, drawn: Some([57; 32]), provers: 3, ..options(&[30, 25, 20, 15, 10], 256, 16, dir.path()) };
+    if pace.one_tick {
+        o.execution = solana_squared_node::config::L1ExecutionKind::in_room("small");
+    }
     let mut s = Sim::with_prover(dir, o, None, true);
     s.fixed_link_ms = Some(50);
     s.l1_slot_ms = 400;

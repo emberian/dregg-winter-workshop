@@ -104,20 +104,38 @@ fn a_check_ahead_of_its_turn_makes_no_queue_longer_or_dearer() {
     assert!(is.paid * was.batches <= was.paid * is.batches, "{} lamports, and {} with nothing checked early", is.paid, was.paid);
 }
 
-/// (Nothing is checked early where batches settle together, as they do in this network.) One that has the next batches checked early goes down amid it, and comes again. Nobody waits for it for longer than its time, and what L1 had for it is given back.
+/// Exercise a payer's early check where the node enables it. Direct proof
+/// runs have their own queue comparison above.
+fn one_tick(name: &str, every_ms: u64, on_the_way: impl FnMut(&mut Sim)) -> super::pace::Ran {
+    let mut pace = Pace::default();
+    pace.one_tick = true;
+    paced(name, 10, every_ms, pace, on_the_way)
+}
+
 #[test]
-#[ignore = "nothing is checked early where batches settle together"]
+fn an_early_check_is_used_when_its_turn_comes() {
+    let r = one_tick("one tick, checked early", 500, |_| {});
+    assert!(r.early > 0 && r.found > 0, "{} early checks, {} reused", r.early, r.found);
+    assert_eq!(r.begun, r.needed, "each settlement pays for one check");
+}
+
+/// A producer goes down during an early check. Someone else must settle
+/// its batch before it comes back a minute later.
+#[test]
 fn whoever_checks_early_may_go_away() {
     let mut gone = None;
-    let r = run("one goes away amid an early check", 10, 1_000, |s| {
-        if gone.is_none()
-            && let Some(b) = s.pace.as_ref().unwrap().begun.iter().find(|b| b.4 && s.now >= b.3 + 2_000).copied()
-        {
+    let mut taken_over = false;
+    let r = one_tick("one goes away amid an early check", 1_000, |s| {
+        if let Some((by, last)) = gone {
+            taken_over |= s.nodes[&by].is_none() && s.settled() > last;
+        } else if let Some(b) = s.pace.as_ref().unwrap().begun.iter().find(|b| b.4 && s.now >= b.3 + 2_000).copied() {
+            assert!(s.nodes[&b.0].is_some() && s.pace.as_ref().unwrap().checking_early(b.0, s.now));
             s.falls(b.0, false, 60_000);
-            gone = Some(b.0);
+            gone = Some((b.0, b.2));
         }
     });
     assert!(gone.is_some(), "nothing was checked early");
+    assert!(taken_over, "the batch did not settle while its payer was away");
     assert!(r.took_ms <= 10 * (SETTLES_MS + 400) + 40_000, "{} ms", r.took_ms);
 }
 
