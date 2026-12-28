@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import "./clearing.css";
+import { PortfolioPlanner } from "./portfolio";
 import { download } from "./protocol_actions";
 import { ErrorBoundary, For, type JSX, Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { PolytopeSettlePreview, VenueOrderAction, VenueOrderQuote } from "../../wallet-ext/src/ledger";
@@ -933,7 +934,9 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
     p.desk.refresh();
     return detail;
   });
-  return <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets · bands4 collars</small>}>
+  return <>
+    <PortfolioPlanner all={p.desk.all} claim={p.desk.claim} />
+    <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets · bands4 collars</small>}>
     <Show when={!p.hideCovers && p.desk.all.polytopeCovers}>{covers =>
       <Rows each={covers()} by={v => v.escrow}>{v => <Cover desk={p.desk} cover={v} />}</Rows>
     }</Show>
@@ -945,7 +948,7 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
       </div>
       <div class="desk-split">
         <div>
-          <p class="fine">Choose two to eight markets. Positive units are long, negative units are short.</p>
+          <p class="fine">Quote only. Choose two to eight private markets. Positive units are long, negative units are short.</p>
           <Rows each={markets()} by={m => m.of.address}>{m => {
             const address = m.of.address;
             const row = () => rows()[address];
@@ -1028,7 +1031,7 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
         </div>
       </div>
     </Show>
-  </Panel>;
+  </Panel></>;
 }
 
 function Gauge(p: { name: string; amount: string; used: string; limit: string; caption: string }) {

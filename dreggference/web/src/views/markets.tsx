@@ -90,6 +90,7 @@ export function Markets(p: {
   const tools = (a: All) => kind !== "new" && (
     !!a.darkLadder
     || (a.autopoieticVenues?.length ?? 0) > 0
+    || (a.bearerPartitions?.length ?? 0) > 0
     || (a.polytopeCovers?.length ?? 0) > 0
     || a.claims.some(c => !!c.dealer)
     || a.claims.filter(c => !c.outcome).length >= 2
