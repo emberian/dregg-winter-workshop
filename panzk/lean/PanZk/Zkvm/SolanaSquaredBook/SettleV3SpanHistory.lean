@@ -311,7 +311,8 @@ the end by. The reader has precisely the nine rows. -/
     ∀ (H : Comp) (vault inst : Dg),
     let r : Record := ⟨0#64, 0#64, Dg.zero, 5#64, Dg.zero, Dg.zero, 0#64, Dg.zero⟩
     let u := { r with seq := 1#64, amount := 7#64 }
-    let cfg := { Example.cfg with bridged := fun a => a == native,
+    let cfg := { Example.cfg with
+      bridged := fun a => a == native
       deposits := [spanDepositOf H r, spanDepositOf H u] }
     let s := { Example.start with accounts := [] }
     let m := Mempool.take cfg (fun _ _ => none) s (spanDepositOf H r)
@@ -334,7 +335,40 @@ the end by. The reader has precisely the nine rows. -/
     read 9 = none ∧ check b { c with next := 2 } vault inst inst rest read = false ∧
     check b { c with consumed := 9 } vault inst inst rest read = false := by
   intro H vault inst r u cfg s m t v z first tick rest a b c read
-  refine ⟨rfl, rfl, rfl, rfl, .cons rfl (Nat.le_refl _) rfl (.nil _), ?_, ?_, rfl, ?_, ?_⟩
+  have kind : r.kind ≠ 1#64 := by
+    change 0#64 &&& 0xffffffff#64 ≠ 1#64
+    decide
+  have p := spanDepositOf_of_no_call H r (fun h => kind h.2)
+  have q := spanDepositOf_of_no_call H u (fun h => kind h.2)
+  have keep : Mempool.Keeps (fun _ _ => none) := fun _ _ _ e => nomatch e
+  have two : z.inbox = 2 := by
+    change (Mempool.take cfg (fun _ _ => none) (t 6) (spanDepositOf H u)).inbox = 2
+    rw [Mempool.take_inbox keep]
+    change (Mempool.take cfg (fun _ _ => none) s (spanDepositOf H r)).inbox + 1 = 2
+    rw [Mempool.take_inbox keep]
+    rfl
+  refine ⟨?_, ?_, two, rfl, .cons rfl (Nat.le_refl _) rfl (.nil _), ?_, ?_, rfl, ?_, ?_⟩
+  · simp only [m, cfg, p, q]
+    rfl
+  · have firstD : spanDepositOf H r = ⟨native, 5, wide Dg.zero, none, none, none⟩ := by rw [p]; simp [depositOf, r]
+    have secondD : spanDepositOf H u = ⟨native, 7, wide Dg.zero, none, none, none⟩ := by rw [q]; simp [depositOf, u, r]
+    have account : (t 6).accounts = [(wide Dg.zero, .svm 5 none cfg.empty)] := by
+      simp only [t, m, firstD, cfg, secondD]
+      rfl
+    have next : cfg.deposits[(t 6).inbox]? = some (spanDepositOf H u) := by
+      change cfg.deposits[(Mempool.take cfg (fun _ _ => none) s (spanDepositOf H r)).inbox]? = _
+      rw [Mempool.take_inbox keep]
+      rfl
+    have paid : SolanaSquared.taken cfg (t 6) (spanDepositOf H u) = some (.svm 12 none cfg.empty) := by
+      rw [secondD, taken_plain rfl, account]
+      simp [credited, get, creditTo, cfg]
+    have plain : (spanDepositOf H u).call = none := by rw [secondD]
+    have step : apply cfg Example.be (t 6) .deposit = some v := by
+      rw [Mempool.apply_deposit next]
+      simp only [v, Mempool.take, Mempool.credit, paid, plain, Option.map_some]
+    change applyAll cfg Example.be (t 6) [.deposit, .tick] = some z
+    rw [applyAll_one step]
+    rfl
   · apply check_iff.mpr
     refine ⟨Nat.succ_pos _, rfl, rfl, fun i hi => ?_⟩
     change i < 1 at hi
