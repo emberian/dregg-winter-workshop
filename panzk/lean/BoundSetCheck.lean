@@ -73,11 +73,38 @@ private def checkPair (ps : List Program) (key : Dg) (inner outer : Recording) :
     let changed := outer.words.modify i (· + 1)
     if forwards inner.words changed then throw (IO.userError s!"accepted changed word {i}")
 
+private def checkTriple (dir : String) : IO Unit := do
+  let a ← readRecording s!"{dir}/shield" Pool5Shield.book 0
+  let b ← readRecording s!"{dir}/spend" Pool5Leg.book 9
+  let c ← readRecording s!"{dir}/collect" Pool5FlowCollect.book 9
+  let ps := [a.program, b.program, c.program]
+  let some key := register compress (ps.map Program.slot) | throw (IO.userError "invalid set")
+  unless dgAt a.words settledAt == dgAt b.words preAt && dgAt b.words settledAt == dgAt c.words preAt &&
+      a.program.args != b.program.args && b.program.args == c.program.args &&
+      a.words[outsAt]? == some 3 && b.words[outsAt]? == some 1 && c.words[outsAt]? == some 3 do
+    throw (IO.userError "wrong argument blocks, operation or root succession")
+  let x := a.program.slot
+  let y := b.program.slot
+  let z := c.program.slot
+  if register compress [x,z,y] == some key || register compress [x,y] == some key ||
+      (register compress [x,y,z,y]).isSome || (select ps { z with args := x.args }).isSome then
+    throw (IO.userError "crossed, truncated or duplicate registration accepted")
+  let u ← readRecording s!"{dir}/outer" BoundSet.book 9
+  let v ← readRecording s!"{dir}/outer_spend" BoundSet.book 9
+  let w ← readRecording s!"{dir}/outer_collect" BoundSet.book 9
+  checkPair ps key a u
+  checkPair ps key b v
+  checkPair ps key c w
+  unless u.program.descriptor.D == v.program.descriptor.D && u.program.descriptor.D == w.program.descriptor.D do
+    throw (IO.userError "different outer descriptors")
+  IO.println s!"Shared terms {repr key}. All three root pairs and all 17 outputs agree."
+
 def main (args : List String) : IO Unit := do
+  if let ["--triple", dir] := args then return ← checkTriple dir
   let (dir, name, vm) ← match args with
     | [dir] => pure (dir, "collect", Pool5FlowCollect.book)
     | ["--spend", dir] => pure (dir, "spend", Pool5Leg.book)
-    | _ => throw (IO.userError "usage: bound-set-check [--spend] <recording directory>")
+    | _ => throw (IO.userError "usage: bound-set-check [--spend | --triple] <recording directory>")
   let a ← readRecording s!"{dir}/shield" Pool5Shield.book 0
   let b ← readRecording s!"{dir}/{name}" vm 9
   if name == "spend" && b.words[outsAt]? != some 1 then

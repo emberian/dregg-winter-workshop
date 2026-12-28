@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An offline D12 exit of the first note of the signed Shield. No collection is performed.
+//! Spend the signed Shield credit under a D12 key, with or without a subsequent owner collection.
 use super::*;
 use crate::solana_squared::{
     global_nullifiers::GlobalArchive,
@@ -12,10 +12,14 @@ use crate::solana_squared::{
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_solana_wire::ledger_run::Crossing;
 
-// Receiver pins from the D12 recording. The set includes Shield and exit in that order.
+// Receiver pins for [Shield, Spend] and [Shield, Spend, Collect] in that order.
 const SPEND: Root = [16948605384083116775, 13851965154762444370, 6752703590183653840, 3556154041511274378];
 const EXIT_OUTER: Root = [10075850907038516068, 10483298278690938394, 14692691016792037439, 1895247715004965126];
 const EXIT_KEY: Root = [4534509615931395889, 782482759794605203, 9820982687655153351, 3429349081600006672];
+
+const TRIPLE_OUTER: Root = [1623732572720656717, 11819630865599173984, 1054677997466191304, 11025951442297371482];
+const TRIPLE_KEY: Root = [9894177365672172568, 3461512399148168972, 3866847887899450603, 7861422734596076949];
+const TRIPLE_TERMS: Root = [0x3fe7d2428bb68b1d, 0x6ada9ec609aa5363, 0xa30fc5f8fda6e169, 0x873566ec6cb453c0];
 
 const TO: Root = [9, 8, 7, 6];
 const SALT: Root = [89, 0, 0, 0];
@@ -106,9 +110,55 @@ fn spend_note(
     (leg.prove(book, [71; 32]).unwrap(), tx, after)
 }
 
+fn collect_after_exit(
+    dir: &Path,
+    f: &mut Fixture,
+    after: &View,
+    small: &Descriptor,
+    settlement: &Descriptor,
+) -> (Place, LastWireProof) {
+    assert_eq!(after.pending.len(), 1);
+    assert!(after.pending.contains_key(&f.settle.escrow_cm));
+    let mut place =
+        Place { tx: tx_of(&f.settle.salt, &[], std::iter::once(ACCOUNT)), key: ACCOUNT, inst: INST, nonce: 2, slot: SLOT + 2 };
+    // A nonce-1 salt no longer works even when its transaction digest agrees.
+    assert!(FlowCollectCandidate::prepare(after, &f.key, place, &f.settle, small, settlement, 0).is_err());
+    f.settle.salt[0] = place.nonce;
+    place.tx = tx_of(&f.settle.salt, &[], std::iter::once(ACCOUNT));
+    let c = FlowCollectCandidate::prepare(after, &f.key, place, &f.settle, small, settlement, 0).unwrap();
+    assert_eq!(c.after.notes.note_count(), 7);
+    assert!(c.after.pending.is_empty());
+    assert_eq!(c.after.nullifiers.commitment(), after.nullifiers.commitment());
+    let mut expected = after.clone();
+    expected.take_pending(&f.settle.escrow_cm).unwrap();
+    expected.add(f.settle.notes).unwrap();
+    expected.close();
+    assert_eq!(c.after.commitment(), expected.commitment());
+    assert!(FlowCollectCandidate::prepare(&c.after, &f.key, place, &f.settle, small, settlement, 0).is_err());
+    let book = CollectBook::load(&fs::read(dir.join("pool5_flow_collect_leg.semstate")).unwrap()).unwrap();
+    let counts = SemTileCounts::of(&c.execute(book).unwrap());
+    eprintln!("collect at five {counts:?}");
+    let collect = c.prove(book, &counts, [92; 32]).unwrap();
+    assert_eq!(after.commitment(), collect.statement.pre_root);
+    assert_eq!(collect.statement.settled_root, expected.commitment());
+    (place, collect)
+}
+
 #[test]
 #[ignore = "records the D12 exit and its BoundSet wrapper with panzk-verifier-emit"]
 fn exit_the_credited_note_under_one_key() {
+    prove_exit(false);
+}
+
+#[test]
+#[ignore = "records the three children and their common verifier with panzk-verifier-emit"]
+fn exit_then_collect_under_one_key() {
+    prove_exit(true);
+}
+
+fn prove_exit(with_collection: bool) {
+    let (prefix, mode, outer_pin, key_pin) =
+        if with_collection { ("triple", "--triple", TRIPLE_OUTER, TRIPLE_KEY) } else { ("exit", "--spend", EXIT_OUTER, EXIT_KEY) };
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm");
     let verifier = dir.join("verifier");
     let keep = std::env::var_os("SSQ_BOUND_SET_RECORD");
@@ -118,14 +168,14 @@ fn exit_the_credited_note_under_one_key() {
             .join(std::env::var_os("SWARM_LANE").unwrap_or_else(|| "bound-set".into()))
     });
     let work = base.join(format!(
-        "exit-{}-{}",
+        "{prefix}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     fs::create_dir_all(&work).unwrap();
     eprintln!("recording in {}", work.display());
     let bytes = fs::read(dir.join("bound_set.semstate")).unwrap();
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let small = closing::descriptor(&verifier, "pool5").unwrap();
     let settlement = closing::descriptor(&verifier, "flow_self_settle").unwrap();
     let orders = OrderKey::new(&f.key, &small, &settlement).unwrap();
@@ -136,7 +186,22 @@ fn exit_the_credited_note_under_one_key() {
     let issued = shield(&dir, &f);
     assert_eq!(issued.statement.settled_root, spend.statement.pre_root);
     let shield_desc = record(&work, "shield", &issued);
-    let set = BoundSet::pool5(&bytes, &f.key, (&shield_desc, SHIELD), &orders, &[(&spend_desc, SPEND)]).unwrap();
+    // The optional third slot has the same entry and arguments as the second.
+    // Only its pinned verifier distinguishes the two operations in this table.
+    let third = with_collection.then(|| collect_after_exit(&dir, &mut f, &after, &small, &settlement));
+    let collect_desc = third.as_ref().map(|(_, proof)| record(&work, "collect", proof));
+    let mut members = vec![(&spend_desc, SPEND)];
+    if let Some(d) = &collect_desc {
+        members.push((d, COLLECT));
+    }
+    let set = BoundSet::pool5(&bytes, &f.key, (&shield_desc, SHIELD), &orders, &members).unwrap();
+    if let Some((_, collect)) = &third {
+        assert_eq!(set.terms(), TRIPLE_TERMS);
+        assert_eq!(spend.statement.settled_root, collect.statement.pre_root);
+        assert!(set.execute(1, collect).is_err());
+        assert!(set.execute(2, &spend).is_err());
+        assert!(set.execute(3, collect).is_err());
+    }
     assert!(BoundSet::pool5(&bytes, &f.key, (&shield_desc, SHIELD), &orders, &[(&spend_desc, COLLECT)]).is_err());
     assert!(set.execute(0, &spend).is_err());
     assert!(set.execute(1, &issued).is_err());
@@ -144,10 +209,10 @@ fn exit_the_credited_note_under_one_key() {
     eprintln!("exit wrapper room {:?}", set.room());
     let outer = set.prove(0, &issued, wrapper, [72; 32]).unwrap();
     let desc = record(&work, "outer", &outer);
-    let reg = set.register(desc, EXIT_OUTER, wrapper).unwrap();
-    assert_eq!(reg.vk(), EXIT_KEY);
+    let reg = set.register(desc, outer_pin, wrapper).unwrap();
+    assert_eq!(reg.vk(), key_pin);
     assert_ne!(reg.vk(), short(&f.key.digest()));
-    eprintln!("exit key {:?}", reg.vk());
+    eprintln!("{prefix} key {:?}", reg.vk());
     let keys = fold::Keys::read(&verifier).unwrap();
     let first = credit_batch(&f, &reg);
     let leg = reg.leg(&INST, &first.claims()[0], outer).unwrap();
@@ -188,8 +253,37 @@ fn exit_the_credited_note_under_one_key() {
     assert_eq!(now.port, [(NATIVE, 0), (credit().asset, 73)]);
     assert_eq!(now.commitment, wide(&spend.statement.settled_root));
     assert!(Batch::new(INST, &settled).transaction(&tx).is_err());
+    if let Some((place, collect)) = third {
+        let mut batch = Batch::new(INST, &settled);
+        batch.tick();
+        let collection = Transaction {
+            salt: f.settle.salt,
+            legs: vec![StepLeg {
+                key: ACCOUNT,
+                commitment: collect.statement.settled_root,
+                moves: Moves { asset: f.key.asset, ..Moves::lamports(0) },
+                auth: Auth::Claimed,
+            }],
+            ..Transaction::default()
+        };
+        batch.transaction(&collection).unwrap();
+        assert!(batch.exits().is_empty());
+        let [claim] = batch.claims() else { panic!("expected one collection") };
+        assert_eq!(Place::of(&INST, claim), Some(place));
+        let leg = reg.wrap_leg(&INST, claim, 2, &collect, [80; 32]).unwrap();
+        let last_desc = record(&work, "outer_collect", &leg.proof);
+        assert!(last_desc == reg.outer);
+        let final_ledger = close(batch, &reg, leg, &keys, 81);
+        assert_eq!(final_ledger.vault, settled.vault);
+        assert_eq!(final_ledger.fees, settled.fees);
+        let collected = final_ledger.get(&ACCOUNT).unwrap().as_vk().unwrap();
+        assert_eq!(collected.port, now.port);
+        assert_eq!(collected.nonce, 3);
+        assert_eq!(collected.commitment, wide(&collect.statement.settled_root));
+        assert_eq!(collected.vk, now.vk);
+    }
     let check = lean_bin("SSQ_BOUND_SET_CHECK", "bound-set-check");
-    assert!(Command::new(check).arg("--spend").arg(&work).status().unwrap().success());
+    assert!(Command::new(check).arg(mode).arg(&work).status().unwrap().success());
     if keep.is_none() {
         fs::remove_dir_all(&work).unwrap();
     }
