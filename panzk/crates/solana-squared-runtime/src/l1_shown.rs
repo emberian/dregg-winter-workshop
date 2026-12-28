@@ -331,7 +331,11 @@ impl Shown {
             .iter()
             .map(|w| Prog::read(w).ok_or_else(|| "a program L1 does not run".to_string()))
             .collect::<Result<_, _>>()?;
+        // The account of claims as L1 has it after a child's leg ([`claim_run::step_child`]): the claims wait for the evidence of the leg's own transaction, and an account
+        // goes down to or comes up from that child alone. So the transaction shown next is carried out over it, and not over an account that has heard of no child.
+        let mut after_step: Option<Vec<u64>> = None;
         for (i, show) in s.shows.iter().enumerate() {
+            let waiting = after_step.take();
             match show {
                 Show::Stuck(p) if p.message.is_empty() && p.accounts.is_empty() && p.paths.is_empty() => calls.push(plain([&[CLAIMS_STUCK][..], &p.data].concat())),
                 // A call with a message: L1 has the message in the memory of the claims, and of one that is carried out there and stops ([`stuck::STOPS`]) its accounts as
@@ -410,10 +414,17 @@ impl Shown {
                         calls.push(Call { data: [&[CLAIMS_BEGIN, 0][..], begin].concat(), signed: signed.clone() });
                     }
                     // Count the exact `CLAIMS_GO` cranks needed to execute the transaction on L1.
-                    let mut w = vec![0u64; s.space / 8];
+                    let mut w = match waiting {
+                        Some(w) => w,
+                        None => {
+                            let mut w = vec![0u64; s.space / 8];
+                            let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+                            claim_run::open(h, m, &[0; 32], who, &open_data, records.len(), |j| records.get(j).copied())
+                                .map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                            w
+                        }
+                    };
                     let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
-                    claim_run::open(h, m, &[0; 32], who, &open_data, records.len(), |j| records.get(j).copied())
-                        .map_err(|e| format!("the opening of the claims: {e:?}"))?;
                     claim_run::write(h, m, 0, message).map_err(|e| format!("claim {i}: {e:?}"))?;
                     claim_run::write(h, m, at, accounts).map_err(|e| format!("claim {i}: {e:?}"))?;
                     let by = |k: &Address, msg: &[u8]| signed.iter().any(|s| s.0 == *k && s.2 == msg && signed_by(k, msg, &s.1));
@@ -436,6 +447,7 @@ impl Shown {
                     }
                 }
                 Show::Step { message, data, proof, child_opening, child_script } => {
+                    let first = calls.len();
                     for (k, piece) in message.chunks(PIECE).enumerate() {
                         calls.push(plain([&[CLAIMS_WRITE][..], &((k * PIECE) as u32).to_le_bytes(), piece].concat()));
                     }
@@ -449,7 +461,19 @@ impl Shown {
                     full.extend_from_slice(&(env.vault_keys.len() as u32).to_le_bytes());
                     full.extend_from_slice(&env.vault_keys);
                     calls.push(plain(full));
-                    steps.push(StepCheck { proof: proof.clone(), child });
+                    let step = StepCheck { proof: proof.clone(), child };
+                    // The leg as L1 takes it, by the program's own code and the check of the child's proof, in an account of its own.
+                    let [key, book] = crate::core::room_key(env.profile(), &env.l1_room)?;
+                    let ctx = ReplayCtx { progs: &progs, vault_exec: env.execution_digest, step_key: Some((&key, &book)) };
+                    let mut w = vec![0u64; s.space / 8];
+                    let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+                    claim_run::open(h, m, &[0; 32], who, &open_data, records.len(), |j| records.get(j).copied())
+                        .map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    for call in &calls[first..] {
+                        run(h, m, call, None, Some(&step), who, &parsed_progs, &ctx).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    }
+                    after_step = Some(w);
+                    steps.push(step);
                 }
                 _ => return Err(format!("claim {i}: one that L1 is not shown here")),
             }

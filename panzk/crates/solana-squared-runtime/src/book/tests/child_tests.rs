@@ -275,6 +275,36 @@ fn child_ledger_settles_and_refuses_tampered_proofs_under_l1_zk_proof() {
     assert_eq!(down_shown.steps.len(), 1);
     assert!(down_shown.steps[0].child.is_some(), "child ran count(4), so nested child claims must be present");
 
+    // Whoever makes the batch lies: beside the child's leg, the same message seals the counter for, and moves it down to, an account with a leg of its own
+    // that is no child. Its holder would say what comes up. The legs are in the message's order and the transaction's digest is the leg's, so only the rule
+    // that an account moves to the child whose leg waits (`claim_run::Tx::below`) is left to refuse it, and a node is not shown it.
+    {
+        let other = [0x4b; 32];
+        let to_other = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(COUNTER, false, true), (other, false, true)], data: down_data(HELD, &mark(5)) };
+        let into = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(hers, true, true), (there, false, true)], data: deposit_data(300_000, &solana_key(&hers)) };
+        let forged = message(&chain, 0, &hers, &[count(2), leave(other), to_other, into]);
+        let keys = message_accounts(&forged).unwrap();
+        assert!(keys.iter().position(|k| *k == other) < keys.iter().position(|k| *k == there), "its leg before the child's");
+        let next = Kept::new().next(&c, &forged, &[], &[], |k| t.state.svm.get(k).map(|h| h.mark)).unwrap();
+        let words = crate::core::prove_child_l1(&m, &next.batch, [13; 32]).unwrap();
+        let (z, _) = prove(&c, next, [13; 32]).unwrap();
+        let (mut claims, mut proofs) = (a1.batch.claims().to_vec(), a1.proofs.clone());
+        let leg = proofs.iter().position(|p| matches!(p, Proof::Step(_))).unwrap();
+        let ev = leg + 1;
+        let Proof::Step(p) = &mut proofs[leg] else { unreachable!() };
+        (p.message, p.batch, p.l1_proof) = (forged.clone(), z, Some(words));
+        let Proof::Solana(e) = &mut proofs[ev] else { unreachable!("the evidence of the child's message after its leg") };
+        (e.message, e.signatures) = (forged.clone(), vec![alice.sign(&forged).to_bytes()]);
+        let Claim::Evidence { items, .. } = &mut claims[ev] else { unreachable!() };
+        use panzk_zkvm::solana_squared::step::claims::EvItem;
+        let at = items.iter().position(|x| matches!(x, EvItem::Call { .. })).unwrap();
+        let EvItem::Call { moves, .. } = &mut items[at] else { unreachable!() };
+        *moves = Moves::lamports(300_000);
+        items.insert(at, EvItem::Call { key: short(&solana_key(&other)), commitment: [0; 4], moves: Moves::lamports(HELD as i64) });
+        let refused = Shown::of(&t.member, &claims, &proofs).unwrap_err();
+        assert!(refused.starts_with("claim ") && refused.ends_with(": Rule"), "an account down to a key that is not the child whose leg waits: {refused}");
+    }
+
     // 2. Bring counter home via BRIDGE::6 + brought + child release.
     let release = Instruction { program: BRIDGE_PROGRAM, accounts: vec![(COUNTER, false, true)], data: release_data(HELD, &mark(9)) };
     let home = signed(message(&c.chain, 1, &hers, &[leave(BRIDGE_PROGRAM), release]), &alice);
