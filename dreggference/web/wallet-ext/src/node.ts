@@ -53,13 +53,20 @@ const NOT_YET = /the state of this ledger yet: ask again$/;
 
 type SwapRoute = { path: "/swap" | "/swap/keeper"; vault: string | undefined };
 
-// Only the four results emitted by the Flow order path can finish
-// submission. A transport success without a result leaves the packet live.
+function hasNoTradeFlag(value: unknown): boolean {
+  return !!value && typeof value === "object" && ("rolledBack" in value || "withdrawn" in value);
+}
+
+// A transport success without a complete order result leaves the packet live.
 export function swapResult(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   if (["pending", "error", "taken", "receipt"].some(k => k in r)) return false;
   const commitment = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  // Both flags are terminal reports about the order. Neither can
+  // accompany a resting order, a payment or the other flag.
+  if (hasNoTradeFlag(r)) return r.waits === false && r.met === false && Object.keys(r).length === 3 &&
+    (r.rolledBack === true || r.withdrawn === true);
   if ("waits" in r) return !("money" in r || "goods" in r || "pendingSelfSettle" in r) &&
     (r.waits === true && (r.met === undefined || r.met === false) || r.waits === false && r.met === false);
   if ("pendingSelfSettle" in r) return r.pendingSelfSettle === true && !("money" in r || "goods" in r) &&
@@ -74,9 +81,9 @@ async function checkSwapReply(route: SwapRoute, body: string, status: number, v:
     throw new Unanswered("The order has no confirmed reply yet.");
   if (status === 200 && ("error" in v || !swapResult(v.ok)))
     throw new Unanswered("The node did not return a complete order result.");
-  // Older nodes return the result alone. A partial new envelope cannot
-  // fall back to this case.
-  if (!("receipt" in v || "state" in v || "seq" in v)) return;
+  // Older nodes returned an unwrapped result. Withdrawal and rollback
+  // arrived after receipt binding and cannot use that fallback.
+  if (!("receipt" in v || "state" in v || "seq" in v) && !hasNoTradeFlag(v.ok)) return;
   const included = status === 200 && v.state === "included" &&
     typeof v.seq === "string" && /^(0|[1-9][0-9]{0,19})$/.test(v.seq) && BigInt(v.seq) < (1n << 64n);
   const rejected = status === 400 && v.state === "rejected" && typeof v.error === "string" && !("ok" in v);

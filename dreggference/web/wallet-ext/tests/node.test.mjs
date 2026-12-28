@@ -211,6 +211,22 @@ test("swap arrival is unconfirmed even when its envelope also looks final", asyn
       await assert.rejects(node.desk(path, order, vault), Unconfirmed);
       assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
     }
+    for (const flag of ["rolledBack", "withdrawn"]) {
+      const ok = { waits: false, met: false, [flag]: true };
+      for (const bad of [
+        { ok }, { ...included, ok, receipt: id(path, text + " ") },
+        ...[{ ...ok, waits: true }, { ...ok, met: true }, { ...ok, [flag]: "true" },
+          { ...ok, rolledBack: true, withdrawn: true }, { ...ok, pendingSelfSettle: true },
+          { ...ok, money: vault, goods: "bc".repeat(32) }].map(ok => ({ ...included, ok })),
+      ]) {
+        response = Response.json(bad);
+        await assert.rejects(node.desk(path, order, vault), Unconfirmed);
+        assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+      }
+      response = Response.json({ ...included, ok });
+      assert.deepEqual(await node.desk(path, order, vault), ok);
+      assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);
+    }
     response = Response.json(included);
     await assert.rejects(node.desk(path, order, "ac".repeat(32)), Unconfirmed);
     assert.deepEqual(calls.splice(0), [["/node" + path, "POST", text]]);

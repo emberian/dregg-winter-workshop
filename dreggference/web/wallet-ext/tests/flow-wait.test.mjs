@@ -120,7 +120,7 @@ async function flowHarness(t, opts = {}) {
           nullifier: nf,
           until: String(req.submitFlowOrder.until),
           clearingFee: "5000",
-          settled: { waits: true },
+          settled: opts.result ?? { waits: true },
         };
       }
       if (req.shieldedRenew) {
@@ -139,6 +139,20 @@ async function flowHarness(t, opts = {}) {
   const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); }));
   return { state, lists, approved, askedWait, posted, ledger, setWaitChoice: c => { waitChoice = c; } };
 }
+
+test("Activity keeps the offer and distinguishes no-trade reports without asserting a credit", async t => {
+  for (const [flag, reason] of [["rolledBack", /rolled back.*settled notes/], ["withdrawn", /renewal withdrew.*replacement note/]]) {
+    const result = { waits: false, met: false, [flag]: true };
+    const { ledger, approved, posted } = await flowHarness(t, { result });
+    const first = await ledger.swap(false, 1_000_000n, 100n);
+    const entry = (await ledger.activity()).find(e => e.id === first.id);
+    assert.match(entry.detail, reason);
+    assert.deepEqual([entry.status, entry.seq, entry.moved], ["unconfirmed", undefined, undefined]);
+    assert.equal(entry.offer.intent, h(32, "c1"));
+    assert.equal(approved.length, 1);
+    assert.equal(posted.length, 0);
+  }
+});
 
 test("waiting private order counts non-public vs standing maker, never falls back silently, and honors owner choice", async t => {
   const escrow1 = h(32, "c1");

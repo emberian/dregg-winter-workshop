@@ -1185,7 +1185,7 @@ export class Ledger {
           s0 = next;
         }
       }
-      const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
+      const result = p.settled as { rolledBack?: boolean; withdrawn?: boolean; pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
       const offer = { ...draft,
         ...(result?.unanswered ? { recovery: "pending" as const } : retry ? { recovery: "listed" as const } : {}),
         intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
@@ -1204,6 +1204,8 @@ export class Ledger {
       // identify a credit or place this transaction in the current tip.
       const outcome = (): Partial<Entry> => {
         if (result.unanswered) return { status: "unconfirmed", offer, detail: "No confirmed batch for this order yet. Check settled notes in Activity. Do not submit the order again." };
+        if (unmet && result.rolledBack) return { offer, status: "unconfirmed", detail: "The node reports that the trade was rolled back. Check settled notes before placing another order." };
+        if (unmet && result.withdrawn) return { offer, status: "unconfirmed", detail: "The node reports that a note renewal withdrew this order. Check for the replacement note before placing another order." };
         if (result.shut || result.closed || unmet) return { offer, status: "unconfirmed", detail: "The node reports the order closed. Check settled notes before placing another order." };
         if (delegated && (result.waits || result.pendingSelfSettle)) return { offer, detail: "The keeper can collect both notes after clearing. You can also collect them yourself." };
         if (result.pendingSelfSettle) return { offer, detail: "The node lists this order for collection." };
