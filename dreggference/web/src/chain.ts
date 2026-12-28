@@ -323,6 +323,8 @@ export function createChain() {
     runs, networks, unsupported,
     /** The network of this site, other than this one, that has `what`. */
     other: (what: keyof Runs) => networks().find(p => p.url !== url() && p.runs[what]),
+    /** The page of the network that this address had before this one, while that still runs: `solana-squared front` has it at `/before`. */
+    before: () => { const p = networks().find(p => new URL(p.url).pathname === "/before/node"); return p && p.url !== url() ? pageOf(p.url) : undefined; },
     /** The network of this site whose vault's name begins with `tag`, as a link has it. `null` where there is none now: it is of another site, or was replaced by a new vault. */
     placed: (tag: string): Place | null => networks().find(p => p.vault.startsWith(tag)) ?? null,
     /** Go to another network of this site, which has a page of its own. */

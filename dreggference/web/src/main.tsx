@@ -297,7 +297,7 @@ function FirstVisit(p: Context) {
   const steps = createMemo(() => [
     { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
-    ...(names() ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took." }] : []),
+    ...(names() ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took. Its proof takes five to nine minutes, and a withdrawal made after it waits for that." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
     { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Private swap (trade now)", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
@@ -483,7 +483,7 @@ function App() {
         <p class="banner" role="status">If the vault has frozen, <a href="#/you/escape">Frozen exit</a> can recover your balances directly on Solana.</p>
       </Show>
       <Show when={session.elsewhere()}>{name => <p class="banner" role="alert">Your wallet is set to {name()}, and this page reads {chain.network()?.name}. Open the wallet, choose “Another node”, and enter {chain.url()}.</p>}</Show>
-      <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
+      <Show when={chain.restarted()}><div class="banner news" role="status">{chain.network()?.name} has a new vault since you were here. What you had under the old one, balances, names and pieces, is not on it. Your wallet is still in this browser. <Show when={chain.before()}>{at => <>The network before this one still runs: <a href={at()}>open it there and withdraw</a>. </>}</Show><button type="button" class="text" onClick={() => chain.arrived()}>All right</button></div></Show>
       <Show when={chain.status()?.vault?.frozen}><p class="banner" role="alert">This vault is closed for good, because no batch settled for too long. Nothing more can be sent here. SOL, bridged tokens, private notes and unclaimed payment links can leave directly on Solana from <a href="#/you/escape">Frozen exit</a> (for both passkey and recovery-code wallets) or by <code>solana-squared escape</code>. Settled withdrawals, and deposits that no batch took, need no key of yours. <a href="#/docs/architecture">What leaves, and how</a></p></Show>
       <Switch fallback={unavailable()}>
         <Match when={place() === "docs"}><Suspense fallback={<div role="status"><h1>Documentation</h1><p>Loading the guide…</p></div>}>
@@ -603,7 +603,7 @@ function App() {
     </main>
     <Toasts chain={chain} session={session} />
     <footer><nav><a href="#/docs/about">How it works</a><a href="#/docs/build">Build</a>
-      <a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a></nav>
+      <a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source code</a><Show when={chain.before()}>{at => <a href={at()}>Withdraw from the earlier network</a>}</Show></nav>
       <Theme />
     </footer>
   </>;
