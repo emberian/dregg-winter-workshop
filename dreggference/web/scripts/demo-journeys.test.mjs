@@ -102,6 +102,8 @@ function row(name, does, options = {}) {
       for (const v of all) {
         const text = await v.page.locator("main").innerText({ timeout: 2_000 }).catch(() => "(the page was closed)");
         if (shots) await v.page.screenshot({ path: join(shots, `${id}-${v.who}-failed.png`), fullPage: true }).catch(() => undefined);
+        // An assertion is shown as it was made, so what is added to it here is not.
+        for (const r of v.refused) t.diagnostic(`${v.who} was refused: ${r.replace(/[^\x20-\x7e]+/g, ".")}`);
         e.message += `\n--- ${v.who} at ${v.page.url().replace(SITE, "")}: ${text.replace(/\s*\n\s*/g, " | ").slice(0, 900)}${v.refused.length ? "\n    refused: " + v.refused.join("\n    ") : ""}`;
       }
       throw e;
