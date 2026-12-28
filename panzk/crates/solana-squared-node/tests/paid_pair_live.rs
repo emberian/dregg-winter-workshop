@@ -436,6 +436,25 @@ fn paid_pair_through_node() {
     assert_eq!(l1.head().unwrap().reserve, ledger.vault);
     assert_eq!(net.account(&settled, payer, FUND - FEE, None), (seq, ledger.slot));
     assert_eq!(net.account(&settled, COUNTER, FUND, Some(&written)), (seq, ledger.slot));
+    // A reader with no signing key can verify both accounts at that one
+    // settlement through the same CLI that a participant would use.
+    let address = |key| solana_address::Address::new_from_array(key).to_string();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+        .args(["solana-program", "account", "--network"]).arg(net.0.dir.join("network.toml"))
+        .args(["--settled", &address(COUNTER), "--also", &hex::encode(payer)])
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["vault"], address(m.vault_address().unwrap()));
+    assert_eq!(receipt["settlements"], settled.seq.to_string());
+    assert_eq!(bytes(&receipt, "ledger_root_hex"), settled.state);
+    assert_eq!(receipt["accounts"], json!([
+        {"address": address(COUNTER), "owner": address(PROGRAM), "lamports": FUND.to_string(),
+         "number":"1", "data_hex": hex::encode(&written.data)},
+        {"address": address(payer), "owner": null, "lamports": (FUND - FEE).to_string(),
+         "number":null, "data_hex":null}
+    ]));
+    eprintln!("CLI verified the counter and payer at {}", receipt["ledger_root_hex"]);
     check_bank(&l1, payer, worker, &good, settled.seq, m.custody.as_ref().unwrap().decider);
     eprintln!(
         "paid pair settled by {}: inbox 3 tip {}, fee {}, payer {} holds {}, owner {}, counter 7",

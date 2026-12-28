@@ -118,6 +118,17 @@ Use `--dry-run` to preview the instruction without posting. On submission, `entr
 solana-squared message status --network net/network.toml --entry <entry>
 ```
 
+**Check the result of a call.** Once the entry settles, read the program’s data account and the payer at the same vault root. Use a network manifest and a Solana RPC you trust. No signing key is needed.
+
+```sh
+solana-squared solana-program account --network net/network.toml \
+  --settled "$COUNTER" --also "$PAYER"
+```
+
+Give each address in base58 or hex. Repeat `--also` for more accounts. The CLI verifies every opening against one state root read from the vault on Solana, then reports `ledger_root_hex`, the vault’s settlement count and the accounts in request order. It checks the owner, bytes and crossing number against the account’s digest. A plain System wallet has a balance and null owner and data fields in this report. The check covers native wallets and program data accounts. To check the executable itself, use [`solana-program verify`](#deploy-a-program-on-the-ledger).
+
+If the node and vault are on different batches, the command retries the whole read and can still fail. Wait for settlement and try again. Without `--settled`, `account` displays the node’s reply for one address. A verified read tells you what the accounts hold at that root. Other calls may have used them since your entry settled.
+
 The node provides these reads over HTTP.
 
 | | |
@@ -185,7 +196,7 @@ solana-squared message pair --network "$NETWORK" --key-file "$PAYER" \
 
 It then sends the same arguments without `--dry-run`. Keeping the nonce and inputs unchanged reproduces the message bytes. An omitted nonce is chosen at random and returned as decimal text. The command checks the pair again before paying. Earlier queue entries can still change the result. The test compares the preview bytes with the signed enqueue on Solana and checks the returned queue position.
 
-The user pays 10,000 lamports with one signed message. The first instruction initializes a counter and the second adds seven to it. The preview must report 458 compute units and one 5,000-lamport fee. It must refuse both a second initialization and a pair with zero credit. The test posts only the valid message, checks the committee certificate and the prover’s settlement transaction, then verifies the payer’s balance and the counter at the vault root.
+The user pays 10,000 lamports with one signed message. The first instruction initializes a counter and the second adds seven to it. The preview must report 458 compute units and one 5,000-lamport fee. It must refuse both a second initialization and a pair with zero credit. The test posts only the valid message, checks the committee certificate and the prover’s settlement transaction, then uses `account --settled` to verify the counter and the payer’s balance at the same vault root.
 
 Both instructions must succeed, use the same program named at startup, preserve account owners and lengths, and make no calls to other programs. The test network takes one execution claim per batch. A pair that fails after payment can still hold up the queue. The [single-instruction refund](#find-and-collect-a-refund) does not cover it.
 

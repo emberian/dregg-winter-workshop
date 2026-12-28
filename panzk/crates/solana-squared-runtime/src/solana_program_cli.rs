@@ -79,6 +79,12 @@ pub enum Operation {
         #[command(flatten)]
         at: At,
         address: String,
+        /// Verify the account against the vault root read independently over Solana RPC.
+        #[arg(long)]
+        settled: bool,
+        /// Read another address at that same root. May be repeated.
+        #[arg(long, requires = "settled")]
+        also: Vec<String>,
     },
 }
 
@@ -149,6 +155,83 @@ fn priced(file: &Path, number: u64, at: Option<Root>) -> Result<(Vec<u8>, crate:
     Ok((elf, q))
 }
 
+fn read_opening(view: &Value) -> Result<(Account, Opening), String> {
+    if view.is_null() {
+        return Err("the node supplied no account at this address".into());
+    }
+    let bytes = unhex("account", text(view, "account_hex")?)?;
+    let mut rest = bytes.as_slice();
+    let record = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("invalid program account")?;
+    let opening = Opening::from_bytes(&unhex("opening", text(view, "opening_hex")?)?).ok_or("invalid program opening")?;
+    Ok((record, opening))
+}
+
+/// The record commits to a digest. Check the account bytes behind that
+/// digest before showing them, including the crossing number when present.
+fn native_view(who: &[u8; 32], view: &Value, record: &Account) -> Result<Value, String> {
+    use crate::book::Held;
+    use crate::bounty::num;
+    use dsig_solana_wire::ledger_run::EMPTY_DATA;
+    use panzk_zkvm::solana_squared::step::wide;
+
+    let Account::Svm { lamports, token: None, data } = record else {
+        return Err("expected a native wallet or program-owned data account".into());
+    };
+    if unhex("key", text(view, "key_hex")?)?.as_slice() != who || num(view, "lamports")? != *lamports {
+        return Err("account address or balance disagrees with the opened record".into());
+    }
+    let mut row = json!({
+        "address": shown(who), "lamports": lamports.to_string(),
+        "owner": null, "data_hex": null, "number": null,
+    });
+    if view["owner_hex"].is_null() && view["data_hex"].is_null() && view["number"].is_null() {
+        if *data != wide(&EMPTY_DATA) { return Err("missing owner and account data".into()); }
+    } else {
+        let held = Held {
+            owner: unhex("owner", text(view, "owner_hex")?)?.try_into().map_err(|_| "invalid owner length")?,
+            data: unhex("data", text(view, "data_hex")?)?,
+            mark: if view["number"].is_null() { Held::BORN } else { num(view, "number")? },
+        };
+        if wide(&held.digest()) != *data {
+            return Err("owner, data or crossing number disagrees with the opened record".into());
+        }
+        row["owner"] = json!(shown(&held.owner));
+        row["data_hex"] = json!(hex::encode(held.data.as_slice()));
+        row["number"] = json!(held.came().map(|n| n.to_string()));
+    }
+    Ok(row)
+}
+
+/// All rows must open at the same independent L1 observation. If the
+/// vault advances during the reads, discard the entire previous set.
+fn settled_accounts(
+    addresses: &[[u8; 32]],
+    mut fetch: impl FnMut(&[u8; 32]) -> Result<Value, String>,
+    mut observe: impl FnMut() -> Result<(u64, Vec<u8>), String>,
+) -> Result<(Vec<Value>, u64, Vec<u8>), String> {
+    if addresses.is_empty() { return Err("expected an account address".into()); }
+    for attempt in 0..4 {
+        if attempt > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let mut rows = Vec::with_capacity(addresses.len());
+        let mut roots = Vec::with_capacity(addresses.len());
+        for who in addresses {
+            let view = fetch(who)?;
+            let (record, opening) = read_opening(&view)?;
+            let root = opening.root(&key_of(who), &record).ok_or("invalid account opening")?;
+            rows.push(native_view(who, &view, &record)?);
+            roots.push(root);
+        }
+        let (settlements, state) = observe()?;
+        let root = narrow(state.as_slice().try_into().map_err(|_| "invalid vault state length")?).ok_or("invalid step ledger root")?;
+        if roots.iter().all(|r| *r == root) {
+            return Ok((rows, settlements, state));
+        }
+    }
+    Err("the account openings do not match the same settled vault root".into())
+}
+
 /// The light client names a logical batch. A custody vault counts settlements,
 /// which can each cover several batches. Match the opening to the full state
 /// observed on L1, even if both readers happen to report the same number.
@@ -165,13 +248,7 @@ fn verify_settled(
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         let view = account()?;
-        if view.is_null() {
-            return Err("the node supplied no account at this address".into());
-        }
-        let bytes = unhex("account", text(&view, "account_hex")?)?;
-        let mut rest = bytes.as_slice();
-        let record = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("invalid program account")?;
-        let opening = Opening::from_bytes(&unhex("opening", text(&view, "opening_hex")?)?).ok_or("invalid program opening")?;
+        let (record, opening) = read_opening(&view)?;
         let (settlements, state) = observe()?;
         let root = narrow(state.as_slice().try_into().map_err(|_| "invalid vault state length")?).ok_or("invalid step ledger root")?;
         match check_program(&key, file, &record, &opening, &root) {
@@ -272,7 +349,27 @@ impl Operation {
                 say(&v);
                 Ok(())
             }
-            Operation::Account { at, address: a } => {
+            Operation::Account { at, address: a, settled, also } => {
+                if settled {
+                    let addresses = std::iter::once(&a).chain(&also).map(|s| address(s)).collect::<Result<Vec<_>, _>>()?;
+                    let m = NetworkManifest::load(&at.network)?;
+                    let l1 = SolanaRpcL1Client::from_manifest(&m, None, None)?;
+                    let execution = crate::l1::execution_name(&m)?;
+                    let desk = Desk::from_manifest(&m, at.node.as_deref())?;
+                    let (accounts, settlements, root) = settled_accounts(&addresses,
+                        |who| desk.ask(&format!("/light/account/{}", hex::encode(who)), None),
+                        || {
+                            let v = l1.observe_vault()?;
+                            crate::l1::is_opened_for(&execution, &v)?;
+                            Ok((v.seq, v.state))
+                        },
+                    )?;
+                    say(&json!({
+                        "vault": shown(&m.vault_address()?), "settlements": settlements.to_string(),
+                        "ledger_root_hex": hex::encode(root), "accounts": accounts,
+                    }));
+                    return Ok(());
+                }
                 let v = Desk::new(&at)?.ask(&format!("/light/account/{}", hex::encode(address(&a)?)), None)?;
                 if v.is_null() {
                     return Err("nothing is at that address".into());
@@ -357,6 +454,67 @@ mod tests {
         assert_eq!(verify_settled(&address, file, || Ok(fresh.clone()), || Ok(vaults.next().unwrap())), Ok(want));
         view["account_hex"] = json!(format!("{}00", hex::encode(record.to_bytes())));
         assert!(verified_name(&address, file, &view, &root).is_err());
+    }
+
+    #[test]
+    fn settled_read_requires_one_root_and_the_committed_data() {
+        use crate::book::Held;
+        use panzk_zkvm::solana_squared::step::{Batch, Ledger, wide};
+        let (program, wallet, born) = ([41; 32], [42; 32], [43; 32]);
+        let held = Held { owner: [7; 32], data: vec![9, 1, 2], mark: 1 };
+        let local = Held { owner: [8; 32], data: vec![], mark: Held::BORN };
+        let account = |h: &Held| Account::Svm { lamports: 0, token: None, data: wide(&h.digest()) };
+        let initial = Ledger::genesis(vec![(key_of(&program), account(&held)), (key_of(&born), account(&local))], &[]).unwrap();
+        let mut batch = Batch::new([1; 4], &initial);
+        batch.deposit(key_of(&program), 5_000_000).unwrap();
+        batch.deposit(key_of(&wallet), 4_995_000).unwrap();
+        let ledger = batch.ledger();
+        let root = ledger.commitment().to_vec();
+        let view = |l: &Ledger, who: &[u8; 32], held: Option<&Held>| {
+            let k = key_of(who);
+            let record = l.get(&k).unwrap();
+            let Account::Svm { lamports, .. } = record else { unreachable!() };
+            json!({
+                "seq": "91", "key_hex": hex::encode(who), "lamports": lamports.to_string(),
+                "account_hex": hex::encode(record.to_bytes()), "opening_hex": hex::encode(l.open(&k).to_bytes()),
+                "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)),
+                "number": held.map(|h| h.mark.to_string()),
+            })
+        };
+        let first = view(ledger, &program, Some(&held));
+        let second = view(ledger, &wallet, None);
+        let third = view(ledger, &born, Some(&local));
+        let mut probes = 0;
+        let (rows, n, state) = settled_accounts(&[program, wallet, born], |key| {
+            probes += 1;
+            if probes == 1 { return Ok(view(&initial, &program, Some(&held))); }
+            Ok(if key == &program { first.clone() } else if key == &wallet { second.clone() } else { third.clone() })
+        }, || Ok((2, root.clone()))).unwrap();
+        assert_eq!(probes, 6);
+        assert_eq!((n, state), (2, root.clone()));
+        assert_eq!(rows[0]["data_hex"], "090102");
+        assert_eq!(rows[0]["number"], "1");
+        assert_eq!(rows[1]["lamports"], "4995000");
+        assert!(rows[1]["owner"].is_null());
+        assert!(rows[2]["number"].is_null());
+        assert_eq!(rows[2]["owner"], shown(&local.owner));
+        let read = |v: &Value, state: &[u8]| settled_accounts(&[program], |_| Ok(v.clone()), || Ok((91, state.to_vec())));
+        for (field, altered) in [
+            ("lamports", json!("4999999")), ("owner_hex", json!(hex::encode([8; 32]))),
+            ("key_hex", json!(hex::encode(wallet))), ("number", json!("2")), ("data_hex", json!("090103")),
+            ("number", Value::Null), ("opening_hex", second["opening_hex"].clone()),
+            ("account_hex", json!(format!("{}00", first["account_hex"].as_str().unwrap()))),
+        ] {
+            let mut wrong = first.clone();
+            wrong[field] = altered;
+            assert!(read(&wrong, &root).is_err(), "accepted {field}");
+        }
+        assert!(read(&Value::Null, &root).is_err());
+        assert!(read(&first, &root[..32]).is_err());
+        let mut wrong = root.clone();
+        wrong[49] ^= 1;
+        assert!(read(&first, &wrong).is_err());
+        assert!(read(&view(&initial, &program, Some(&held)), &root).is_err());
     }
 
     #[test]
