@@ -449,8 +449,9 @@ fn a_ledger_inside_closes_with_its_proof() {
     }
 }
 
-/// Three open proofs fit together, and a fourth, even a small one, does not: beside three open ones it has no room in the arena, and beside
-/// two the verifier runs out of lanes. Take the first two legs requested, in reverse claim order, and check the remaining statement and proof.
+/// Three open proofs fit together, and beside them no fourth, even a small one: it has no room in the arena. Two open ones and two small ones fit.
+/// Where the verifier's lanes run out, the last leg is left for the next closing. Take the first two legs requested, in reverse claim order, and check
+/// the remaining statement and proof.
 #[test]
 fn a_ledger_inside_closes_with_its_proof_beside_another() {
     let (book, keys, buyer) = (closing_book(), keys(), Signers::new([1; 32]));
@@ -480,9 +481,15 @@ fn a_ledger_inside_closes_with_its_proof_beside_another() {
     assert_eq!(below_limit(&room(), &keys, &batch, &lanes).unwrap(), 3);
     let shown = legs.iter().enumerate().map(|(i, (claim, by))| if i == 0 { Shown::Left } else { Shown::Below(claim, by) }).collect::<Vec<_>>();
     let counts = SemTileCounts::of(&book.run(&INST, &keys, &batch, &shown).unwrap());
-    assert!(counts.arena_words <= room().arena_words && !counts.fits(&room()), "{counts:?}");
+    assert!(counts.fits(&room()), "{counts:?}");
     let (closed, used) = book.prove_below(&INST, &keys, &batch, &lanes, [39; 32]).unwrap();
-    assert_eq!((used, closed.claims), (2, vec![batch.claims[0], batch.claims[3]]));
+    assert_eq!((used, &closed.claims), (3, &vec![batch.claims[0]]));
+    closed.holds().unwrap();
+    // With one lane less than those three take, the last of them stays.
+    let mut fewer = room();
+    fewer.activations[5] = counts.activations[5] - 1;
+    let (_, exec, used) = book.run_below(&fewer, &INST, &keys, &batch, &lanes).unwrap();
+    assert!(used == 2 && SemTileCounts::of(&exec).fits(&fewer));
     assert!(book.prove_below(&INST, &keys, &batch, &[wanted[0]; 2], [35; 32]).is_err());
     let wrong = [wanted[0], (0, &legs[0].0, &legs[1].1)];
     assert!(matches!(book.prove_below(&INST, &keys, &batch, &wrong, [36; 32]), Err(StepError::Refused)));

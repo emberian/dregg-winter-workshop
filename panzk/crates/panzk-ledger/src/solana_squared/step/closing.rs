@@ -521,8 +521,13 @@ impl ClosingBook {
     /// Take the longest fitting prefix and return how many legs it closed. Positions are among the claims
     /// the batch still has. Only an oversized run may be split. A refused proof fails the whole closing.
     pub fn prove_below(&'static self, inst: &Root, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)], entropy: [u8; 32]) -> Result<(Child, usize), StepError> {
-        let room = room();
-        let count = below_limit(&room, keys, batch, legs)?;
+        let (shown, exec, n) = self.run_below(&room(), inst, keys, batch, legs)?;
+        Ok((self.prove_run(batch, &shown, exec, entropy)?, n))
+    }
+
+    /// The run of [`Self::prove_below`]: what it shows, and how many legs are in it.
+    fn run_below<'a>(&'static self, room: &SemTileCounts, inst: &Root, keys: &Keys, batch: &Child, legs: &[(usize, &'a Claim, &'a BelowLeg)]) -> Result<(Vec<Shown<'a>>, SemExecution, usize), StepError> {
+        let count = below_limit(room, keys, batch, legs)?;
         let mut shown = vec![Shown::Left; batch.claims.len()];
         for &(at, claim, by) in &legs[..count] {
             let slot = shown.get_mut(at).ok_or(StepError::Shape("no such claim"))?;
@@ -533,8 +538,8 @@ impl ClosingBook {
         }
         for n in (1..=count).rev() {
             let exec = self.run(inst, keys, batch, &shown)?;
-            if SemTileCounts::of(&exec).fits(&room) {
-                return Ok((self.prove_run(batch, &shown, exec, entropy)?, n));
+            if SemTileCounts::of(&exec).fits(room) {
+                return Ok((shown, exec, n));
             }
             shown[legs[n - 1].0] = Shown::Left;
         }
