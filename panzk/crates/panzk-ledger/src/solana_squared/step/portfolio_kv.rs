@@ -11,6 +11,10 @@
 #[path = "../../../../../../rvlift/guests/src/sdk/mod.rs"]
 pub mod sdk;
 
+#[path = "portfolio_kv/bound_set.rs"]
+mod bound_set;
+pub use bound_set::{BoundProgram, BoundSet, BoundSetRegistration};
+
 #[path = "portfolio_kv/proof.rs"]
 mod proof;
 pub use proof::{

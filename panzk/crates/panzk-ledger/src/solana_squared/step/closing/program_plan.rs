@@ -61,7 +61,7 @@ pub struct FixedDemand {
 }
 
 impl FixedDemand {
-    pub(super) fn of(desc: &Descriptor) -> Option<Self> {
+    pub(in crate::solana_squared::step) fn of(desc: &Descriptor) -> Option<Self> {
         let arena_words = usize::try_from(*desc.words().get(17)?).ok()?.checked_mul(2)?;
         Some(Self { lanes: program_call::lanes(desc)?, arena_words })
     }

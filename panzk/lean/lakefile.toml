@@ -496,3 +496,7 @@ root = "JointCallerEmit"
 [[lean_exe]]
 name = "bound-set-emit"
 root = "PanZk.Zkvm.BoundSetEmit"
+
+[[lean_exe]]
+name = "bound-set-check"
+root = "BoundSetCheck"

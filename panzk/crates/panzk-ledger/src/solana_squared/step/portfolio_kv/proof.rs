@@ -17,8 +17,8 @@ use crate::solana_squared::step::{
 };
 use crate::verifier_machine::Descriptor;
 
-const WRAP_ENTRY: u64 = 9;
-const WRAP_ABI: StateAbi = StateAbi { nargs: 4, nouts: 17 };
+pub(super) const WRAP_ENTRY: u64 = 9;
+pub(super) const WRAP_ABI: StateAbi = StateAbi { nargs: 4, nouts: 17 };
 const WRAP_NAME: &str = "ssq_rvcfg_wrap_v1";
 const PORTFOLIO_BOOK_NAME: &str = "ssq_rvcfg_portfolio_kv_leg_v1";
 
@@ -301,32 +301,8 @@ impl RvCfgWrapper {
     /// statement header words (the pinned entry region, `arg0 = 0`, `arg1 = 0`, `fuel_limit = FUEL`,
     /// `outcome = Ok`, `args == inner_args`).
     pub fn execute(&self, inner: &LastWireProof) -> Result<SemExecution> {
-        let s = &inner.statement;
-        if s.entry_region != self.inner_entry
-            || s.arg0 != 0
-            || s.arg1 != 0
-            || s.fuel_limit != FUEL
-            || s.outcome != SemOutcome::Ok
-            || s.args != self.inner_args
-            || s.outs.len() != 17
-        {
-            return Err(StepError::Refused);
-        }
-        let mut arena = vec![0u64; 4];
-        let base = self.inner_desc.append_main_block(&mut arena, &inner.streams()?)?;
-        arena[0] = base;
-        let terms = self.terms();
-        let exec = self
-            .wrap_book
-            .execute_with_args(WRAP_ENTRY, 0, 0, &terms, FUEL, s.pre_root, arena)?;
-        if exec.statement.outcome != SemOutcome::Ok
-            || exec.statement.pre_root != s.pre_root
-            || exec.statement.settled_root != s.settled_root
-            || exec.statement.outs != s.outs
-        {
-            return Err(StepError::Refused);
-        }
-        Ok(exec)
+        execute_wrapper(self.wrap_book, &self.inner_desc, self.inner_entry, self.inner_args,
+            self.terms(), vec![0; 4], inner)
     }
 
     /// Prove the 1-hop wrapped child in `room` under `opening`, verifying tree-lane fit against `root_room`.
@@ -338,15 +314,7 @@ impl RvCfgWrapper {
         seed: [u8; 32],
     ) -> Result<LastWireProof> {
         let exec = self.execute(inner)?;
-        if !SemTileCounts::of(&exec).fits(room) {
-            return Err(StepError::Shape("RvCfgWrap room exceeded"));
-        }
-        let proof = LastWireProof::of(self.wrap_book, exec, opening, room, seed)?;
-        let trees = proof.permutations()?.trees();
-        if trees > root_room().activations[3] {
-            return Err(StepError::Shape("wrapped proof exceeds root_room tree lanes"));
-        }
-        Ok(proof)
+        prove_wrapper(self.wrap_book, exec, room, opening, seed)
     }
 
     /// Pin the wrapper descriptor and `RIGHTS_MARK`. Lane 18 checks the
@@ -364,6 +332,51 @@ impl RvCfgWrapper {
         };
         WrappedRegistration { wrapper: self, key, shape: wrap_shape, room: wrap_room, opening }
     }
+}
+
+// Both single-program and set registrations run the same transparent child,
+// check the fixed call frame, and forward every output of that execution.
+pub(super) fn execute_wrapper(
+    book: &'static SemVmProgram, desc: &Descriptor, entry: u64, args: Root,
+    terms: Root, mut arena: Vec<u64>, inner: &LastWireProof,
+) -> Result<SemExecution> {
+    let s = &inner.statement;
+    if s.entry_region != entry
+        || s.arg0 != 0
+        || s.arg1 != 0
+        || s.fuel_limit != FUEL
+        || s.outcome != SemOutcome::Ok
+        || s.args != args
+        || s.outs.len() != 17
+    {
+        return Err(StepError::Refused);
+    }
+    let base = desc.append_main_block(&mut arena, &inner.streams()?)?;
+    arena[0] = base;
+    let exec = book
+        .execute_with_args(WRAP_ENTRY, 0, 0, &terms, FUEL, s.pre_root, arena)?;
+    if exec.statement.outcome != SemOutcome::Ok
+        || exec.statement.pre_root != s.pre_root
+        || exec.statement.settled_root != s.settled_root
+        || exec.statement.outs != s.outs
+    {
+        return Err(StepError::Refused);
+    }
+    Ok(exec)
+}
+
+pub(super) fn prove_wrapper(
+    book: &'static SemVmProgram, exec: SemExecution, room: &SemTileCounts, opening: LastOpening, seed: [u8; 32],
+) -> Result<LastWireProof> {
+    if !SemTileCounts::of(&exec).fits(room) {
+        return Err(StepError::Shape("RvCfgWrap room exceeded"));
+    }
+    let proof = LastWireProof::of(book, exec, opening, room, seed)?;
+    let trees = proof.permutations()?.trees();
+    if trees > root_room().activations[3] {
+        return Err(StepError::Shape("wrapped proof exceeds root_room tree lanes"));
+    }
+    Ok(proof)
 }
 
 /// Registration for a wrapped account. Check the resulting leg with
