@@ -14,7 +14,7 @@ open PanZk.Zkvm.SolanaSquared.Book PanZk.Zkvm.SolanaSquared.DirectoryIndex
 open PanZk.Zkvm.TransparentDuplex (realSponge)
 open PanZk.Zkvm.SortedGapNft
 open PanZk.Pool.GlobalNullifiers
-open Pool5Leg (gapLeaf keySpec d50Val)
+open Pool5Leg (gapLeaf keySpec d50Val returned Edited ShownAt shownEdit)
 
 set_option autoImplicit false
 
@@ -24,8 +24,8 @@ variable {mem : Heap} {dom : UInt8} {V : Nat → Word} {g : W .mask} {n : Nat} {
 using the root returned in the heap by that very call. -/
 theorem book_edited {r : SRec} (run : BookSem book mem (realSponge 12 dom) r)
     (id : r.region = BitVec.ofNat 64 pathId) (ok : r.status = 0#64) :
-    Edited (keccakPerm 12) r.arg1 (r.carry.getD 0 0#64)
-      (carried r.carry 1) (carried r.carry 8) (carried r.carry 15) (returned mem r.ret) :=
+    Edited (keccakPerm 12) mem r.arg0 r.arg1 (r.carry.getD 0 0#64)
+      (Pool5Leg.carried r.carry 1) (Pool5Leg.carried r.carry 8) (Pool5Leg.carried r.carry 15) (returned mem r.ret) :=
   book_path (isPerm_real 12 dom) run id ok
 
 private theorem payword_paths :
@@ -39,7 +39,7 @@ theorem updateM_bwp {p depth idx : Wire} {old fresh want : Node}
     (ho : old.Lt n) (hf : fresh.Lt n) (hw : want.Lt n) :
     SemBWP mem (realSponge 12 dom) (BookSem book mem (realSponge 12 dom)) V g true n es
       (updateM p depth idx old fresh want) (fun out m _ => n ≤ m ∧ out.Lt m ∧
-        Edited (keccakPerm 12) (V depth.id) (V idx.id)
+        Edited (keccakPerm 12) mem (V p.id) (V depth.id) (V idx.id)
           (old.val V) (fresh.val V) (want.val V) (out.val V)) :=
   Pool5Leg.updateM_bwp payword_paths hp hd hi ho hf hw
 
@@ -50,81 +50,53 @@ sibling and the two proposed leaves are equal. -/
       2 ^ r.arg1.toNat ≤ (r.carry.getD 0 0#64).toNat →
       ¬ BookSem book mem (realSponge 12 dom) r := by
   intro r id ok high run
-  obtain ⟨ss,len,_,lt,_,_⟩ := book_edited run id ok
+  obtain ⟨ss,_,len,_,lt,_,_⟩ := book_edited run id ok
   rw [len] at lt
   exact Nat.not_lt_of_le high lt
 
 section Validator
 
-variable {D : Type} {leaf : GapLeaf → D} {node : D → D → D}
+variable {P : Permutation}
 
-/-- Keep the split witnesses so that an exception concerns only inputs
-to this insertion or the honest tree. -/
-theorem Inserted.accepted {s u : VState D} {x : Nat} (h : Inserted leaf node s x u) :
-    ∃ e : Located.Edit D, e.nf = x ∧
-      Located.Accepted leaf node MAX_400 maxDepth s [e] u := by
-  obtain ⟨t,slot,gap,cut,app,ready,split,hd,hn⟩ := h
-  have hr : (s.next = 2 ^ s.depth → s.depth < maxDepth) ∧
-      Located.readyV leaf node s = t ∧ s.next = t.next := by
-    rcases ready with ⟨lt,rfl⟩ | ⟨eq,lt,rfl⟩
-    · exact ⟨fun e => absurd e (Nat.ne_of_lt lt), ite_eq_right (Nat.ne_of_lt lt), rfl⟩
-    · exact ⟨fun _ => lt, ite_eq_left eq, rfl⟩
-  refine ⟨⟨x,slot,gap,cut,app⟩,rfl,hr.1,u.root,?_,?_⟩
-  · rw [hr.2.1]
-    exact ⟨split.live,split.room,split.upper,split.strict,split.headLen,split.tailLen,
-      split.head,split.middle,split.result⟩
-  · rw [Located.Accepted,hr.2.1,hr.2.2,← hd,← hn]
-
-theorem single_located {hist : List Nat} {G : GState} {post : VState D} {x : Nat}
+/-- An insertion that the heap shows extends the honest history by its key, or two of the inputs hashed for the honest tree
+and for the shown paths collide. -/
+theorem single_located {base : Nat} {hist : List Nat} {G : GState} {post : VState D50} {x : Nat}
     (inv : Inv MAX_400 startDepth maxDepth hist G)
-    (h : Inserted leaf node (G.toV leaf node) x post) :
-    ∃ e : Located.Edit D, e.nf = x ∧
-      Located.Accepted leaf node MAX_400 maxDepth (G.toV leaf node) [e] post ∧
-      ((Inv MAX_400 startDepth maxDepth (hist ++ [x]) (Located.after G [e]) ∧
-        (Located.after G [e]).toV leaf node = post) ∨
-        Located.CollisionAmong leaf node (Located.gapsOf G [e]) (Located.pairsOf leaf node G [e])) := by
-  obtain ⟨e,hx,ok⟩ := h.accepted
-  exact ⟨e,hx,ok,by simpa only [List.map_cons,List.map_nil,hx] using Located.edits_located [e] inv ok⟩
+    (h : ShownAt P mem base (G.toV (gapLeaf P) (pair P 27)) x post) :
+    let es := [shownEdit mem base (Located.ready G).depth x]
+    (Inv MAX_400 startDepth maxDepth (hist ++ [x]) (Located.after G es) ∧
+        (Located.after G es).toV (gapLeaf P) (pair P 27) = post) ∨
+      Located.CollisionAmong (gapLeaf P) (pair P 27) (Located.gapsOf G es) (Located.pairsOf (gapLeaf P) (pair P 27) G es) := by
+  unfold ShownAt at h
+  rw [← Located.ready_toV] at h
+  exact Located.edits_located _ inv h
 
-/-- For a duplicate, name the two accepted edits and restrict the
-collision to the gaps or nodes used by that sequence. -/
-theorem duplicate_located {hist : List Nat} {G : GState} {mid post : VState D} {x : Nat}
+/-- One nullifier inserted twice, on whichever paths of the account: the collision is among the inputs of the two insertions
+shown. -/
+theorem duplicate_located {base base' : Nat} {hist : List Nat} {G : GState} {mid post : VState D50} {x : Nat}
     (inv : Inv MAX_400 startDepth maxDepth hist G)
-    (first : Inserted leaf node (G.toV leaf node) x mid)
-    (second : Inserted leaf node mid x post) :
-    ∃ a b : Located.Edit D, a.nf = x ∧ b.nf = x ∧
-      Located.Accepted leaf node MAX_400 maxDepth (G.toV leaf node) [a,b] post ∧
-      Located.CollisionAmong leaf node (Located.gapsOf G [a,b]) (Located.pairsOf leaf node G [a,b]) := by
-  obtain ⟨a,ha,h₁⟩ := first.accepted
-  obtain ⟨b,hb,h₂⟩ := second.accepted
-  have h := h₁.append h₂
-  exact ⟨a,b,ha,hb,h,Located.spent_twice_located inv h (by simp [ha,hb,List.nodup_append])⟩
+    (first : ShownAt P mem base (G.toV (gapLeaf P) (pair P 27)) x mid)
+    (second : ShownAt P mem base' mid x post) :
+    ∃ d d', let es := [shownEdit mem base d x, shownEdit mem base' d' x]
+      Located.CollisionAmong (gapLeaf P) (pair P 27) (Located.gapsOf G es) (Located.pairsOf (gapLeaf P) (pair P 27) G es) :=
+  ⟨_, _, Located.spent_twice_located inv (Located.Accepted.append first second)
+    (by simp [shownEdit, List.nodup_append])⟩
 
 end Validator
-
-#assert_std_axioms book_edited tooth_high_slot_refused payword_paths updateM_bwp Inserted.accepted single_located duplicate_located
-
-private theorem from_pool {s u : VState D50} {x : Nat}
-    (h : Pool5Leg.Inserted (gapLeaf (keccakPerm 12)) (pair (keccakPerm 12) 27) s x u) :
-    Inserted (gapLeaf (keccakPerm 12)) (pair (keccakPerm 12) 27) s x u := by
-  obtain ⟨t,slot,gap,cut,app,ready,split,hd,hn⟩ := h
-  exact ⟨t,slot,gap,cut,app,ready,⟨split.live,split.room,split.upper,split.strict,
-    split.headLen,split.tailLen,split.head,split.middle,split.result⟩,hd,hn⟩
 
 /-- The input tree grows only at capacity. Both rewrites use PayWord
 calls, with the new root of the first as the old root of the second. -/
 theorem insertM_bwp {t : Tree} {nf : DW} (base : Nat) (ht : t.pool.Lt n) (hnf : nf.Lt n) :
     SemBWP mem (realSponge 12 dom) (BookSem book mem (realSponge 12 dom)) V g true n es
       (insertM t nf base) (fun u m _ => n ≤ m ∧ u.pool.Lt m ∧
-        Inserted (gapLeaf (keccakPerm 12)) (pair (keccakPerm 12) 27)
+        ShownAt (keccakPerm 12) mem base
           (t.pool.toV V) (d50Val (keySpec (keccakPerm 12) (nf.v V))) (u.pool.toV V)) := by
   have h := Pool5Leg.insertM_bwp (V := V) (g := g) (es := es) (mem := mem)
     (isPerm_real 12 dom) Pool5Leg.emptyTable_valid (payword_paths (dom := dom)) base ht hnf
   rw [← insert_shared] at h
   constructor
   intro len guard on agree ok log
-  obtain ⟨le,hu,ins⟩ := h.hold len guard on agree ok log
-  exact ⟨le,hu,from_pool ins⟩
+  exact h.hold len guard on agree ok log
 
 /-- Apply this to the unguarded first insertion at proofAt, or to the
 second insertion at proofAt + 330 when the open-tab guard is active. -/
@@ -134,19 +106,10 @@ theorem inserted_of_run {t : Tree} {nf : DW} (base : Nat) (ht : t.pool.Lt n) (hn
     (ok : (evalSOps (runSem (insertM t nf base) g n).2.2 es).status = 0#64)
     (log : ∀ q ∈ (evalSOps (runSem (insertM t nf base) g n).2.2 es).log,
       EnvLogOk mem (realSponge 12 dom) (BookSem book mem (realSponge 12 dom)) q) :
-    Inserted (gapLeaf (keccakPerm 12)) (pair (keccakPerm 12) 27)
+    ShownAt (keccakPerm 12) mem base
       (t.pool.toV V) (d50Val (keySpec (keccakPerm 12) (nf.v V)))
       ((runSem (insertM t nf base) g n).1.pool.toV V) :=
   ((insertM_bwp base ht hnf).hold len guard on agree ok log).2.2
-
-theorem insertM_step {t : Tree} {nf : DW} (base : Nat) (ht : t.pool.Lt n) (hnf : nf.Lt n) :
-    SemBWP mem (realSponge 12 dom) (BookSem book mem (realSponge 12 dom)) V g true n es
-      (insertM t nf base) (fun u _ _ => ∃ w : InsertWitness D50,
-        w.nf = d50Val (keySpec (keccakPerm 12) (nf.v V)) ∧
-        stepInsertOne (gapLeaf (keccakPerm 12)) (pair (keccakPerm 12) 27) MAX_400 maxDepth
-          (t.pool.toV V) w = some (u.pool.toV V)) :=
-  ⟨fun len guard on agree ok log =>
-    (inserted_of_run base ht hnf len guard on agree ok log).step⟩
 
 /-- The first insertion of entryProg extends the honest history by the
 derived key or locates a collision within this tree and the shown edit. -/
@@ -158,16 +121,16 @@ theorem settle_insert {t : Tree} {nf : DW} {hist : List Nat} {G : GState}
         let leaf := gapLeaf (keccakPerm 12)
         let node := pair (keccakPerm 12) 27
         let x := d50Val (keySpec (keccakPerm 12) (nf.v V))
-        ∃ e : Located.Edit D50, e.nf = x ∧
-          Located.Accepted leaf node MAX_400 maxDepth (G.toV leaf node) [e] (u.pool.toV V) ∧
-          ((Inv MAX_400 startDepth maxDepth (hist ++ [x]) (Located.after G [e]) ∧
-            (Located.after G [e]).toV leaf node = u.pool.toV V) ∨
-            Located.CollisionAmong leaf node (Located.gapsOf G [e]) (Located.pairsOf leaf node G [e]))) := by
+        let es := [shownEdit mem proofAt (Located.ready G).depth x]
+        (Inv MAX_400 startDepth maxDepth (hist ++ [x]) (Located.after G es) ∧
+            (Located.after G es).toV leaf node = u.pool.toV V) ∨
+          Located.CollisionAmong leaf node (Located.gapsOf G es) (Located.pairsOf leaf node G es)) := by
   refine (insertM_bwp proofAt ht hnf).weaken ?_
   intro u _ _ _ ⟨_,_,inserted⟩
   rw [pre] at inserted
   exact single_located inv inserted
 
-#assert_std_axioms insert_shared settle_insert insertM_bwp inserted_of_run insertM_step
+#assert_std_axioms book_edited tooth_high_slot_refused payword_paths updateM_bwp single_located duplicate_located
+  insert_shared settle_insert insertM_bwp inserted_of_run
 
 end PanZk.Zkvm.SolanaSquared.PayWordLeg

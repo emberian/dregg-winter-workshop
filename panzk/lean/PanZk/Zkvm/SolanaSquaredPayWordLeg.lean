@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredPool5Leg
+import PanZk.Zkvm.SolanaSquaredPool5LegLemmas
 import PanZk.Zkvm.DirectoryIndex
 import PanZk.Pool.GlobalNullifiers
 import PanZk.Zkvm.SolanaSquaredFoldSound
@@ -664,25 +664,12 @@ section Region
 variable {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
   {g : W .mask} {n : Nat} {es : ESt} {P : Permutation}
 
+open Pool5Leg (up returned Edited edited_step)
+
 theorem readNode_bwp {p : Wire} (hp : p.id < n) :
     SemBWP mem sponge C V g true n es (readNode p) (fun x m _ =>
-      n ≤ m ∧ x.Lt m ∧ Canonical (x.val V)) := by
-  unfold readNode k
-  bfrag readD_bwp hp with lo hlo
-  bstep q hq
-  refine (readD_bwp (by omega)).step ?_
-  intro hi _ _ _ ⟨_, ⟨_, _, _, _⟩, _⟩
-  bstep z hz
-  refine (SemBWP.of_semWP (wp_requireEqW (by omega) (by omega))).step ?_
-  intro _ m _ _ ⟨_, _, _⟩
-  have lt : Node.Lt ⟨lo, hi.a, hi.b, hi.c⟩ m :=
-    ⟨by dlt, by olt, by olt, by olt⟩
-  refine (checkCanonicalM_bwp lt).step ?_
-  intro _ _ _ _ ⟨_, hc⟩
-  exact .pure fun _ _ _ => ⟨by omega, lt.mono (by omega), hc⟩
-
-def up (P : Permutation) (i : Word) (s x : D50) :=
-  pair P 27 (if i.getLsbD 0 then s else x) (if i.getLsbD 0 then x else s)
+      n ≤ m ∧ x.Lt m ∧ Canonical (x.val V) ∧ x.val V = Pool5Leg.readD50 mem (V p.id)) :=
+  Pool5Leg.readNode_bwp hp
 
 theorem ascendM_bwp (hp : IsPerm P sponge) {i : Wire} {s x : Node}
     (hi : i.id < n) (hs : s.Lt n) (hx : x.Lt n) :
@@ -718,40 +705,12 @@ theorem sameNode_bwp {a b : Node} {gv : Bool} (ha : a.Lt n) (hb : b.Lt n) :
   simp only [DW.v, Dg.mk.injEq] at h
   simp only [Node.val, h.1, h.2.1, h.2.2.1, h.2.2.2, he t, hf t, hg t]
 
-def carried (cs : List Word) (i : Nat) : D50 :=
-  ⟨cs.getD i 0, cs.getD (i + 1) 0, cs.getD (i + 2) 0, cs.getD (i + 3) 0,
-   cs.getD (i + 4) 0, cs.getD (i + 5) 0, cs.getD (i + 6) 0⟩
-
-def returned (mem : Heap) (ret : Word) : D50 :=
-  let a := recAt mem (mem ret).1
-  let b := recAt mem (mem ret).2
-  ⟨a.a, a.b, a.c, a.d, b.a, b.b, b.c⟩
-
-def Edited (P : Permutation) (depth idx : Word) (old fresh want out : D50) : Prop :=
-  ∃ ss : List D50, ss.length = depth.toNat ∧ (∀ s ∈ ss, Canonical s) ∧
-    idx.toNat < 2 ^ ss.length ∧ path P ss idx old = want ∧ path P ss idx fresh = out
-
-def Checked (P : Permutation) : RegionContract := fun mem _ d cs ret =>
-  Edited P d (cs.getD 0 0#64) (carried cs 1) (carried cs 8) (carried cs 15) (returned mem ret)
-
 def checks (P : Permutation) : BookContracts book :=
-  fun r => if r = pathId then Checked P else fun _ _ _ _ _ => True
-
-theorem edited_step {i d : Word} {s x y a b want out : D50} (hs : Canonical s)
-    (ha : a = up P i s x) (hb : b = up P i s y) (hd : d ≠ 0#64)
-    (h : Edited P (d - 1#64) (i >>> 1) a b want out) : Edited P d i x y want out := by
-  obtain ⟨ss, len, can, lt, e, f⟩ := h
-  obtain ⟨j, hj, hj'⟩ := step_down hd
-  refine ⟨s :: ss, by simp only [List.length_cons, len, hj', hj], List.forall_mem_cons.mpr ⟨hs, can⟩, ?_, ?_, ?_⟩
-  · rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.pow_one] at lt
-    rw [List.length_cons, Nat.pow_succ]
-    omega
-  · subst a; exact e
-  · subst b; exact f
+  fun r => if r = pathId then Pool5Leg.Checked P else fun _ _ _ _ _ => True
 
 theorem carried_eq {cs : List Word} (hc : ∀ i < 22, V (2 + i) = cs.getD i 0#64) {i : Nat}
-    (lt : i + 6 < 22) : (nodeAt (2 + i)).val V = carried cs i := by
-  simp only [Node.val, nodeAt, dwAt, carried, Nat.add_assoc]
+    (lt : i + 6 < 22) : (nodeAt (2 + i)).val V = Pool5Leg.carried cs i := by
+  simp only [Node.val, nodeAt, dwAt, Pool5Leg.carried, Nat.add_assoc]
   simp only [hc _ (show i < 22 by omega), hc _ (show i + 1 < 22 by omega), hc _ (show i + 2 < 22 by omega),
     hc _ (show i + 3 < 22 by omega), hc _ (show i + 4 < 22 by omega), hc _ (show i + 5 < 22 by omega), hc _ lt]
   rfl
@@ -765,12 +724,12 @@ theorem path_region (hp : IsPerm P sponge) :
   apply regionSatisfiesContract_of_bwp
   intro mem p d cs hcs V es₁ e0 e1 hc
   have ix := hc 0 (by decide)
-  have old : (nodeAt 3).val V = carried cs 1 := carried_eq (i := 1) hc (by decide)
-  have fresh : (nodeAt 10).val V = carried cs 8 := carried_eq (i := 8) hc (by decide)
-  have want : (nodeAt 17).val V = carried cs 15 := carried_eq (i := 15) hc (by decide)
+  have old : (nodeAt 3).val V = Pool5Leg.carried cs 1 := carried_eq (i := 1) hc (by decide)
+  have fresh : (nodeAt 10).val V = Pool5Leg.carried cs 8 := carried_eq (i := 8) hc (by decide)
+  have want : (nodeAt 17).val V = Pool5Leg.carried cs 15 := carried_eq (i := 15) hc (by decide)
   clear hc hcs
   change V 2 = _ at ix
-  have self : checks P pathId = Checked P := ite_eq_left rfl
+  have self : checks P pathId = Pool5Leg.Checked P := ite_eq_left rfl
   rw [self]
   unfold pathProg k
   bstep a₀ ha₀
@@ -781,7 +740,7 @@ theorem path_region (hp : IsPerm P sponge) :
   bstep fallback hfb
   bstep addr haddr
   refine (readNode_bwp (by omega)).step ?_
-  intro s _ _ _ ⟨_, bs, hs⟩
+  intro s _ _ _ ⟨_, bs, hs, rs⟩
   refine (ascendM_bwp hp (by olt) bs (by pwNodeBound)).step ?_
   intro a _ _ _ ⟨_, ba, ha⟩
   refine (ascendM_bwp hp (by olt) (bs.mono (by omega)) (by pwNodeBound)).step ?_
@@ -816,14 +775,14 @@ theorem path_region (hp : IsPerm P sponge) :
   intro o _ _ _ ⟨_, _, _, eo⟩
   rw [ha₁, e1] at hm hd
   rw [hm, maskOf_getLsbD_zero] at eo
-  unfold Checked
+  unfold Pool5Leg.Checked
   rw [eo, ← ix, ← old, ← fresh, ← want]
   by_cases h : d = 0#64
   · have on : (true && (V last.id).getLsbD 0) = true := by
       rw [hl, hm, maskOf_not_eq, maskOf_getLsbD_zero]; simp [h]
     have zi : V 2 = 0#64 := (hi on).trans hz
     simp only [ne_eq, h, not_true_eq_false, decide_false, Bool.false_eq_true, ite_false]
-    refine ⟨[], rfl, (fun _ hh => by cases hh), by simp [zi], he on, ?_⟩
+    refine ⟨[], rfl, rfl, (fun _ hh => by cases hh), by simp [zi], he on, ?_⟩
     change _ = returned mem (V e.id)
     unfold returned
     rw [ee on]
@@ -834,14 +793,17 @@ theorem path_region (hp : IsPerm P sponge) :
     have c := call on rfl
     dsimp only at c
     rw [hk, show (BitVec.ofNat 64 pathId).toNat = pathId from rfl, self] at c
-    change Edited P (V depth.id) (V j.id) (a.val V) (b.val V) ((nodeAt 17).val V) (returned mem (V nxt.id)) at c
-    rw [hd, ho, hj] at c
+    change Edited P mem (V q.id) (V depth.id) (V j.id) (a.val V) (b.val V) ((nodeAt 17).val V) (returned mem (V nxt.id)) at c
+    have at_p : V addr.id = p := by
+      rw [haddr, hm, maskOf_getLsbD_zero]; simp [h, ha₀.2, e0]
+    rw [at_p] at rs
+    rw [hq, ha₀.2, e0, hd, ho, hj] at c
     simp only [ne_eq, h, not_false_eq_true, decide_true, ite_true]
-    exact edited_step hs ha hb h c
+    exact edited_step hs rs ha hb h c
 
 theorem book_path {r : SRec} (hp : IsPerm P sponge) (run : BookSem book mem sponge r)
     (id : r.region = BitVec.ofNat 64 pathId) (ok : r.status = 0#64) :
-    Checked P mem r.arg0 r.arg1 r.carry r.ret := by
+    Pool5Leg.Checked P mem r.arg0 r.arg1 r.carry r.ret := by
   have bounded : ∀ src ∈ book.srcs, src.regionId < 2 ^ 64 := by
     intro src h
     have i := List.mem_map_of_mem (f := fun x : SemSrc => x.regionId) h
@@ -861,92 +823,6 @@ theorem book_path {r : SRec} (hp : IsPerm P sponge) (run : BookSem book mem spon
   exact h
 
 end Region
-
-section SharedGnf
-variable {D : Type} [DecidableEq D] {leaf : GapLeaf → D} {node : D → D → D}
-
-structure Split (leaf : GapLeaf → D) (node : D → D → D)
-    (s : VState D) (nf slot : Nat) (gap : GapLeaf) (cut app : List D) (post : D) : Prop where
-  live : slot < s.next
-  room : s.next < 2 ^ s.depth
-  upper : gap.hi ≤ MAX_400
-  strict : gap.lo < nf ∧ nf < gap.hi
-  headLen : cut.length = s.depth
-  tailLen : app.length = s.depth
-  head : merkleEvalPath node s.depth slot (leaf gap) cut = s.root
-  middle : merkleEvalPath node s.depth s.next (leaf GapLeaf.empty) app =
-    merkleEvalPath node s.depth slot (leaf ⟨gap.lo, nf⟩) cut
-  result : merkleEvalPath node s.depth s.next (leaf ⟨nf, gap.hi⟩) app = post
-
-theorem Split.accepts {s : VState D} {nf slot : Nat} {gap : GapLeaf} {cut app : List D} {post : D}
-    (h : Split leaf node s nf slot gap cut app post) :
-    verifyBatchInsert leaf node MAX_400 s.depth s.root post s.next (s.next + 1) [nf]
-      [⟨slot, gap, [nf], cut, [app]⟩] = true := by
-  have bd : s.next + 1 ≤ 2 ^ s.depth := h.room
-  simp [verifyBatchInsert, verifyRunsAux, verifyTailAppends, splitGapTail, checkChainStrict,
-    h.strict, h.live, h.room, h.upper, bd, h.headLen, h.tailLen, h.head, h.middle, h.result]
-
-def Ready (leaf : GapLeaf → D) (node : D → D → D) (s t : VState D) : Prop :=
-  (s.next < 2 ^ s.depth ∧ t = s) ∨
-  (s.next = 2 ^ s.depth ∧ s.depth < maxDepth ∧
-   t = ⟨s.depth + 1, node s.root (emptyRoot leaf node s.depth), s.next⟩)
-
-def Inserted (leaf : GapLeaf → D) (node : D → D → D) (s : VState D) (nf : Nat) (u : VState D) : Prop :=
-  ∃ t slot gap cut app, Ready leaf node s t ∧ Split leaf node t nf slot gap cut app u.root ∧
-    u.depth = t.depth ∧ u.next = t.next + 1
-
-theorem Inserted.step {s u : VState D} {nf : Nat} (h : Inserted leaf node s nf u) :
-    ∃ w : InsertWitness D, w.nf = nf ∧ stepInsertOne leaf node MAX_400 maxDepth s w = some u := by
-  obtain ⟨t, slot, gap, cut, app, ready, split, hd, hn⟩ := h
-  let w : InsertWitness D := ⟨nf, u.root, t.next + 1, [⟨slot, gap, [nf], cut, [app]⟩]⟩
-  refine ⟨w, rfl, ?_⟩
-  have e : (if s.next == 2 ^ s.depth then stepGrow leaf node maxDepth s else some s) = some t := by
-    rcases ready with ⟨lt, rfl⟩ | ⟨eq, lt, rfl⟩
-    · simp [Nat.ne_of_lt lt]
-    · simp [stepGrow, eq, lt]
-  unfold stepInsertOne
-  rw [e]
-  simp only [w, split.accepts, ite_true]
-  cases u
-  simp_all only
-
-/-- Single-nullifier `PayWordSettle` insertion soundness against the unified 400-bit `GlobalNullifiers`. -/
-theorem single_sound_or_collision {hist : List Nat} {G : GState} {post : VState D} {x : Nat}
-    (inv : Inv MAX_400 startDepth maxDepth hist G)
-    (first : Inserted leaf node (G.toV leaf node) x post) :
-    (∃ G' : GState, Inv MAX_400 startDepth maxDepth (hist ++ [x]) G' ∧ G'.toV leaf node = post)
-      ∨ Nonempty (MerkleCollision leaf node) := by
-  obtain ⟨a, ea, ha⟩ := first.step
-  have ok : stepBatch leaf node MAX_400 maxDepth (G.toV leaf node) [a] = some post := by
-    simp only [stepBatch, ha]
-  match stepBatch_sound_or_collision leaf node MAX_400 [a] inv ok with
-  | .inl ⟨G', i, e⟩ => exact .inl ⟨G', by simpa only [List.map_cons, List.map_nil, ea] using i, e⟩
-  | .inr c => exact .inr ⟨c⟩
-
-/-- **Cross-path double-spend refusal (`X1` / `PW-1`)**: inserting `nf` on one transition (e.g.
-`PayWordSettle`) and attempting to insert the same `nf` on any subsequent transition (ordinary
-`Pool5Spend` or replayed `PayWordSettle`) against the shared `GlobalNullifiers` state produces
-a concrete `MerkleCollision`. -/
-#tooth tooth_cross_path_double_spend :
-    ∀ {hist : List Nat} {G : GState} {mid post : VState D} {nf : Nat},
-      Inv MAX_400 startDepth maxDepth hist G →
-      Inserted leaf node (G.toV leaf node) nf mid →
-      Inserted leaf node mid nf post →
-      Nonempty (MerkleCollision leaf node) := by
-  intro _ G _ post _ inv h1 h2
-  obtain ⟨a, ea, ha⟩ := h1.step
-  obtain ⟨b, eb, hb⟩ := h2.step
-  have ok : stepBatch leaf node MAX_400 maxDepth (G.toV leaf node) [a, b] = some post := by
-    simp only [stepBatch, ha, hb]
-  match stepBatch_sound_or_collision leaf node MAX_400 [a, b] inv ok with
-  | .inl ⟨_, i, _⟩ =>
-    have nd := i.fresh
-    simp only [List.map_cons, List.map_nil, ea, eb] at nd
-    rw [List.nodup_append] at nd
-    exact False.elim ((List.nodup_cons.mp nd.2.1).1 List.mem_cons_self)
-  | .inr c => exact ⟨c⟩
-
-end SharedGnf
 
 /-! The nullifier updates of the two legs use the same operations. The
 leg-specific entry regions and child verifications stay distinct. -/
@@ -1133,7 +1009,7 @@ theorem hiding_child_sound {mem : Heap} {dom : UInt8} {base out : Word}
 #assert_std_axioms quadNodeDg pool5Zero PoolPayWordTerms.commit hash32FramedM quadNodeM
   keyM growM pathProg insertM treeCommitM frontierM viewM frontierPushM frontierPushOptM
   frontierRootM entryProg book book_ids installed terms_inj path_region book_path
-  Split.accepts Inserted.step single_sound_or_collision tooth_cross_path_double_spend
+  
   tooth_premature_refund_refused tooth_ticks_zero_payee_refused
   tooth_refund_nonzero_payee_refused hiding_child_sound
 

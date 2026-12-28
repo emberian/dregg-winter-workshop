@@ -4,6 +4,7 @@ import PanZk.Zkvm.SolanaSquaredCredentialLeg
 import PanZk.Zkvm.SolanaSquaredFoldSound
 import PanZk.Zkvm.TransparentHidingSound
 import PanZk.Zkvm.SortedGapNftSlabEmit
+import PanZk.Pool.GlobalNullifiersLocated
 import Dsig.Tooth
 
 /-!
@@ -12,10 +13,12 @@ import Dsig.Tooth
 Proves:
 1. `path_region` / `book_path`: the recursive path region (`pathId = 10`)
    recovers shared canonical siblings and both Merkle evaluations in
-   validator order (`validator_of_path`, `PathCall.paths`).
+   validator order (`validator_of_path`), and the siblings are the cells
+   of the heap from the pointer on (`siblings`).
 2. `growM_bwp`, `ltNode_bwp`, `updateM_bwp`, `insertM_bwp`: the VM's
    dynamic-depth growth and sequential sorted-gap insertion directly
-   refine `Ready` and `Inserted` of `PanZk.Pool.GlobalNullifiers`.
+   refine `Accepted` of `PanZk.Pool.GlobalNullifiersLocated`, for the
+   insertion that the heap shows (`shownEdit`).
 3. `frontierM_bwp`, `viewM_bwp`, `frontierPushM_bwp`, `frontierRootM_bwp`,
    `transitionM_bwp`, `entry_bwp`: full `SemBWP` refinement of `transitionM`
    and `entryProg` (`entryId = 9`) — zero `transition_monotone` abstraction,
@@ -26,7 +29,8 @@ Proves:
    published outputs.
 4. `book_entry_sound`, `book_entry_global_nullifiers_sound`,
    `book_entry_hiding_child_sound`: direct `BookSem` theorems deriving both
-   `GlobalNullifiers.Inv` (or `MerkleCollision`) and `HidingVerified` (or
+   `GlobalNullifiers.Inv` (or a collision among the inputs that the honest
+   tree and the shown paths hash) and `HidingVerified` (or
    descriptor collision) from an accepted `entryId` record alone.
 5. Negative `#tooth` refutations for wrong growth right-half, out-of-range
    slot, duplicate nullifier, stale anchor, missing carry row at full tree,
@@ -48,6 +52,7 @@ open PanZk.Zkvm.SolanaSquared.DirectoryIndex
 open PanZk.Zkvm.SortedGapNft
 open PanZk.Zkvm.SortedGapNftSlabEmit (upPath upPath_eq)
 open PanZk.Pool.GlobalNullifiers
+open PanZk.Pool.GlobalNullifiers.Located (Edit Accepted readyV after gapsOf pairsOf CollisionAmong edits_located spent_twice_located)
 
 set_option autoImplicit false
 set_option exponentiation.threshold 512
@@ -633,22 +638,27 @@ def returned (mem : Heap) (ret : Word) : D50 :=
   let b := recAt mem (mem ret).2
   ⟨a.a, a.b, a.c, a.d, b.a, b.b, b.c⟩
 
-def Edited (P : Permutation) (depth idx : Word) (old fresh want out : D50) : Prop :=
-  ∃ ss : List D50, ss.length = depth.toNat ∧ (∀ s ∈ ss, Canonical s) ∧
+/-- The digests at `p`, four cells each: the siblings of a path, from the leaf up. -/
+def siblings (mem : Heap) : Word → Nat → List D50
+  | _, 0 => []
+  | p, d + 1 => readD50 mem p :: siblings mem (p + 4#64) d
+
+def Edited (P : Permutation) (mem : Heap) (p depth idx : Word) (old fresh want out : D50) : Prop :=
+  ∃ ss : List D50, ss = siblings mem p depth.toNat ∧ ss.length = depth.toNat ∧ (∀ s ∈ ss, Canonical s) ∧
     idx.toNat < 2 ^ ss.length ∧ path P ss idx old = want ∧ path P ss idx fresh = out
 
-def Checked (P : Permutation) : RegionContract := fun mem _ d cs ret =>
-  Edited P d (cs.getD 0 0#64) (carried cs 1) (carried cs 8) (carried cs 15) (returned mem ret)
+def Checked (P : Permutation) : RegionContract := fun mem p d cs ret =>
+  Edited P mem p d (cs.getD 0 0#64) (carried cs 1) (carried cs 8) (carried cs 15) (returned mem ret)
 
 def checks (P : Permutation) : BookContracts book :=
   fun r => if r = pathId then Checked P else fun _ _ _ _ _ => True
 
-theorem edited_step {i d : Word} {s x y a b want out : D50} (hs : Canonical s)
+theorem edited_step {p i d : Word} {s x y a b want out : D50} (hs : Canonical s) (hr : s = readD50 mem p)
     (ha : a = up P i s x) (hb : b = up P i s y) (hd : d ≠ 0#64)
-    (h : Edited P (d - 1#64) (i >>> 1) a b want out) : Edited P d i x y want out := by
-  obtain ⟨ss, len, can, lt, e, f⟩ := h
+    (h : Edited P mem (p + 4#64) (d - 1#64) (i >>> 1) a b want out) : Edited P mem p d i x y want out := by
+  obtain ⟨ss, cells, len, can, lt, e, f⟩ := h
   obtain ⟨j, hj, hj'⟩ := step_down hd
-  refine ⟨s :: ss, by simp only [List.length_cons, len, hj', hj], List.forall_mem_cons.mpr ⟨hs, can⟩, ?_, ?_, ?_⟩
+  refine ⟨s :: ss, by rw [hj, siblings, ← hr, cells, hj'], by simp only [List.length_cons, len, hj', hj], List.forall_mem_cons.mpr ⟨hs, can⟩, ?_, ?_, ?_⟩
   · rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.pow_one] at lt
     rw [List.length_cons, Nat.pow_succ]
     omega
@@ -686,7 +696,7 @@ theorem path_region (hp : IsPerm P sponge) :
   bstep fallback hfb
   bstep addr haddr
   refine (readNode_bwp (by omega)).step ?_
-  intro s _ _ _ ⟨_, bs, hs, _⟩
+  intro s _ _ _ ⟨_, bs, hs, rs⟩
   refine (ascendM_bwp hp (by olt) bs (by nodeBound)).step ?_
   intro a _ _ _ ⟨_, ba, ha⟩
   refine (ascendM_bwp hp (by olt) (bs.mono (by omega)) (by nodeBound)).step ?_
@@ -728,7 +738,7 @@ theorem path_region (hp : IsPerm P sponge) :
       rw [hl, hm, maskOf_not_eq, maskOf_getLsbD_zero]; simp [h]
     have zi : V 2 = 0#64 := (hi on).trans hz
     simp only [ne_eq, h, not_true_eq_false, decide_false, Bool.false_eq_true, ite_false]
-    refine ⟨[], rfl, (fun _ hh => by cases hh), by simp [zi], he on, ?_⟩
+    refine ⟨[], rfl, rfl, (fun _ hh => by cases hh), by simp [zi], he on, ?_⟩
     change _ = returned mem (V e.id)
     unfold returned
     rw [ee on]
@@ -739,10 +749,13 @@ theorem path_region (hp : IsPerm P sponge) :
     have c := call on rfl
     dsimp only at c
     rw [hk, show (BitVec.ofNat 64 pathId).toNat = pathId from rfl, self] at c
-    change Edited P (V depth.id) (V j.id) (a.val V) (b.val V) ((nodeAt 17).val V) (returned mem (V nxt.id)) at c
-    rw [hd, ho, hj] at c
+    change Edited P mem (V q.id) (V depth.id) (V j.id) (a.val V) (b.val V) ((nodeAt 17).val V) (returned mem (V nxt.id)) at c
+    have at_p : V addr.id = p := by
+      rw [haddr, hm, maskOf_getLsbD_zero]; simp [h, ha₀.2, e0]
+    rw [at_p] at rs
+    rw [hq, ha₀.2, e0, hd, ho, hj] at c
     simp only [ne_eq, h, not_false_eq_true, decide_true, ite_true]
-    exact edited_step hs ha hb h c
+    exact edited_step hs rs ha hb h c
 
 theorem book_path {r : SRec} (hp : IsPerm P sponge) (run : BookSem book mem sponge r)
     (id : r.region = BitVec.ofNat 64 pathId) (ok : r.status = 0#64) :
@@ -772,29 +785,6 @@ end Region
 section Inserts
 variable {D : Type} [DecidableEq D] {leaf : GapLeaf → D} {node : D → D → D}
 
-/-- The actual two root comparisons of an insertion. The append opens
-against the root computed from the first pair of paths. -/
-structure Split (leaf : GapLeaf → D) (node : D → D → D)
-    (s : VState D) (nf slot : Nat) (gap : GapLeaf) (cut app : List D) (post : D) : Prop where
-  live : slot < s.next
-  room : s.next < 2 ^ s.depth
-  upper : gap.hi ≤ MAX_400
-  strict : gap.lo < nf ∧ nf < gap.hi
-  headLen : cut.length = s.depth
-  tailLen : app.length = s.depth
-  head : merkleEvalPath node s.depth slot (leaf gap) cut = s.root
-  middle : merkleEvalPath node s.depth s.next (leaf GapLeaf.empty) app =
-    merkleEvalPath node s.depth slot (leaf ⟨gap.lo, nf⟩) cut
-  result : merkleEvalPath node s.depth s.next (leaf ⟨nf, gap.hi⟩) app = post
-
-theorem Split.accepts {s : VState D} {nf slot : Nat} {gap : GapLeaf} {cut app : List D} {post : D}
-    (h : Split leaf node s nf slot gap cut app post) :
-    verifyBatchInsert leaf node MAX_400 s.depth s.root post s.next (s.next + 1) [nf]
-      [⟨slot, gap, [nf], cut, [app]⟩] = true := by
-  have bd : s.next + 1 ≤ 2 ^ s.depth := h.room
-  simp [verifyBatchInsert, verifyRunsAux, verifyTailAppends, splitGapTail, checkChainStrict,
-    h.strict, h.live, h.room, h.upper, bd, h.headLen, h.tailLen, h.head, h.middle, h.result]
-
 /-- The right half added by the capacity check is the canonical empty
 subtree at the old depth. Slot numbers and history do not move. -/
 def Ready (leaf : GapLeaf → D) (node : D → D → D) (s t : VState D) : Prop :=
@@ -802,45 +792,13 @@ def Ready (leaf : GapLeaf → D) (node : D → D → D) (s t : VState D) : Prop 
   (s.next = 2 ^ s.depth ∧ s.depth < maxDepth ∧
    t = ⟨s.depth + 1, node s.root (emptyRoot leaf node s.depth), s.next⟩)
 
-theorem Ready.preserves {hist : List Nat} {G : GState} {t : VState D}
-    (inv : Inv MAX_400 startDepth maxDepth hist G) (hr : Ready leaf node (G.toV leaf node) t) :
-    ∃ G' : GState, Inv MAX_400 startDepth maxDepth hist G' ∧ G'.toV leaf node = t := by
-  rcases hr with ⟨_, rfl⟩ | ⟨_, lt, rfl⟩
-  · exact ⟨G, inv, rfl⟩
-  · exact ⟨growG G, inv_grow MAX_400 inv lt, growG_toV leaf node G⟩
-
-def Inserted (leaf : GapLeaf → D) (node : D → D → D) (s : VState D) (nf : Nat) (u : VState D) : Prop :=
-  ∃ t slot gap cut app, Ready leaf node s t ∧ Split leaf node t nf slot gap cut app u.root ∧
-    u.depth = t.depth ∧ u.next = t.next + 1
-
-theorem Inserted.step {s u : VState D} {nf : Nat} (h : Inserted leaf node s nf u) :
-    ∃ w : InsertWitness D, w.nf = nf ∧ stepInsertOne leaf node MAX_400 maxDepth s w = some u := by
-  obtain ⟨t, slot, gap, cut, app, ready, split, hd, hn⟩ := h
-  let w : InsertWitness D := ⟨nf, u.root, t.next + 1, [⟨slot, gap, [nf], cut, [app]⟩]⟩
-  refine ⟨w, rfl, ?_⟩
-  have e : (if s.next == 2 ^ s.depth then stepGrow leaf node maxDepth s else some s) = some t := by
-    rcases ready with ⟨lt, rfl⟩ | ⟨eq, lt, rfl⟩
-    · simp [Nat.ne_of_lt lt]
-    · simp [stepGrow, eq, lt]
-  unfold stepInsertOne
-  rw [e]
-  simp only [w, split.accepts, ite_true]
-  cases u
-  simp_all only
-
-theorem pair_sound_or_collision {hist : List Nat} {G : GState} {mid post : VState D} {x y : Nat}
-    (inv : Inv MAX_400 startDepth maxDepth hist G)
-    (first : Inserted leaf node (G.toV leaf node) x mid)
-    (second : Inserted leaf node mid y post) :
-    (∃ G' : GState, Inv MAX_400 startDepth maxDepth (hist ++ [x, y]) G' ∧ G'.toV leaf node = post)
-      ∨ Nonempty (MerkleCollision leaf node) := by
-  obtain ⟨a, ea, ha⟩ := first.step
-  obtain ⟨b, eb, hb⟩ := second.step
-  have ok : stepBatch leaf node MAX_400 maxDepth (G.toV leaf node) [a, b] = some post := by
-    simp only [stepBatch, ha, hb]
-  match stepBatch_sound_or_collision leaf node MAX_400 [a, b] inv ok with
-  | .inl ⟨G', i, e⟩ => exact .inl ⟨G', by simpa only [List.map_cons, List.map_nil, ea, eb] using i, e⟩
-  | .inr c => exact .inr ⟨c⟩
+omit [DecidableEq D] in
+theorem Ready.eq {s t : VState D} (h : Ready leaf node s t) :
+    readyV leaf node s = t ∧ (s.next = 2 ^ s.depth → s.depth < maxDepth) := by
+  unfold readyV
+  rcases h with ⟨lt, rfl⟩ | ⟨full, lt, rfl⟩
+  · exact ⟨ite_eq_right (Nat.ne_of_lt lt), fun e => absurd e (Nat.ne_of_lt lt)⟩
+  · exact ⟨ite_eq_left full, fun _ => lt⟩
 
 omit [DecidableEq D] in
 #tooth tooth_wrong_right_half :
@@ -852,31 +810,10 @@ omit [DecidableEq D] in
   · exact (Nat.ne_of_lt lt) full
   · exact ne bad.symm
 
-omit [DecidableEq D] in
-#tooth tooth_slot_past_next :
-    ∀ {s : VState D} {nf slot : Nat} {gap : GapLeaf} {cut app : List D} {post : D},
-      s.next ≤ slot → ¬ Split leaf node s nf slot gap cut app post := by
-  intro _ _ _ _ _ _ _ le h
-  exact Nat.not_lt_of_le le h.live
-
-#tooth tooth_duplicate :
-    ∀ {hist : List Nat} {G : GState} {mid post : VState D} {nf : Nat},
-      Inv MAX_400 startDepth maxDepth hist G →
-      Inserted leaf node (G.toV leaf node) nf mid → Inserted leaf node mid nf post →
-      Nonempty (MerkleCollision leaf node) := by
-  intro _ _ _ _ _ inv h₁ h₂
-  rcases pair_sound_or_collision inv h₁ h₂ with ⟨_, i, _⟩ | h
-  · have := i.fresh
-    rw [List.nodup_append] at this
-    exact False.elim ((List.nodup_cons.mp this.2.1).1 List.mem_cons_self)
-  · exact h
-
 end Inserts
 
 section Calls
 
-variable {P : Permutation} {mem : Heap} {sponge : SpongeRel}
-  {hashLeaf : GapLeaf → D50}
 
 theorem validator_of_path (P : Permutation) (ss : List D50) (idx : Word) (x : D50) :
     path P ss idx x = merkleEvalPath (pair P 27) ss.length idx.toNat x ss.reverse := by
@@ -889,49 +826,16 @@ theorem validator_of_path (P : Permutation) (ss : List D50) (idx : Word) (x : D5
   rw [List.map_reverse, eq] at h
   exact h
 
-/-- A successful call and the precise inputs the caller supplied. The
-shared siblings and both evaluations are recovered from the book. -/
-def PathCall (mem : Heap) (sponge : SpongeRel) (d i : Nat) (x y want out : D50) : Prop :=
-  ∃ r : SRec, BookSem book mem sponge r ∧ r.region = BitVec.ofNat 64 pathId ∧ r.status = 0#64 ∧
-    r.arg1.toNat = d ∧ (r.carry.getD 0 0#64).toNat = i ∧
-    carried r.carry 1 = x ∧ carried r.carry 8 = y ∧ carried r.carry 15 = want ∧ returned mem r.ret = out
+/-- The insertion of `nf` that the heap shows at `base`, in a tree of depth `depth`: the slot, the two ends of the gap, and two
+paths of `depth` siblings. -/
+def shownEdit (mem : Heap) (base depth nf : Nat) : Edit D50 :=
+  ⟨nf, (mem (BitVec.ofNat 64 base)).1.toNat,
+   ⟨d50Val (readD50 mem (BitVec.ofNat 64 (base + 2))), d50Val (readD50 mem (BitVec.ofNat 64 (base + 6)))⟩,
+   (siblings mem (BitVec.ofNat 64 (base + 10)) depth).reverse, (siblings mem (BitVec.ofNat 64 (base + 170)) depth).reverse⟩
 
-theorem PathCall.paths {d i : Nat} {x y want out : D50} (hp : IsPerm P sponge)
-    (h : PathCall mem sponge d i x y want out) :
-    ∃ ss : List D50, ss.length = d ∧ merkleEvalPath (pair P 27) d i x ss = want ∧
-      merkleEvalPath (pair P 27) d i y ss = out := by
-  obtain ⟨r, sem, id, ok, rfl, rfl, rfl, rfl, rfl, rfl⟩ := h
-  obtain ⟨ss, hl, _, _, e, f⟩ := book_path hp sem id ok
-  rw [validator_of_path, hl] at e f
-  exact ⟨ss.reverse, by rw [List.length_reverse, hl], e, f⟩
-
-/-- The two path calls of one VM insertion with the same intermediate
-root, together with the guards and growth choice of the caller. -/
-def InsertCalls (mem : Heap) (sponge : SpongeRel) (P : Permutation) (leaf : GapLeaf → D50)
-    (s : VState D50) (nf : Nat) (u : VState D50) : Prop :=
-  ∃ (t : VState D50) (slot : Nat) (gap : GapLeaf) (mid : D50),
-    Ready leaf (pair P 27) s t ∧ slot < t.next ∧ t.next < 2 ^ t.depth ∧
-    gap.hi ≤ MAX_400 ∧ (gap.lo < nf ∧ nf < gap.hi) ∧
-    PathCall mem sponge t.depth slot (leaf gap) (leaf ⟨gap.lo, nf⟩) t.root mid ∧
-    PathCall mem sponge t.depth t.next (leaf GapLeaf.empty) (leaf ⟨nf, gap.hi⟩) mid u.root ∧
-    u.depth = t.depth ∧ u.next = t.next + 1
-
-theorem InsertCalls.inserted {s u : VState D50} {nf : Nat} (hp : IsPerm P sponge)
-    (h : InsertCalls mem sponge P hashLeaf s nf u) :
-    Inserted hashLeaf (pair P 27) s nf u := by
-  obtain ⟨t, slot, gap, mid, ready, live, room, upper, strict, hc, ha, hd, hn⟩ := h
-  obtain ⟨cut, clen, head, first⟩ := hc.paths hp
-  obtain ⟨app, alen, second, result⟩ := ha.paths hp
-  exact ⟨t, slot, gap, cut, app, ready, ⟨live, room, upper, strict, clen, alen, head, second.trans first.symm, result⟩, hd, hn⟩
-
-theorem book_pair_sound_or_collision {hist : List Nat} {G : GState} {mid post : VState D50} {x y : Nat}
-    (hp : IsPerm P sponge) (inv : Inv MAX_400 startDepth maxDepth hist G)
-    (first : InsertCalls mem sponge P hashLeaf (G.toV hashLeaf (pair P 27)) x mid)
-    (second : InsertCalls mem sponge P hashLeaf mid y post) :
-    (∃ G' : GState, Inv MAX_400 startDepth maxDepth (hist ++ [x, y]) G' ∧ G'.toV hashLeaf (pair P 27) = post)
-      ∨ Nonempty (MerkleCollision hashLeaf (pair P 27)) := by
-  classical
-  exact pair_sound_or_collision inv (first.inserted hp) (second.inserted hp)
+/-- An insertion of `nf` from `s` to `u`, shown at `base`. -/
+def ShownAt (P : Permutation) (mem : Heap) (base : Nat) (s : VState D50) (nf : Nat) (u : VState D50) : Prop :=
+  Accepted (gapLeaf P) (pair P 27) MAX_400 maxDepth s [shownEdit mem base (readyV (gapLeaf P) (pair P 27) s).depth nf] u
 
 end Calls
 
@@ -1981,7 +1885,7 @@ theorem updateM_bwp (hpath : PathCallsChecked P mem C) {p depth idx : Wire} {old
     (hp' : p.id < n) (hd : depth.id < n) (hi : idx.id < n) (ho : old.Lt n) (hf : fresh.Lt n) (hw : want.Lt n) :
     SemBWP mem sponge C V g true n es (updateM p depth idx old fresh want) (fun out m _ =>
       n ≤ m ∧ out.Lt m ∧
-      Edited P (V depth.id) (V idx.id) (old.val V) (fresh.val V) (want.val V) (out.val V)) := by
+      Edited P mem (V p.id) (V depth.id) (V idx.id) (old.val V) (fresh.val V) (want.val V) (out.val V)) := by
   obtain ⟨⟨ho1, ho2, ho3, ho4⟩, ho5, ho6, ho7⟩ := ho
   obtain ⟨⟨hf1, hf2, hf3, hf4⟩, hf5, hf6, hf7⟩ := hf
   obtain ⟨⟨hw1, hw2, hw3, hw4⟩, hw5, hw6, hw7⟩ := hw
@@ -2015,7 +1919,7 @@ theorem insertM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) (hpath : P
     {t : Tree} {nf : DW} (base : Nat) (ht : t.Lt n) (hnf : nf.Lt n) :
     SemBWP mem sponge C V g true n es (insertM t nf base) (fun u m _ =>
       n ≤ m ∧ u.Lt m ∧
-      Inserted (gapLeaf P) (pair P 27) (t.toV V) (d50Val (keySpec P (nf.v V))) (u.toV V)) := by
+      ShownAt P mem base (t.toV V) (d50Val (keySpec P (nf.v V))) (u.toV V)) := by
   unfold insertM k
   refine (growM_bwp hp htbl ht).step ?_
   intro ready _ _ _ ⟨_, hready, _, _, _, hReady, hroom, _, hdm⟩
@@ -2027,10 +1931,10 @@ theorem insertM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) (hpath : P
   bstep uLive hlive
   bstep kb2 hkb2
   refine (readNode_bwp (by omega)).step ?_
-  intro lo _ _ _ ⟨_, hlo, hlo_can, _⟩
+  intro lo _ _ _ ⟨_, hlo, hlo_can, hlo_at⟩
   bstep kb6 hkb6
   refine (readNode_bwp (by omega)).step ?_
-  intro hi _ _ _ ⟨_, hhi, hhi_can, _⟩
+  intro hi _ _ _ ⟨_, hhi, hhi_can, hhi_at⟩
   refine (ltNode_bwp (hlo.mono (by omega)) (hx.mono (by omega))).step ?_
   intro lt1 _ _ _ ⟨_, _, hlt1⟩
   bstep uReq1 hreq1
@@ -2057,8 +1961,8 @@ theorem insertM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) (hpath : P
     rw [hlt1, hvx] at hreq1; exact of_decide_eq_true hreq1
   have h2 : d50Val (keySpec P (nf.v V)) < d50Val (hi.val V) := by
     rw [hlt2, hvx] at hreq2; exact of_decide_eq_true hreq2
-  obtain ⟨ss1, hl1, _, _, he1, hf1⟩ := hed1
-  obtain ⟨ss2, hl2, _, _, he2, hf2⟩ := hed2
+  obtain ⟨ss1, hs1, hl1, _, _, he1, hf1⟩ := hed1
+  obtain ⟨ss2, hs2, hl2, _, _, he2, hf2⟩ := hed2
   rw [validator_of_path, hl1] at he1 hf1
   rw [validator_of_path, hl2] at he2 hf2
   rw [hvgOld, ← gapLeaf_of_d50] at he1
@@ -2070,12 +1974,30 @@ theorem insertM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) (hpath : P
       Nat.pow_lt_pow_right (by decide) (by unfold maxDepth at *; omega)
     rw [hnext', BitVec.toNat_add, BitVec.toNat_ofNat]
     omega
-  refine ⟨ready.toV V, (V slotPair.1.id).toNat, ⟨d50Val (lo.val V), d50Val (hi.val V)⟩,
-    ss1.reverse, ss2.reverse, hReady, ?_, rfl, hnext'_nat⟩
-  exact ⟨hlive, hroom, d50Val_le_max400 hhi_can, ⟨h1, h2⟩,
-    by simpa [Tree.toV, List.length_reverse] using hl1,
-    by simpa [Tree.toV, List.length_reverse] using hl2,
-    he1, he2.trans hf1.symm, hf2⟩
+  obtain ⟨hrv, hgrow⟩ := hReady.eq
+  have hedit : shownEdit mem base (readyV (gapLeaf P) (pair P 27) (t.toV V)).depth (d50Val (keySpec P (nf.v V))) =
+      ⟨d50Val (keySpec P (nf.v V)), (V slotPair.1.id).toNat, ⟨d50Val (lo.val V), d50Val (hi.val V)⟩, ss1.reverse, ss2.reverse⟩ := by
+    rw [hrv, hs1, hs2, hlo_at, hhi_at, hslot.1]
+    dsimp only [W.toConsPtr]
+    rw [hkb, hkb2, hkb6, hkb10, hkb170]
+    rfl
+  have hu : (⟨(ready.toV V).depth, root.val V, (t.toV V).next + 1⟩ : VState D50) =
+      Tree.toV V ⟨ready.depth, root, next'⟩ := by
+    have : (t.toV V).next = (V ready.next.id).toNat := by
+      rw [← show (ready.toV V).next = (V ready.next.id).toNat from rfl, ← hrv]
+      unfold readyV; split <;> rfl
+    simp only [Tree.toV] at this ⊢
+    rw [this, hnext'_nat]
+  unfold ShownAt
+  rw [hedit]
+  refine ⟨hgrow, root.val V, ?_, ?_⟩
+  · rw [hrv]
+    exact ⟨hlive, hroom, d50Val_le_max400 hhi_can, ⟨h1, h2⟩,
+      by simpa [Tree.toV, List.length_reverse] using hl1,
+      by simpa [Tree.toV, List.length_reverse] using hl2,
+      he1, he2.trans hf1.symm, hf2⟩
+  · rw [hrv]
+    exact hu.symm
 
 theorem treeCommitM_bwp (hp : IsPerm P sponge) {t : Tree} (ht : t.Lt n) :
     SemBWP mem sponge C V g true n es (treeCommitM t) (fun o m _ =>

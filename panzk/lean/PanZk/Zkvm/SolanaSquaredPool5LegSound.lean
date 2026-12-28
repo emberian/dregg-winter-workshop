@@ -18,6 +18,7 @@ open PanZk.Zkvm.SolanaSquared.DirectoryIndex
 open PanZk.Zkvm.SortedGapNft
 open PanZk.Zkvm.SortedGapNftSlabEmit (upPath upPath_eq)
 open PanZk.Pool.GlobalNullifiers
+open PanZk.Pool.GlobalNullifiers.Located (Edit Accepted after gapsOf pairsOf CollisionAmong edits_located spent_twice_located)
 
 set_option autoImplicit false
 set_option exponentiation.threshold 512
@@ -125,8 +126,8 @@ structure EntryValid (H : Comp) (Q : Asked) (P : Permutation) (C : SRec → Prop
     let count := if full then (mem 16#64).2 else (mem 16#64).2 + 1#64
     let t0 : VState D50 := ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩
     ∃ (mid last : VState D50),
-      Inserted (gapLeaf P) (pair P 27) t0 (d50Val (keySpec P (dgS S (nameWords + 8)))) mid ∧
-      Inserted (gapLeaf P) (pair P 27) mid (d50Val (keySpec P (dgS S (nameWords + 12)))) last ∧
+      ShownAt P mem proofAt t0 (d50Val (keySpec P (dgS S (nameWords + 8)))) mid ∧
+      ShownAt P mem (proofAt + 330) mid (d50Val (keySpec P (dgS S (nameWords + 12)))) last ∧
       viewSpec P mem postTree (BitVec.ofNat 64 last.depth) last.root (BitVec.ofNat 64 last.next)
         newBase count (mem 19#64).1 (mem 19#64).2 (mem 18#64).2 (readD50 mem 24#64) = recAt mem 32#64
 
@@ -753,38 +754,71 @@ theorem book_publishes {r : SRec} (run : BookSem book mem sponge r) (id : r.regi
     (entry_frame (T := True) (by decide) fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
       ⟨fun _ _ _ _ _ _ => trivial⟩).weaken fun _ _ _ _ h => h.1
 
-/-- **Direct `BookSem` -> `GlobalNullifiers` soundness (no external `InsertCalls` hypothesis):**
-From an accepted `entryId` activation of `Pool5Leg.book` starting from an honest ghost
-`GlobalNullifiers` state `G`, yields EITHER an honest post-state `G'` with BOTH spent
-nullifier keys freshly appended to `hist` (proving `hist ++ [k0, k1]` is `Nodup` and
-committed into the published post-state `View`) OR an explicit `MerkleCollision`. -/
+/-- The two nullifiers that an accepted entry spends: the keys of the child's words. -/
+def spentKey (P : Permutation) (mem : Heap) (second : Bool) : Nat :=
+  let S := heapStream mem ((mem 9#64).1 + (mem ((mem 9#64).1 + 4#64)).2)
+  d50Val (keySpec P (dgS S (nameWords + if second then 12 else 8)))
+
+/-- The two insertions that the heap shows, in trees of depths `d` and `d'`. -/
+def shownPair (P : Permutation) (mem : Heap) (d d' : Nat) : List (Edit D50) :=
+  [shownEdit mem proofAt d (spentKey P mem false), shownEdit mem (proofAt + 330) d' (spentKey P mem true)]
+
+/-- The published state after has the nullifiers' tree `t`. -/
+def PublishesTree (P : Permutation) (mem : Heap) (t : VState D50) : Prop :=
+  let n3 := (mem 16#64).1 + 1#64 + 1#64 + 1#64
+  let (_, postTree) := frontierSpec P mem (BitVec.ofNat 64 postAt) n3
+  let full := decide ((mem 16#64).2 = BitVec.ofNat 64 256)
+  let newBase := if full then BitVec.ofNat 64 anchorsAt + 2#64 else BitVec.ofNat 64 anchorsAt
+  let count := if full then (mem 16#64).2 else (mem 16#64).2 + 1#64
+  viewSpec P mem postTree (BitVec.ofNat 64 t.depth) t.root (BitVec.ofNat 64 t.next)
+    newBase count (mem 19#64).1 (mem 19#64).2 (mem 18#64).2 (readD50 mem 24#64) = recAt mem 32#64
+
+/-- An accepted entry has let its two insertions through, from the tree of the state before to the one it publishes. -/
+theorem book_entry_accepted {r : SRec} (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
+    (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64) :
+    ∃ d d' u, Accepted (gapLeaf P) (pair P 27) MAX_400 maxDepth
+        ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩ (shownPair P mem d d') u ∧ PublishesTree P mem u := by
+  have ⟨_, hv⟩ := book_entry_sound hs hp htbl run id ok
+  obtain ⟨mid, last, h1, h2, hpost⟩ := hv.nullifiersAndPostOk
+  exact ⟨_, _, last, Accepted.append h1 h2, hpost⟩
+
+/-- **The nullifiers of an accepted entry are new, and the state it publishes is that of the honest tree which has them.** `G` is
+the honest tree of the nullifiers `hist` spent so far, and the state before is of it. The other case is a collision between two
+of the inputs that hashing `G`, the trees made of it and the paths shown in the heap takes. -/
 theorem book_entry_global_nullifiers_sound {r : SRec} {hist : List Nat} {G : GState}
     (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
     (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64)
     (inv : Inv MAX_400 startDepth maxDepth hist G)
     (hpre : G.toV (gapLeaf P) (pair P 27) = ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩) :
-    let out := (mem 9#64).1 + (mem ((mem 9#64).1 + 4#64)).2
-    let S := heapStream mem out
-    let k0 := d50Val (keySpec P (dgS S (nameWords + 8)))
-    let k1 := d50Val (keySpec P (dgS S (nameWords + 12)))
-    let n3 := (mem 16#64).1 + 1#64 + 1#64 + 1#64
-    let (_, postTree) := frontierSpec P mem (BitVec.ofNat 64 postAt) n3
-    let full := decide ((mem 16#64).2 = BitVec.ofNat 64 256)
-    let newBase := if full then BitVec.ofNat 64 anchorsAt + 2#64 else BitVec.ofNat 64 anchorsAt
-    let count := if full then (mem 16#64).2 else (mem 16#64).2 + 1#64
-    (∃ G' : GState,
-      Inv MAX_400 startDepth maxDepth (hist ++ [k0, k1]) G' ∧
-      viewSpec P mem postTree (BitVec.ofNat 64 (G'.toV (gapLeaf P) (pair P 27)).depth)
-        (G'.toV (gapLeaf P) (pair P 27)).root (BitVec.ofNat 64 (G'.toV (gapLeaf P) (pair P 27)).next)
-        newBase count (mem 19#64).1 (mem 19#64).2 (mem 18#64).2 (readD50 mem 24#64) = recAt mem 32#64)
-      ∨ Nonempty (MerkleCollision (gapLeaf P) (pair P 27)) := by
-  classical
-  have ⟨_, hv⟩ := book_entry_sound hs hp htbl run id ok
-  obtain ⟨mid, last, hins1, hins2, hpost⟩ := hv.nullifiersAndPostOk
-  rw [← hpre] at hins1
-  rcases pair_sound_or_collision inv hins1 hins2 with ⟨G', inv', hG'⟩ | coll
-  · exact .inl ⟨G', inv', by rw [hG']; exact hpost⟩
-  · exact .inr coll
+    ∃ d d', let es := shownPair P mem d d'
+      (Inv MAX_400 startDepth maxDepth (hist ++ [spentKey P mem false, spentKey P mem true]) (after G es) ∧
+        PublishesTree P mem ((after G es).toV (gapLeaf P) (pair P 27))) ∨
+      CollisionAmong (gapLeaf P) (pair P 27) (gapsOf G es) (pairsOf (gapLeaf P) (pair P 27) G es) := by
+  obtain ⟨d, d', u, acc, pub⟩ := book_entry_accepted hs hp htbl run id ok
+  rw [← hpre] at acc
+  refine ⟨d, d', ?_⟩
+  rcases edits_located _ inv acc with ⟨i, e⟩ | c
+  · exact .inl ⟨i, e ▸ pub⟩
+  · exact .inr c
+
+/-- An entry that spends a nullifier of `hist`, or one nullifier twice, is accepted only with such a collision. -/
+theorem book_entry_spent_twice {r : SRec} {hist : List Nat} {G : GState}
+    (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
+    (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64)
+    (inv : Inv MAX_400 startDepth maxDepth hist G)
+    (hpre : G.toV (gapLeaf P) (pair P 27) = ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩)
+    (twice : spentKey P mem false ∈ hist ∨ spentKey P mem true ∈ hist ∨ spentKey P mem false = spentKey P mem true) :
+    ∃ d d', let es := shownPair P mem d d'
+      CollisionAmong (gapLeaf P) (pair P 27) (gapsOf G es) (pairsOf (gapLeaf P) (pair P 27) G es) := by
+  obtain ⟨d, d', u, acc, _⟩ := book_entry_accepted hs hp htbl run id ok
+  rw [← hpre] at acc
+  refine ⟨d, d', spent_twice_located inv acc fun nd => ?_⟩
+  simp only [shownPair, shownEdit, List.map_cons, List.map_nil, List.nodup_append, List.nodup_cons, List.mem_cons,
+    List.not_mem_nil, or_false] at nd
+  rcases twice with h | h | h
+  · exact nd.2.2 _ h _ (.inl rfl) rfl
+  · exact nd.2.2 _ h _ (.inr rfl) rfl
+  · exact nd.2.1.1 h
 
 end Entry
 
@@ -961,8 +995,7 @@ theorem entry_without_wide_stays_at_depth_12
   gapLeaf_of_d50 ltWordsSpec_iff ltNode_spec_iff keySpec_canonical
   path_up path_validator validator_of_path
   readNode_bwp ascendM_bwp sameNode_bwp path_region book_path
-  Split.accepts Ready.preserves Inserted.step pair_sound_or_collision
-  PathCall.paths InsertCalls.inserted book_pair_sound_or_collision
+  Ready.eq book_entry_accepted book_entry_spent_twice
   constDg_bwp eqDM'_bwp neZeroD_bwp constWordsM_bwp literalPart_bwp xorL_bwp take50_bwp
   packOnePartM_bwp packPartsLoop_bwp packParts_bwp framedLoop_bwp framed_bwp
   absorbBlockM_bwp absorbLoop_bwp absorbM_bwp rawM_bwp hash32FramedM_bwp
@@ -976,7 +1009,7 @@ theorem entry_without_wide_stays_at_depth_12
   entry_frame transitionM_bwp entry_bwp book_entry_run book_entry_sound machine_entry_sound book_publishes
   book_entry_global_nullifiers_sound pool5_child_hiding_sound book_entry_hiding_child_sound
   credential_child_hiding_sound
-  tooth_wrong_right_half tooth_slot_past_next tooth_duplicate tooth_stale_anchor
+  tooth_wrong_right_half tooth_stale_anchor
   tooth_frontier_without_carry_collides_with_empty tooth_wide_desc_rejected_before_growth
   entry_without_wide_stays_at_depth_12 tooth_no_wide_refuses_growth
 
