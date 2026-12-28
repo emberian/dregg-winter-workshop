@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// node custody-bench.mjs prover.wasm [--threads=prover.threads.wasm] [--gpu=auto|required|cpu] flow.job sdjwt.job mdl.job pq.job
+// node custody-bench.mjs prover.wasm [--threads=prover.threads.wasm] [--gpu=auto|required|cpu] [--compare-native] flow.job
 // The standalone prover tests write synthetic signed jobs when SSQ_WASM_BENCH_DIR names a directory.
+// For replay_case fixtures, --compare-native checks the complete response against the adjacent .proof file.
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, resolve } from "node:path";
@@ -11,12 +12,21 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const [wasm, ...args] = process.argv.slice(2);
 const threaded = args.find(a => a.startsWith("--threads="))?.slice(10);
 const gpu = args.find(a => a.startsWith("--gpu="))?.slice(6) ?? "auto";
+const compareNative = args.includes("--compare-native");
 const jobs = args.filter(a => !a.startsWith("--"));
-if (!wasm || !jobs.length || !["auto", "required", "cpu"].includes(gpu) || args.some(a => a.startsWith("--") && !a.startsWith("--threads=") && !a.startsWith("--gpu="))) throw new Error("Supply prover.wasm, optional --threads=FILE and --gpu=auto|required|cpu, and at least one synthetic job.");
+if (!wasm || !jobs.length || !["auto", "required", "cpu"].includes(gpu) ||
+    args.some(a => a.startsWith("--") && !a.startsWith("--threads=") && !a.startsWith("--gpu=") && a !== "--compare-native"))
+  throw new Error("Supply prover.wasm, optional --threads=FILE, --gpu=auto|required|cpu and --compare-native, and at least one synthetic job.");
 const files = new Map([["/", ["text/html", "<!doctype html><title>Custody timings</title>"]]]);
 files.set("/one.wasm", ["application/wasm", await readFile(wasm)]);
 if (threaded) files.set("/threads.wasm", ["application/wasm", await readFile(threaded)]);
-for (const [i, job] of jobs.entries()) files.set("/job/" + i, ["application/octet-stream", await readFile(job)]);
+for (const [i, job] of jobs.entries()) {
+  files.set("/job/" + i, ["application/octet-stream", await readFile(job)]);
+  if (compareNative) {
+    if (!job.endsWith(".job")) throw new Error("Native replay needs a .job file.");
+    files.set("/job/" + i + ".proof", ["application/octet-stream", await readFile(job.slice(0, -4) + ".proof")]);
+  }
+}
 
 const worker = `
   import { answered } from "../wallet-ext/src/prover.ts";
@@ -25,14 +35,19 @@ const worker = `
     try {
       const c = await compiled({ one: "/one.wasm", threads: "/threads.wasm" });
       const options = { stopped: data.stopped, gpu: data.gpu === "required" ? true : data.gpu === "cpu" ? false : "auto" };
-      await prewarm(c, options);
+      const session = await prewarm(c, options);
+      // One worker per fixture. Its linear memory can grow but cannot shrink, even when the allocator frees a table.
+      const memory = session.exports.memory;
+      const prewarmWasmBytes = memory.buffer.byteLength;
+      const expected = data.compareNative ? new Uint8Array(await (await fetch(data.url + ".proof")).arrayBuffer()) : null;
       const job = new Uint8Array(await (await fetch(data.url)).arrayBuffer());
       try {
-        const times = [];
+        const times = [], wasmBytes = [];
         let size, threads, gpu, digest;
         for (let i = 0; i < 4; i++) {
           const start = performance.now();
           const proof = await run(c, data.stopped, (x, used) => {
+            if (x.memory !== memory) throw new Error("Warm prover instance changed during measurement.");
             threads = used.threads;
             const before = used.gpu?.spent.jobs ?? 0;
             if (used.gpu) x.ssq_gpu();
@@ -40,13 +55,17 @@ const worker = `
             gpu = !!used.gpu && used.gpu.spent.jobs > before;
             return answer;
           }, true, options);
-          if (i) times.push(performance.now() - start);
+          times.push(performance.now() - start);
+          wasmBytes.push(memory.buffer.byteLength);
+          if (expected && (proof.length !== expected.length || proof.some((b, j) => b !== expected[j])))
+            throw new Error("Browser response differs from native proof.");
           size = proof.byteLength;
           const hash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", proof)), b => b.toString(16).padStart(2, "0")).join("");
           if (digest && digest !== hash) throw new Error("Repeated signed fixture yielded different proof bytes.");
           digest = hash;
         }
-        self.postMessage({ times, size, threads, gpu, digest });
+        self.postMessage({ firstMs: times[0], times: times.slice(1), size, threads, gpu, digest,
+          prewarmWasmBytes, wasmBytes, peakWasmBytes: Math.max(...wasmBytes), comparedNative: !!expected });
       } finally { job.fill(0); }
     } catch (e) { self.postMessage({ error: String(e) }); }
   };`;
@@ -72,14 +91,14 @@ try {
   const page = await browser.newPage();
   await page.goto("http://127.0.0.1:" + server.address().port);
   for (const [i, file] of jobs.entries()) {
-    const result = await page.evaluate(([url, gpu]) => new Promise((resolve, reject) => {
+    const result = await page.evaluate(([url, gpu, compareNative]) => new Promise((resolve, reject) => {
       const w = new Worker("/worker.js", { type: "module" }), channel = new BroadcastChannel(crypto.randomUUID());
       const stop = () => { w.terminate(); channel.close(); };
       channel.onmessage = () => { stop(); reject(new Error("A prover thread stopped.")); };
       w.onerror = e => { stop(); reject(new Error(e.message)); };
       w.onmessage = ({ data }) => { stop(); data.error ? reject(new Error(data.error)) : resolve(data); };
-      w.postMessage({ url, gpu, stopped: channel.name });
-    }), ["/job/" + i, gpu]);
-    console.log(JSON.stringify({ job: basename(file), ...result, medianMs: [...result.times].sort((a,b) => a-b)[1] }));
+      w.postMessage({ url, gpu, compareNative, stopped: channel.name });
+    }), ["/job/" + i, gpu, compareNative]);
+    console.log(JSON.stringify({ job: basename(file), chromium: browser.version(), ...result, medianMs: [...result.times].sort((a,b) => a-b)[1] }));
   }
 } finally { await browser?.close(); server.close(); }
