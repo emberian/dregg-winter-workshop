@@ -1,0 +1,1 @@
+sbpf-evidence-pair	panzk-ledger	test:sbpf_evidence_pair	-	paid_pair_evidence_and_closing_fit	heavy	GATE_GB=48 DSIG_PIN=0	--ignored --exact --nocapture

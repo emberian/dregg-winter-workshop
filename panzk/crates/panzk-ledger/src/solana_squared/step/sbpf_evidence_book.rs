@@ -8,6 +8,7 @@
 //! which root that state has. The closing compares it with the first root of the batch it closes (Lean `Closing.firstRootM`), and nothing in a batch changes such a record (`DeployedPrograms.a_program_stays`).
 
 mod failed;
+use crate::sbpf_instructions::posted::CheckedPair;
 use failed::Failure;
 use std::sync::OnceLock;
 
@@ -419,20 +420,35 @@ enum Act {
     Assign { to: Root, entry: u64 },
 }
 
-/// The advice for a run.
+/// The sparse witness and the instruction-specific view of each account.
 #[derive(Clone, Debug)]
-struct Ran {
+struct Invocation {
     io: SparsePublicIo,
     /// The indices of the instruction's accounts, and the words after them in the input: the data's length, the data, the program's address.
     indices: Vec<u8>,
     last_words: Vec<u64>,
     accounts: Vec<Account>,
-    /// The message's addresses in the order in which they rise.
-    order: Vec<u64>,
     program_entry: u64,
     /// The program's address, if it was deployed on the ledger.
     later: Option<Root>,
     sparse: Vec<u64>,
+}
+
+/// An additional instruction is only available from the authenticated V3 adapter.
+/// Each invocation has its own account positions and sparse arena. The net
+/// table is an independently checked projection for the single claim.
+#[derive(Clone, Debug)]
+struct Suffix {
+    second: Invocation,
+    indices_at: [u64; 2],
+    net: Vec<Account>,
+}
+
+#[derive(Clone, Debug)]
+struct Ran {
+    first: Invocation,
+    suffix: Option<Box<Suffix>>,
+    order: Vec<u64>,
     failure: Option<Box<Failure>>,
 }
 
@@ -474,8 +490,29 @@ impl PostedRun {
     }
 
     fn run(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside, lawful: bool, failure: Option<Box<Failure>>) -> Result<Self, String> {
+        Self::walk(chain, msg, before, aside, lawful, failure, None)
+    }
+
+    /// Keep the singleton replay path closed to pairs. Only the checked queue
+    /// adapter can request two calls, with the credited images and the exact
+    /// byte cursors it authenticated. Re-execute to obtain both sparse arenas.
+    pub fn from_checked_pair(pair: &CheckedPair<'_>) -> Result<Self, String> {
+        let out = Self::walk(pair.chain(), pair.message(), pair.before(), pair.aside(), true, None, Some(pair))?;
+        pair.check_book(&out)?;
+        Ok(out)
+    }
+
+    fn walk(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside,
+        lawful: bool, failure: Option<Box<Failure>>, pair: Option<&CheckedPair<'_>>) -> Result<Self, String>
+    {
         let instance = opening(chain).map_err(|e| format!("{e:?}"))?.instance();
-        let m = Message::read(chain, msg)?;
+        let single = if pair.is_none() { Some(Message::read(chain, msg)?) } else { None };
+        // CheckedPair already checked the legacy header, both lengths and
+        // instruction cursors, including the nonempty, distinct key table.
+        let keys = match &single {
+            Some(m) => m.keys.as_slice(),
+            None => msg[4..4 + 32 * usize::from(msg[3])].as_chunks::<32>().0,
+        };
         if !evidence::ledger_accounts(chain, msg, &[])?.into_iter().eq(before.iter().map(|a| a.pubkey)) {
             return Err("not the message's accounts in its order".into());
         }
@@ -483,12 +520,12 @@ impl PostedRun {
             return Err("invalid posted account type".into());
         }
         // The fee is a step of the System program: it is paid from an account of its own, without data.
-        if lawful && before.first().is_none_or(|a| a.pubkey != m.keys[0] || a.owner != [0; 32] || !a.data.is_empty()) {
+        if lawful && before.first().is_none_or(|a| a.pubkey != keys[0] || a.owner != [0; 32] || !a.data.is_empty()) {
             return Err("a payer that is no wallet".into());
         }
         let places = directory(chain);
         let entry_of = |k: &Address| places.partition_point(|e| e.0 <= dg(k)) as u64;
-        if m.keys[m.program] == [0; 32] {
+        if let Some(m) = &single && m.keys[m.program] == [0; 32] {
             if failure.is_some() {
                 return Err("no sBPF exit from a System instruction".into());
             }
@@ -504,9 +541,12 @@ impl PostedRun {
             b.get(i..).unwrap_or_default().iter().take(8).zip(&mut w).for_each(|(x, y)| *y = *x);
             u64::from_le_bytes(w)
         };
-        let mut result = None;
+        let mut results = Vec::new();
         let mut taken = Vec::new();
-        let walked = evidence::walk(chain, msg, before, aside, &Default::default(), &mut |_, t, ix| {
+        let walked = evidence::walk(chain, msg, before, aside, &Default::default(), &mut |i, t, ix| {
+            if i != results.len() {
+                return Err("skipped an instruction".into());
+            }
             let key = t.keys[ix.program];
             let (_, program) = chain.programs.deployed.iter().find(|p| p.0 == key).ok_or("not a program of the chain")?;
             if ![SbpfVersion::V0, SbpfVersion::V3].contains(&program.version()) {
@@ -522,6 +562,13 @@ impl PostedRun {
             input.layout.gaps = program.version() == SbpfVersion::V0;
             input.layout.stack_len = legacy_stack_len(program);
             let (trace, io, exec) = sbpf::execute_sparse_run(&input, program.sparse_image()).map_err(|e| format!("{e:?}"))?;
+            if let Some(pair) = pair {
+                if i >= 2 || io.cu_used != pair.instruction_units()[i] || !sbpf::recorded_calls(&trace).is_empty()
+                    || program.is_native() || msg[pair.cursors()[0].program] as usize != ix.program
+                {
+                    return Err("expected two checked calls to one chain program without a tape".into());
+                }
+            }
             if failure.is_some() {
                 if io.exit_code == 0 {
                     return Err("successful exit cannot be refunded".into());
@@ -560,7 +607,11 @@ impl PostedRun {
                         (0..11 + len.div_ceil(8)).map(|j| [at(&sr.buffer, from + 8 * j), at(&after, from + 8 * j)]).collect()
                     }
                     None => {
-                        let flags = [0xff, u8::from(i == 0), u8::from(m.writable(i)), u8::from(a.executable), 0, 0, 0, 0];
+                        let writable = match &single {
+                            Some(m) => m.writable(i),
+                            None => i == 0 || i + usize::from(msg[2]) < keys.len(),
+                        };
+                        let flags = [0xff, u8::from(i == 0), u8::from(writable), u8::from(a.executable), 0, 0, 0, 0];
                         let b = [&flags[..], k, &a.owner, &a.lamports.to_le_bytes(), &(a.data.len() as u64).to_le_bytes(), &a.data].concat();
                         words(&b).map(|w| [w, w]).collect()
                     }
@@ -569,8 +620,16 @@ impl PostedRun {
                 let bare = !a.executable && a.owner == [0; 32] && a.data.is_empty() && mark.is_none();
                 Account { cells, first: first.unwrap_or(0) as u64, mark, entry: entry_of(k), later: chain.is_deployed_here(k), point: bare.then(|| point(k)).flatten() }
             });
-            let last_words = std::iter::once(m.data.len() as u64).chain(words(&[m.data, &key].concat())).collect();
-            result = Some((io, accounts.collect(), last_words, (entry_of(&key), program.is_native().then(|| dg(&key))), exec.arena_words));
+            let (data, indices) = match &single {
+                Some(m) => (m.data, m.accounts.to_vec()),
+                None => (ix.data.as_slice(), ix.accounts.iter().map(|x| x.index as u8).collect()),
+            };
+            let last_words = std::iter::once(data.len() as u64).chain(words(&[data, &key].concat())).collect();
+            results.push(Invocation {
+                io, indices, last_words,
+                accounts: accounts.collect(), program_entry: entry_of(&key), later: program.is_native().then(|| dg(&key)),
+                sparse: exec.arena_words,
+            });
             if !lawful {
                 let left = |b: &Image| {
                     let a = &next.accounts[t.keys.iter().position(|k| *k == b.pubkey).expect("an account of the message")];
@@ -582,19 +641,62 @@ impl PostedRun {
             }
             Ok(next)
         });
-        let (io, accounts, last_words, (program_entry, later), sparse) = match (result, &walked) {
-            (Some(r), _) => r,
-            (None, Err(e)) => return Err(e.clone()),
-            (None, Ok(_)) => return Err("did not execute a deployed program".into()),
-        };
+        if results.is_empty() {
+            return Err(walked.err().unwrap_or_else(|| "did not execute a deployed program".into()));
+        }
+        let mut runs = results.into_iter();
+        let first = runs.next().expect("nonempty");
         let walked = if lawful {
             walked?
         } else {
-            evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new(), units: io.cu_used }
+            evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new(), units: first.io.cu_used }
         };
-        let mut order: Vec<u64> = (0..m.keys.len() as u64).collect();
-        order.sort_unstable_by_key(|&i| dg(&m.keys[i as usize]));
-        let ran = Ran { io, indices: m.accounts.to_vec(), last_words, accounts, order, program_entry, later, sparse, failure };
+        let suffix = if let Some(pair) = pair {
+            let second = runs.next().ok_or("missing second invocation")?;
+            if first.accounts.len() != keys.len() || second.accounts.len() != keys.len() {
+                return Err("missing pair account".into());
+            }
+            let mut net = first.accounts.clone();
+            let program = msg[pair.cursors()[0].program] as usize;
+            if program + usize::from(msg[2]) < keys.len() || before.len() + 1 != keys.len() {
+                return Err("expected just one read-only program".into());
+            }
+            for (a, b) in net.iter_mut().zip(&second.accounts) {
+                if a.cells.len() != b.cells.len() || a.mark != b.mark || a.later || b.later
+                    || a.cells[10][0] != a.cells[10][1] || b.cells[10][0] != b.cells[10][1]
+                    || b.cells[9][1] == 0
+                {
+                    return Err("expected live, fixed-length pair accounts".into());
+                }
+                // The original length is an invocation-local field in the
+                // upper half of the flags word. Re-serialization clears it.
+                let flags = a.cells[0][0];
+                let len = a.cells[10][0];
+                let full = flags | (len << 32);
+                if flags >> 32 != 0 || len >= (1 << 23) || flags != b.cells[0][0]
+                    || ![flags, full].contains(&a.cells[0][1]) || ![flags, full].contains(&b.cells[0][1])
+                {
+                    return Err("unexpected pair flags or original data length".into());
+                }
+                a.cells[0][1] = flags;
+                for (j, (x, y)) in a.cells.iter_mut().zip(&b.cells).enumerate().skip(1) {
+                    if x[1] != y[0] || (j < 9 && (x[0] != x[1] || y[0] != y[1])) {
+                        return Err("pair account metadata or intermediate cell mismatch".into());
+                    }
+                    x[1] = y[1];
+                }
+            }
+            let indices_at = pair.cursors().map(|c| c.accounts as u64 + 8);
+            Some(Box::new(Suffix { second, indices_at, net }))
+        } else {
+            None
+        };
+        if runs.next().is_some() {
+            return Err("unconsumed invocation".into());
+        }
+        let mut order: Vec<u64> = (0..keys.len() as u64).collect();
+        order.sort_unstable_by_key(|&i| dg(&keys[i as usize]));
+        let ran = Ran { first, suffix, order, failure };
         if ran.failure.is_some() {
             // Keep the actual replay for the proof. A failed call has no writes,
             // no successful transaction that Batch::call could accept, and no fee.
@@ -633,7 +735,7 @@ impl PostedRun {
     /// The addresses in the message of programs that were deployed on the ledger.
     fn deployed_here(&self) -> Vec<Root> {
         match &self.act {
-            Act::Run(r) => r.accounts.iter().filter(|a| a.later).map(Account::key).collect(),
+            Act::Run(r) => r.first.accounts.iter().filter(|a| a.later).map(Account::key).collect(),
             Act::Assign { to, .. } => vec![*to],
         }
     }
@@ -643,8 +745,8 @@ impl PostedRun {
     }
 
     /// Lay the run's advice out behind `arena`, `later` being the deployed programs that it speaks of. Where its cells are, which word of them is the region of the
-    /// next message, and where the cells of the sparse machine are, with the program's version.
-    fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root]) -> (usize, usize, Option<(usize, SbpfVersion)>) {
+    /// next message. Record every sparse base for the shared opcode tables.
+    fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root], bases: &mut Vec<(usize, SbpfVersion)>) -> (usize, usize) {
         let number = |k: &Root| later.iter().position(|x| x == k).map_or(0, |i| i as u64 + 1);
         let message = put(arena, words(&[&b"SSQPLD01"[..], &self.message].concat()));
         let tx = self.failure().map_or_else(|| self.transaction.digest(), |f| f.lay(arena));
@@ -652,30 +754,55 @@ impl PostedRun {
             Act::Run(r) => r,
             Act::Assign { to, entry } => {
                 let at = put(arena, [self.after[0].lamports, 0, slot, *entry, message, number(to), 0, 0].into_iter().chain(tx)) as usize;
-                return (at, 2 * at + 6, None);
+                return (at, 2 * at + 6);
             }
         };
-        let cells: Vec<u64> = run.accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
-        let points: Vec<u64> = run.accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
-        let keys = run.accounts.iter().zip(&cells).zip(&points);
-        let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, if a.later { number(&a.key()) } else { 0 }, 0]).collect::<Vec<_>>());
-        let last_words = put(arena, run.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
-        let mut start = 1;
-        let mut segments = vec![0, 1, 0, run.indices.len() as u64];
-        for (i, &a) in run.indices.iter().enumerate() {
-            let account = &run.accounts[usize::from(a)];
-            if account.first == i as u64 {
-                let end = start + account.cells[10][0].div_ceil(8) + 11 + 1280 + 1;
-                segments.extend([start, end, account.cells.len() as u64, cells[usize::from(a)]]);
-                start = end;
-            } else {
-                segments.extend([start, start + 1, 0, account.first]);
-                start += 1;
+        let table = |arena: &mut Vec<u64>, accounts: &[Account]| {
+            let cells: Vec<u64> = accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
+            let points: Vec<u64> = accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
+            let keys = accounts.iter().zip(&cells).zip(&points);
+            let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, if a.later { number(&a.key()) } else { 0 }, 0]).collect::<Vec<_>>());
+            (cells, keys)
+        };
+        let layout = |arena: &mut Vec<u64>, run: &Invocation| {
+            let (cells, keys) = table(arena, &run.accounts);
+            let last_words = put(arena, run.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
+            let mut start = 1;
+            let mut segments = vec![0, 1, 0, run.indices.len() as u64];
+            for (i, &a) in run.indices.iter().enumerate() {
+                let account = &run.accounts[usize::from(a)];
+                if account.first == i as u64 {
+                    let end = start + account.cells[10][0].div_ceil(8) + 11 + 1280 + 1;
+                    segments.extend([start, end, account.cells.len() as u64, cells[usize::from(a)]]);
+                    start = end;
+                } else {
+                    segments.extend([start, start + 1, 0, account.first]);
+                    start += 1;
+                }
             }
+            segments.extend([start, 1 << 29, run.last_words.len() as u64 | 1 << 32, last_words]);
+            let segments = put(arena, segments);
+            (keys, segments, last_words)
+        };
+        let order = |arena: &mut Vec<u64>| put(arena, run.order.iter().flat_map(|&i| [i, 0]).collect::<Vec<_>>());
+        if let Some(Suffix { second, indices_at, net }) = run.suffix.as_deref() {
+            let mut invoke = |call: &Invocation, at| {
+                let (keys, segments, last) = layout(arena, call);
+                let base = put(arena, call.sparse.iter().copied());
+                bases.push((base as usize, call.io.version));
+                put(arena, [base, call.io.cu_used, call.program_entry, at, message, last, keys, segments])
+            };
+            let a = invoke(&run.first, indices_at[0]);
+            let b = invoke(second, indices_at[1]);
+            let (_, keys) = table(arena, net);
+            let order = order(arena);
+            let at = put(arena, [a, 0, slot, b, message, self.message.len() as u64, keys, order]
+                .into_iter().chain(tx).chain([0, 0])) as usize;
+            return (at, 2 * at + 12);
         }
-        segments.extend([start, 1 << 29, run.last_words.len() as u64 | 1 << 32, last_words]);
-        let segments = put(arena, segments);
-        let order = put(arena, run.order.iter().flat_map(|&i| [i, 0]).collect::<Vec<_>>());
+        let (keys, segments, last_words) = layout(arena, &run.first);
+        let run = &run.first;
+        let order = order(arena);
         let base = put(arena, run.sparse.iter().copied());
         let at = put(
             arena,
@@ -684,11 +811,15 @@ impl PostedRun {
                 .chain(tx)
                 .chain([0, run.io.exit_code]),
         ) as usize;
-        (at, 2 * at + 16, Some((base as usize, run.io.version)))
+        bases.push((base as usize, run.io.version));
+        (at, 2 * at + 16)
     }
 
     pub fn check_capture(&self, cu: u64, exit: u64, after: &[Image]) -> Result<(), StepError> {
-        let (units, code) = self.io().map_or((SYSTEM_UNITS, 0), |io| (io.cu_used, io.exit_code));
+        let (units, code) = match &self.act {
+            Act::Run(r) => (r.first.io.cu_used + r.suffix.as_ref().map_or(0, |s| s.second.io.cu_used), r.first.io.exit_code),
+            Act::Assign { .. } => (SYSTEM_UNITS, 0),
+        };
         if units != cu || code != exit || self.after != after {
             return Err(StepError::Shape("execution capture disagrees with replay"));
         }
@@ -701,9 +832,10 @@ impl PostedRun {
     pub fn after(&self) -> &[Image] {
         &self.after
     }
-    /// The machine's part, for a run of a program.
+    /// A single sparse machine's public I/O. Assign has none, and
+    /// paired invocations have two distinct statements.
     pub fn io(&self) -> Option<&SparsePublicIo> {
-        if let Act::Run(r) = &self.act { Some(&r.io) } else { None }
+        if let Act::Run(r) = &self.act && r.suffix.is_none() { Some(&r.first.io) } else { None }
     }
 
     pub fn claim(&self, slot: u64) -> Claim {
@@ -841,11 +973,10 @@ impl Stretch {
                 c.digest(&instance)
                     .ok_or(StepError::Shape("invalid evidence"))?,
             );
-            let (at, next, base) = run.lay(&mut arena, slot, &later);
+            let (at, next) = run.lay(&mut arena, slot, &later, &mut bases);
             arena[link] = at as u64;
             link = 2 * at + 1;
             arena[next] = runs.get(i + 1).map_or(0, PostedRun::region);
-            bases.extend(base);
         }
         // The machine finds the table of its version behind its own cells.
         let mut table = |v| Ok::<_, StepError>(put(&mut arena, op_table(v)?.into_iter().flat_map(|c| [c, 0]).collect::<Vec<_>>()));
@@ -912,7 +1043,7 @@ impl Stretch {
 /// verifier shape of [`room`] without reading external ELF binaries.
 /// Real v3 `crossing_counter.so`, v0 `spl_token.so`, and paired stretches are
 /// verified against the resulting descriptor in `tests/sbpf_evidence_book.rs`.
-fn full() -> Result<SemExecution, StepError> {
+fn full(vm: &SemVmProgram) -> Result<SemExecution, StepError> {
     use sbpf::insn;
     // sBPF v3: ldx8 r2,[r1+128]; add64 r2,7; stx8 [r1+128],r2; mov64 r0,0; exit
     let counter_prog = Program::new(
@@ -991,10 +1122,32 @@ fn full() -> Result<SemExecution, StepError> {
     )?;
     batch.call(dg(&holder), 5_000_000, dg(&holder), run.transaction())?;
     let claims = batch.claims().to_vec();
-    Stretch::new(&chain, &ledger, [0; 4], &[run], &claims)?.execute(sbpf_evidence_book())
+    Stretch::new(&chain, &ledger, [0; 4], &[run], &claims)?.execute(vm)
 }
 
 /// What Lean's `panzk-verifier-emit --descriptor` reads of [`room`]'s proof shape.
 pub fn shape_files() -> Result<Vec<(&'static str, String)>, StepError> {
-    Ok(LastWireProof::of(sbpf_evidence_book(), full()?, LastOpening::ROOM, &room(), [0; 32])?.files()?)
+    let vm = sbpf_evidence_book();
+    Ok(LastWireProof::of(vm, full(vm)?, LastOpening::ROOM, &room(), [0; 32])?.files()?)
+}
+
+/// Separate proof shape for the two-instruction rehearsal. No production
+/// key or room selects it. The counts cover the two counter invocations
+/// and retain the other limits of the one-instruction book.
+pub fn pair_room() -> SemTileCounts {
+    let mut cap = room();
+    for (region, needed) in [(1, 200), (5, 120), (8, 144)] {
+        cap.activations[region] = cap.activations[region].max(needed);
+    }
+    cap.activations.extend([1, 2, 3, 5]);
+    cap
+}
+
+/// Record from a singleton executed in the alternate book. The independent
+/// two-instruction test has to prove a different trace under this descriptor.
+pub fn pair_shape_files(vm: &'static SemVmProgram) -> Result<Vec<(&'static str, String)>, StepError> {
+    if vm.regions().len() != 49 || vm.state_abi() != Some(ABI) {
+        return Err(StepError::Shape("expected the separate pair book"));
+    }
+    Ok(LastWireProof::of(vm, full(vm)?, LastOpening::ROOM, &pair_room(), [0; 32])?.files()?)
 }
