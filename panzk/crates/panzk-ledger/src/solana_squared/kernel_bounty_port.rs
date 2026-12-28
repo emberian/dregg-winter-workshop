@@ -2,7 +2,7 @@
 //! Host side of the bound lane-18 SemVM books (`BOOKS`) for `(SLBC, SLRN)` kernel bounty accounts
 //! (`PanZk.Zkvm.KernelBountyLeg`).
 //!
-//! Each account's `ProvenKey` pins both book descriptors (`ssq_kernel_fund`, `ssq_kernel_improve`)
+//! Each account's `ProvenKey` pins the descriptors of its four books ([`BOOKS`])
 //! and `terms = short(&KernelTerms::digest())` with `asset = 0`. The account commitment matches
 //! `KernelContract::commitment_at_weight` bit-for-bit, with `floor = None` (zero `Claim::Floor`).
 
@@ -22,14 +22,18 @@ use crate::solana_squared::step::closing::{Place, ProgramCall, ProvenKey, Proven
 use crate::solana_squared::step::last_wire::{LastOpening, LastWireProof};
 use crate::solana_squared::step::{LIMIT, Moves, Root, home_of, short, tx_of};
 use crate::verifier_machine::Descriptor;
-use dsig_solana_wire::ledger_run::Crossing;
+use dsig_solana_wire::ledger_run::{Crossing, owed};
 
-pub const BOOKS: [&str; 2] = ["ssq_kernel_fund", "ssq_kernel_improve"];
+pub const BOOKS: [&str; 4] = ["ssq_kernel_fund", "ssq_kernel_improve", "ssq_kernel_pay", "ssq_kernel_refund"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
     Fund = 0,
     Improve = 1,
+    /// The owner takes principal out.
+    Pay = 2,
+    /// The sponsor takes back what no prize can reach.
+    Refund = 3,
 }
 
 impl Entry {
@@ -45,6 +49,11 @@ impl Entry {
 /// Bound lane-18 `ProvenKey` for a kernel bounty account with `terms`.
 pub fn proven_key(shapes: Vec<Root>, terms: &KernelTerms) -> ProvenKey {
     ProvenKey { shapes, terms: short(&terms.digest()), asset: 0 }
+}
+
+/// The ledger account that the ed25519 signer `pk` makes with the commitment `first`.
+pub fn signer_home(pk: &[u8; 32], first: &Root) -> Root {
+    home_of(&vk_of(&VkDesc::Signer(*pk)), None, first, 0)
 }
 
 /// Exact TurboShake12 sponge activations for a framed buffer of `byte_len` bytes (`floor(L/136) + 1`).
@@ -226,6 +235,58 @@ impl Transition {
         Ok(Self { entry: Entry::Fund, vk, terms, place, pre, post, gain, after, tape })
     }
 
+    /// Build a `ssq_kernel_pay` ([`Entry::Pay`]) or `ssq_kernel_refund` ([`Entry::Refund`]) transition: `lamports` leave above to
+    /// `to`. The transaction touches the account and then the signer account of the owner or of the sponsor, whose leg carries the
+    /// signature; the book requires that account to be there and looks at no signature. `first` is the commitment it was made with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn release(
+        entry: Entry,
+        vk: Root,
+        terms: KernelTerms,
+        before: &KernelContract,
+        lamports: u64,
+        to: Root,
+        first: Root,
+        salt: Root,
+        inst: Root,
+        key: Root,
+        nonce: u64,
+        slot: u64,
+    ) -> Result<Self, String> {
+        if !terms.fits() {
+            return Err("invalid kernel bounty terms".into());
+        }
+        let (holder, action) = match entry {
+            Entry::Pay => (terms.owner, KernelMove::Pay { lamports }),
+            Entry::Refund => (terms.sponsor, KernelMove::Refund { lamports }),
+            Entry::Fund | Entry::Improve => return Err("not a release".into()),
+        };
+        let weight = u64::try_from(before.weight(&terms)?).map_err(|_| "kernel weight overflow")?;
+        let (after, gain, _, post) = before.after_with_commitment(&terms, &action)?;
+        if lamports == 0 || [before.principal, before.bounty, lamports].iter().any(|n| *n >= LIMIT) {
+            return Err("an amount".into());
+        }
+        let gain = i64::try_from(gain).map_err(|_| "an amount")?;
+        let exits = [Crossing::value(to, lamports)];
+        let tx = tx_of(&salt, &exits, [key, signer_home(&holder, &first)].into_iter());
+        let place = Place { inst, key, nonce, slot, tx };
+        let mut tape = Vec::with_capacity(118);
+        tape.extend(place.outs());
+        tape.extend(short(&digest50(b"solana-squared.kernel/v1", &[&before.slbc, &before.slrn])));
+        tape.extend([weight, before.principal, before.bounty, lamports]);
+        tape.extend(salt);
+        tape.extend(owed(&exits));
+        tape.resize(32, 0);
+        push_bytes_le(&mut tape, &terms_frame(&terms));
+        tape.resize(76, 0);
+        push_bytes_le(&mut tape, &signer_frame(&holder));
+        tape.resize(96, 0);
+        tape.extend(first);
+        pad_guard(&mut tape);
+        let pre = short(&before.commitment_at_weight(u128::from(weight)));
+        Ok(Self { entry, vk, terms, place, pre, post: short(&post), gain, after, tape })
+    }
+
     /// Build a `ssq_kernel_improve` transition deriving the canonical `tx` from `(salt, payout, finder, prize)`.
     #[allow(clippy::too_many_arguments)]
     pub fn improve_at(
@@ -346,7 +407,7 @@ impl Transition {
                 (0u64, [0u64; 4], tx_of(&salt, &exits, std::iter::once(place.key)))
             }
             KernelPayout::Here(to) => {
-                let allowed = to == key_of(&finder) || to == home_of(&vk_of(&VkDesc::Signer(finder)), None, &[0; 4], 0);
+                let allowed = to == key_of(&finder) || to == signer_home(&finder, &[0; 4]);
                 if !allowed {
                     return Err("the improvement payout account is not the finder's".into());
                 }
@@ -540,6 +601,10 @@ impl Transition {
                     hash_ops: 128,
                 },
                 IMPROVE_OPENING,
+            ),
+            Entry::Pay | Entry::Refund => (
+                SemTileCounts { activations: vec![1, 4, 4], arena_words: 1024, hash_ops: 64 },
+                LastOpening::ROOM,
             ),
         }
     }

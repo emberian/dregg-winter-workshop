@@ -65,7 +65,8 @@ function Kernel(p: { chain: Chain; contract: KernelContract; floor: string | nul
               <p class="fine">{kind === "kernel_bounty_pay" ? "The owner releases principal to Solana." : "The sponsor can reclaim only the surplus above the maximum remaining prizes."}</p>
               <Input name="to_hex" label="Solana recipient in hex" />
               <Input name="lamports" label="Lamports" />
-              <Input name="signature_hex" label={(kind === "kernel_bounty_pay" ? "Owner" : "Sponsor") + " signature in hex"} area />
+              <Input name="signature_hex" label={(kind === "kernel_bounty_pay" ? "Owner" : "Sponsor") + " signature in hex"} area
+                help="On a proof network, over the leg of the signer's own account in this payment. See the request format." />
             </Match>
           </Switch>
         </Dispatch>}

@@ -97,7 +97,7 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     let from = account_of(&sponsor);
     n.open_account(&sponsor);
     n.deposit(&address_of(&from), 1_000_000_000);
-    let (principal, bounty) = (PAYS, 20 * REWARD);
+    let (principal, bounty) = (PAYS, 40 * REWARD);
     let salt = n.salt();
     n.act(|slot| {
         let s = n.shown(&from);
@@ -146,6 +146,32 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     }
     assert!(hunt().contains("Nothing"));
     assert_eq!(n.balances(&[finder]), [before[0] + prize]);
+
+    // The owner, who has no account here yet, takes the principal. The sponsor takes back what no prize can reach.
+    let owner = user(0x55);
+    let spare = bounty - prize - 16 * REWARD;
+    let release = |k: &SigningKey, pay: bool, lamports: u64, by: &SigningKey, slot: u64| {
+        let salt = [n.shown(&key).nonce, 0, 0, 0];
+        let to = addr(k);
+        let home = account_of(k);
+        let tx = tx_of(&salt, &[Crossing::value(key_of(&to), lamports)], [key, home].into_iter());
+        let nonce = if pay { 0 } else { n.shown(&home).nonce };
+        let msg = Claim::Leg { tx, key: home, commitment: COMMITMENT, moves: Moves::lamports(0), before: COMMITMENT,
+            vk: vk_of(&VkDesc::Signer(to)), nonce, slot }.digest(&n.inst).unwrap();
+        let (address_hex, to_hex) = (hex_of(&key), hex::encode(to));
+        let signature_hex = hex::encode(by.sign(&wide(&msg)).to_bytes());
+        if pay { MempoolAction::KernelBountyPay { address_hex, to_hex, lamports, signature_hex } }
+        else { MempoolAction::KernelBountyRefund { address_hex, to_hex, lamports, signature_hex } }
+    };
+    n.refused("the principal without its owner", |slot| release(&owner, true, principal, &sponsor, slot));
+    n.refused("a prize that can still be asked", |slot| release(&sponsor, false, spare + 1, &sponsor, slot));
+    for (k, pay, lamports) in [(&owner, true, principal), (&sponsor, false, spare)] {
+        let before = n.balances(&[addr(k)]);
+        let seq = n.act(|slot| release(k, pay, lamports, k, slot));
+        n.paid_out(seq, &[(addr(k), lamports)], &before);
+        assert_eq!(n.balances(&[addr(k)]), [before[0] + lamports]);
+    }
+    assert_eq!(n.shown(&key).lamports, 16 * REWARD);
 }
 
 #[path = "multi_node/venues.rs"]

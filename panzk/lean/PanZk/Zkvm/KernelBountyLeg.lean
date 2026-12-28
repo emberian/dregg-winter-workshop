@@ -6,7 +6,7 @@ import PanZk.Zkvm.ProofFission.Program
 /-!
 # Lane-18 SemVM books for `(SLBC, SLRN)` kernel bounty accounts
 
-Two `ClosingBook` lane-18 entries (`StateAbi ⟨4, 17⟩`, registered under `ProvenKey::bound_vk`)
+Four `ClosingBook` lane-18 entries (`StateAbi ⟨4, 17⟩`, registered under `ProvenKey::bound_vk`)
 for a `KernelContract` account whose commitment matches `KernelContract::commitment_at_weight`:
 
 * `ssq_kernel_fund` (3 regions): adds `(principal, bounty)` with `< LIMIT` checks and
@@ -20,6 +20,14 @@ for a `KernelContract` account whose commitment matches `KernelContract::commitm
   (`Dead`, `DeadMul`, `Factor`, monotone compaction with exact 1-to-1 row/mul coverage,
   unique per-factor private wire ownership, and public-wire preservation), 128-bit saturating
   `prize`, and `tx_of` finder payout binding (`Above` L1 exit or `Here` L2 account).
+* `ssq_kernel_pay` (3 regions): takes `lamports <= principal` out of the principal.
+* `ssq_kernel_refund` (3 regions): takes `lamports` out of the bounty and leaves in it `reward` for
+  each unit of the weight of the kernel in force, all that prizes can still ask.
+
+Pay and Refund check no signature themselves. They require that the transaction touches, right after
+this account, the signer account of the owner (of the sponsor) whom the terms name (`consented`). The
+ledger settles no transaction without the leg of every account it touches, and that account's leg
+carries its signature over the transaction's digest, so over its exits too.
 -/
 
 namespace PanZk.Zkvm.KernelBountyLeg
@@ -229,6 +237,73 @@ def fundEntry : SemM Wire := do
   amountM principal'
   amountM bounty'
   amountM gain
+  let post ← kernelCommitment inner weight principal' bounty' z
+  packResult post gain placeWords z
+
+/-- The account that the ed25519 signer `pk` makes with the commitment `first`
+(`home_of(&vk_of(&VkDesc::Signer(pk)), None, &first, 0)`), whose 75-byte key frame is at word `frameW`. -/
+def signerHome (frameW : Wire) (pk first : DW) (z : Wire) : SemM DW := do
+  let zeroD : DW := ⟨z, z, z, z⟩
+  let sp ← shlW frameW 3
+  requireEqW (← load frameW) (← lit 27)
+  expectAlignedAscii (← plus frameW 1) "solana-squared.vk.signer/v1"
+  requireEqW (← wordAt sp 35) (← lit 32)
+  let fws ← readWords (← plus sp 43) 4
+  sameD (dwOfList fws z) pk
+  let signerVk ← hashFrame frameW (← lit 75)
+  chainM zeroD [signerVk, zeroD, first, ⟨← lit 5, z, z, z⟩]
+
+/-- The transaction `tx` touches the account `key` and right after it `holder`, whatever leaves
+above by it (`due`). In `tx_of` the accounts that are only written come before those with legs, so in
+the transaction of a leg of `key` the account `holder` has a leg too. -/
+def consented (tx key holder salt due : DW) (z : Wire) : SemM Unit := do
+  let named ← chainM ⟨z, z, z, z⟩ [← hashD salt due, key, holder]
+  sameD tx named
+
+/-! ## Books `ssq_kernel_pay` and `ssq_kernel_refund` (3 regions each)
+
+The tape: 14 words of the place, the kernel's digest (4), weight, principal, bounty, the lamports
+that leave, the transaction's salt (4) and what it owes above (4); the terms' frame at word 32; the
+holder's key frame at word 76; at word 96 the commitment the holder's account was made with. -/
+
+/-- The principal and the bounty after `lamports` are paid to the owner. -/
+def payOut (principal bounty lamports : Wire) : SemM (Wire × Wire) := do
+  requireLeW lamports principal
+  pure (← subW principal lamports, bounty)
+
+/-- The principal and the bounty after the sponsor takes `lamports` back: `reward` for each unit of
+`weight` stays. -/
+def refundOut (reward weight principal bounty lamports z : Wire) : SemM (Wire × Wire) := do
+  requireLeW lamports bounty
+  let rest ← subW bounty lamports
+  let (lo, hi) ← mulW reward weight
+  requireEqW hi z
+  requireLeW lo rest
+  pure (principal, rest)
+
+def releaseEntry (sponsor : Bool) : SemM Wire := do
+  let z ← lit 0
+  let placeWords ← (List.range 14).mapM fun i => do load (← lit i)
+  let inner ← loadRoot (← lit 14)
+  let weight ← load (← lit 18)
+  let principal ← load (← lit 19)
+  let bounty ← load (← lit 20)
+  let lamports ← load (← lit 21)
+  let salt ← loadRoot (← lit 22)
+  let due ← loadRoot (← lit 26)
+  let terms ← checkTerms (← lit 32)
+  let holder ← readWords (← lit (8 * 32 + if sponsor then 90 else 50)) 4
+  amountM principal
+  amountM bounty
+  amountM lamports
+  let pre ← kernelCommitment inner weight principal bounty z
+  sameD (dwAt 2) pre
+  let (principal', bounty') ← if sponsor
+    then refundOut (terms[0]?.getD z) weight principal bounty lamports z
+    else payOut principal bounty lamports
+  let home ← signerHome (← lit 76) (dwOfList holder z) (← loadRoot (← lit 96)) z
+  consented (dwOfList (placeWords.take 4) z) (dwOfList ((placeWords.drop 6).take 4) z) home salt due z
+  let gain ← subW z lamports
   let post ← kernelCommitment inner weight principal' bounty' z
   packResult post gain placeWords z
 
@@ -1196,16 +1271,8 @@ def improveEntry : SemM Wire := do
   let due ← muxD (← neZeroW prize) exitDue zeroD
   let txAbove ← hashD (← hashD zeroD (← hashD salt due)) key
   let txHere ← withGuard isHere do
-    let sp ← shlW (← lit 76) 3
-    requireEqW (← load (← lit 76)) (← lit 27)
-    expectAlignedAscii (← lit 77) "solana-squared.vk.signer/v1"
-    requireEqW (← wordAt sp 35) (← lit 32)
-    let fws ← readWords (← plus sp 43) 4
-    let fInFrame := dwOfList fws z
-    sameD fInFrame finder
-    let signerVk ← hashFrame (← lit 76) (← lit 75)
-    let signerHome ← chainM zeroD [signerVk, zeroD, zeroD, ⟨← lit 5, z, z, z⟩]
-    let okTo ← orW (← dwEqMask toAcc finder) (← dwEqMask toAcc signerHome)
+    let home ← signerHome (← lit 76) finder zeroD z
+    let okTo ← orW (← dwEqMask toAcc finder) (← dwEqMask toAcc home)
     requireW okTo
     hashD (← hashD (← hashD zeroD (← hashD salt zeroD)) key) toAcc
   let txExpected ← muxD isAbove txAbove txHere
@@ -1215,15 +1282,20 @@ def improveEntry : SemM Wire := do
 
 /-! ## Book assembly & emitter -/
 
-def fundBook : SemBook where
-  name := "ssq_kernel_fund"
+/-- A book of one entry and the sponge. -/
+def spongeBook (name : String) (entry : SemM Wire) : SemBook where
+  name := name
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := [
-    SemM.regionCF 0 "ssq_kernel_fund" 1 8 fundEntry,
+    SemM.regionCF 0 name 1 8 entry,
     SemM.regionCF 1 "perm12" 1 25 perm12,
     SemM.regionCF 2 "sponge12" 1 25 sponge12
   ]
+
+def fundBook : SemBook := spongeBook "ssq_kernel_fund" fundEntry
+def payBook : SemBook := spongeBook "ssq_kernel_pay" (releaseEntry false)
+def refundBook : SemBook := spongeBook "ssq_kernel_refund" (releaseEntry true)
 
 def improveBook : SemBook where
   name := "ssq_kernel_improve"
@@ -1241,7 +1313,8 @@ def improveBook : SemBook where
 
 def emit (dir : System.FilePath) : IO Unit := do
   IO.FS.createDirAll dir
-  for (name, b) in [("ssq_kernel_fund", fundBook), ("ssq_kernel_improve", improveBook)] do
+  for (name, b) in [("ssq_kernel_fund", fundBook), ("ssq_kernel_improve", improveBook),
+      ("ssq_kernel_pay", payBook), ("ssq_kernel_refund", refundBook)] do
     IO.FS.writeBinFile (dir / (name ++ ".semstate")) (encodeStateBook b ⟨4, 17⟩)
 
 end PanZk.Zkvm.KernelBountyLeg

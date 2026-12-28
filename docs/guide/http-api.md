@@ -342,6 +342,8 @@ For a [funded RootBook batch](trading.md#the-acts), send `venue` set to `root_bo
 
 A kernel contract in `GET /state` has a circuit (SLBC), execution order (SLRN), and reward per unit of weight saved. In the model a run of moves preserves the public statement and number of given words (`same_statement` in `panzk/lean/PanZk/ZkLean/SkewRatchetBounty.lean`). The owner controls principal and the sponsor may reclaim bounty beyond the remaining weight times the reward.
 
+On a proof network the vault checks each move by a proof of its own program. `kernel_bounty_pay` and `kernel_bounty_refund` pay `lamports` to the Solana address `to_hex`. Their transaction has the salt `[nonce of the bounty account, 0, 0, 0]`, that exit, and two accounts in this order: the bounty account, and the account that `create_account` makes with the owner's (for a refund the sponsor's) Ed25519 key, commitment `[1, 0, 0, 0]` and number 0. If the second does not exist, the action makes it. `signature_hex` is that key's signature of the second account's leg, which moves nothing and keeps its commitment. The leg names the transaction, so it names the recipient and the amount.
+
 Use a direct node for all five actions. The public front refuses them. A direct improvement discloses the certificate and finder to the node. For a sealed offer use `hunt-bounties`. A submission receipt names a batch. Check inclusion and settlement separately.
 
 ### Registered programs

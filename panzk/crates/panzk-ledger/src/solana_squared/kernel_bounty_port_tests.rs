@@ -289,8 +289,77 @@ fn compact_executions_and_tamper_controls() {
     imp2.room(books[1], &exec_i2).unwrap();
 }
 
+/// The first commitment of a signer's account as wallets make it.
+const MADE: Root = [1, 0, 0, 0];
+
+/// The owner takes principal and the sponsor takes back what no prize can reach. The book refuses each of them more than that, a
+/// transaction in which the owner (the sponsor) has no leg, and an account of somebody else's in their place.
 #[test]
-#[ignore = "proves both lane-18 kernel bounty books and checks wire + tamper controls"]
+#[ignore = "requires emitted kernel_bounty SemVM books"]
+fn the_owner_is_paid_and_the_sponsor_refunded_by_consent() {
+    let books = load_books();
+    let (vk, inst, to) = ([0x42; 4], [0x99; 4], [0xaa; 4]);
+    let terms = priced_terms();
+    let mut held = KernelContract::new(PRICED_SLBC.to_vec(), PRICED_SLRN.to_vec());
+    let key = address(vk, &terms, &held).unwrap();
+    let kept = terms.reward * u64::try_from(held.weight(&terms).unwrap()).unwrap();
+    (held.principal, held.bounty) = (20_000_000, kept + 5_000);
+    let release = |entry, lamports| Transition::release(entry, vk, terms, &held, lamports, to, MADE, [7; 4], inst, key, 3, 9);
+
+    let pay = release(Entry::Pay, held.principal).unwrap();
+    let refund = release(Entry::Refund, 5_000).unwrap();
+    for (t, holder, left) in [
+        (&pay, terms.owner, (0, held.bounty)),
+        (&refund, terms.sponsor, (held.principal, kept)),
+    ] {
+        let book = books[t.entry().index()];
+        let exec = t.execute(book).unwrap();
+        t.room(book, &exec).unwrap();
+        assert_eq!((t.after().principal, t.after().bounty), left);
+        let exits = [Crossing::value(to, t.gain().unsigned_abs())];
+        assert_eq!(t.place.tx, tx_of(&[7; 4], &exits, [key, signer_home(&holder, &MADE)].into_iter()));
+
+        // A transaction that does not touch the holder's account, and one that touches another's.
+        for keys in [vec![key], vec![key, signer_home(&[0x77; 32], &MADE)], vec![signer_home(&holder, &MADE), key]] {
+            let mut forged = t.clone();
+            forged.place.tx = tx_of(&[7; 4], &exits, keys.into_iter());
+            forged.tape[..14].copy_from_slice(&forged.place.outs());
+            assert!(forged.execute(book).is_err(), "consent of nobody");
+        }
+        // The tape names somebody else as the holder, with a transaction and a key frame that fit them.
+        let mut forged = t.clone();
+        forged.place.tx = tx_of(&[7; 4], &exits, [key, signer_home(&[0x77; 32], &MADE)].into_iter());
+        forged.tape[..14].copy_from_slice(&forged.place.outs());
+        write_bytes_le_at(&mut forged.tape, 76, &signer_frame(&[0x77; 32]));
+        assert!(forged.execute(book).is_err(), "another signer in the holder's place");
+        // The other book takes neither the tape nor the claim.
+        assert!(t.execute(books[5 - t.entry().index()]).is_err(), "the owner and the sponsor are two");
+    }
+
+    // One lamport more than there is, on a tape whose commitments and transaction all fit it.
+    assert!(release(Entry::Pay, held.principal + 1).is_err() && release(Entry::Refund, 5_001).is_err());
+    for (t, more) in [(&pay, held.principal + 1), (&refund, 5_001)] {
+        let mut forged = t.clone();
+        let exits = [Crossing::value(to, more)];
+        let holder = if t.entry() == Entry::Pay { terms.owner } else { terms.sponsor };
+        forged.gain = -i64::try_from(more).unwrap();
+        forged.place.tx = tx_of(&[7; 4], &exits, [key, signer_home(&holder, &MADE)].into_iter());
+        forged.tape[..14].copy_from_slice(&forged.place.outs());
+        forged.tape[21] = more;
+        forged.tape[26..30].copy_from_slice(&owed(&exits));
+        let mut after = held.clone();
+        if t.entry() == Entry::Pay {
+            after.principal = after.principal.wrapping_sub(more);
+        } else {
+            after.bounty -= more;
+        }
+        forged.post = short(&after.commitment(&terms).unwrap());
+        assert!(forged.execute(books[t.entry().index()]).is_err(), "more than the {:?} may take", t.entry());
+    }
+}
+
+#[test]
+#[ignore = "proves the lane-18 kernel bounty books and checks wire + tamper controls"]
 fn compact_proofs() {
     let dir = artifact_root();
     let books = load_books();
@@ -362,6 +431,21 @@ fn compact_proofs() {
         tx[0] ^= 1;
     }
     assert!(ProgramCall::from_node_bytes(&imp_bytes).unwrap().check_node(&inst, &bad_tx).is_err());
+
+    let kept = terms.reward * u64::try_from(first.weight(&terms).unwrap()).unwrap();
+    let held = KernelContract { principal: 20_000_000, bounty: kept + 1, ..first.clone() };
+    for (entry, lamports) in [(Entry::Pay, 20_000_000), (Entry::Refund, 1)] {
+        let t = Transition::release(entry, vk, terms, &held, lamports, [5; 4], MADE, [22; 4], inst, key, 1, 8).unwrap();
+        let i = entry.index();
+        let claim = t.claim();
+        let bytes = t.prove_book(books[i], &key_desc, &shapes[i], &claim, [3; 32]).unwrap().node_bytes().unwrap();
+        println!("{}: {} bytes on the wire", entry.name(), bytes.len());
+        let mut more = claim.clone();
+        if let Claim::Leg { moves, .. } = &mut more {
+            moves.lamports -= 1;
+        }
+        assert!(ProgramCall::from_node_bytes(&bytes).unwrap().check_node(&inst, &more).is_err());
+    }
 }
 
 /// An `SLBC` of rows alone, whose terms are bare words.

@@ -25,7 +25,7 @@ use panzk_zkvm::solana_squared::{
 };
 use panzk_zkvm::verifier_machine::Descriptor;
 
-use crate::book::{Env, Work, vk_account};
+use crate::book::{Env, PLAIN, Work, vk_account};
 
 struct Registry {
     books: Vec<SemVmProgram>,
@@ -193,6 +193,31 @@ pub(crate) fn check_improve(
     )?;
     let exec = t.execute(&reg.books[Entry::Improve.index()])?;
     t.room(&reg.books[Entry::Improve.index()], &exec)?;
+    Ok(t)
+}
+
+/// The owner takes `lamports` of the principal ([`Entry::Pay`]), or the sponsor what no prize can reach
+/// ([`Entry::Refund`]), to `to` above. The transaction is of this account and of theirs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_release(
+    w: &Work,
+    env: &Env,
+    entry: Entry,
+    key: Root,
+    terms: KernelTerms,
+    before: &KernelContract,
+    lamports: u64,
+    to: Root,
+    salt: Root,
+) -> Result<Transition, String> {
+    let reg = registry()?;
+    let held = vk_account(w.batch.ledger(), &key)?;
+    if !holds(&terms, before, held) {
+        return Err("not the bound kernel bounty account as it is now".into());
+    }
+    let t = Transition::release(entry, vk(&terms)?, terms, before, lamports, to, PLAIN, salt, env.inst, key, held.nonce, w.slot())?;
+    let exec = t.execute(&reg.books[entry.index()])?;
+    t.room(&reg.books[entry.index()], &exec)?;
     Ok(t)
 }
 

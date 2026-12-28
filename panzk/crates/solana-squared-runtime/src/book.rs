@@ -4340,8 +4340,8 @@ impl Work {
                 Ok(json!({ "prize": dec(gain.unsigned_abs()) }))
             }
             MempoolAction::KernelBountyCreate { terms_hex, slbc_hex, slrn_hex } => {
-                if env.proved {
-                    return Err("committee-checked Proof::Floor contract creation is disabled on L1ZkProof; register a bound ProvenKey contract (`AcrossProof::Contract` / `AcrossProof::Proven`) or Mosaic venue".into());
+                if env.proved && env.custody_room {
+                    return Err("a proved kernel bounty requires a recursive proof vault".into());
                 }
                 let raw = unhex("a kernel contract's terms", terms_hex)?;
                 let mut r = BinReader::new(&raw);
@@ -4351,7 +4351,7 @@ impl Work {
                 }
                 let first = KernelContract::new(unhex("slbc_hex", slbc_hex)?, unhex("slrn_hex", slrn_hex)?);
                 first.direct(&terms)?;
-                let key = if env.proved && !env.custody_room {
+                let key = if env.proved {
                     panzk_zkvm::solana_squared::bounty::port::lane18_compatible(&first.slbc, &first.slrn)?;
                     let vk = crate::kernel_bounty_proved::vk(&terms)?;
                     self.register(vk);
@@ -4402,27 +4402,11 @@ impl Work {
                 }
             }
             MempoolAction::KernelBountyPay { address_hex, to_hex, lamports, signature_hex } => {
-                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
-                if self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t)) {
-                    return Err("kernel bounty pay is not yet proved for bound lane-18 accounts".into());
-                }
-                let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
-                let sig = decode_hex_exact("signature_hex", signature_hex)?;
-                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Pay { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
-                let exits = vec![Crossing::value(key_of(&decode_hex_exact("to_hex", to_hex)?), *lamports)];
-                self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                self.kernel_release(env, true, address_hex, to_hex, *lamports, signature_hex)?;
                 none
             }
             MempoolAction::KernelBountyRefund { address_hex, to_hex, lamports, signature_hex } => {
-                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
-                if self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t)) {
-                    return Err("kernel bounty refund is not yet proved for bound lane-18 accounts".into());
-                }
-                let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
-                let sig = decode_hex_exact("signature_hex", signature_hex)?;
-                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Refund { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
-                let exits = vec![Crossing::value(key_of(&decode_hex_exact("to_hex", to_hex)?), *lamports)];
-                self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                self.kernel_release(env, false, address_hex, to_hex, *lamports, signature_hex)?;
                 none
             }
             MempoolAction::KernelBountyImprove { address_hex, salt, slbc_hex, slrn_hex, certificate_hex, finder_hex, to, to_new_commitment, auth_hex, signer_pubkey_hex } => {
@@ -4954,6 +4938,50 @@ impl Work {
         let leg = leg(key, short(&commitment), gain, (NATIVE, 0), Auth::Claimed);
         let before = std::mem::replace(current, after);
         Ok((leg, Proof::KernelBounty(Box::new(KernelLeg { terms, before, action, salt, payout, signature })), gain))
+    }
+
+    /// The owner of the kernel bounty contract at `address` takes `lamports` of its principal (`pay`), or its sponsor what no prize can reach, to `to` above.
+    ///
+    /// Of a bound account the transaction is of that account and of the signer account that the owner (the sponsor) has here, made now if it was not. That account's
+    /// leg moves nothing, and `signature` is of it: it names the transaction, so the exit too.
+    fn kernel_release(&mut self, env: &Env, pay: bool, address: &str, to: &str, lamports: u64, signature: &str) -> Result<(), String> {
+        let key = key_of(&decode_hex_exact("address_hex", address)?);
+        let to = key_of(&decode_hex_exact("to_hex", to)?);
+        let signature = decode_hex_exact("signature_hex", signature)?;
+        let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
+        let exits = vec![Crossing::value(to, lamports)];
+        let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
+        if !crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, &terms) {
+            let action = if pay { KernelMove::Pay { lamports } } else { KernelMove::Refund { lamports } };
+            let (theirs, proof, _) = self.kernel_contract(address, action, salt, KernelPayout::Above, Some(signature))?;
+            return self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof]);
+        }
+        if !env.proved || env.custody_room {
+            return Err("a proved kernel bounty requires a recursive proof vault".into());
+        }
+        use panzk_zkvm::solana_squared::bounty::port::{Entry, signer_home};
+        let (entry, holder) = if pay { (Entry::Pay, terms.owner) } else { (Entry::Refund, terms.sponsor) };
+        let transition = crate::kernel_bounty_proved::check_release(self, env, entry, key, terms, &before, lamports, to, salt)?;
+        let desc = VkDesc::Signer(holder);
+        let home = signer_home(&holder, &PLAIN);
+        if self.batch.ledger().get(&home).and_then(Account::as_vk).is_none() {
+            self.register(vk_of(&desc));
+            self.batch.create(vk_of(&desc), None, PLAIN, 0).map_err(why)?;
+        }
+        let theirs = narrow(&vk_account(self.batch.ledger(), &home)?.commitment).ok_or("not a signer's account")?;
+        let after = transition.after().clone();
+        let legs = vec![
+            leg(key, short(&after.commitment(&terms)?), transition.gain(), (NATIVE, 0), Auth::Claimed),
+            leg(home, theirs, 0, (NATIVE, 0), Auth::Claimed),
+        ];
+        let at = self.batch.claims().len();
+        self.run_shown(&Transaction { salt, legs, exits, ..Transaction::default() }, vec![None, Some(Proof::Signed { desc, signature })])?;
+        if self.batch.claims().get(at) != Some(&transition.claim()) {
+            return Err("mismatched kernel bounty release claim".into());
+        }
+        self.state.kernel_contracts.insert(key, (terms, after));
+        crate::kernel_bounty_proved::stage(self, at, terms, transition);
+        Ok(())
     }
 
     /// Make a move of the agent at `me`, in a transaction with the accounts that the move is with: `with`, or another agent that a letter is for.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Record one lane-18 trace per kernel bounty book (`ssq_kernel_fund`, `ssq_kernel_improve`).
+//! Record one lane-18 trace per kernel bounty book (`BOOKS`).
 //! Fixed room sizes admit any table-free `(SLBC, SLRN)` circuit within the room bounds.
 
 use std::{fs, path::PathBuf};
@@ -10,7 +10,7 @@ use panzk_zkvm::{
     solana_squared::{
         bounty::{
             KernelContract, KernelPayout, KernelTerms,
-            port::{BOOKS, Transition, address},
+            port::{BOOKS, Entry, Transition, address},
         },
         bounty_hunter::{Circuit, Order, Weights, supercompile_for_bounty},
         step::{claims::key_of, closing::Place, tx_of},
@@ -86,7 +86,14 @@ fn main() -> Result<(), String> {
         imp_place,
     )?;
 
-    for (name, t) in BOOKS.into_iter().zip([fund, improve]) {
+    // A bounty with one lamport over what prizes can still ask.
+    let kept = terms.reward * u64::try_from(first.weight(&terms)?).map_err(|e| e.to_string())?;
+    let held = KernelContract { principal: 20_000_000, bounty: kept + 1, ..first.clone() };
+    let release = |entry, lamports| Transition::release(entry, vk, terms, &held, lamports, [5; 4], [1, 0, 0, 0], [4; 4], inst, key, 1, 8);
+    let pay = release(Entry::Pay, 20_000_000)?;
+    let refund = release(Entry::Refund, 1)?;
+
+    for (name, t) in BOOKS.into_iter().zip([fund, improve, pay, refund]) {
         let raw = fs::read(root.join(format!("{name}.semstate"))).map_err(|e| e.to_string())?;
         let book = Box::leak(Box::new(
             SemVmProgram::from_lean_state_book_bytes(&raw).map_err(|e| format!("{name}: {e:?}"))?,
