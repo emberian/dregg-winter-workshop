@@ -90,13 +90,16 @@ impl Task {
 pub struct Pace {
     /// By [`Task::kind`].
     proofs: [u64; 5],
+    /// By the same, what the slowest of late took. It is there at once and is forgotten slowly: a mean says what to plan with, and this says from when on a prover is thought to bring nothing.
+    slowest: [u64; 5],
     /// From when a settlement is sent until L1 has it.
     pub settles: u64,
 }
 
 impl Default for Pace {
     fn default() -> Self {
-        Pace { proofs: [2_500, 2_000, 3_000, 16_000, 15_000], settles: 2_000 }
+        let proofs = [2_500, 2_000, 3_000, 16_000, 15_000];
+        Pace { proofs, slowest: proofs, settles: 2_000 }
     }
 }
 
@@ -111,6 +114,8 @@ impl Pace {
 
     pub fn proved(&mut self, t: &Task, ms: u64) {
         nearer(&mut self.proofs[t.kind()], ms);
+        let x = &mut self.slowest[t.kind()];
+        *x = ms.max((15 * *x + ms) / 16);
     }
 
     pub fn settled(&mut self, ms: u64) {
@@ -127,7 +132,17 @@ impl Pace {
 
     /// For how long `t` is given to a prover that says nothing more, where a lease is `least` at least. A fold takes longer than what a lease was for.
     pub fn lease(&self, t: &Task, least: u64) -> u64 {
-        least.max(2 * self.of(t))
+        least.max(2 * self.of(t)).max(5 * self.slowest[t.kind()] / 4)
+    }
+
+    /// For how long the word of a prover that it is at `t` holds, where it says so every quarter of `least`. It says so after each step of the proof, and on a slow machine a step is long.
+    pub fn word(&self, t: &Task, least: u64) -> u64 {
+        least.max(self.slowest[t.kind()] / 4)
+    }
+
+    /// For how long a prover has `t` to itself, whatever it says: twice what the slowest of late took, but `least` at least and `most` at the most.
+    pub fn alone(&self, t: &Task, least: u64, most: u64) -> u64 {
+        (2 * self.slowest[t.kind()]).min(most).max(least)
     }
 
     /// For the status: a settlement, a fold and a root.

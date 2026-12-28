@@ -366,6 +366,8 @@ struct Sim {
     paused: Option<Vec<(PeerId, ProverJob, u64)>>,
     /// How much longer every proof takes that no member waits for.
     slow: u64,
+    /// Who began such a proof, the job and when.
+    runs: Vec<(PeerId, u64, u64)>,
     crashes: Vec<Crash>,
     crashed: Vec<(PeerId, Moment, u64)>,
     /// The sequencer goes down when it is about to settle.
@@ -462,6 +464,7 @@ impl Sim {
             kept: vec![],
             paused: None,
             slow: 0,
+            runs: vec![],
             crashes: vec![],
             crashed: vec![],
             dies_settling: false,
@@ -685,6 +688,9 @@ impl Sim {
                     if let Some(jobs) = &mut self.paused {
                         jobs.push((p, job, self.now));
                         continue;
+                    }
+                    if !matches!(job, ProverJob::OffchainStepBatch { .. }) {
+                        self.runs.push((p, job.id(), self.now));
                     }
                     let output = execute_prover_job(&job, self.c.manifest.bin_profile(), id, false).unwrap();
                     if self.held.contains(&p) {
@@ -1979,6 +1985,81 @@ fn two_provers_at_long_proofs_do_not_wait_for_each_other() {
     }
     println!("simulated ms from a payment to its answer beside two long proofs: {took:?}");
     assert_eq!(s.vault().seq, 0, "nothing is settled before the long proofs");
+}
+
+/// On machines where a proof for L1 takes longer than anybody has a job to itself at first, the first one is begun twice. It says how long such a proof takes there, and from then on each is made by one prover and nobody begins the
+/// same. One that goes silent is replaced sooner than a proof takes, and one that only says that it is at it holds back one batch, for twice what a proof takes.
+#[test]
+fn a_slow_prover_is_left_to_its_proof_once_one_was_slow() {
+    const TAKES: u64 = 187_000;
+    // Two rounds of everything that is said, a batch's own proof and L1.
+    const REST: u64 = 25_000;
+    let c = proof_cluster(|_| ());
+    let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
+    s.slow = TAKES;
+    // The next batch, which takes in a deposit: how long until it is settled, and who began a proof of it.
+    let next = |s: &mut Sim, deposit: bool, on_the_way: &mut dyn FnMut(&mut Sim)| {
+        let (from, begun, had) = (s.now, s.vault().seq, s.runs.len());
+        if deposit {
+            s.l1.deposit(SOL, &solana_key(&address(&user(0))), None).unwrap();
+        }
+        while s.vault().seq == begun {
+            on_the_way(s);
+            s.run(TICK);
+            // Each says after every step of its proof that it goes on.
+            if s.now % 1_000 == 0 {
+                for (p, job_id, at) in s.runs.clone() {
+                    if s.now < at + TAKES && s.nodes[&p].is_some() {
+                        s.feed(p, NodeIn::ProverProgress { job_id });
+                    }
+                }
+            }
+            assert!(s.now < from + 1_000_000, "batch {begun} is not settled; provers began {:?}", &s.runs[had..]);
+        }
+        let by: Vec<PeerId> = s.runs[had..].iter().map(|r| r.0).collect();
+        println!("batch {begun} settled in {} ms; its proof was begun by {by:?}", s.now - from);
+        (s.now - from, by)
+    };
+    let (_, by) = next(&mut s, false, &mut |_| ());
+    assert_eq!(by.len(), 2, "nobody knows yet that it takes so long");
+    for _ in 0..3 {
+        let (ms, by) = next(&mut s, true, &mut |_| ());
+        assert_eq!(by.len(), 1, "a proof that takes as long as the last was begun by {by:?}");
+        assert!(ms < TAKES + REST, "{ms} ms");
+    }
+
+    // From here on one honest prover, and one that asks for the proof for L1 before it does: until that one has it, the honest one's questions are lost once a batch's own proof is there.
+    use solana_squared_node::core::Task;
+    let first = std::rc::Rc::new(std::cell::Cell::new(false));
+    let waits = first.clone();
+    s.cuts.push(Box::new(move |from, _, msg| waits.get() && from == PeerId::Prover(1) && matches!(msg, WireMsg::PollProverJob { .. })));
+    let certifies = |s: &Sim| {
+        let seq = s.vault().seq;
+        s.proofs.iter().any(|e| matches!(e, ProofEvent::Proved { task: Task::Committee(n), .. } if *n == seq))
+    };
+    s.nodes.insert(PeerId::Prover(0), None);
+    let tell = |s: &mut Sim, id: u32, msg| s.nodes.get_mut(&SEQ).unwrap().as_mut().unwrap().handle(NodeIn::Net { from: PeerId::Prover(id), msg }).unwrap();
+    let takes = |s: &mut Sim, id: u32| tell(s, id, WireMsg::PollProverJob { prover_id: id, within: None }).iter()
+        .any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::ProverJobAssigned { job: Some(ProverJob::L1TransparentSpan { .. }) }, .. }));
+    let mut gone = false;
+    let (ms, by) = next(&mut s, true, &mut |s| {
+        gone = gone || certifies(s) && takes(s, 2);
+        first.set(!gone && certifies(s));
+    });
+    assert!(gone && by == [PeerId::Prover(1)], "gone: {gone}, begun by {by:?}");
+    assert!((TAKES + 30_000..TAKES + TAKES / 2 + REST).contains(&ms), "one that went silent held it for {ms} ms");
+    let mut has = false;
+    let mut liar = |s: &mut Sim| {
+        if certifies(s) {
+            has |= takes(s, 3);
+        }
+        first.set(!has && certifies(s));
+        tell(s, 3, WireMsg::AtProverJob { prover_id: 3 });
+    };
+    let (ms, _) = next(&mut s, true, &mut liar);
+    assert!((2 * TAKES..3 * TAKES + REST).contains(&ms), "one that says that it is at it held it for {ms} ms");
+    let (ms, _) = next(&mut s, true, &mut liar);
+    assert!(ms < TAKES + REST, "and the next one for {ms} ms");
 }
 
 /// A producer that is behind has one question of a prover waiting and not hundreds, and is sent a proof once however often it gives the job: each answer is megabytes, and what the members say would wait behind them.

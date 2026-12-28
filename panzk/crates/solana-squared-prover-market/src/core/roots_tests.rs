@@ -139,6 +139,23 @@ impl World {
 }
 
 /// While L1 keeps up nothing is folded, and each batch is settled as soon as its proof and L1 let it.
+/// One slow proof is enough for the next to be waited for, a few quick ones after it do not undo that, and however slow one was a prover that only says that it is at it has an end.
+#[test]
+fn a_slow_proof_is_waited_for_and_a_word_is_not_for_ever() {
+    let (t, least, most) = (Task::Fold { first: 0, mid: 1, last: 1 }, 4 * LEASE, 20 * LEASE);
+    let mut p = Pace::default();
+    assert_eq!((p.alone(&t, least, most), p.word(&t, LEASE)), (least, LEASE));
+    let slow = 187_000;
+    p.proved(&t, slow);
+    assert_eq!(p.alone(&t, least, most), 2 * slow);
+    assert!(p.lease(&t, LEASE) > slow, "one that says nothing has it for as long as such a proof takes");
+    assert!(p.word(&t, LEASE) < slow / 2, "one that went silent is not waited for as long as a proof takes");
+    (0..6).for_each(|_| p.proved(&t, 10_000));
+    assert!(p.alone(&t, least, most) > slow);
+    p.proved(&t, 100 * most);
+    assert_eq!(p.alone(&t, least, most), most);
+}
+
 #[test]
 fn under_light_load_each_batch_settles_at_once() {
     let mut w = World::new(1, 1);
@@ -167,7 +184,7 @@ fn under_heavy_load_many_settle_as_one() {
 fn as_many_are_under_a_root_as_provers_fold_while_l1_is_busy() {
     let of = |provers, settles| {
         let mut w = World::new(provers, 0);
-        w.roots.pace = Pace { proofs: [5_000, 5_000, 6_000, 16_000, 15_000], settles };
+        w.roots.pace = Pace { proofs: [5_000, 5_000, 6_000, 16_000, 15_000], settles, ..Pace::default() };
         w.run(5_000, 84, |_| false);
         println!("{provers} provers, {settles} ms a settlement: {:?} in {} s", w.settlements, w.now / 1_000);
         *w.settlements.iter().max().unwrap()
@@ -191,7 +208,7 @@ fn a_root_is_not_given_up_while_the_next_prover_is_at_it() {
         let (root, l1) = (Task::Root { first: 0, last: 1 }, L1 { next: 0, busy_ms: r.pace.root() });
         let mut plan = |now| r.plan(now, l1, 2, 0, &[], |_| false, |_| 0);
         assert_eq!(plan(0)[0], root);
-        let pace = Pace { proofs, settles: 2_000 };
+        let pace = Pace { proofs, ..Pace::default() };
         // The first lease, the fold that the other has begun just before that is over, and the other's own.
         let last = 2 * pace.lease(&root, LEASE) + pace.fold();
         assert_eq!(plan(last)[0], root, "{proofs:?}");

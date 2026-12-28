@@ -32,7 +32,7 @@ pub(super) const RESCUE: u64 = 1_500;
 /// The number of the job in which a prover proves a batch by itself.
 const OWN_JOB: u64 = 1 << 63;
 /// For how long a prover says that it is still at a job. No proof takes so long on a machine that is any use for it, so after that another may have the job.
-const LONGEST_PROOF_MS: u64 = 600_000;
+pub(super) const LONGEST_PROOF_MS: u64 = 600_000;
 
 /// So many results a prover keeps. Each is some megabytes at most.
 const KEPT: usize = 16;

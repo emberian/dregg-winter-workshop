@@ -40,6 +40,7 @@ use panzk_zkvm::solana_squared::slot_encrypt::{Release, SingleUseTicketColumn, S
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
 use serde_json::to_value;
 
+use super::observer::LONGEST_PROOF_MS;
 use super::producers::{Draws, Making, proposed_by};
 use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
@@ -781,8 +782,11 @@ struct Lease {
 /// **A stranger** ([`is_stranger`]) may be at any job, beside whoever else is, and also beside one of the network's own that is gone. What it is given is drawn ([`prover_market::draw`]) and depends on no other
 /// stranger's claims: keys cost nothing, so whoever claims under many of them would otherwise send the honest ones elsewhere. Or it says itself which batches it wants to prove.
 ///
-/// **One of the network's own that keeps a job** and does not bring its proof has it to itself for so long and no longer ([`Lent::frees`]), whatever it says. From then on it is at it beside whoever else is, and so it is with
-/// what it is given next, until it has made good for the time it took ([`Owes`]).
+/// **One of the network's own that keeps a job** and does not bring its proof has it to itself for so long and no longer ([`roots::Pace::alone`]), whatever it says. From then on others are given it too, and what it is given
+/// next, until it has made good for the time it took ([`Owes`]).
+///
+/// **Slow is not gone.** One whose time is over may be at it all the same, and is remembered ([`Lent::late`]). If it brings the proof, that says how long such a proof takes here, so the next has the job to itself for as long
+/// as that and nobody begins the same; and it owes nothing for the time. If it brings none, nothing is learned of what it said.
 #[derive(Default)]
 struct Lent {
     /// Set and cleared within one assignment, preserving the planner's task order.
@@ -790,13 +794,22 @@ struct Lent {
     own: Option<Lease>,
     /// Those that are at it and keep nobody from it, the last [`KNOWN`] of them: strangers, and the network's own that owe.
     beside: Vec<Lease>,
+    /// Those of the network's own whose time with it is over, since when they had it, and until when the last holds that they said of it. They keep nobody from it, and no plan reckons with them.
+    late: BTreeMap<u32, Lease>,
+    /// What each of the network's own owes for keeping this job.
+    owed: BTreeMap<u32, u64>,
     passed: BTreeMap<u32, u64>,
+}
+
+/// Whether the prover `id` says every while that it is still at what it was given. One outside asks for a job and brings the proof, and says nothing between.
+fn speaks(id: u32) -> bool {
+    id < crate::prove::OUTSIDE
 }
 
 /// Those beside at one job who are remembered. Whoever is not may bring its proof all the same.
 const KNOWN: usize = 64;
-/// For how many leases one of the network's own has a job to itself, though it says that it is still at it. A machine that is busy may take longer than a lease; a second one that makes the same proof after so many costs
-/// less than a batch that nobody settles.
+/// For how many leases at the least one of the network's own has a job to itself, though it says that it is still at it. A machine that is busy may take longer than a lease; a second one that makes the same proof after so
+/// many costs less than a batch that nobody settles.
 const LEASES_ALONE: u64 = 4;
 /// A prover that kept a job from the others brings one proof in time for each so many milliseconds before it has a job to itself again.
 const OWES_ONE_FOR: u64 = 2_000;
@@ -806,14 +819,17 @@ const OWES_ONE_FOR: u64 = 2_000;
 struct Owes(BTreeMap<u32, u64>);
 
 impl Owes {
-    fn kept(&mut self, id: u32, ms: u64) {
+    /// What it owes for that.
+    fn kept(&mut self, id: u32, ms: u64) -> u64 {
+        let more = ms.div_ceil(OWES_ONE_FOR).max(1);
         let n = self.0.entry(id).or_default();
-        *n = n.saturating_add(ms.div_ceil(OWES_ONE_FOR).max(1));
+        *n = n.saturating_add(more);
+        more
     }
 
-    fn brought(&mut self, id: u32) {
+    fn brought(&mut self, id: u32, proofs: u64) {
         if let Some(n) = self.0.get_mut(&id) {
-            *n -= 1;
+            *n = n.saturating_sub(proofs);
             if *n == 0 {
                 self.0.remove(&id);
             }
@@ -838,10 +854,15 @@ impl Lent {
     // Expiry in the scheduler runs on the next poll. A read of status
     // cannot rely on another worker showing up to clear an old lease.
     fn active(&self, now: u64) -> impl Iterator<Item = Lease> + '_ {
-        self.own.iter().chain(&self.beside).filter(move |l| l.until > now).copied()
+        self.own.iter().chain(&self.beside).chain(self.late.values()).filter(move |l| l.until > now).copied()
     }
 
-    /// Whether somebody works at it.
+    /// Since when `id` has it or had it.
+    fn since(&self, id: u32) -> Option<u64> {
+        self.of(id).or_else(|| self.late.get(&id).copied()).map(|t| t.since)
+    }
+
+    /// Whether somebody works at it whose time is not over.
     fn is_lent(&self) -> bool {
         self.own.is_some() || !self.beside.is_empty()
     }
@@ -852,16 +873,24 @@ impl Lent {
         if let Some(t) = &out {
             self.passed.insert(t.to, t.until + lease);
         }
-        self.beside.retain(|t| t.until > now);
+        let own = self.beside.extract_if(.., |t| t.until <= now).filter(|t| !is_stranger(t.to));
+        self.late.extend(own.chain(out).map(|t| (t.to, t)));
         self.passed.retain(|_, until| *until > now);
         out.map(|t| (t.to, now.saturating_sub(t.since)))
     }
 
-    /// Let the others at it, when one of the network's own has had it to itself for `alone`. That one may go on, beside them, for the rest of its lease.
+    /// Let the others at it, when one of the network's own has had it to itself for `alone`. That one may go on, and is late.
     fn frees(&mut self, now: u64, alone: u64) -> Option<(u32, u64)> {
         let t = self.own.take_if(|t| now.saturating_sub(t.since) >= alone)?;
-        self.joins(t);
+        self.late.insert(t.to, t);
         Some((t.to, now.saturating_sub(t.since)))
+    }
+
+    /// `id` says that it is still at it. Of one that is late that is only told.
+    fn renews(&mut self, id: u32, until: u64) {
+        if let Some(l) = self.own.as_mut().filter(|l| l.to == id).or_else(|| self.late.get_mut(&id)) {
+            l.until = l.until.max(until);
+        }
     }
 
     fn joins(&mut self, t: Lease) {
@@ -881,6 +910,8 @@ impl Lent {
         if self.has(id) {
             return;
         }
+        // One that asks again for what it is late with may have lost it, or its proof may be here and not checked yet.
+        let since = self.late.remove(&id).map_or(since, |l| l.since);
         let lease = Lease { to: id, until, since };
         if beside {
             self.joins(lease);
@@ -893,6 +924,7 @@ impl Lent {
     fn passes(&mut self, by: u32, until: u64) {
         self.own = self.own.filter(|t| t.to != by);
         self.beside.retain(|t| t.to != by);
+        self.late.remove(&by);
         if !is_stranger(by) {
             self.passed.insert(by, until);
         }
@@ -4746,7 +4778,7 @@ impl Sequencer {
         let worker = id < crate::prove::OUTSIDE;
         let asks = self.gather(c, worker)?;
         let tasks = self.tasks(c)?;
-        let lease = self.leases(c);
+        let (lease, alone) = (self.leases(c), self.alone(c));
         let custody = c.manifest.execution.custody_room();
         if !self.lent.is_empty() {
             // Mark through the existing index once, without scanning the task list for each lease.
@@ -4762,9 +4794,9 @@ impl Sequencer {
                 }
                 // Who proves for a custody vault settles as well, and two would both pay for that. Its lease ends when it says nothing more, and by nothing else.
                 let settles = custody && matches!(t, Task::Alone(_) | Task::Span { .. });
-                let kept = l.expire(now, lease(t)).or_else(|| if settles { None } else { l.frees(now, LEASES_ALONE * lease(t)) });
+                let kept = l.expire(now, lease(t)).or_else(|| if settles { None } else { l.frees(now, alone(t)) });
                 if let Some((id, ms)) = kept {
-                    owes.kept(id, ms);
+                    *l.owed.entry(id).or_default() += owes.kept(id, ms);
                 }
                 true
             });
@@ -4826,7 +4858,8 @@ impl Sequencer {
         // Who settles what it proves is never one of two.
         let settles = custody && matches!(t, Task::Alone(_) | Task::Span { .. });
         let beside = is_stranger(id) || self.owes.owes(id) && !settles;
-        self.lent.entry(t).or_default().lend(id, now, now + lease(&t), beside);
+        let until = now + if speaks(id) { self.words(c)(&t) } else { lease(&t) };
+        self.lent.entry(t).or_default().lend(id, now, until, beside);
         out.push(send(from, WireMsg::ProverJobAssigned { job }));
         Ok(out)
     }
@@ -4837,25 +4870,36 @@ impl Sequencer {
         move |t| pace.map_or(least, |p| p.lease(t, least))
     }
 
-    /// The prover `id` is still at what it has a lease on, so the lease goes on.
-    fn still_at(&mut self, c: &Common, id: u32) {
-        let lease = self.leases(c);
-        self.provers.insert(id, c.now_ms);
-        for (t, l) in &mut self.lent {
-            if let Some(o) = l.own.as_mut().filter(|o| o.to == id) {
-                o.until = o.until.max(c.now_ms + lease(t));
-            }
-        }
+    /// The same for one that says every while that it is still at it ([`speaks`]): it is gone when it has said nothing for so long.
+    fn words(&self, c: &Common) -> impl Fn(&Task) -> u64 + use<> {
+        let (least, pace) = (lease_ms(c), self.roots.as_ref().map(|r| r.pace));
+        move |t| pace.map_or(least, |p| p.word(t, least))
     }
 
-    /// The proof of `t` is here and good. What it took one of the network's own counts for the next; a stranger may have kept it for as long as it liked.
+    /// For how long one of the network's own has a job to itself, though it says that it is still at it. No prover says so of one proof for longer than [`LONGEST_PROOF_MS`].
+    fn alone(&self, c: &Common) -> impl Fn(&Task) -> u64 + use<> {
+        let (least, pace) = (LEASES_ALONE * lease_ms(c), self.roots.as_ref().map(|r| r.pace));
+        move |t| pace.map_or(least, |p| p.alone(t, least, LONGEST_PROOF_MS))
+    }
+
+    /// The prover `id` is still at what it has a lease on, so the lease goes on.
+    fn still_at(&mut self, c: &Common, id: u32) {
+        let word = self.words(c);
+        self.provers.insert(id, c.now_ms);
+        self.lent.iter_mut().for_each(|(t, l)| l.renews(id, c.now_ms + word(t)));
+    }
+
+    /// The proof of `t` is here and good. What it took one of the network's own counts for the next, also when its time with the job was over; a stranger may have kept it for as long as it liked.
     fn proved(&mut self, c: &Common, t: &Task, by: u32) -> NodeEffect {
-        let since = self.lent.remove(t).and_then(|l| l.of(by)).filter(|_| !is_stranger(by)).map(|l| l.since);
-        if since.is_some_and(|at| c.now_ms.saturating_sub(at) < self.leases(c)(t)) {
-            self.owes.brought(by);
-        }
-        if let (Some(r), Some(since)) = (&mut self.roots, since) {
-            r.pace.proved(t, c.now_ms.saturating_sub(since));
+        let l = self.lent.remove(t).filter(|_| !is_stranger(by)).unwrap_or_default();
+        if let Some(since) = l.since(by) {
+            let took = c.now_ms.saturating_sub(since);
+            // It was slow, and it was at it.
+            let good_for = l.owed.get(&by).copied().unwrap_or(u64::from(took < self.alone(c)(t)));
+            self.owes.brought(by, good_for);
+            if let Some(r) = &mut self.roots {
+                r.pace.proved(t, took);
+            }
         }
         NodeEffect::Proofs(prover_market::Event::Proved { by, task: *t })
     }
