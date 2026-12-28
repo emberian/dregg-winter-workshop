@@ -52,8 +52,10 @@ structure BrainTrace (T : Trace) (dom : UInt8) : Prop where
   reg : T.entry entryWRegion = BitVec.ofNat 64 rEntry
   ok : T.entry entryWStatus = 0#64
 
+/-- Keep the trace's query relation when opening the agent. Only the child
+proof will transport its own call to the full sponge relation. -/
 theorem BrainTrace.run {T : Trace} {dom : UInt8} (h : BrainTrace T dom) :
-    BookSem brainBook (heapOf T.arena) (realSponge 12 dom)
+    BookSem brainBook (heapOf T.arena) T.spongeRel
       ⟨T.entry entryWRegion, T.entry entryWArg0, T.entry entryWArg1, T.entry entryWFuelIn,
        T.entry entryWRet0, T.entry entryWFuelOut, T.entry entryWStatus,
        entryPreRoots.map T.entry ++ (stateEntryArgs brainAbi T.obl).map T.entry⟩ ∧
@@ -64,7 +66,7 @@ theorem BrainTrace.run {T : Trace} {dom : UInt8} (h : BrainTrace T dom) :
   obtain ⟨m, hm, eq⟩ := copy_gives_root T _ h.copy
   have h0 := congrArg List.head? eq
   simp [stateEntryRecord, entryRecord, CompiledSemRegion.record, h.en] at h0
-  have run := bookSem_mono _ _ h.hash _ (lanes m hm h0.symm)
+  have run := lanes m hm h0.symm
   rw [← eq, stateEntry_record] at run
   have arena := arena_gives_entry T h.links.arena
   rw [Trace.entryPorts, h.abi] at arena
