@@ -487,11 +487,11 @@ try {
     const tradeNowBtn = page.getByRole("button", { name: "Trade now (others may work out your order)", exact: true });
     await tradeNowBtn.waitFor();
     const retryResponse = observeSwap(context, nodeUrl);
+    // The button has another name while its order is proved, so what ends this is the order that the node was sent.
     await approveAllWhile((async () => {
       await tradeNowBtn.click();
-      await tradeNowBtn.waitFor({ state: "hidden" });
+      settledResponse = await retryResponse(TIMEOUT_MS);
     })(), /others in the batch may work out your order/i);
-    settledResponse = await retryResponse(TIMEOUT_MS);
   }
 
   await checkClearing(settledResponse, nodeUrl, beforeSwap, net, TIMEOUT_MS, owner);

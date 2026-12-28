@@ -101,6 +101,8 @@ Both answers go into the env file, and the key goes nowhere. `program` uploads w
 
 **What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, or the network has not certified two batches after the restart (`SSQ_SWAP_BATCHES`; where batches are made on demand a visitor of the script's makes a deposit, a payment and an exit), `swap` puts all of it back and starts what ran before; `back` does the same later, and also after a swap that was killed half way.
 
+**The network before can go on beside the new one**, for the people who have something in it: `swap --keep-before <tag>`. Its nodes, relays and explorer then run on as `ssqbefore*` units, from their own directory and binaries, and start with the machine. The site has them at `/before`, with the page `web/<tag>`, which has to be of that network's commit and built with a relative base, and on which you say that it is the earlier one and how to withdraw. It is the same address, so a visitor's browser still has the keys. The new page links there. The old faucet closes. The new network's faucet and explorer need other ports than the old one's: `SSQ_PUBLIC_FAUCET_ADDR` and `SSQ_PUBLIC_EXPLORER_ADDR`. `back` puts all as it was, and `end-before` ends the old network when you want that. Its keys and logs stay.
+
 **After a swap, go the way of a visitor once**, over the public address and with private orders:
 
 ```sh
@@ -589,7 +591,7 @@ The producer's `/status` reports `maker_credits.waiting_batches` and the next sc
 **Where you want the new book, that is a new network.** Nothing moves a vault to another book: its state, its sealed key and its accounts' signatures are the old one's. The two run side by side until everybody has moved:
 
 1. `keygen` into a new directory with the new build, and `bootstrap`. The new vault may be under the same vault program, if that program is the one the new build is for, and otherwise under a program address of its own. Walk it with `journey`.
-2. Show both at the front: the new one first, the old one under `[[also]]`. Each has nodes, faucet and explorer of its own build. Close the old one's faucet, and say until when its operator settles.
+2. Show both at the front: the new one first, the old one under `[[also]]`. With the staging script that is `swap --keep-before`. Each has nodes, faucet and explorer of its own build. Close the old one's faucet, and say until when its operator settles.
 3. Everybody withdraws from the old ledger to their address on Solana, and deposits in the new one. A name, a note or a contract does not come along: its holder makes it again.
 4. Keep the old nodes running until `held_lamports` in the old `/status` is what you expect to be left. After that stop its sequencer, and keep a light client. After the wind interval a reclaim or escape can freeze the vault. Keep the [recovery data](user-manual.md#when-no-batch-comes-any-more) accessible.
 

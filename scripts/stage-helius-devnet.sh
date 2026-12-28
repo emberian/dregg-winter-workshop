@@ -137,6 +137,8 @@ BUNDLE_DIR="${SSQ_BUNDLE:-${BUNDLE:-}}"
 # `upgrade`: optional manifest to compare against the standing network's, whether to keep the current web page, and whether to go on when the old binary cannot read the disk afterwards.
 UPGRADE_MANIFEST="${SSQ_UPGRADE_MANIFEST:-}"
 UPGRADE_NO_WEB=0
+# `swap`: the page, under web/, of the network that ran before, which then goes on at /before. Without it that network stops.
+KEEP_BEFORE="${SSQ_KEEP_BEFORE:-}"
 ALLOW_NO_WAY_BACK=0
 # `teardown`: who gets what the network's keys, accounts and programs hold, whether that is done although its vault owes, and whether the release's files go too.
 SWEEP_TO="${SSQ_SWEEP_TO:-}"
@@ -243,6 +245,8 @@ Subcommands:
                 binary (or says before beginning that there is no way back); and rolls
                 back automatically if a visitor does not get through.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
+  end-before    Stop the network that `swap --keep-before` left at /before, for good: its units and its place on the site go. Its
+                keys, logs and page stay where they are. Needs the same two flags as `swap`.
   back          Restore links, services and publications from `swap-<rev>.was`, or
                 roll an upgraded release back host by host from `upgrade-<rev>.was`.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
@@ -261,6 +265,8 @@ Options:
   --rev SHA                   Release revision tag (default: git short HEAD).
   --bundle PATH               Unpacked release directory (overrides SSQ_BUNDLE / BUNDLE).
   --manifest PATH             With `upgrade`: manifest file to verify matches the standing network.
+  --keep-before TAG           With `swap`: the network that ran goes on, at /before of the same address, with the page web/<TAG>, which is of its
+                              commit and built for that place. Its faucet closes. People withdraw there as before.
   --no-web                    With `upgrade`: upgrade nodes and services only, leaving web/current as is.
   --allow-no-way-back         With `upgrade`: proceed even when the old binary will not read disk records afterwards.
   --bin PATH                  Path to `solana-squared` binary.
@@ -366,6 +372,7 @@ while [[ $# -gt 0 ]]; do
     --bin) BIN="$2"; CLI_BIN_SET=1; shift 2 ;;
     --web) WEB_TAG="$2"; CLI_WEB_SET=1; shift 2 ;;
     --vault) VAULT_KIND="$2"; shift 2 ;;
+    --keep-before) KEEP_BEFORE="$2"; shift 2 ;;
     --funder-key) FUNDER_KEY="$2"; shift 2 ;;
     --solana-bin-dir) SOLANA_BIN_DIR="$2"; shift 2 ;;
     --producers) PRODUCERS="$2"; shift 2 ;;
@@ -411,6 +418,7 @@ check_tag() {
 check_tag "$REV"
 check_tag "$BIN_TAG"
 [[ -z "$WEB_TAG" ]] || check_tag "$WEB_TAG"
+[[ -z "$KEEP_BEFORE" ]] || check_tag "$KEEP_BEFORE"
 [[ "$REV" != "fi" && "$DEPLOY_DIR" == /* && "$DEPLOY_DIR" != / ]] || die "use an absolute deployment directory and a new revision"
 NET_DIR="$DEPLOY_DIR/net-$REV"
 BIN="${BIN:-$DEPLOY_DIR/bin/$BIN_TAG/solana-squared}"
@@ -424,7 +432,7 @@ UNITS="$HOME/.config/systemd/user"
 RUNTIME_UNITS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 BACKUP="$DEPLOY_DIR/swap-$REV.was"
 DONE="$NET_DIR/.done"
-if [[ "$EXECUTE" == 1 && "$SUBCMD" != back && "$SUBCMD" != refill && "$SUBCMD" != status && "$SUBCMD" != upgrade ]]; then
+if [[ "$EXECUTE" == 1 && "$SUBCMD" != back && "$SUBCMD" != end-before && "$SUBCMD" != refill && "$SUBCMD" != status && "$SUBCMD" != upgrade ]]; then
   [[ ! -L "$NET_DIR" ]] && python3 -I -c 'import os, sys
 sys.exit(os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]))' "$NET_DIR" "$DEPLOY_DIR/net-fi" || die "refusing to stage over an active or linked network"
 fi
@@ -1986,9 +1994,108 @@ snapshot() {
   touch "$BACKUP/ready"
 }
 
+# The network that ran before a swap, going on beside the new one. Its units have names of their own, so that nothing that goes over `solana2*` takes them for this network's,
+# and name its directory and its binaries themselves, for `net-fi` and `bin/current` are the new network's. The same node must never run twice, for two of it would sign twice:
+# its units under the old names are stopped before these start, and these before the old ones start again.
+before_units() {
+  systemctl --user --no-pager --plain --no-legend --all list-units 'ssqbefore*' | awk '{print $1}'
+  if [[ -d "$UNITS/default.target.wants" ]]; then find "$UNITS/default.target.wants" -maxdepth 1 -name 'ssqbefore*' -printf '%f\n'; fi
+}
+
+stop_before() {
+  local unit
+  while IFS= read -r unit; do
+    if [[ -n "$unit" ]]; then systemctl --user stop "$unit"; systemctl --user --quiet disable "$unit"; fi
+  done < <(before_units | LC_ALL=C sort -u)
+  if [[ -d "$UNITS" ]]; then find "$UNITS" -mindepth 1 -maxdepth 1 -name 'ssqbefore*' -exec rm -r -- {} +; fi
+  systemctl --user daemon-reload
+}
+
+# Asked before anything is stopped: the old network's directory, and that nothing of it stands in the new one's way.
+check_before() {
+  local old
+  [[ -z "$(before_units)" ]] || die "a network stands at /before already: \`end-before\` ends it"
+  [[ -n "$KEEP_BEFORE" ]] || return 0
+  old="$(realpath -e "$DEPLOY_DIR/net-fi")"
+  [[ -s "$DEPLOY_DIR/web/$KEEP_BEFORE/index.html" ]] || die "no page $DEPLOY_DIR/web/$KEEP_BEFORE for the network at /before"
+  [[ -f "$UNITS/solana2@.service" ]] || die "the network that runs has no unit solana2@.service to go on by"
+  ! grep -lE '/(net-fi|bin/(current|door))/' "$old"/*.toml "$old/node.env" >&2 || die "these files of the old network name links that the swap changes"
+  python3 -I - "$old" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR" "$NET_DIR" <<'PY'
+import glob, sys, tomllib
+old, *new, net = sys.argv[1:]
+addr = lambda u: u.split("//")[-1].rstrip("/")
+f = tomllib.load(open(old + "/front.toml", "rb"))
+binds = lambda d: {t["bind_addr"] for t in (tomllib.load(open(p, "rb")) for p in glob.glob(d + "/*.toml") if not p.rsplit("/", 1)[1].startswith("front")) if "bind_addr" in t}
+used = binds(old) | ({addr(f["explorer"])} if f.get("explorer") else set())
+both = used & (set(new) | binds(net))
+if both:
+    sys.exit(f"the network that goes on at /before listens at {', '.join(sorted(both))}, and so would the new one: choose other addresses")
+PY
+}
+
+# From the units that `set_aside_units` saved. Its faucet does not come along, and Solana's RPC is asked for its wallets by the new network's faucet, which is on the same cluster.
+start_before() {
+  local old="$1" vault file name to unit units=() n
+  while IFS= read -r file; do
+    case "$file" in solana2@.service|solana2@*.service.d|solana2-explorer.service|solana2-explorer.service.d|solana2-relay-*) ;; *) continue ;; esac
+    to="$UNITS/ssqbefore${file#solana2}"
+    cp -a -- "$BACKUP/units/$file" "$to"
+    while IFS= read -r name; do
+      python3 -I - "$name" "$old" "$DEPLOY_DIR" "$(cat "$BACKUP/bin/current")" "$(cat "$BACKUP/bin/door")" <<'PY'
+import pathlib, re, sys
+p, old, deploy, current, door = sys.argv[1:]
+p = pathlib.Path(p)
+t = p.read_text()
+t = re.sub(r"[^\s=:]*/net-fi/", lambda _: old + "/", t)
+t = re.sub(r"[^\s=:]*/bin/(current|door)/", lambda m: f"{deploy}/bin/{current if m[1] == 'current' else door}/", t)
+p.write_text(re.sub(r"(?m)^(Description=)(.*)$", r"\1\2 (the network before, at /before)", t))
+PY
+    done < <(find "$to" -type f)
+  done < <(ls "$BACKUP/units")
+  systemctl --user daemon-reload
+  while IFS= read -r unit; do
+    case "$unit" in solana2@*.service|solana2-explorer.service|solana2-relay-*.service) units+=("ssqbefore${unit#solana2}") ;; esac
+  done < "$BACKUP/services"
+  systemctl --user --quiet enable "${units[@]}"
+  systemctl --user start "${units[@]}"
+  for unit in "${units[@]}"; do
+    if [[ "$unit" == ssqbefore@* ]]; then n="${unit#ssqbefore@}"; wait_http "http://$(read_manifest_field "$old/${n%.service}.toml" bind_addr "")/ready" ready; fi
+  done
+}
+
+# What the public front has of it, or, with no OLD, nothing any more.
+front_before() {
+  python3 -I - "$NET_DIR/front.toml" "${1:-}" "$DEPLOY_DIR/web/$KEEP_BEFORE" "http://$PUBLIC_FAUCET_ADDR" <<'PY'
+import json, os, sys, tomllib
+p, old, web, solana = sys.argv[1:]
+mark = "\n# The network before this one goes on here, for those who have something in it.\n"
+t = open(p).read().split(mark)[0].rstrip("\n") + "\n"
+if old:
+    f = tomllib.load(open(old + "/front.toml", "rb"))
+    a = {"at": "/before", "web_root": web, "node": f["node"], "solana": solana, **{k: f[k] for k in ("others", "explorer", "follower", "sequencer") if f.get(k)}}
+    t += mark + "[[also]]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in a.items())
+tomllib.loads(t)
+open(p + ".next", "w").write(t)
+os.chmod(p + ".next", 0o644)
+os.replace(p + ".next", p)
+PY
+}
+
+cmd_end_before() {
+  if [[ "$EXECUTE" == 0 ]]; then note "stop and disable: $(before_units | LC_ALL=C sort -u | tr '\n' ' ')and take /before out of $DEPLOY_DIR/net-fi/front.toml. Nothing is deleted but the units"; return; fi
+  [[ "$CONFIRM_PUBLIC_CUTOVER" == 1 ]] || die "end-before requires --confirm-public-cutover"
+  [[ "$DEPLOY_DIR/net-fi" -ef "$NET_DIR" ]] || die "revision is not current"
+  stop_before
+  front_before
+  systemctl --user restart solana2-front
+  check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
+}
+
 restore_release() {
   local file current unit restore=()
   [[ -f "$BACKUP/ready" ]] || die "missing complete snapshot at $BACKUP"
+  stop_before
+  front_before
   current="$(active_units)"
   while IFS= read -r unit; do
     if [[ -n "$unit" ]]; then systemctl --user stop "$unit"; fi
@@ -2008,6 +2115,8 @@ restore_release() {
   done < "$BACKUP/services"
   if (( ${#restore[@]} )); then
     systemctl --user start "${restore[@]}"
+    # The one that comes back answers where its own front has it, which need not be where this release has its services.
+    upgrade_load_live_front "$DEPLOY_DIR/net-fi"
     for unit in "${restore[@]}"; do
       case "$unit" in
         solana2@*.service)
@@ -2056,6 +2165,7 @@ cmd_swap() {
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
     note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-maker and solana2-watch"
+    [[ -z "$KEEP_BEFORE" ]] || note "     The network that ran goes on as ssqbefore* units, with the page web/$KEEP_BEFORE, at http://$PUBLIC_BIND_ADDR/before"
     note "  8. Verify all services, HTTP routes and $SWAP_BATCHES batches made after the restart (on demand: a visitor's deposit, payment and exit) before publishing, restore automatically on failure"
     install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
     say_who_is_told
@@ -2070,6 +2180,9 @@ cmd_swap() {
   [[ ! -e "$BACKUP" ]] || die "a swap of this release stands, or was broken off: \`back\` puts back what $BACKUP has"
   [[ "$BIN" -ef "$DEPLOY_DIR/bin/$BIN_TAG/solana-squared" ]] || die "public binary differs from staged binary"
   gate_identity "$web" | cmp -s - "$NET_DIR/.playwright-ok" || die "missing or stale gate for $web"
+  check_before
+  local old_net=""
+  [[ -z "$KEEP_BEFORE" ]] || old_net="$(realpath -e "$DEPLOY_DIR/net-fi")"
   mkdir -m 700 "$BACKUP"
   mkdir "$BACKUP/next"
   prepare_manifest "$BACKUP/next"
@@ -2102,9 +2215,17 @@ PY
   replace_link "$web" "$DEPLOY_DIR/web/current"
   # After a reboot the machine starts this network whole, and nothing of the one before.
   systemctl --user --quiet enable "${new_units[@]}" solana2-maker solana2-watch
+  front_before "$old_net"
+  if [[ -n "$old_net" ]]; then start_before "$old_net"; fi
   systemctl --user start "${new_units[@]}"
   check_nodes "${node_names[@]}"
   check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
+  if [[ -n "$old_net" ]]; then
+    wait_http "http://$PUBLIC_BIND_ADDR/before/node/network"
+    wait_http "http://$PUBLIC_BIND_ADDR/before/"
+    [[ "$(curl -fsS --max-time 8 "http://$PUBLIC_BIND_ADDR/before/node/network" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["ok"]["vault"])')" == "$(read_manifest_field "$old_net/network.toml" vault_address_hex "")" ]] \
+      || die "another network than the one before answers at /before"
+  fi
   goes_on "$SWAP_BATCHES"
   # It looks from when all is there: before that it would tell somebody of nodes that are only starting.
   # That the maker stands is no condition of the release.
@@ -3957,6 +4078,7 @@ case "$SUBCMD" in
   stranger)      cmd_stranger ;;
   sync-manifest) cmd_sync_manifest ;;
   swap)          cmd_swap ;;
+  end-before)    cmd_end_before ;;
   upgrade)       cmd_upgrade ;;
   back)       cmd_back ;;
   status)     cmd_status ;;
