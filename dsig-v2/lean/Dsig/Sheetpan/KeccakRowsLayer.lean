@@ -311,6 +311,69 @@ theorem rc_dot (X : Nat → F) (β : F) (rc : UInt64)
     · rw [h.one]
     · rw [h.zero]
 
-#assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_gen side_sum reindex dot_eq piInv bit_single delta_sum lane_delta moved_reads wnext_eq rc_dot
+/-! ## The rest of a layer, in the verifier's terms -/
+
+theorem pw_eq (x : F) : ∀ c, Dsig.Piop.KeccakGkrRound.pw x c = x ^ c
+  | 0 => by rw [Lean.Grind.Semiring.pow_zero]; exact h.one
+  | c + 1 => by
+    show CommRingOps.mul (Dsig.Piop.KeccakGkrRound.pw x c) x = _
+    rw [h.mul, pw_eq x c, Lean.Grind.Semiring.pow_succ]
+
+/-- **The packing weights**: `placeW` is the sum of the powers that `EMBED[i]`'s bits choose (`KeccakRowsSound.embed_val`). -/
+theorem placeW_eq (x : F) (i : Nat) : Dsig.Piop.KeccakGkrRound.placeW x i =
+    S 24 fun c => if (Dsig.Piop.KeccakRmfe.EMBED.getD i 0).testBit c then x ^ c else 0 := by
+  unfold Dsig.Piop.KeccakGkrRound.placeW Dsig.Piop.KeccakGkrRound.evN
+  rw [sumTo_S h]
+  refine S_congr fun c _ => ?_
+  rw [h.mul, pw_eq h]
+  unfold Dsig.Piop.Twist.bitVal
+  split
+  · rw [h.one]; grind
+  · rw [h.zero]; grind
+
+/-- **The product polynomial at `s`**: the verifier's Horner evaluation is the sum `KeccakRowsSound.horner_spec` states. -/
+theorem evalCoeffs_eq (x : F) : ∀ us : List F,
+    Dsig.Piop.UniPoly.evalCoeffs us x = S us.length fun c => us.getD c 0 * x ^ c
+  | [] => h.zero
+  | u :: us => by
+    show CommRingOps.add u (CommRingOps.mul x (Dsig.Piop.UniPoly.evalCoeffs us x)) = _
+    rw [h.add, h.mul, evalCoeffs_eq x us, List.length_cons, KeccakRowsSound.S_succ_left, S_mul]
+    have : (S us.length fun j => (u :: us).getD (j + 1) 0 * x ^ (j + 1)) =
+        S us.length fun j => x * (us.getD j 0 * x ^ j) :=
+      S_congr fun j _ => by simp only [List.getD_cons_succ, Lean.Grind.Semiring.pow_succ]; grind
+    rw [this]
+    simp only [List.getD_cons_zero, Lean.Grind.Semiring.pow_zero]
+    grind
+
+omit h [LawfulIntegralDomain F] in
+theorem S_swap (m n : Nat) (f : Nat → Nat → F) : (S m fun i => S n fun j => f i j) = S n fun j => S m fun i => f i j := by
+  induction m with
+  | zero =>
+    show (0 : F) = S n fun _ => 0
+    exact (KeccakRowsSound.S_zero n).symm
+  | succ m ih =>
+    show (S m fun i => S n fun j => f i j) + (S n fun j => f m j) = S n fun j => (S m fun i => f i j) + f m j
+    rw [ih, S_add]
+
+/-- **The projection**: the verifier's `Σ_k U_k π_k(μ)` is the rows' `Σ_i μ_i Σ_{c ∈ PROJECT[i]} U_c`. -/
+theorem proj_eq (U mu : Nat → F) :
+    (S 47 fun k => U k * Dsig.Piop.KeccakGkrRound.proj 16 mu k) =
+      S 16 fun i => mu i * S 47 fun c => if (Dsig.Piop.KeccakRmfe.PROJECT.getD i 0).testBit c then U c else 0 := by
+  unfold Dsig.Piop.KeccakGkrRound.proj
+  have hp : ∀ k, sumTo (fun i => CommRingOps.mul (mu i) (Dsig.Piop.Twist.bitVal
+      ((Dsig.Piop.KeccakRmfe.PROJECT.getD i 0).testBit k))) 16 =
+      S 16 fun i => mu i * if (Dsig.Piop.KeccakRmfe.PROJECT.getD i 0).testBit k then 1 else 0 := fun k => by
+    rw [sumTo_S h]
+    refine S_congr fun i _ => ?_
+    rw [h.mul]
+    unfold Dsig.Piop.Twist.bitVal
+    split <;> simp [*, h.one, h.zero]
+  simp only [hp, S_mul]
+  rw [S_swap]
+  refine S_congr fun i _ => S_congr fun c _ => ?_
+  split <;> grind
+
+#assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_gen side_sum reindex dot_eq piInv bit_single delta_sum lane_delta moved_reads wnext_eq rc_dot pw_eq placeW_eq
+  evalCoeffs_eq S_swap proj_eq
 
 end Dsig.Sheetpan.KeccakRowsLayer
