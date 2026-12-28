@@ -1526,9 +1526,13 @@ impl Cycle {
             _ => &self.program,
         };
         let c = program.capacity();
+        let leaf_paths = match (kind, &self.start) {
+            (ck::LEAF, Start::Verified(rec)) => rec.path_rows(),
+            _ => 0,
+        };
         Some([
             rows.instances,
-            rows.instances - rows.base,
+            rows.instances - rows.base + leaf_paths,
             k.spec.transcript.as_ref()?.t_calls,
             c.digest_blocks + c.hashes,
         ])

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A verifier subcomputation for a D12 Machine proof at Cycle Base.
+//! Registered verifier computations for a D12 Machine proof at Cycle Base.
 //!
 //! Registration fixes the circuit, the duplex schedule and the deferred polynomial.
 //! The native producer verifies the entire hiding proof. The Base equations bind the
-//! statement, replay the duplex, check grinding and, with the carry, check the PCS
-//! ring switch. They do **not** establish the hidden reductions, the bank opening,
-//! PCS sum-check or path authentication. A receipt here cannot authorize a spend.
+//! statement, replay the duplex and check grinding. The small key checks the
+//! ring switch with its carry. The expanded key moves all six folds into rows
+//! and uses the carry for the circuit's word weight. Neither authorizes a spend.
 //!
 //! The child's field is cubic over GF(2^64). Its limbs embed *separately* into
 //! Cycle's quintic field. The exposed lane evaluations are those of the hiding
@@ -19,8 +19,19 @@ use dsig_field::duplex::DUPLEX_RATE;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitProof, machine};
 use dsig_slab::{Layout, SegId};
 
+mod bank;
+mod builder;
+mod mask;
+mod paths;
+mod pcs;
+
+use builder::{Builder, T};
+use std::sync::Arc;
+
 const PUBLIC: usize = 37;
 const STATE: usize = PUBLIC + 4;
+pub(crate) const PATH_ROWS: usize = paths::COUNT;
+pub(crate) const PATH_END: usize = paths::START + PATH_ROWS;
 const PUBLIC_AT: usize = 55;
 const HEADER: usize = 102;
 const ROOT: usize = HEADER - 4;
@@ -70,12 +81,17 @@ fn calls() -> impl Iterator<Item = (usize, bool)> {
 // Each of 32 lanes has 16 slots. Slots 0..6 hold two messages, 6..12
 // the six products, 12..15 the result. Next are six challenge triples and
 // one packed value. Keep unrelated transcript words outside these lanes.
-const VARS: usize = 20;
+const SMALL_VARS: usize = 20;
+const VARS: usize = 26;
+const PUBLIC_SLOT: usize = 1280;
+const CARRY_START: usize = 1344;
+const CARRY_END: usize = CARRY_START + 173;
 const STRIDE: usize = 16;
 const VALUE: usize = 38 * STRIDE;
 const DATA: usize = 40 * STRIDE;
 const DRAWS: usize = 1024 * 8;
-const _: () = assert!(8 * (DATA + ABSORBED.div_ceil(5)) <= DRAWS && DRAWS + DUPLEX_RATE * SQUEEZED <= 1 << (VARS - 6));
+const _: () =
+    assert!(8 * (DATA + ABSORBED.div_ceil(5)) <= DRAWS && DRAWS + DUPLEX_RATE * SQUEEZED <= 8 * PUBLIC_SLOT);
 
 fn message(i: usize) -> usize {
     if (LANES..LANES + 192).contains(&i) {
@@ -121,11 +137,40 @@ pub struct Record {
     pub capacity: Capacity,
 }
 
+// A registration owns all receiver-derived tables. No per-proof callback
+// can supply a second shape when the Base witness is populated.
+#[derive(Clone)]
+pub(crate) struct Plan(Arc<machine::Shape>);
+
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Machine").field(&self.0.header).finish()
+    }
+}
+
+impl PartialEq for Plan {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.0, &other.0);
+        Arc::ptr_eq(a, b)
+            || (a.header == b.header
+                && a.public_at == b.public_at
+                && a.params.descriptor_words() == b.params.descriptor_words()
+                && a.products == b.products
+                && a.linear == b.linear
+                && a.wiring == b.wiring
+                && a.public_runs == b.public_runs
+                && a.tiling == b.tiling
+                && a.bank == b.bank)
+    }
+}
+
+impl Eq for Plan {}
+
 /// The caller supplies its expected circuit. Machine fixes the complete plan
 /// and the slab statement includes the circuit digest.
 pub struct Registration<'a> {
     circuit: &'a LoadedSlabCircuit,
-    header: Vec<u64>,
+    plan: Plan,
 }
 
 impl<'a> Registration<'a> {
@@ -148,7 +193,7 @@ impl<'a> Registration<'a> {
         }
         Ok(Self {
             circuit,
-            header: shape.header,
+            plan: Plan(Arc::new(shape)),
         })
     }
 
@@ -157,13 +202,50 @@ impl<'a> Registration<'a> {
         if step.state_words() != STATE || step.copies() != 1 {
             return Err("Machine Base needs one copy and 41 state words".into());
         }
-        let rec = Recorded::machine(self.header.clone(), VARS, point(), VALUE);
+        let rec = Recorded::machine(self.plan.0.header.clone(), None, SMALL_VARS, point(), VALUE);
         let map = Deferred {
             index: 0,
             eval: Box::new(fold_remaining),
         };
         Cycle::register_tree_deferred(step, join, Start::Verified(rec), 2, vec![map])
             .map_err(|e| format!("Machine leaf registration: {e:?}"))
+    }
+
+    /// The expanded receiver registers the word weight on the circuit itself.
+    /// Its point and value are checked outputs of the masked reductions.
+    pub fn expanded_tree(&self, step: Program, join: Program) -> Result<Cycle, String> {
+        if step.state_words() != STATE || step.copies() != 1 {
+            return Err("Machine Base needs one copy and 41 state words".into());
+        }
+        let shape = self.plan.0.clone();
+        if shape.params.domain_offset != 1 << 20 || shape.params.word_vars != 15 {
+            return Err("expected the D12 PCS domain".into());
+        }
+        let point = (CARRY_START..CARRY_END).map(Coord::Slot).collect();
+        let rec = Recorded::machine(shape.header.clone(), Some(self.plan.clone()), VARS, point, CARRY_END);
+        let map = Deferred {
+            index: 0,
+            eval: Box::new(move |x| mask::weight(&shape, x)),
+        };
+        Cycle::register_tree_deferred(step, join, Start::Verified(rec), 2, vec![map])
+            .map_err(|e| format!("expanded Machine leaf registration: {e:?}"))
+    }
+
+    /// Positional canopy data come from the same opening as the tape.
+    /// The path rows independently authenticate these words at the drawn indices.
+    pub fn record_expanded(
+        &self,
+        public: &[u64],
+        context: &[u8; 32],
+        proof: &SlabCircuitProof<BinExt192>,
+    ) -> Result<Record, String> {
+        let mut record = self.record(public, context, proof)?;
+        let mut inputs = record.values.into_iter().collect();
+        paths::record(proof, &mut inputs)?;
+        record.values = inputs.into_iter().collect();
+        record.capacity.leaf_slots = 1 << (VARS - 9);
+        record.capacity.carry_coordinates = CARRY_END - CARRY_START;
+        Ok(record)
     }
 
     /// Check the whole proof at the native receiver before producing the subcomputation.
@@ -191,7 +273,7 @@ impl<'a> Registration<'a> {
                 .chunks_exact(8)
                 .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
         );
-        let mut header = self.header.clone();
+        let mut header = self.plan.0.header.clone();
         header[PUBLIC_AT..PUBLIC_AT + PUBLIC].copy_from_slice(public);
         header[PUBLIC_AT + PUBLIC + 1..ROOT - 1].copy_from_slice(&state[PUBLIC..]);
         if header[..ROOT] != t.absorbed[..ROOT] {
@@ -205,7 +287,7 @@ impl<'a> Registration<'a> {
         }
         // Check the registered polynomial on the actual masked lane evaluations
         // against the value absorbed before the bank fold.
-        let mut words = vec![0; 1 << (VARS - 6)];
+        let mut words = vec![0; 1 << (SMALL_VARS - 6)];
         for (&slot, x) in &inputs {
             words[8 * slot..8 * slot + 5].copy_from_slice(&x.0.map(|w| w.0));
         }
@@ -230,7 +312,7 @@ impl<'a> Registration<'a> {
             absorbed_words: t.absorbed.len(),
             squeeze_blocks: t.squeezed.len(),
             permutations: t.calls.len(),
-            leaf_slots: 1 << (VARS - 9),
+            leaf_slots: 1 << (SMALL_VARS - 9),
             carry_coordinates: coords.len(),
         };
         Ok(Record {
@@ -291,8 +373,8 @@ fn fold_remaining(x: &[E]) -> Result<E, String> {
 
 // The same nine equations apply at every pair. Reads of r0 use a fixed
 // lane. No field embedding of degree three into degree five is assumed.
-fn equations(seg: SegId, spec: &mut UnifiedStepSpec) {
-    let mut rows = RowBinExtRegion::new(seg, VARS - 9 - 4, 4);
+fn equations(seg: SegId, vars: usize, spec: &mut UnifiedStepSpec) {
+    let mut rows = RowBinExtRegion::new(seg, vars - 9 - 4, 4);
     rows.tail_lane_end = 39;
     for (i, js) in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]]
         .into_iter()
@@ -311,7 +393,7 @@ fn equations(seg: SegId, spec: &mut UnifiedStepSpec) {
 
     // The transcript touches only the low word of each scalar and the low
     // three of the packed value. Bind every other limb read by a row or carry.
-    let mut bits = StructWordRegion::new(seg, VARS - 6 - 7, 7);
+    let mut bits = StructWordRegion::new(seg, vars - 6 - 7, 7);
     for (lane, count, slots, first) in [(0, 32, 6, 1), (32, 6, 3, 1), (38, 1, 1, 3)] {
         for s in 0..slots {
             for j in first..5 {
@@ -408,6 +490,98 @@ pub(crate) fn install(
         return Err("Machine tape geometry".into());
     }
     first_fold(words);
-    equations(seg, spec);
+    let vars = layout.segment(seg).vars;
+    equations(seg, vars, spec);
+    if vars == VARS {
+        // The transcript reads the actual Work ports. The verifier also needs
+        // scalar copies, with the same port permutation and high limbs zero.
+        let mut bits = StructWordRegion::new(seg, VARS - 9, 3);
+        for j in 1..5 {
+            bits.push_xor(PUBLIC_SLOT, PUBLIC, Word::same(j));
+        }
+        spec.word_regions.push(bits);
+        for i in 0..PUBLIC {
+            RowBinExtRegion::write_slot(words, 0, PUBLIC_SLOT + i, 0, E::from_gf64(GF2_64(state[i])));
+        }
+        for (group, chunk) in ports[..PUBLIC].chunks(32).enumerate() {
+            spec.link_ranges.push(crate::structured::LinkRangeRule {
+                src_seg: work,
+                src_word_base: 0,
+                src_stride_log: 0,
+                dst_seg: seg,
+                dst_word_base: 8 * (PUBLIC_SLOT + 32 * group),
+                dst_stride_log: 0,
+                count: 1,
+                word_pairs: chunk.iter().enumerate().map(|(i, &w)| (w, 8 * i)).collect(),
+            });
+        }
+    }
     Ok(())
+}
+
+// Fold all 31 remaining pairs in rows in the expanded key. Each pair allocates
+// 3 sums, 6 products, 3 reduced limbs and 3 output sums. The final equality is
+// to the three absorbed batch words, independently of the deferred weight.
+fn ring_rows(b: &mut Builder<'_>) -> T {
+    let mut lanes: [T; 32] = std::array::from_fn(|i| std::array::from_fn(|j| i * STRIDE + 12 + j));
+    for k in 1..6 {
+        let r = std::array::from_fn(|j| (32 + k) * STRIDE + j);
+        for i in 0..(32 >> k) {
+            let a = lanes[2 * i];
+            let diff = b.add(a, lanes[2 * i + 1]);
+            let term = b.mul(diff, r);
+            lanes[i] = b.add(a, term);
+        }
+    }
+    lanes[0]
+}
+
+/// Install after the transcript and leaf digest have filled their own rows.
+/// Paths take exactly the tree instances [158,1139) between the two.
+pub(crate) fn expand(
+    plan: &Plan,
+    layout: &Layout,
+    seg: SegId,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    let tree = layout.id("tree").ok_or("no Machine tree segment")?;
+    let leaf = layout.word_range(seg);
+    let hashes = layout.word_range(tree);
+    if leaf.len() != 1 << (VARS - 6)
+        || !spec
+            .transcript
+            .as_ref()
+            .is_some_and(|t| t.keccak_seg == tree && t.t_calls == paths::START)
+    {
+        return Err("unexpected Machine transcript or scalar capacity".into());
+    }
+    let [data, tree_words] = words
+        .get_disjoint_mut([leaf, hashes])
+        .map_err(|_| "overlapping Machine segments")?;
+    let mut b = Builder::new(&plan.0, layout, seg, data, spec);
+    let ring = ring_rows(&mut b);
+    let reduced = mask::install(&mut b)?;
+    b.eq(ring, reduced.value);
+    let bank = bank::install(&mut b, &reduced.queries)?;
+    let queries = paths::install(&mut b, tree_words)?;
+    pcs::install(&mut b, &reduced, bank, &queries)?;
+    b.finish()
+}
+
+#[cfg(test)]
+fn test_spec() -> UnifiedStepSpec {
+    UnifiedStepSpec {
+        word_regions: vec![],
+        binext_regions: vec![],
+        link_ranges: vec![],
+        link_triples: vec![],
+        dynamic_positions: vec![],
+        min_link_dims: [0; 3],
+        bshout: None,
+        ring_frob: None,
+        fft_gkr: None,
+        transcript: None,
+        squeeze: None,
+    }
 }

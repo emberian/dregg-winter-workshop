@@ -1,7 +1,7 @@
 //! A verified leaf's rows and carry ([`Start::Verified`]).
 //!
 //! A Machine leaf installs the transcript and ring switch in [`crate::machine_leaf`].
-//! Its carry states a fold of the opening lanes. The emitted piece below is the
+//! Its carry states a fold or the expanded key's weight. The emitted piece below is the
 //! other receiver and has its own layout.
 //!
 //! The emitted receiver uses the `leafrows` segment for a flat proof's recorded
@@ -51,7 +51,7 @@ pub enum Coord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Rows {
     Piece { bytes: Vec<u8>, params: Vec<u64> },
-    Machine { header: Vec<u64> },
+    Machine { header: Vec<u64>, expanded: Option<crate::machine_leaf::Plan> },
 }
 
 /// What a verified leaf's key fixes: the receiver over `leafrows`, where
@@ -86,8 +86,22 @@ impl Recorded {
         Ok(Self { rows: Rows::Piece { bytes: rows, params }, vars, point, value, flat })
     }
 
-    pub(crate) fn machine(header: Vec<u64>, vars: usize, point: Vec<Coord>, value: usize) -> Self {
-        Self { rows: Rows::Machine { header }, vars, point, value, flat: 0 }
+    pub(crate) fn machine(
+        header: Vec<u64>,
+        expanded: Option<crate::machine_leaf::Plan>,
+        vars: usize,
+        point: Vec<Coord>,
+        value: usize,
+    ) -> Self {
+        Self { rows: Rows::Machine { header, expanded }, vars, point, value, flat: 0 }
+    }
+
+    /// Opening hashes placed between the leaf transcript and Work.Base.
+    pub(super) fn path_rows(&self) -> usize {
+        match &self.rows {
+            Rows::Machine { expanded: Some(_), .. } => crate::machine_leaf::PATH_ROWS,
+            _ => 0,
+        }
     }
 
     /// Variables of the `leafrows` segment.
@@ -127,7 +141,7 @@ pub(super) fn transcript(
     tape: &mut super::TranscriptRecorder,
     dst: &mut Vec<super::SqueezeDstSpan>,
 ) -> Result<(), String> {
-    let Rows::Machine { header } = &rec.rows else { return Ok(()) };
+    let Rows::Machine { header, .. } = &rec.rows else { return Ok(()) };
     let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
     let w = &mut words[layout.word_range(seg)];
     assign(w, values)?;
@@ -142,6 +156,17 @@ pub(super) fn install(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
+    if let Rows::Machine { expanded: Some(plan), .. } = &rec.rows {
+        use super::super::super::wrap;
+        let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
+        let tree = layout.id("tree").ok_or("no Machine tree segment")?;
+        let rows = wrap::rows(layout, tree, &wrap::compact_params(layout.committed_vars())?)?;
+        // Work.Base hashes the 41 output words in three blocks just below base.
+        if rows.base < crate::machine_leaf::PATH_END + 41usize.div_ceil(16) {
+            return Err("Machine openings overlap the leaf digest".into());
+        }
+        return crate::machine_leaf::expand(plan, layout, seg, words, spec);
+    }
     let Rows::Piece { bytes, params } = &rec.rows else { return Ok(()) };
     let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
     assign(&mut words[layout.word_range(seg)], values)?;
