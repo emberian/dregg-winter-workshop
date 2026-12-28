@@ -15,7 +15,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Subcommand;
-use panzk_zkvm::solana_squared::agent::book;
+use panzk_zkvm::solana_squared::agent::brain_book::HidingBrain;
+use panzk_zkvm::solana_squared::agent::{AgentLeg, book, provable};
 use panzk_zkvm::solana_squared::agent::brain::{GIVEN, letter};
 use panzk_zkvm::solana_squared::evidence::agent_vk;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
@@ -33,6 +34,40 @@ use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::holder::Holder;
 use crate::wire::{AgentAct, AgentParty, BrainWire, MempoolAction};
+
+/// Load the descriptor from the same local installation used by the prover.
+/// Network data selects the pin. It never supplies executable verifier code.
+pub(crate) fn rebalancer() -> Result<Arc<Brain>, String> {
+    static CHECKED: std::sync::Mutex<Option<Arc<Brain>>> = std::sync::Mutex::new(None);
+    let mut cache = CHECKED.lock().map_err(|e| e.to_string())?;
+    if let Some(brain) = &*cache { return Ok(brain.clone()); }
+    let local = HidingBrain::installed(&crate::core::sem_vm_dir()?.join("verifier"))?;
+    Ok(cache.insert(Arc::new(Brain::of(local))).clone())
+}
+
+/// A verifier sent with an agent, or read from a snapshot, must match the
+/// checked installation byte for byte, including its circuit and run order.
+pub(crate) fn load_parts(first: Vec<u8>, order: Vec<u8>) -> Result<Arc<Brain>, String> {
+    if !first.starts_with(panzk_zkvm::solana_squared::agent::brain::HIDING) {
+        return Brain::load(first, order).map(Arc::new);
+    }
+    let local = rebalancer()?;
+    if local.parts() != (&first[..], &order[..]) {
+        return Err("the circuit, run order or verifier.desc differs from the installed brain".into());
+    }
+    Ok(local)
+}
+
+/// The ordinary ProvedAgent wire already carries the complete signed move,
+/// thought and opening. Resolve only its committed program, also on a prover
+/// without the sequencer's in-memory agent map.
+pub(crate) fn for_leg(leg: &AgentLeg) -> Result<Option<Arc<Brain>>, String> {
+    let Mind::Vk(key) = &leg.before.mind else { return Ok(None) };
+    let local = rebalancer()?;
+    if local.digest() != *key { return Err("the installed brain has another pin".into()); }
+    provable(&leg.terms, &leg.before.mind, Some(&local))?;
+    Ok(Some(local))
+}
 
 /// An agent as wallets and keepers read it, where the next batch is the ledger's slot `slot`.
 pub fn shown(k: &Root, a: &AgentKept, slot: u64, beacon: &crate::beacon::Beacon) -> Value {
@@ -114,7 +149,20 @@ pub fn brain_offered(k: &Root, a: &AgentKept, brains: &BTreeMap<Digest, Arc<Brai
     }))
 }
 
-/// A brain that the network has, by its key: whoever reads it can load it and compare its digest ([`Brain::load`], [`Brain::digest`]).
+/// [`shown`], and of a brain whose thoughts a batch's proof takes in what it reads. One was kept only if its circuit fixes every word that it gives.
+pub fn shown_with(k: &Root, a: &AgentKept, slot: u64, beacon: &crate::beacon::Beacon, brains: &BTreeMap<Digest, Arc<Brain>>) -> Value {
+    let mut v = shown(k, a, slot, beacon);
+    if let Mind::Vk(key) = &a.agent.mind
+        && brains.get(key).is_some_and(|b| b.hiding().is_some())
+        && let Some(mind) = v["mind"].as_object_mut()
+    {
+        mind.insert("determinism".into(), json!("checked_unique"));
+        mind.insert("obs_scope".into(), json!("summary_and_first_letter"));
+    }
+    v
+}
+
+/// A brain that the network has, by its key. Compare its digest after [`load_parts`].
 pub fn brain_shown(s: &DeskState, key: &Digest) -> Value {
     let b = s.brains.get(key).or_else(|| Some(Brain::letters()).filter(|b| b.digest() == *key));
     b.map_or(Value::Null, |b| {
@@ -318,9 +366,9 @@ pub(crate) fn moves_of(lamports: i64, others: &[(Asset, i128)]) -> Result<Moves,
     Ok(Moves { lamports, asset, amount })
 }
 
-/// The thoughts that this producer proved, by agent and episode. There is one for each, so whoever asks for it next has the same.
+/// Cache by agent and the complete committed prompt, including the draw. A fork can repeat the episode number.
 #[derive(Default)]
-pub struct Thoughts(BTreeMap<(Root, u64), String>);
+pub struct Thoughts(BTreeMap<(Root, Root), String>);
 
 impl Thoughts {
     /// Thoughts that are kept: more than are asked for in the time of one batch.
@@ -343,7 +391,9 @@ impl Thoughts {
             return Ok(());
         }
         let opening = opening_hex.as_deref().and_then(|h| Opening::from_bytes(&hex::decode(h).ok()?)).ok_or("not the secrets of a slot")?;
-        let at = (key, k.agent.episode);
+        let cut = k.agent.cut.as_ref().ok_or("no episode is under way")?;
+        let draw = k.terms.beacon.draw(cut.slot + 1, &opening)?;
+        let at = (key, k.agent.seed_of(&k.terms, &wide(&key), cut, &draw));
         if !self.0.contains_key(&at) {
             let mut host = env.world.agents.clone();
             host.brains.extend(head.brains.iter().map(|(k, b)| (*k, b.clone())));
@@ -381,7 +431,7 @@ pub enum AgentCmd {
         /// The mind is the network that reads letters ([`Brain::letters`]), or the brain in `--brain`.
         #[arg(long)]
         reads: bool,
-        /// A brain of your own: a directory with `mind.slbc` and `mind.slrn`.
+        /// A brain directory with `mind.slbc`, `mind.slrn` and, for the installed rebalancer, `verifier.desc`.
         #[arg(long)]
         brain: Option<PathBuf>,
         /// Slots in which an episode can be proved and a payment collected.
@@ -597,6 +647,7 @@ struct Desk {
     /// The network's beacon, and the shape of the proofs of agents' moves where proofs show them.
     beacon: Option<Beacon>,
     shape: Option<Root>,
+    brain_shape: Option<Root>,
 }
 
 fn text<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
@@ -765,7 +816,7 @@ impl Desk {
     fn new(at: &At) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
         let node = at.node.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
-        Ok(Desk { inst: m.step_chain()?.instance(), node, beacon: m.agent_beacon.as_ref().map(|b| b.beacon()).transpose()?, shape: m.agent_shape()? })
+        Ok(Desk { inst: m.step_chain()?.instance(), node, beacon: m.agent_beacon.as_ref().map(|b| b.beacon()).transpose()?, shape: m.agent_shape()?, brain_shape: m.agent_brain_shape()? })
     }
 
     fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -916,20 +967,24 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             if !terms.fits() {
                 return Err("terms that no node takes".into());
             }
-            let (mind, brain) = match brain {
-                Some(d) => read_brain(&d).map(|(key, wire)| (Mind::Vk(key), Some(wire)))?,
-                None if reads => (Mind::Vk(Brain::letters().digest()), None),
-                None => (answers_of(&terms, odds, times), None),
+            let (mind, brain, had) = match brain {
+                Some(d) => read_brain(&d).map(|(b, wire)| (Mind::Vk(b.digest()), b.hiding().is_none().then_some(wire), Some(b)))?,
+                None if reads => (Mind::Vk(Brain::letters().digest()), None, None),
+                None => (answers_of(&terms, odds, times), None, None),
             };
+            let shape = if matches!(mind, Mind::Vk(_)) { d.brain_shape } else { d.shape };
             if !terms.suits(&mind) {
                 return Err("more assets than the agent has words of memory to count by".into());
             }
+            if (d.shape.is_some() && shape.is_none()) || (had.as_ref().is_some_and(|b| b.hiding().is_some()) && d.brain_shape.is_none()) {
+                return Err("this network does not prove brain moves".into());
+            }
             if d.shape.is_some() {
-                book::provable(&terms, &mind)?;
+                provable(&terms, &mind, had.as_deref())?;
             }
             let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number, brain };
             d.submit(&made)?;
-            println!("{}", json!({ "agent": hex::encode(address_of(&home(&terms, &mind, number, d.shape))) }));
+            println!("{}", json!({ "agent": hex::encode(address_of(&home(&terms, &mind, number, shape))) }));
         }
         AgentCmd::Fund { at, agent, key, asset, amount } => {
             let d = Desk::new(&at)?;
@@ -959,8 +1014,8 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             println!("{}", Desk::new(&at)?.step(&agent, if asset { AgentAct::LapseAsset { place } } else { AgentAct::Lapse { place } })?);
         }
         AgentCmd::Adopt { at, agent, brain } => {
-            let (key, wire) = read_brain(&brain)?;
-            println!("{}", Desk::new(&at)?.step(&agent, AgentAct::Adopt { mind_hex: hex::encode(Mind::Vk(key).to_bytes()), brain: Some(wire) })?);
+            let (b, wire) = read_brain(&brain)?;
+            println!("{}", Desk::new(&at)?.step(&agent, AgentAct::Adopt { mind_hex: hex::encode(Mind::Vk(b.digest()).to_bytes()), brain: Some(wire) })?);
         }
         AgentCmd::Brain { at, key, out } => {
             let asked: Digest = decode_hex_exact("a brain's key", &key)?;
@@ -969,7 +1024,7 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
                 return Err("the network has no brain with this key".into());
             }
             let parts = [("mind.slbc", unhex("a circuit", text(&v, "slbc_hex")?)?), ("mind.slrn", unhex("a run order", text(&v, "slrn_hex")?)?)];
-            if Brain::load(parts[0].1.clone(), parts[1].1.clone())?.digest() != asked {
+            if load_parts(parts[0].1.clone(), parts[1].1.clone())?.digest() != asked {
                 return Err("the node gave another brain than the one with this key".into());
             }
             std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -1093,11 +1148,17 @@ fn answers_of(t: &Terms, odds: u64, times: u64) -> Mind {
 }
 
 /// The brain in a directory: its key, and what a node takes.
-fn read_brain(dir: &Path) -> Result<(Digest, BrainWire), String> {
+fn read_brain(dir: &Path) -> Result<(Arc<Brain>, BrainWire), String> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
     let (slbc, slrn) = (read("mind.slbc")?, read("mind.slrn")?);
-    let wire = BrainWire { slbc_hex: hex::encode(&slbc), slrn_hex: hex::encode(&slrn) };
-    Ok((Brain::load(slbc, slrn)?.digest(), wire))
+    let b = if dir.join("verifier.desc").is_file() {
+        let n = u32::try_from(slbc.len()).map_err(|_| "circuit too long")?;
+        let first = [&panzk_zkvm::solana_squared::agent::brain::HIDING[..], &n.to_le_bytes(), &slbc, &read("verifier.desc")?].concat();
+        load_parts(first, slrn)?
+    } else { load_parts(slbc, slrn)? };
+    let (first, second) = b.parts();
+    let wire = BrainWire { slbc_hex: hex::encode(first), slrn_hex: hex::encode(second) };
+    Ok((b, wire))
 }
 
 fn read_call(path: &Path) -> Result<Call, String> {

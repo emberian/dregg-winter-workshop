@@ -1154,6 +1154,158 @@ fn shared_clob_covers_the_flow_residual_under_the_bound_key() {
     assert!(batch.proofs.iter().any(|p| matches!(p,Proof::Shielded(_))));
 }
 
+/// Package the two independent descriptors only on a machine where
+/// they are installed. An existing network can still load its original files.
+#[test]
+fn rebalancer_files_follow_the_installation() {
+    use panzk_zkvm::solana_squared::{agent::brain_book, step::fold};
+    let programs = crate::core::sem_vm_dir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    for name in [brain_book::SHAPE, brain_book::REBALANCER_SHAPE] {
+        let path = std::path::Path::new("verifier").join(name).join("verifier.desc");
+        assert!(!fold::files().contains(&path));
+        assert!(!fold::beside(empty.path()).contains(&path));
+        assert_eq!(fold::beside(&programs).iter().filter(|p| **p == path).count(), 1);
+        crate::core::installed(name).unwrap();
+    }
+}
+
+/// Replay the signed fund, mail, crank and collection with an independent
+/// member and the serialized script. Both must reproduce all balances.
+#[test]
+fn an_agent_with_a_brain_settles_by_proofs() {
+    use panzk_zkvm::solana_squared::agent::brain_book::{HidingBrain, REBALANCER_SHAPE};
+    use panzk_zkvm::solana_squared::agent::{self, Agent, Letter, Mind, Move, Opening, Terms};
+    use crate::agent::word_moving;
+    use crate::core::venue_modes::venue_proofs;
+    use crate::wire::{AgentAct, AgentParty, BrainWire, decode_claim_proof, encode_claim_proof};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 0, pool: false, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = &made.manifest;
+    assert!(m.cipherclerk_network_json().unwrap()["agentBrainShape"].is_string());
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), m).unwrap());
+    let mut disabled = m.clone();
+    disabled.agent_brain_shape_hex.clear();
+    assert!(disabled.cipherclerk_network_json().unwrap()["agentBrainShape"].is_null());
+    disabled.agent_brain_shape_hex = m.agent_shape_hex.clone();
+    assert!(disabled.takes_agents().is_err());
+
+    let artifacts = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts"));
+    let brain = agent::Brain::of(HidingBrain::load_rebalancer(&artifacts).unwrap());
+    let alt = std::fs::read(artifacts.join("sem_vm/verifier").join(format!("{REBALANCER_SHAPE}-alt/verifier.desc"))).unwrap();
+    let wire = |b: &agent::Brain| { let (x, y) = b.parts(); BrainWire { slbc_hex: hex::encode(x), slrn_hex: hex::encode(y) } };
+    let terms = Terms {
+        least: 5_000, reserve: 1_000_000, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
+        asset_caps: vec![], soon_vks: vec![], asks: None, beacon: m.agent_beacon.as_ref().unwrap().beacon().unwrap(),
+    };
+    let mind = Mind::Vk(brain.digest());
+    assert_eq!(m.cipherclerk_network_json().unwrap()["agentBrainPin"], hex::encode(&brain.digest()[..32]));
+    let create = |terms: &Terms, mind: &Mind, brain, number| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number, brain };
+    let made_by = |r: &Assembled| r.results.last().unwrap().clone();
+
+    // This circuit with another's descriptor, and terms with a price for a brain.
+    let mut other = wire(&brain);
+    let bytes = brain.parts().0;
+    let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    other.slbc_hex = hex::encode([&bytes[..12 + len], &alt].concat());
+    let r = t.batch(&[], vec![create(&terms, &mind, Some(other), 1)], &[]);
+    assert!(made_by(&r).unwrap_err().contains("verifier.desc"));
+    let asks = Terms { asks: Some(agent::BrainAsks { reward: 1_000, weights: Default::default() }), ..terms.clone() };
+    assert!(made_by(&t.batch(&[], vec![create(&asks, &mind, Some(wire(&brain)), 1)], &[])).unwrap_err().contains("BrainAsks"));
+    assert!(t.state.agents.is_empty());
+
+    let alice = Keys::new([0xA1; 32]);
+    let alice_key = home_of(&alice.vk(), None, &PLAIN, 0);
+    let begins = vec![MempoolAction::CreateAccount { vk: alice.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }, create(&terms, &mind, None, 1)];
+    let r = t.batch(&[(address_of(&alice_key), SOL)], begins, &[]);
+    assert!(r.results.iter().all(Result::is_ok), "{:?}", r.results);
+    let me = crate::agent::home(&terms, &mind, 1, m.agent_brain_shape().unwrap());
+    let address = hex::encode(address_of(&me));
+    assert_eq!(made_by(&r).unwrap()["address_hex"], address);
+    assert!(venue_proofs(&t.member, &t.state).iter().any(|v| v["venue"] == "agent" && v["address"] == address && v["proofMode"] == "l1_proof"));
+    let again = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+    assert!(again.same_side_state(&t.state, &t.member).is_ok());
+
+    // A move with Alice, who gains `lamports` by it.
+    let with = |t: &Two, action: &Move, what: AgentAct, number: u64, lamports: i64| {
+        let a = t.state.ledger.get(&alice_key).unwrap().as_vk().unwrap();
+        let msg = word_moving(&t.member.inst, &me, &t.state.agents[&me].agent, action, number, &alice_key, Moves::lamports(lamports), (PLAIN, a.nonce, t.state.ledger.slot + 1), alice.vk()).unwrap();
+        let party = AgentParty { account: alice_key, new_commitment: PLAIN, auth_hex: hex::encode(alice.sign(a.nonce, &msg).unwrap().to_bytes()), signer_pubkey_hex: None };
+        MempoolAction::AgentMove { address_hex: address.clone(), what, number, with: Some(party) }
+    };
+    let alone = |what, number| MempoolAction::AgentMove { address_hex: address.clone(), what, number, with: None };
+    let go = |t: &mut Two, a: MempoolAction| {
+        let r = t.batch(&[], vec![a], &[]);
+        assert!(r.results[0].is_ok(), "{:?}", r.results);
+        let proofs: Vec<_> = r.proofs.iter().map(|p| decode_claim_proof(&encode_claim_proof(p).unwrap()).unwrap()).collect();
+        assert!(OnL1::of(&t.member, r.batch.claims(), &proofs).unwrap().is_none());
+        all_shown(&mut t.member, r.batch.claims(), &proofs).unwrap();
+        (r, proofs)
+    };
+    let fund = with(&t, &Move::Fund { from: wide(&alice_key), lamports: 2_000_000 }, AgentAct::Fund { lamports: 2_000_000 }, 2, -2_000_000);
+    go(&mut t, fund);
+    let words = vec![1, 187_420_000, 100_000];
+    let mail = with(&t, &Move::Mail(Letter { sender: wide(&alice_key), words: words.clone(), fee: 5_000 }), AgentAct::Mail { words, fee: 5_000 }, 3, -5_000);
+    go(&mut t, mail);
+    go(&mut t, alone(AgentAct::Cut, 4));
+    let draw = t.state.agents[&me].agent.awaits().unwrap();
+    t.batch(&[], vec![], &[]);
+    let cfg = m.agent_beacon.as_ref().unwrap();
+    let mut all = crate::beacon::Beacon::open(Some(cfg), None).unwrap();
+    for i in 0..m.members.len() {
+        let seeds = made.keys_dir.join(format!("committee-{i}.master.key.{}", crate::beacon::FILE));
+        for (s, own) in crate::beacon::Beacon::open(Some(cfg), Some(&seeds)).unwrap().due(std::iter::once(draw), t.state.ledger.slot, 0, 100) {
+            own.into_iter().for_each(|(j, x)| all.take(s, j, x).unwrap());
+        }
+    }
+    // The sequencer adds the draw and the thought.
+    let crank = with(&t, &Move::Crank { keeper: wide(&alice_key), opening: Opening::default(), shown: None }, AgentAct::Crank { opening_hex: None, shown_hex: None }, 5, 5_000);
+    let mut whole = crank.clone();
+    crate::agent::Thoughts::default().add(&t.sequencer, &t.state, &all, &mut whole).unwrap();
+    let balance = |t: &Two, key: &Root| panzk_zkvm::solana_squared::net(&t.state.ledger.get(key).unwrap().holds(), 0);
+    let balances = |t: &Two| (balance(t, &alice_key), balance(t, &me));
+    let mut again = crank.clone();
+    crate::agent::Thoughts::default().add(&t.member, &t.state, &all, &mut again).unwrap();
+    assert_eq!(serde_json::to_vec(&again).unwrap(), serde_json::to_vec(&whole).unwrap());
+    let (alice_before, locked) = balances(&t);
+    assert_eq!(locked, 2_005_000);
+    let (r, proofs) = go(&mut t, whole);
+    assert_eq!(balances(&t), (alice_before + 5_000, locked - 5_000));
+    let a: &Agent = &t.state.agents[&me].agent;
+    assert_eq!((a.episode, a.spent, a.dues[0].lamports, &a.memory[..]), (1, 100_000, 100_000, &[1, 187_420_000][..]));
+    // The brain asks for two assets that these terms do not name.
+    assert!(t.state.agents[&me].last.as_ref().unwrap().outcome.refused.iter().any(|x| matches!(x, agent::Act::PayVec { .. })));
+
+    let claims = r.batch.claims();
+    let prove = |proofs: &[Proof]| crate::core::prove_span(&r.tape, crate::core::SPAN_ROOM, &taken_in(proofs).collect::<Vec<_>>(), false);
+    let mut bad = proofs.clone();
+    let Proof::ProvedAgent(leg) = &mut bad[0] else { panic!("another kind of proof") };
+    let Move::Crank { shown: Some(x), .. } = &mut leg.action else { unreachable!() };
+    x.words[8] += 1;
+    assert!(all_shown(&mut t.member, claims, &bad).is_err() && prove(&bad).is_err());
+    assert!(all_shown(&mut t.member, claims, &[]).is_err());
+    let mut changed = claims.to_vec();
+    let Claim::Leg { moves, .. } = &mut changed[0] else { panic!("expected a leg") };
+    moves.lamports -= 1;
+    assert!(OnL1::of(&t.member, &changed, &proofs).is_err());
+    assert!(all_shown(&mut t.member, &changed, &proofs).is_err());
+    assert_eq!(prove(&[]).unwrap().claims.len(), 1);
+    let span = prove(&proofs).unwrap();
+    crate::core::check_venue_root(&r.tape, &span);
+
+    let collect = with(&t, &Move::Collect { place: 0 }, AgentAct::Collect { place: 0 }, 6, 100_000);
+    let (alice_before, locked) = balances(&t);
+    let (paid, paid_proofs) = go(&mut t, collect);
+    assert_eq!(balances(&t), (alice_before + 100_000, locked - 100_000));
+    let paid_span = crate::core::prove_span(&paid.tape, crate::core::SPAN_ROOM, &taken_in(&paid_proofs).collect::<Vec<_>>(), false).unwrap();
+    paid_span.holds().unwrap();
+    assert!(paid_span.claims.is_empty());
+    assert!(t.state.agents[&me].agent.dues.is_empty());
+}
+
 /// A proof-settled network (`L1ExecutionKind::in_room`) advertises `agents=true`, `agentShape`,
 /// `agentBeacon`, and `venueProofs` `agent -> l1_proof`. Its genesis reflex agent runs
 /// `Mail -> Cut -> member beacon broadcast -> Crank`, discharges its claim via `Proof::ProvedAgent`

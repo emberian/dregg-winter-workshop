@@ -3226,9 +3226,8 @@ fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
 }
 
 /// On a proof-settled network (`L1ExecutionKind::in_room`), `SovereignBook` proves `Mind::Reflex`
-/// moves only: creating a `Mind::Vk` agent with `BrainAsks` and submitting a sealed
-/// `ZoleanSupercompilerBounty` / `AgentAct::Improve` offer to an agent are refused by name at
-/// admission before certification, and `venue_modes` never reports `L1Proof` for a `Mind::Vk` agent.
+/// moves. The separate brain book also refuses improvement bounties
+/// and programs for which this network has no installed descriptor.
 #[test]
 fn mind_vk_brain_asks_and_sealed_offer_are_refused_by_name_on_proof_network() {
     use panzk_zkvm::solana_squared::agent::{BrainAsks, Terms as AgentTerms};
@@ -3265,14 +3264,14 @@ fn mind_vk_brain_asks_and_sealed_offer_are_refused_by_name_on_proof_network() {
     assert!(err1.contains("no price for a brain"), "expected named BrainAsks refusal on L1ZkProof, got: {err1}");
     assert!(t.state.agents.is_empty());
 
-    // Without BrainAsks, Mind::Vk itself is still refused by name on L1ZkProof.
+    // Without BrainAsks, a brain that comes without its verifier.desc is refused: no program shows its thoughts.
     let terms_vk_no_asks = AgentTerms { asks: None, ..terms_vk.clone() };
     let bad_vk = MempoolAction::AgentCreate {
         terms_hex: hex::encode(terms_vk_no_asks.to_bytes()), mind_hex: hex::encode(mind_vk.to_bytes()), number: 1, brain: Some(brain),
     };
     let r2 = t.batch(&[], vec![bad_vk], &[]);
     let err2 = r2.results[0].as_ref().unwrap_err();
-    assert!(err2.contains("has a reflex"), "expected named Mind::Vk refusal on L1ZkProof, got: {err2}");
+    assert!(err2.contains("verifier.desc"), "expected the brain without a descriptor refused, got: {err2}");
 
     // A valid Mind::Reflex agent IS admitted under SovereignBook, reports L1Proof in venue_modes,
     // and refuses a sealed ZoleanSupercompilerBounty / AgentAct::Improve offer by name on L1ZkProof.

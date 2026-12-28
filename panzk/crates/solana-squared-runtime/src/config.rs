@@ -421,6 +421,9 @@ pub struct NetworkManifest {
     /// The name of the shape of the proofs that show agents' moves, where the vault takes roots. It is in the agents' keys. Empty where no agent is.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_shape_hex: String,
+    /// The same of agents that think with a brain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_brain_shape_hex: String,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
     /// Accounts of those programs that the ledger begins with, without lamports: whoever starts the network deposits what they are to have.
@@ -1109,6 +1112,11 @@ impl NetworkManifest {
             if let Some(map) = out.as_object_mut() {
                 map.insert("agents".into(), serde_json::json!(true));
                 map.insert("agentShape".into(), serde_json::json!(self.agent_shape()?.map(|s| hex::encode(crate::book::address_of(&s)))));
+                if let Some(shape) = self.agent_brain_shape()? {
+                    let brain = crate::agent::rebalancer()?;
+                    map.insert("agentBrainShape".into(), serde_json::json!(hex::encode(crate::book::address_of(&shape))));
+                    map.insert("agentBrainPin".into(), serde_json::json!(hex::encode(&brain.digest()[..32])));
+                }
                 map.insert("agentBeacon".into(), serde_json::json!(self.agent_beacon.as_ref().map(|b| serde_json::json!({ "depth": b.depth, "roots": b.roots_hex, "holders": b.holders }))));
             }
         }
@@ -1117,13 +1125,29 @@ impl NetworkManifest {
 
     /// The shape of the proofs of agents' moves, where proofs show them.
     pub fn agent_shape(&self) -> Result<Option<Root>, String> {
-        let h = self.agent_shape_hex.trim();
-        if h.is_empty() { Ok(None) } else { decode_hex_exact::<32>("agent_shape_hex", h).map(|b| Some(panzk_zkvm::solana_squared::step::claims::key_of(&b))) }
+        Self::shape("agent_shape_hex", &self.agent_shape_hex)
+    }
+
+    /// The same of agents that think with a brain, where a program shows those.
+    pub fn agent_brain_shape(&self) -> Result<Option<Root>, String> {
+        Self::shape("agent_brain_shape_hex", &self.agent_brain_shape_hex)
+    }
+
+    fn shape(name: &str, h: &str) -> Result<Option<Root>, String> {
+        let h = h.trim();
+        if h.is_empty() { Ok(None) } else { decode_hex_exact::<32>(name, h).map(|b| Some(panzk_zkvm::solana_squared::step::claims::key_of(&b))) }
     }
 
     /// Whether somebody can make an agent here: its episodes have draws, and its moves are shown by proofs.
     pub fn takes_agents(&self) -> Result<bool, String> {
         let shape = self.agent_shape()?;
+        if let Some(brain) = self.agent_brain_shape()? {
+            if shape.is_none() || self.agent_beacon.is_none() || !self.execution.program_calls() || Some(brain) == shape
+                || brain != crate::core::agent_brain_descriptor()?.digest() {
+                return Err("agent_brain_shape_hex needs the installed brain book, proof roots and a beacon".into());
+            }
+            crate::agent::rebalancer()?;
+        }
         if shape.is_some() && !self.execution.program_calls() {
             return Err("agent_shape_hex: proofs of agents' moves on a network whose vault takes no roots".into());
         }

@@ -2053,6 +2053,7 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_p
         genesis_credentials: None,
         agent_beacon: None,
         agent_shape_hex: String::new(),
+        agent_brain_shape_hex: String::new(),
         directory_toprf_key_commit_hex: directory.as_ref().map(|d| d.toprf_key_commit.clone()),
         directory_epoch: directory.as_ref().map_or(0, |_| DIRECTORY_EPOCH),
         directory_lease: directory.as_ref().map(|d| d.lease.clone()),
@@ -2191,6 +2192,9 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_p
         None
     };
     manifest.agent_beacon = agent_beacon.clone();
+    let brain_shape = agent_shape.and_then(|_| crate::core::agent_brain_descriptor().ok())
+        .filter(|_| crate::agent::rebalancer().is_ok()).map(|d| d.digest());
+    manifest.agent_brain_shape_hex = brain_shape.map_or(String::new(), |s| hex::encode(crate::book::address_of(&s)));
     manifest.agent_shape_hex = agent_shape.map_or(String::new(), |s| hex::encode(crate::book::address_of(&s)));
     let agent = (o.agent_lamports > 0).then(|| {
         let beacon = agent_beacon.as_ref().ok_or_else(|| "the batch proof cannot verify a native agent's moves".to_string())?.beacon()?;

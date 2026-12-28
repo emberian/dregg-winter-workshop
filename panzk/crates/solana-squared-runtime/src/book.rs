@@ -429,7 +429,7 @@ impl Env {
         env.proved = false;
         env.venues = false;
         env.room = None;
-        env.world.agents.shape = None;
+        (env.world.agents.shape, env.world.agents.brain_shape) = (None, None);
         env
     }
 
@@ -491,7 +491,7 @@ impl Env {
             }
         }
         m.takes_agents()?;
-        world.agents.shape = m.agent_shape()?;
+        (world.agents.shape, world.agents.brain_shape) = (m.agent_shape()?, m.agent_brain_shape()?);
         if world.market.is_some() && !m.execution.takes_roots() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
         }
@@ -2197,7 +2197,12 @@ impl DeskState {
             return Err("an account with a verifier is not the ledger's".into());
         }
         let is = |(k, a): (&Root, &AgentKept)| {
-            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&short(&agent_vk(&a.terms, env.world.agents.shape))) && v.commitment == wide(&short(&a.agent.commitment())))
+            if let Mind::Vk(pin) = &a.agent.mind && env.proved {
+                if env.world.agents.brain_shape.is_none() || agent::provable(&a.terms, &a.agent.mind, self.brains.get(pin).map(AsRef::as_ref)).is_err() {
+                    return false;
+                }
+            }
+            self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&short(&agent_vk(&a.terms, env.world.agents.shape_of(&a.agent.mind)))) && v.commitment == wide(&short(&a.agent.commitment())))
         };
         if !self.agents.iter().all(is) {
             return Err("an agent is not the ledger's".into());
@@ -2619,7 +2624,7 @@ impl DeskState {
                 Some(AgentKept { terms, agent, last: r.opt(|r| Episode::from_bytes(r.slice(MOST_AGENT)?))? })
             };
             let agents = (0..r.u32()?).map(|_| Some((r.root()?, agent(&mut r)?))).collect::<Option<_>>()?;
-            let brain = |r: &mut BinReader<'_>| Brain::load(r.vec(agent::brain::MOST_BRAIN)?, r.vec(agent::brain::MOST_BRAIN)?).ok().map(|b| (b.digest(), Arc::new(b)));
+            let brain = |r: &mut BinReader<'_>| crate::agent::load_parts(r.vec(agent::brain::MOST_PART)?, r.vec(agent::brain::MOST_BRAIN)?).ok().map(|b| (b.digest(), b));
             let brains = (0..r.u32()?).map(|_| brain(&mut r)).collect::<Option<_>>()?;
             let svm = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<_>>()?;
             let children = (0..r.u32()?).map(|_| Some((r.u32()?, Kept::read(&mut r)?))).collect::<Option<_>>()?;
@@ -4507,9 +4512,28 @@ impl Work {
                 if !terms.suits(&first.mind) {
                     return Err("terms under which a brain cannot read every letter, or nobody has the time to prove what it says".into());
                 }
+                if let Mind::Vk(key) = &first.mind {
+                    if env.proved && env.world.agents.brain_shape.is_none() {
+                        return Err("no verifier.desc for agents with a brain on this network".into());
+                    }
+                    if env.world.agents.brain_shape.is_some() {
+                        if !env.proved || !env.claimless {
+                            return Err("a hiding brain needs a proof network".into());
+                        }
+                        if brain.is_none() && !self.state.brains.contains_key(key) {
+                            let local = crate::agent::rebalancer()?;
+                            if local.digest() != *key || self.state.brains.len() >= MOST_BRAINS {
+                                return Err("no room or no installed brain for this pin".into());
+                            }
+                            self.state.brains.insert(*key, local);
+                        }
+                    } else if brain.as_ref().is_some_and(|b| b.slbc_hex.get(..16).is_some_and(|h| h.eq_ignore_ascii_case("5353514248443031"))) {
+                        return Err("a hiding brain needs a proof network".into());
+                    }
+                }
                 self.keep_brain(brain.as_ref(), &first.mind)?;
                 self.has_brain(env, &first.mind)?;
-                let shape = env.world.agents.shape;
+                let shape = env.world.agents.shape_of(&first.mind);
                 if env.claimless && shape.is_none() {
                     return Err("this network settles by proofs, and its manifest names no proof of an agent's moves".into());
                 }
@@ -4518,7 +4542,8 @@ impl Work {
                 self.register(vk);
                 // The key of an agent whose moves proofs show takes no other leg, so it needs no floor, which only a committee could check.
                 let floor = if shape.is_some() {
-                    agent::book::provable(&terms, &first.mind)?;
+                    let brain = if let Mind::Vk(k) = &first.mind { self.state.brains.get(k).or_else(|| env.world.agents.brain(k)) } else { None };
+                    agent::provable(&terms, &first.mind, brain.map(|b| &**b))?;
                     None
                 } else {
                     Some(short(&terms.floor_digest()))
@@ -4898,14 +4923,14 @@ impl Work {
     /// Keep the brain that came with `mind`, which is its key.
     fn keep_brain(&mut self, brain: Option<&BrainWire>, mind: &Mind) -> Result<(), String> {
         let Some(b) = brain else { return Ok(()) };
-        let b = Brain::load(unhex("a circuit", &b.slbc_hex)?, unhex("a run order", &b.slrn_hex)?)?;
+        let b = crate::agent::load_parts(unhex("a circuit", &b.slbc_hex)?, unhex("a run order", &b.slrn_hex)?)?;
         if *mind != Mind::Vk(b.digest()) {
             return Err("a brain that the mind is not the key of".into());
         }
         if self.state.brains.len() >= MOST_BRAINS && !self.state.brains.contains_key(&b.digest()) {
             return Err("the network keeps no more brains".into());
         }
-        self.state.brains.insert(b.digest(), Arc::new(b));
+        self.state.brains.insert(b.digest(), b);
         Ok(())
     }
 
@@ -5019,7 +5044,7 @@ impl Work {
             AgentAct::LapseAsset { place } => Move::LapseAsset { place: *place },
             AgentAct::Improve { brain, certificate_hex, finder_hex, least } => {
                 if env.proved {
-                    return Err("a proof-settled network refuses Mind::Vk BrainAsks improvement offers (SovereignBook proves Mind::Reflex moves only; SLPASS01 verification is not yet in-book)".into());
+                    return Err("a proof-settled network refuses Mind::Vk BrainAsks improvement offers (no program shows the check of a certificate)".into());
                 }
                 let parts = agent::Parts::of(&unhex("a circuit", &brain.slbc_hex)?, &unhex("a run order", &brain.slrn_hex)?);
                 let (certificate, finder) = (unhex("a certificate", certificate_hex)?, decode_hex_exact("finder_hex", finder_hex)?);
@@ -5096,13 +5121,22 @@ impl Work {
     fn agent_leg(&mut self, env: &Env, key: Root, action: Move, number: u64, receiver: Option<[u8; 50]>) -> Result<(StepLeg, Proof), String> {
         let slot = self.slot();
         let kept = self.state.agents.get_mut(&key).ok_or("no agent there")?;
+        if matches!(kept.agent.mind, Mind::Vk(_)) && env.world.agents.brain_shape.is_some()
+            && !matches!(action, Move::Mail(_) | Move::Fund { .. } | Move::Cut | Move::Crank { .. } | Move::Pass | Move::Collect { .. } | Move::Lapse { .. }) {
+            return Err("no brain book region for this move".into());
+        }
         let (after, gain, made) = kept.agent.step_told(&kept.terms, &wide(&key), slot, &env.world.agents, &action)?;
         let gain = i64::try_from(gain).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
         let leg = StepLeg { key, commitment: short(&after.commitment()), moves: crate::agent::moves_of(gain, &action.gains(&kept.agent))?, auth: Auth::Claimed };
         kept.last = made.or(kept.last.take());
         let before = std::mem::replace(&mut kept.agent, after);
         let made = Box::new(AgentLeg { terms: kept.terms.clone(), before, action, number, receiver });
-        Ok((leg, if env.world.agents.shape.is_some() { Proof::ProvedAgent(made) } else { Proof::Agent(made) }))
+        let proof = if env.world.agents.shape_of(&made.before.mind).is_some() {
+            Proof::ProvedAgent(made)
+        } else if env.proved {
+            return Err("this network has no proof of this move".into());
+        } else { Proof::Agent(made) };
+        Ok((leg, proof))
     }
 
     /// Register a key that may be there already. An account under one that is not is refused when it is made.

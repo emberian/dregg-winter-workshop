@@ -127,7 +127,9 @@ pub fn files() -> Vec<std::path::PathBuf> {
 /// only need their original descriptors. Each venue key binds its own shape.
 pub fn additional_venues(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     use super::super::venue_circuit::general::margin_plan;
-    [margin_plan::STRIDED_SHAPE, super::closing::directory::clock::SHAPE].into_iter()
+    use super::super::agent::brain_book;
+    [margin_plan::STRIDED_SHAPE, super::closing::directory::clock::SHAPE,
+        brain_book::SHAPE, brain_book::REBALANCER_SHAPE].into_iter()
         .map(|name| std::path::Path::new("verifier").join(name).join("verifier.desc"))
         .filter(|f| dir.join(f).is_file()).collect()
 }

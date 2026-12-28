@@ -145,10 +145,11 @@ impl ProofMode {
     }
 
     pub(crate) fn agent(env: &Env, state: &DeskState, key: &Root, kept: &crate::book::AgentKept) -> Self {
-        let Some(shape) = env.world.agents.shape else { return Unproved };
+        let Some(shape) = env.world.agents.shape_of(&kept.agent.mind) else { return Unproved };
+        let brain = if let panzk_zkvm::solana_squared::agent::Mind::Vk(k) = &kept.agent.mind { state.brains.get(k) } else { None };
         let proved_vk = wide(&panzk_zkvm::solana_squared::step::short(&panzk_zkvm::solana_squared::evidence::agent_vk(&kept.terms, Some(shape))));
         let on_ledger = state.ledger.get(key).and_then(|a| a.as_vk()).is_some_and(|a| a.vk == proved_vk);
-        if env.proved && on_ledger && panzk_zkvm::solana_squared::agent::book::provable(&kept.terms, &kept.agent.mind).is_ok() {
+        if env.proved && on_ledger && panzk_zkvm::solana_squared::agent::provable(&kept.terms, &kept.agent.mind, brain.map(|b| &**b)).is_ok() {
             L1Proof
         } else {
             Unproved

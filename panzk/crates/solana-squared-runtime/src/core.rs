@@ -2246,7 +2246,7 @@ impl Common {
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,
             "brains": if self.env.proved { Vec::new() } else { s.agents.iter().filter_map(|(k, a)| crate::agent::brain_offered(k, a, &s.brains, s.ledger.slot + 1)).collect::<Vec<_>>() },
-            "agents": s.agents.iter().map(|(k, a)| crate::agent::shown(k, a, s.ledger.slot + 1, &self.beacon)).collect::<Vec<_>>(),
+            "agents": s.agents.iter().map(|(k, a)| crate::agent::shown_with(k, a, s.ledger.slot + 1, &self.beacon, &s.brains)).collect::<Vec<_>>(),
             "pool": self.env.pool.as_ref().zip(s.pool).map(|(k, p)| json!({ "proofMode": ProofMode::pool(&self.env), "l1Proved": self.env.proved, "lamports": dec(p.lamports), "tokens": dec(p.tokens), "fees": dec(p.fees), "withheld": dec(p.withheld), "feeParts": dec(k.amm.terms.fee.parts) })),
             // The pool that takes orders signed with one-time keys: its account, which an order names, and its reserves.
             "provedPool": self.env.pool.as_ref().and_then(|p| p.proved.as_ref()).zip(s.proved_pool).map(|(e, p)| {
@@ -2478,7 +2478,7 @@ impl NodeCore {
             env.proved = false;
             env.venues = false;
             env.room = None;
-            env.world.agents.shape = None;
+            (env.world.agents.shape, env.world.agents.brain_shape) = (None, None);
         })
     }
 
@@ -3564,11 +3564,26 @@ fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
 /// The shape of the proofs that show agents' moves ([`agent::book`]).
 pub(crate) fn agent_descriptor() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
-    let mut read = READ.lock().map_err(why)?;
+    kept_descriptor(&READ, agent::book::SHAPE)
+}
+
+/// The same of agents that think with a brain ([`agent::brain_book`]).
+pub(crate) fn agent_brain_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    kept_descriptor(&READ, agent::brain_book::SHAPE)
+}
+
+/// The shape of the proof of this leg.
+fn descriptor_of(leg: &agent::AgentLeg) -> Result<Arc<Descriptor>, String> {
+    if matches!(leg.before.mind, agent::Mind::Vk(_)) { agent_brain_descriptor() } else { agent_descriptor() }
+}
+
+fn kept_descriptor(read: &Mutex<Option<Arc<Descriptor>>>, shape: &str) -> Result<Arc<Descriptor>, String> {
+    let mut read = read.lock().map_err(why)?;
     if let Some(d) = &*read {
         return Ok(d.clone());
     }
-    Ok(read.insert(Arc::new(installed(agent::book::SHAPE)?)).clone())
+    Ok(read.insert(Arc::new(installed(shape)?)).clone())
 }
 
 pub(crate) fn proved_venue_shapes() -> Result<[Root; 2], String> {
@@ -3702,13 +3717,9 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     for entry in inside {
         if let Inside::Agent(at, leg) = entry {
             let of = claim(*at)?;
-            let shape = agent_descriptor()?;
-            let key = agent::book::key(&leg.terms, shape.digest());
-            if !matches!(of, Claim::Leg { vk, before, .. } if *vk == key.bound_vk() && *before == leg.before.root()) {
-                return Err("a leg of another account than this agent's".into());
-            }
-            let place = closing::Place::of(&tape.inst, of).ok_or("a claim that is no agent's leg")?;
-            leg.run_in_room(&place)?;
+            let shape = descriptor_of(leg)?;
+            let brain = crate::agent::for_leg(leg)?;
+            leg.check_shown(&tape.inst, of, shape.digest(), brain.as_ref())?;
         }
         if let Inside::Traded { first, orders, pool } = entry {
             let last = claim(*first + orders.len())?;
@@ -3817,9 +3828,10 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                         Closes::Transmitted(of, &door)
                     }
                     Inside::Agent(_, leg) => {
-                        let (shape, own) = (agent_descriptor()?, seed(program_seed));
+                        let (shape, own) = (descriptor_of(leg)?, seed(program_seed));
+                        let brain = crate::agent::for_leg(leg)?;
                         program_seed += 1;
-                        agent = on_device(gpu, || leg.prove(&tape.inst, of, (*shape).clone(), own))??;
+                        agent = on_device(gpu, || leg.prove_shown(&tape.inst, of, (*shape).clone(), brain.as_ref(), own))??;
                         Closes::Bound(of, &agent)
                     }
                     _ => unreachable!(),
@@ -3964,6 +3976,12 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
                 return Err("this build's credential door descriptors do not match the network's manifest".into());
             }
             closing::ProgramCall::credential_registry(&[word, act, pass])?;
+        }
+        if let Some(shape) = manifest.agent_brain_shape()? {
+            if shape != agent_brain_descriptor()?.digest() {
+                return Err("the network names a different agent brain proof shape".into());
+            }
+            crate::agent::rebalancer()?;
         }
         if let Some(shape) = manifest.agent_shape()?
             && shape != agent_descriptor()?.digest()
