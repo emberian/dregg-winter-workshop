@@ -1,0 +1,5 @@
+panzk/masp-leg-book	lean	panzk/lean	masp-leg-emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/masp_leg.semstate	4	-
+panzk/recorded-masp-leg	cmd	.	cargo run --locked -q --profile test -p panzk-zkvm --example record_masp_leg	-- @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/header.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/cursors.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/calls.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/shape.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/runs.txt	16	panzk/masp-leg-book,panzk/verifier-hiding
+# reviewed-command	panzk/recorded-masp-leg	09191cbf5fde884ef0a346a3
+panzk/verifier-masp-leg	cmd	panzk/lean	sh -c 'set -e; lake build -q panzk-verifier-emit; .lake/build/bin/panzk-verifier-emit --descriptor "$1/masp_leg"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/masp_leg/verifier.desc	12	panzk/recorded-masp-leg
+# reviewed-command	panzk/verifier-masp-leg	aa7f4ff08bc3200cbefc6c46

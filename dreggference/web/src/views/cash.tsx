@@ -20,12 +20,12 @@ import { TransportBadge, transportSummary } from "./transport";
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
 
-type Way = "tabs" | "add" | "swap" | "limit" | "send" | "receive";
+type Way = "pay" | "tabs" | "add" | "swap" | "limit" | "send" | "receive";
 const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
-const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to Solana"], ["tabs", "Streaming tabs"]] as const;
+const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to Solana"], ["pay", "Pay privately"], ["tabs", "Streaming tabs"]] as const;
 
 export function privateOrders(chain: Chain) {
-  return !!chain.network()?.flow && flowProof(chain.state());
+  return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && flowProof(chain.state());
 }
 
 export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string }) {
@@ -35,7 +35,12 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
   const [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
-  const notesOf = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset()) && BigInt(n.amount) > 0n);
+  const assets = createMemo(() => {
+    const balances = new Map<string, bigint>();
+    for (const n of live()) if (BigInt(n.amount)) balances.set(n.asset, (balances.get(n.asset) ?? 0n) + BigInt(n.amount));
+    return [...balances].map(([id, amount]) => ({ id, amount }));
+  });
+  const notesOf = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset() === "0" ? null : asset()) && BigInt(n.amount) > 0n);
   const held = (native: boolean) => notesOf(native).reduce((s, n) => s + BigInt(n.amount), 0n);
   const count = (native: boolean) => notesOf(native).length;
   const shown = () => session.showing() && session.view() !== undefined;
@@ -66,7 +71,10 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
     <div class="stage-head">
       <Show when={shown() && live().length}>
         <p class="balance-of">Private balance</p>
-        <p class="balance">{dial(held(true), 9)} <span>SOL</span> {dial(held(false), 6)} <span>{TOKEN}</span></p>
+        <p class="balance">{dial(held(true), 9)} <span>SOL</span> <Show when={asset() !== "0"}>{dial(held(false), 6)} <span>{TOKEN}</span></Show></p>
+        <Show when={asset() === "0"}>
+          <For each={assets().filter(a => a.id !== "0")}>{a => <p>{money(a.id, a.amount)}</p>}</For>
+        </Show>
       </Show>
       <Locked session={session} />
       <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/network/node">Check node</a></p>}</Show>
@@ -77,12 +85,23 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
       </Show>
       <Show when={price() || kind === "balance"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">View markets</a></p>}>
         <Switch>
+          <Match when={kind === "notes" && asset() === "0"}>
+            <p class="empty">This pool accepts private payments. Its verifier does not settle swaps.</p>
+            <Show when={shown()} fallback={<Go of={show} name="Show my notes" />}>
+              <PrivatePayment assets={assets()} session={session} pool={asset()} />
+            </Show>
+          </Match>
           <Match when={kind === "notes" && !trade()}>
             <p class="empty">Private orders are unavailable on {chain.network()?.name}. <Show when={chain.network()?.flow}>This account needs an L1 proof for private swaps.</Show></p>
             <a href="#/network/node">Choose another node</a>
           </Match>
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
+          <Match when={way() === "pay"}>
+            <Show when={shown()} fallback={<Go of={show} name="Show my notes" />}>
+              <PrivatePayment assets={assets()} session={session} pool={asset()} />
+            </Show>
+          </Match>
           <Match when={way() === "tabs"}><StreamingTabs chain={chain} session={session} /></Match>
           <Match when={way() === "add"}><Add session={session} /></Match>
           <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
@@ -432,5 +451,34 @@ function Receive(p: { session: Session; hand: Hand }) {
     <p class="fine">Give each payer an address of its own. Nothing in two of your addresses says that they are of one wallet.</p>
     <Do session={p.session} hand={p.hand} needs={false}><Go of={make} name="New address" busy="Making it…" /></Do>
     <Show when={address()}>{a => <><CopyButton text={a()} name="Copy shielded address" /><details><summary>Address for one payer</summary><p class="code">{a()}</p><small>{size(a().length / 2)}</small></details></>}</Show>
+  </div>;
+}
+
+function PrivatePayment(p: { session: Session; assets: { id: string; amount: bigint }[]; pool: string | null }) {
+  const [asset, setAsset] = createSignal(""), [amount, setAmount] = createSignal(""), [address, setAddress] = createSignal("");
+  const selected = () => p.assets.find(a => a.id === asset());
+  const enough = () => /^[1-9][0-9]{0,19}$/.test(amount()) && BigInt(amount()) <= (selected()?.amount ?? 0n);
+  const merge = doing(() => p.session.act(l => l.mergeNotes(asset())));
+  const pay = doing(async () => {
+    const done = await p.session.act(l => l.payNote(asset(), BigInt(amount()), address()));
+    setAddress("");
+    setAmount("");
+    return done;
+  });
+  return <div class="form">
+    <Show when={p.assets.length} fallback={<p>No spendable private notes yet.</p>}>
+      <label class="field">Asset and available balance
+        <select value={asset()} onChange={e => setAsset(e.currentTarget.value)}>
+          <option value="">Choose an asset</option>
+          <For each={p.assets}>{a => <option value={a.id}>{money(a.id, a.amount, p.pool)}</option>}</For>
+        </select>
+      </label>
+      <Field name="Amount" numeric value={amount()} set={setAmount} unit={asset() === "0" ? "lamports" : "base units"} />
+      <Field name="Recipient’s shielded address" area value={address()} set={setAddress} />
+      <Go of={pay} name="Review payment" disabled={!enough() || !address().trim()} />
+      <Show when={selected() && (p.session.view()?.notes.filter(n => !n.spent && n.asset === asset()).length ?? 0) > 2}>
+        <Go of={merge} name="Merge notes of this asset" quiet />
+      </Show>
+    </Show>
   </div>;
 }

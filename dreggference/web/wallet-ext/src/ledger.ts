@@ -1131,19 +1131,38 @@ export class Ledger {
   async #outOfNotes(
     id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, needed: bigint,
     request: (of: NonNullable<NodeState["of"]>, avoid: string[]) => Record<string, unknown>,
+    asset = "0",
   ): Promise<{ s: NodeState & { of: NonNullable<NodeState["of"]> }; p: Record<string, unknown> }> {
     const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
-    let s = await this.#ensureCoverable(id, node, n, s0, "0", needed, avoid);
+    let s = await this.#ensureCoverable(id, node, n, s0, asset, needed, avoid);
     for (let retry = 0; ; retry++) {
       try { return { s, p: await this.#withNotes(s.of, () => this.wallet.approve(request(s.of, avoid))) }; }
       catch (e) {
         if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
-        const next = await this.#mergeOne(id, node, n, s, "0", avoid, `Merging notes (${retry + 1}) before sending…`);
+        const next = await this.#mergeOne(id, node, n, s, asset, avoid, `Merging notes (${retry + 1}) before sending…`);
         if (!next) throw e;
         s = next;
       }
     }
   }
+  /** Confidential transfer, with an explicit u64 asset and base-unit amount. */
+  payNote(asset: string, amount: bigint, address: string): Promise<Entry> {
+    return this.#do("Send private notes", async id => {
+      const { node, n } = await this.#pinned(), s = await this.#shielded(node, n);
+      if (!/^(0|[1-9][0-9]{0,19})$/.test(asset) || BigInt(asset) >= 1n << 64n || amount <= 0n) throw new Error("Invalid asset or amount.");
+      if (s.of.asset !== "0" && asset !== "0" && s.of.asset !== asset) throw new Error("This pool does not hold that asset.");
+      const to = address.trim();
+      if (!/^[0-9a-f]+$/i.test(to) || to.length % 2) throw new Error("Paste a shielded payment address.");
+      const { p } = await this.#outOfNotes(id, node, n, s, amount, (of, avoid) => ({
+        shieldedPay: { of, asset, lamports: String(amount), to, avoid },
+      }), asset);
+      const payout = p.payout as { commitment: string };
+      await node.desk("/renew", { spend: p.spend, kept: payout, rest: p.change });
+      const after = await this.#afterRenew(node, n, String(p.nullifier), payout.commitment);
+      return { seq: this.#checked(n, after)!.seq, detail: `Sent ${amount} base units of asset ${asset}.` };
+    });
+  }
+
   /** Lamports of a note to an address on L1, without a word on whose they were. */
   exit(to: string, lamports: bigint): Promise<Entry> {
     return this.#do("Shielded exit", async id => {

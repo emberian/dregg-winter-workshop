@@ -3889,14 +3889,38 @@ impl Work {
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &spend.made[0])?;
                 recorded(Some(rest), &spend.made[1])?;
-                fresh(env, self, notes, &spend, 0, &renew_binding(&notes.scope()))?;
-                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
+                let account = vk_account(self.batch.ledger(), &p.notes)?;
+                let salt = [account.nonce, RENEW_SALT, 0, 0];
                 let (made, nfs) = (spend.made, spend.nullifiers);
-                let m = notes.renewed(spend, salt, self.slot())?;
-                let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(m.after, made, vec![kept.clone(), rest.clone()]);
+                let binding = renew_binding(&notes.scope());
+                let (after, proof) = if p.shielded.is_masp() {
+                    if !env.proved || env.code_below().is_err() || account.vk != wide(&private_notes::masp_vk(&p.shielded)?) {
+                        return Err("the notes account is not registered under this MASP program".into());
+                    }
+                    if nfs.iter().any(|nf| self.is_spent(nf)) || !notes.anchors().contains(&spend.anchor) {
+                        return Err("spent MASP note or expired anchor".into());
+                    }
+                    spend.check_machine(&notes.scope(), (&[0; 32], 0), &binding)?;
+                    let place = panzk_zkvm::solana_squared::step::closing::Place {
+                        nonce: account.nonce, tx: tx_of(&salt, &[], [p.notes].into_iter()),
+                        inst: env.inst, key: p.notes, slot: self.slot(),
+                    };
+                    let m = notes.renewed(spend.clone(), salt, place.slot)?;
+                    let seed = env.seed(b"masp-renew/v1", &[&spend.to_bytes(), &account.nonce.to_le_bytes()]);
+                    let (view, leg) = private_notes::masp_renew(notes.view(), &p.shielded, place, salt, &spend, &m.leg.routed, seed)?;
+                    if view.commitment() != m.after.commitment() {
+                        return Err("MASP renewal disagrees with the note archive".into());
+                    }
+                    (m.after, leg.proof()?)
+                } else {
+                    fresh(env, self, notes, &spend, 0, &binding)?;
+                    let m = notes.renewed(spend, salt, self.slot())?;
+                    (m.after, Proof::Shielded(Box::new(m.leg)))
+                };
+                let legs = vec![leg(p.notes, after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
+                self.notes_made(after, made, vec![kept.clone(), rest.clone()]);
                 self.spent(&p.shielded, nfs);
-                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![proof])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
             }
             MempoolAction::ShieldedConsolidate { kept, .. } => {

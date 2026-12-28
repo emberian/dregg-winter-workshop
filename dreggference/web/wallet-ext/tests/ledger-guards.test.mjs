@@ -103,7 +103,7 @@ function harness(t, opts = {}) {
         data_hex: tape(net.batches[seq] ?? []),
       });
     }
-    if (opts.desk && init?.body && pathname.startsWith("/payword-")) {
+    if (opts.desk && init?.body && (pathname.startsWith("/payword-") || pathname === "/renew")) {
       return say(await opts.desk(pathname, JSON.parse(init.body)));
     }
     if (pathname === "/submit") {
@@ -411,4 +411,31 @@ test("a streamed payment posts two proofs, never the private tick or refund witn
     ["/payword-open", { spend: "01", changeRecord: { commitment: "02" } }],
     ["/payword-settle", { settlement: "03", payeeRecord: { commitment: paid } }],
   ]);
+});
+
+test("private transfers retain a large asset id in the wallet and post only renewal records", async t => {
+  const of = { account: ANA, asset: "0", leaves: [], spent: [], records: [] };
+  const asset = ((1n << 63n) + 7n).toString(), paid = h(32, "f1"), change = h(32, "f2"), nf = h(32, "c1");
+  const payments = [];
+  const { ledger, net } = harness(t, {
+    state: { l1Proved: true, of },
+    approveOverride({ shieldedPay }) {
+      assert.equal(shieldedPay.asset, asset);
+      assert.equal(shieldedPay.lamports, "401");
+      assert.equal(shieldedPay.to, ME);
+      return { nullifier: nf, spend: "ab", payout: { commitment: paid }, change: { commitment: change } };
+    },
+    async desk(path, body) {
+      payments.push([path, body]);
+      of.leaves.push(paid, change);
+      of.spent.push(nf);
+      return {};
+    },
+  });
+  await ledger.payNote(asset, 401n, ME);
+  assert.deepEqual(payments, [["/renew", { spend: "ab", kept: { commitment: paid }, rest: { commitment: change } }]]);
+  of.asset = "7";
+  await assert.rejects(ledger.payNote(asset, 401n, ME), /does not hold/);
+  await assert.rejects(ledger.payNote(String(1n << 64n), 401n, ME), /Invalid asset/);
+  assert.equal(net.approves, 1);
 });

@@ -1,0 +1,3 @@
+masp-private-payments	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	masp_private_payment_preserves_asset_and_change	light	-	--nocapture
+masp-private-payments	panzk-ledger	lib	-	masp_terms_and_marked_bound_key_disjoint_from_legacy_pool5	light	-	--nocapture
+masp-private-payments	solana-squared-runtime	lib	-	masp_renewal_binds_place_and_archive	heavy	-	--nocapture

@@ -106,6 +106,12 @@ impl MaspTerms {
         Self::from_digests(key, small.digest(), wide.digest())
     }
 
+    /// A D12-only registration. A future wide pool has its own terms and key.
+    pub fn small(key: &ShieldedKey, small: &Descriptor) -> Result<Self, StepError> {
+        let disabled = [u64::from_le_bytes(*b"D12_ONLY"), 0, 0, 0];
+        Self::from_digests(key, small.digest(), disabled)
+    }
+
     pub fn commitment(&self) -> Root {
         chain(&[
             [TAG_MASP_LEG, NATIVE, START_DEPTH as u64, MAX_DEPTH as u64],
@@ -308,7 +314,27 @@ impl MaspLegCandidate {
         small: &Descriptor,
         wide_desc: &Descriptor,
     ) -> Result<Self, StepError> {
-        let terms = MaspTerms::new(key, small, wide_desc)?;
+        Self::with_terms(before, place, op, spend, runs, small, MaspTerms::new(key, small, wide_desc)?)
+    }
+
+    /// The installed pool5 shape covers D12. Keep the unavailable D20 name
+    /// disjoint from it. The D12 capacity check is shared by both constructors.
+    pub fn prepare_small(
+        before: &View,
+        key: &ShieldedKey,
+        place: Place,
+        op: MaspSpendOp,
+        spend: &Spend,
+        runs: &[GlobalSpend],
+        small: &Descriptor,
+    ) -> Result<Self, StepError> {
+        let terms = MaspTerms::small(key, small)?;
+        Self::with_terms(before, place, op, spend, runs, small, terms)
+    }
+
+    fn with_terms(
+        before: &View, place: Place, op: MaspSpendOp, spend: &Spend, runs: &[GlobalSpend], small: &Descriptor, terms: MaspTerms,
+    ) -> Result<Self, StepError> {
         let cap: u32 = 1u32 << (2 * POOL5_QUAD_DEPTH);
         if before.notes.shape().0 > cap - 3 {
             return Err(StepError::Refused);

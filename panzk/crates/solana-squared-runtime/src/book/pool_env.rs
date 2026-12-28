@@ -94,16 +94,28 @@ impl PoolEnv {
         let pool: [u8; 32] = decode_hex_exact("pool_address_hex", &g.pool_address_hex)?;
         let notes_address = decode_hex_exact("notes_address_hex", &g.notes_address_hex)?;
         let terms = Terms { fee: Rate { parts: g.pool_fee_parts, cap: LIMIT }, transfer: Rate { parts: 0, cap: 0 } };
+        // The public venue's quote asset does not select the verifier of the
+        // private notes account. Read the registration from the pinned genesis.
+        let mut shielded = ShieldedKey {
+            asset: g.usd_asset,
+            pool: solana_key(&pool),
+            slack: g.shielded_slack,
+            floor: g.shielded_floor,
+            epoch_slots: g.epoch_slots,
+            out: Some(g.way_out()?),
+        };
+        if !shielded.on_l1()
+            && let Some(account) = m.genesis_ledger()?.get(&key_of(&notes_address)).and_then(Account::as_vk)
+            && account.vk != wide(&vk_of(&VkDesc::Shielded(shielded)))
+        {
+            let candidate = ShieldedKey::masp(shielded.pool, shielded.slack, shielded.floor, shielded.epoch_slots, shielded.out);
+            if account.vk == wide(&private_notes::masp_vk(&candidate)?) {
+                shielded = candidate;
+            }
+        }
         Ok(Some(PoolEnv {
             amm: PoolKey { terms, asset: g.usd_asset },
-            shielded: ShieldedKey {
-                asset: g.usd_asset,
-                pool: solana_key(&pool),
-                slack: g.shielded_slack,
-                floor: g.shielded_floor,
-                epoch_slots: g.epoch_slots,
-                out: Some(g.way_out()?),
-            },
+            shielded,
             pool: key_of(&pool),
             notes: key_of(&notes_address),
             notes_address,

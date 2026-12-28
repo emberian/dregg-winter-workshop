@@ -450,6 +450,10 @@ name = "studio-move-emit"
 root = "StudioMoveEmit"
 
 [[lean_exe]]
+name = "masp-leg-emit"
+root = "PanZk.Zkvm.MaspLegEmit"
+
+[[lean_exe]]
 name = "ssq-reverse-order-emit"
 root = "SsqReverseOrderEmit"
 
