@@ -15,6 +15,7 @@ use panzk_zkvm::solana_squared::{
     shielded_note::{pending_leaf, pending_root},
     step::{
         BatchZk, Keys, claims::{self, ClaimBundle}, fold,
+        span::recursive::mosaic::portfolio_kv::BoundSetRegistration,
         closing::{Place as LegPlace, ProvenLeg, Shown as ClosingShown, pool5_shield::{ShieldBook, WrappedShieldBook}},
     },
 };
@@ -327,6 +328,7 @@ pub struct BoundFunding {
 enum Receiver<'a> {
     Direct(&'a ShieldBook),
     Wrapped(&'a WrappedShieldBook),
+    Set(&'a ShieldBook, &'a BoundSetRegistration<'a>),
 }
 
 impl BoundFunding {
@@ -350,6 +352,20 @@ impl BoundFunding {
         Self::build(Receiver::Wrapped(book), inst, pre, payer, signer, account, before, pays, address_hex, seed)
     }
 
+    /// Credit a pre-registered program set that names this exact Shield
+    /// child first. The set's other programs are installed by the receiver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_set(
+        book: &ShieldBook, set: &BoundSetRegistration<'_>, inst: Root, pre: &Ledger, payer: Root,
+        signer: &Keys, account: Root, before: &Shielded, pays: [u64; 2], address_hex: &str, seed: [u8; 32],
+    ) -> Result<Self, String> {
+        Self::build(Receiver::Set(book, set), inst, pre, payer, signer, account, before, pays, address_hex, seed)
+    }
+
+    pub fn prove_set(&self, book: &ShieldBook, set: &BoundSetRegistration<'_>, entropy: [u8; 32]) -> Result<ProvenLeg, String> {
+        book.prove_set(set, &self.after.key, *self.batch.instance(), self.claim()?, self.heap.clone(), entropy).map_err(why)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         book: Receiver<'_>, inst: Root, pre: &Ledger, payer: Root, signer: &Keys,
@@ -360,6 +376,7 @@ impl BoundFunding {
         let bound = match book {
             Receiver::Direct(b) => b.key(k),
             Receiver::Wrapped(b) => b.key(k),
+            Receiver::Set(b, set) => b.set_key(k, set),
         }.map_err(why)?.bound_vk();
         if payer == account || pay.vk != wide(&signer.vk()) || receive.vk != wide(&bound)
             || receive.commitment != wide(&before.commitment()) || before.scope() != amm::scope(&inst, &account)
@@ -379,28 +396,7 @@ impl BoundFunding {
         let mut batch = Batch::new(inst, pre);
         batch.tick();
 
-        // Same derivation and record format as Work::faucet_pays. The
-        // signature here is over the actual Step leg at the ticked slot.
-        let to = Payee(decode_hex_exact("a payment address", address_hex)?);
-        let mut notes = Vec::new();
-        let mut records = Vec::new();
-        for (i, (asset, n)) in [NATIVE, k.asset].into_iter().zip(pays).enumerate() {
-            let m = digest50_framed(b"solana-squared.faucet-note/v1", &[&seed, &[i as u8]]);
-            let (note, r) = amm::pay_to(&to, asset, n, m[..32].try_into().expect("32 bytes"))?;
-            records.push(ShieldedRecordWire {
-                commitment_hex: hex::encode(r.cm),
-                leaf_index: u64::from(before.notes()) + i as u64,
-                ciphertext_hex: hex::encode(&r.kem[..]),
-                body_hex: hex::encode(r.body),
-                sealed_hex: None,
-            });
-            notes.push(note);
-        }
-        let records = records.try_into().map_err(|_| "expected two payment records")?;
-        let salt = amm::shield_salt(&notes, pay.nonce);
-        let keys = vec![payer, account];
-        let tx = tx_of(&salt, &[], keys.iter().copied());
-        let made = before.shield(notes, pay.nonce, Opening { exits: vec![], keys }, slot)?;
+        let (made, records, salt, tx) = Self::payment(before, payer, account, pay.nonce, slot, pays, address_hex, seed)?;
         if made.moved != [a, b] {
             return Err("different Shield amounts".into());
         }
@@ -413,6 +409,7 @@ impl BoundFunding {
         match book {
             Receiver::Direct(b) => b.execute(k, inst, &claim, heap.clone()),
             Receiver::Wrapped(b) => b.execute(k, inst, &claim, heap.clone()),
+            Receiver::Set(b, set) => b.execute_set(set, k, inst, &claim, heap.clone()),
         }.map_err(why)?;
 
         let moves = Moves { lamports: -a, asset: k.asset, amount: -b };
@@ -433,6 +430,37 @@ impl BoundFunding {
             #[cfg(test)]
             transaction,
         })
+    }
+
+    /// Build the two addressed notes before signing. A recorder can
+    /// prepare the next program's input from the resulting frontier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn payment(
+        before: &Shielded, payer: Root, account: Root, nonce: u64, slot: u64,
+        pays: [u64; 2], address_hex: &str, seed: [u8; 32],
+    ) -> Result<(amm::Made, [ShieldedRecordWire; 2], Root, Root), String> {
+        // Same derivation and record format as Work::faucet_pays.
+        let to = Payee(decode_hex_exact("a payment address", address_hex)?);
+        let mut notes = Vec::new();
+        let mut records = Vec::new();
+        for (i, (asset, n)) in [NATIVE, before.key.asset].into_iter().zip(pays).enumerate() {
+            let m = digest50_framed(b"solana-squared.faucet-note/v1", &[&seed, &[i as u8]]);
+            let (note, r) = amm::pay_to(&to, asset, n, m[..32].try_into().expect("32 bytes"))?;
+            records.push(ShieldedRecordWire {
+                commitment_hex: hex::encode(r.cm),
+                leaf_index: u64::from(before.notes()) + i as u64,
+                ciphertext_hex: hex::encode(&r.kem[..]),
+                body_hex: hex::encode(r.body),
+                sealed_hex: None,
+            });
+            notes.push(note);
+        }
+        let records = records.try_into().map_err(|_| "expected two payment records")?;
+        let salt = amm::shield_salt(&notes, nonce);
+        let keys = vec![payer, account];
+        let tx = tx_of(&salt, &[], keys.iter().copied());
+        let made = before.shield(notes, nonce, Opening { exits: vec![], keys }, slot)?;
+        Ok((made, records, salt, tx))
     }
 
     fn claim(&self) -> Result<&Claim, String> {

@@ -388,6 +388,9 @@ fn frozen_span_reader_stops_at_the_certified_state() {
     assert!(unsigned.contains("batch 4: no stake-certified header"), "{unsigned}");
 }
 
+#[path = "da_bound_set.rs"]
+mod bound_set;
+
 #[path = "da_shield_span.rs"]
 mod shield_span;
 

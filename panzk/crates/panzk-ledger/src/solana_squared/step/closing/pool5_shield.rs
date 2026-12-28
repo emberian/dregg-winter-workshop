@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Candidate lane 18 for the D12 two-note Shield program. Its four terms are
 //! the original v5 digest. The wrapper commits to these terms and the inner
-//! descriptor. Only the distinct wrapped Bound key goes on the Step account.
+//! descriptor. A receiver can also register Shield as the first member of a BoundSet.
 //! The transparent proof stays with the local closing prover.
 
 use std::sync::OnceLock;
@@ -13,7 +13,7 @@ use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, State
 use crate::solana_squared::shielded_amm::ShieldedKey;
 use crate::solana_squared::step::{
     FUEL, LIMIT, Root, StepError, last_wire::{LastOpening, LastWireProof}, short,
-    span::recursive::mosaic::portfolio_kv::{RvCfgWrapper, sdk::hash::wrap_terms},
+    span::recursive::mosaic::portfolio_kv::{BoundSetRegistration, RvCfgWrapper, sdk::hash::wrap_terms},
 };
 use crate::verifier_machine::Descriptor;
 
@@ -112,6 +112,32 @@ impl ShieldBook {
     }
 
     /// Check against the receiver's own v5 key and the actual Step claim.
+    /// A sender checks the asset and the entire first member before
+    /// signing. The receiver pins the outer descriptor at registration.
+    pub fn set_key(&self, key: &ShieldedKey, set: &BoundSetRegistration<'_>) -> Result<ProvenKey, StepError> {
+        let raw = self.key(key)?;
+        let first = set.member(0).ok_or(StepError::Refused)?;
+        if set.key().asset != raw.asset || first.name != SHAPE_NAME || first.entry != 0 || first.args != raw.terms {
+            return Err(StepError::Refused);
+        }
+        Ok(set.key().clone())
+    }
+
+    pub fn execute_set(&self, set: &BoundSetRegistration<'_>, key: &ShieldedKey, inst: Root, claim: &Claim, heap: Vec<u64>)
+        -> Result<SemExecution, StepError>
+    {
+        self.execute_as(self.set_key(key, set)?, key, inst, claim, heap)
+    }
+
+    pub fn prove_set(&self, set: &BoundSetRegistration<'_>, key: &ShieldedKey, inst: Root, claim: &Claim, heap: Vec<u64>, seed: [u8; 32])
+        -> Result<ProvenLeg, StepError>
+    {
+        let run = self.execute_set(set, key, inst, claim, heap)?;
+        let inner_seed = blake3::derive_key("ssq BoundSet Shield inner proof v1", &seed);
+        let inner = LastWireProof::of(self.book, run, LastOpening::ROOM, &room(), inner_seed)?;
+        set.wrap_leg(&inst, claim, 0, &inner, seed)
+    }
+
     /// The proof supplies neither the program, the shape list nor the room.
     pub fn verify(&self, key: &ShieldedKey, inst: Root, claim: &Claim, leg: &ProvenLeg) -> Result<(), StepError> {
         self.verify_as(self.key(key)?, inst, claim, leg, 0, &room())
