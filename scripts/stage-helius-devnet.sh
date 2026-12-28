@@ -193,6 +193,8 @@ PLAYWRIGHT_SHOTS="${PLAYWRIGHT_SHOTS:-}"
 # The seconds that an act of the visitor's test may take, apart from what waits for Solana to check a proof, and the acts that `acts` tests.
 VISITOR_LIMIT="${SSQ_VISITOR_LIMIT:-60}"
 ACTS="${SSQ_ACTS:-launch studio agent}"
+# What the agent has that a new network begins with, out of the payer's purse. 0: none.
+AGENT_LAMPORTS="${SSQ_AGENT_LAMPORTS:-200000000}"
 # The two browser gates import TypeScript and Vite 7: Node 22.18 or later, and `npm ci` done in dreggference/web beside the scripts.
 NODE_BIN="${SSQ_NODE:-node}"
 
@@ -204,7 +206,7 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   deploy        From nothing to a staged network that passed its gates: files of the release, network,
-                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, bounty, journey, maker, visitor and acts. What is
+                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, bounty, journey, agent, maker, visitor and acts. What is
                 done is not done again, so after a break the same command goes on. It never swaps.
                 What follows `--` goes to `bootstrap`.
   teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` all SOL
@@ -237,6 +239,7 @@ Subcommands:
                 on a network that runs, it opens the next once the last bounty was taken.
   maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
                 places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
+  agent         Make an agent that nobody has the key of, with SSQ_AGENT_LAMPORTS (default 0.2 SOL), for visitors to write to.
   refill        Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the key
                 SSQ_REFILL_KEY, within SSQ_REFILL_LAMPORTS_A_DAY in any 24 hours. `swap` writes it down as a timer,
                 `solana2-refill.timer`, and does not switch it on.
@@ -1699,6 +1702,15 @@ check_staged_page() {
   check_gate_tools
   gate_identity "$WEB_TAG" | cmp -s - "$NET_DIR/.stage-id" || die "restart stage with the selected release"
   check_front "$STAGE_BIND_ADDR" "$STAGE_FAUCET_ADDR" "$STAGE_EXPLORER_ADDR"
+}
+
+cmd_agent() {
+  [[ "$AGENT_LAMPORTS" =~ ^[0-9]{1,12}$ ]] || die "SSQ_AGENT_LAMPORTS is a number of lamports"
+  if [[ "$AGENT_LAMPORTS" == 0 ]]; then note "no agent is made: SSQ_AGENT_LAMPORTS is 0"; return; fi
+  local args=("$BIN" seed-demo --dir "$NET_DIR" --manifest "$NET_DIR/network.toml" --payer-key "$NET_DIR/keys/payer.key" --agent-lamports "$AGENT_LAMPORTS" --seed-flow-maker false)
+  if [[ "$EXECUTE" != 1 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
+  ( set -a; source "$NET_DIR/node.env"; set +a; "${args[@]}" )
+  is_done agent
 }
 
 cmd_visitor() {
@@ -3482,6 +3494,7 @@ cmd_deploy() {
   step bounty cmd_bounty
   # Before the maker stands: the journey's two orders are each other's, and a third would be summed with them.
   if was_done journey; then note "== journey: done before"; else step journey cmd_journey; fi
+  if was_done agent; then note "== agent: done before"; else step agent cmd_agent; fi
   step maker cmd_maker
   if [[ "$EXECUTE" == 1 ]] && cmp -s "$NET_DIR/.stage-id" "$NET_DIR/.visitor-ok"; then
     note "== visitor: this release passed before"
@@ -3679,6 +3692,7 @@ case "$SUBCMD" in
   unstage)    cmd_unstage ;;
   seed)       cmd_seed ;;
   maker)      cmd_maker ;;
+  agent)      cmd_agent ;;
   bounty)     cmd_bounty ;;
   refill)     cmd_refill ;;
   journey)    cmd_journey ;;
