@@ -2,7 +2,7 @@
 //! Optional collection at the HTTP node. Only /swap/keeper enters here. Strip
 //! the opening before submitting the ordinary encrypted order. In a later
 //! batch submit the same proof as the owner, without changing the clearing.
-use super::{MempoolAction, NetworkManifest, Reply, RpcRequest, Server, StatusCode, aside, flow_self_settle_action, parse, refuse, set, swap_action};
+use super::{MempoolAction, NetworkManifest, Reply, RpcRequest, Server, StatusCode, aside, flow_self_settle_action, parse, refuse, set, swap_action, WsEvent};
 use crate::{book::PoolEnv, config::write_private, flow_claim};
 use panzk_zkvm::solana_squared::{flow_keeper::KeeperFillCap, shielded_amm};
 use serde::{Deserialize, Serialize};
@@ -92,10 +92,12 @@ impl Pending {
 
 impl Collection {
     pub(super) async fn run(self: Arc<Self>, server: Arc<Server>) {
-        let mut stop = server.stop.clone();
+        let (mut stop, mut told) = (server.stop.clone(), server.ws.subscribe());
         loop {
+            // An order clears in a batch, so a batch is when to look: its owner waits for the payout. The pause is for what was missed or refused.
             tokio::select! {
                 () = set(&mut stop) => return,
+                () = batch(&mut told) => {}
                 () = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             let jobs = self.pending.jobs.lock().unwrap().clone();
@@ -119,6 +121,19 @@ impl Collection {
                 let r = server.act("/flow-settle", bytes, flow_self_settle_action).await;
                 if r.status().is_success() { self.pending.forget(&cm, receipt); }
             }
+        }
+    }
+}
+
+/// Until this node has another certified batch, or has said more than was heard here.
+async fn batch(told: &mut tokio::sync::broadcast::Receiver<WsEvent>) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match told.recv().await {
+            Ok(WsEvent::BatchCertified { .. }) | Err(RecvError::Lagged(_)) => return,
+            Ok(_) => {}
+            // Nobody says anything any more.
+            Err(RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
 }
@@ -185,6 +200,26 @@ impl Server {
 mod tests {
     use super::*;
     use crate::net::{CoreCmd, swap::Desk};
+
+    /// A batch wakes the collector at once, and so does having missed some; nothing else that the node says does.
+    #[tokio::test]
+    async fn a_batch_wakes_the_collector() {
+        async fn wakes(told: &mut tokio::sync::broadcast::Receiver<WsEvent>) -> bool {
+            tokio::time::timeout(Duration::from_millis(100), batch(told)).await.is_ok()
+        }
+        let (tx, mut told) = tokio::sync::broadcast::channel(2);
+        let certified = |seq| WsEvent::BatchCertified { seq, post_state_hex: String::new(), zoda_hex: String::new() };
+        let _ = tx.send(WsEvent::WatchtowerAlert { kind: "a".into(), detail: "b".into() });
+        assert!(!wakes(&mut told).await);
+        let _ = tx.send(certified(7));
+        assert!(wakes(&mut told).await && !wakes(&mut told).await);
+        for n in 0..5 {
+            let _ = tx.send(certified(n));
+        }
+        assert!(wakes(&mut told).await, "it was behind");
+        drop(tx);
+        while wakes(&mut told).await {}
+    }
 
     #[tokio::test]
     async fn swap_local_queue_refusal_allows_one_later_delivery_of_the_same_keeper_order() {
