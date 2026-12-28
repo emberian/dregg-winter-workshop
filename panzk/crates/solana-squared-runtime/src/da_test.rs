@@ -231,7 +231,8 @@ fn span_network(dir: &Path, circuit: Address) -> crate::cli::GeneratedCluster {
         tickets: 0,
         relays: Some(0),
         slot_len: 1,
-        execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
+        // Only a custody room names the Solana chain that the span proof opens.
+        execution: L1ExecutionKind::in_room(format!("custody:{}", hex::encode(circuit))),
         ..KeygenOptions::new(dir.join("net"))
     }).unwrap()
 }
@@ -449,7 +450,7 @@ fn frozen_custody_span_from_certified_stripes() {
                 assert!(a.exits.is_empty());
                 let s = settlement(&quorum, &shares, &inst, &a, &before).unwrap().unwrap();
                 parts.push(Part::of(s, &a).unwrap());
-                children.push(a.tape.prove_child("small", [seq as u8 + 1; 32]).unwrap());
+                children.push(a.tape.prove_child("open", [seq as u8 + 1; 32]).unwrap());
 
                 replies.push(certified_reply(&m, &made.keys_dir, &h, &coded));
                 state = a.after;
