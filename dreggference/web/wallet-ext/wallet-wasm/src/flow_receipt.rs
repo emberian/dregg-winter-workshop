@@ -51,7 +51,7 @@ record! {
 
 // Open the frontier as View::flow_pending_base does. The siblings to the
 // left of the next leaf are independent of the value we insert there.
-fn base(of: &Shielded, reserve: [u64; 2]) -> Option<Digest> {
+pub(super) fn base(of: &Shielded, reserve: [u64; 2]) -> Option<Digest> {
     let mut tree = (*of.tree()?).clone();
     let (next, _) = tree.insert([1; 32])?;
     let mut left = Vec::new();

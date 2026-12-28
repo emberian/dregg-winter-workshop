@@ -173,15 +173,24 @@ record! {
 }
 
 impl PendingProof {
-    fn check(&self, pins: &Pins, address: Hex<32>, escrow: [u8; 32], clear: &FlowClear) -> Result<(), String> {
+    fn check(&self, pins: &Pins, of: &Shielded, escrow: [u8; 32], clear: &FlowClear) -> Result<Hex<50>, String> {
         use crate::engine::shielded_note::{nullifiers_commitment_of_shown, pending_growing, pending_leaf, words};
-        if self.account.at() != address.0 {
+        if self.account.at() != of.account.0 {
             return Err("The clearing is for another account.".into());
         }
         let anchor = pinned(pins.anchor, "committee")?;
+        if crate::light::anchor(&anchor.0)?.instance != pinned(pins.vault, "vault")? {
+            return Err("The clearing is for another vault.".into());
+        }
         let account = self.account.verify(&anchor.0, &self.package.0, None, None)?;
+        if account.under.as_ref().map(|x| x.0.as_slice()) != Some(&of.key().digest()[..32]) {
+            return Err("Another shielded account key.".into());
+        }
+        if SYNC.with_borrow(|cache| cache.seen.iter().any(|(a, k, seq)| *a == anchor && *k == of.account && *seq > account.seq.0)) {
+            return Err("The clearing predates the last verified notes.".into());
+        }
         let root = account.commitment.ok_or("No certified shielded account commitment.")?;
-        nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
+        let nfs = nullifiers_commitment_of_shown(&self.notes.0, &words(root.0.first_chunk().unwrap()))
             .ok_or("The node did not open the certified account.")?;
         let mut leaves = Vec::with_capacity(self.entries.len());
         let mut last = [0; 32];
@@ -199,7 +208,13 @@ impl PendingProof {
         if !found || !self.notes.0.starts_with(&growing) {
             return Err("The certified account has no matching pending payout.".into());
         }
-        Ok(())
+        Ladder::starting(0).absorb(&[of.spent.iter().map(|nf| nf.0).collect()], &nfs)?;
+        // Per-leg accounts carry no rounding reserve. Recompute the
+        // frontier before relying on a change or an absent credit.
+        if of.key().on_l1() && receipt::base(of, [0; 2]) != Some(self.base.0) {
+            return Err("The leaves differ from the certified account.".into());
+        }
+        Ok(root)
     }
 }
 
@@ -513,6 +528,7 @@ pub struct SelfSettlePlan {
     // SSQSELF1 uses the high bit of the profile index for a proof
     // checked on Solana. Approve exactly the byte sent to the worker.
     profile_idx: u8,
+    predecessor: Hex<50>,
     scope: [u8; 32],
     money: [u8; 32],
     goods: [u8; 32],
@@ -523,9 +539,10 @@ pub struct SelfSettlePlan {
 impl SelfSettlePlan {
     pub fn shown(&self) -> Digest {
         digest50(
-            b"solana2-wallet.flow-self-settle/v1",
+            b"solana2-wallet.flow-self-settle/v2",
             &[
                 &self.scope,
+                &self.predecessor.0,
                 &self.public.escrow_cm.0,
                 &self.public.money_record.commitment.0,
                 &self.public.goods_record.commitment.0,
@@ -1135,8 +1152,24 @@ impl SelfSettle {
             .ok_or("Clearing does not match the pinned ladder.")?;
         let (money_asset, goods_asset) = (note_asset(0), note_asset(self.of.asset.0));
         let escrow_cm = cap.escrow(&money_asset, &goods_asset).commitment();
-        self.pending.check(pins, self.of.account, escrow_cm, &clear)?;
+        let predecessor = self.pending.check(pins, &self.of, escrow_cm, &clear)?;
+        if !self.of.spent.windows(2).any(|pair| pair[0] == self.nullifier && self.second_nullifier.is_none_or(|nf| pair[1] == nf)) {
+            return Err("The account has not spent these order inputs together.".into());
+        }
         let paid = cap.mint(&clear, &money_asset, &goods_asset).ok_or("Clearing does not settle this escrow.")?;
+        if self.of.key().on_l1() {
+            let mine = self.of.mine(keys, &scope);
+            let input = |nf| mine.iter().find(|m| m.nullifier == nf && m.owned.note.asset_id == note_asset(order.give))
+                .cloned().ok_or("Missing the original order input.");
+            let pick = Pick { first: input(self.nullifier.0)?, second: self.second_nullifier.map(|nf| input(nf.0)).transpose()? };
+            let left = pick.total()?.checked_sub(self.amount.0).ok_or("The inputs do not cover the order.")?;
+            let (_, back) = fresh.change(order.give, left)?;
+            let change = back.ok_or("Missing change record.")?.commitment;
+            if self.of.leaves.iter().filter(|cm| **cm == change).count() != 1
+                || [paid.money, paid.goods].iter().any(|n| self.of.leaves.contains(&Hex(n.commitment()))) {
+                return Err("Missing or duplicate change, or a payout already exists.".into());
+            }
+        }
         let mut money_record: Record = base_record.clone().into();
         money_record.commitment = Hex(paid.money.commitment());
         money_record.sealed = Some(Bytes(seal_flow_amount(&paid.money)?.to_vec()));
@@ -1158,7 +1191,8 @@ impl SelfSettle {
             title: "Self-settle a cleared shielded flow order",
             effects,
             public,
-            profile_idx: self.of.profile as u8 | ((self.of.exit.as_ref().is_some_and(|e| e.legs) as u8) << 7),
+            profile_idx: self.of.profile as u8 | (u8::from(self.of.key().on_l1()) << 7),
+            predecessor,
             scope,
             money: money_asset,
             goods: goods_asset,

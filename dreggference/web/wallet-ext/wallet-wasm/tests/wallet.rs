@@ -922,6 +922,50 @@ fn swap(of: &Value) -> Value {
     json!({ "submitFlowOrder": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
 }
 
+// A signed test opening for an isolated pending row. Use the exact
+// nullifier pair and change from the wallet spend. This fixture does
+// not claim that the clearing program admitted that order.
+fn waiting_for_owner(mut of: Value, spend: &solana2_prover::shielded_spend::Spend, clear: FlowClear, legs: bool) -> (Value, Value) {
+    use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
+    use dsig_solana_wire::ledger_run::ZERO;
+    use solana2_wallet::engine::{global_nullifiers::GlobalArchive, shielded_note::{ShieldedKey, WayOut, pending_growing, pending_leaf}};
+    let key = ShieldedKey {
+        asset: 7, pool: solana2_wallet::engine::solana_key(&[0xb0; 32]), slack: [4096; 2], floor: 1000, epoch_slots: 16,
+        out: legs.then(|| WayOut::by([0xe5; 32], 1).for_legs()),
+    };
+    of["leaves"].as_array_mut().unwrap().push(json!(hex(&spend.made[1])));
+    of["spent"] = json!(spend.nullifiers.map(|n| hex(&n)));
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    for cm in of["leaves"].as_array().unwrap() {
+        tree.insert(un(cm).try_into().unwrap()).unwrap();
+    }
+    let (next, _) = tree.insert([1; 32]).unwrap();
+    let mut left = Vec::new();
+    for step in tree.opening(next).unwrap().0 {
+        left.extend_from_slice(step.siblings[..step.position as usize].as_flattened());
+    }
+    let base = digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left]);
+    let growing = pending_growing(&base, &[pending_leaf(&spend.made[0], &clear.to_bytes())]);
+    let mut spent = GlobalArchive::new();
+    for nf in &spend.nullifiers { spent.insert(nf).unwrap(); }
+    let root = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &[], &spent.commitment()]));
+    let notes = [&growing[..], &[0u8; 2], &(spent.depth() as u64).to_le_bytes(), &spent.root(), &spent.next().to_le_bytes()].concat();
+    let (anchor, package, opening) = opened_account([short(&[0xc5; 32]), short(&key.digest()), [5, 9, 0, 0], ZERO, root, ZERO]);
+    let mut net = pins();
+    net["anchor"] = json!(hex(&anchor.to_bytes()));
+    let request = json!({ "settleFlowOrder": {
+        "of": of, "nullifier": hex(&spend.nullifiers[0]),
+        "pending": { "account": { "address": of["account"], "opening": hex(&opening), "held": null },
+            "package": hex(&resampled(&package, &committee(30)).to_bytes()), "notes": hex(&notes), "base": hex(&base),
+            "entries": [{ "escrowCm": hex(&spend.made[0]), "tick": clear.tick, "size": clear.size.to_string(),
+                "price": clear.price.to_string(), "kBuy": clear.k_buy.to_string(), "kSell": clear.k_sell.to_string() }] },
+        "sell": false, "amount": "2500000000", "least": "400", "until": "99",
+        "tick": clear.tick.to_string(), "price": clear.price.to_string(), "size": clear.size.to_string(),
+        "kBuy": clear.k_buy.to_string(), "kSell": clear.k_sell.to_string(),
+    } });
+    (net, request)
+}
+
 /// The browser worker receives one sealed Flow job. Both the disclosure
 /// decision and the receiver of the spend are fixed at approval.
 #[test]
@@ -1119,40 +1163,10 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
 
     // A batch clears at tick 5 and the owner self-settles via `settleFlowOrder` (zero order grains revealed).
     let clear = FlowClear::new(&ladder, 5, GRAINS, GRAINS).unwrap();
-    // The pending list is committed inside the growing digest in a v3 account opening.
-    use dsig_solana_wire::ledger_run::ZERO;
-    let base = [13; 50];
-    let growing = solana2_wallet::engine::shielded_note::pending_growing(&base, &[solana2_wallet::engine::shielded_note::pending_leaf(&ct.escrow_note_cm, &clear.to_bytes())]);
-    let depth = (solana2_wallet::engine::shielded_note::NULLIFIER_START_DEPTH as u64).to_le_bytes();
-    let root50 = [0u8; 50];
-    let next = 1u64.to_le_bytes();
-    let nullifiers = digest50(b"solana-squared.global-nullifiers/v1", &[&depth, &root50, &next]);
-    let root = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &[], &nullifiers]));
-    let notes = [&growing[..], &[0u8; 2], &depth, &root50, &next].concat();
-    let (anchor, package, opening) = opened_account([short(&[0xc5; 32]), ZERO, [5, 9, 0, 0], ZERO, root, ZERO]);
-    let mut net = pins();
-    net["anchor"] = json!(hex(&anchor.to_bytes()));
+    let (net, settle_req) = waiting_for_owner(of.clone(), &proof, clear, false);
+    assert_eq!(settle_req["settleFlowOrder"]["nullifier"], s["nullifier"]);
     let review = |r: &Value| ask1("review", json!({ "request": r, "pins": net })).unwrap();
     let sign = |r: &Value, shown: &Value| ask1("authorize", json!({ "request": r, "shown": shown, "pins": net, "random": hex(&[1; 32]) }));
-    let settle_req = json!({
-        "settleFlowOrder": {
-            "of": of,
-            "pending": { "account": { "address": of["account"], "opening": hex(&opening), "held": null },
-                "package": hex(&resampled(&package, &committee(30)).to_bytes()), "notes": hex(&notes), "base": hex(&base),
-                "entries": [{ "escrowCm": hex(&ct.escrow_note_cm), "tick": clear.tick, "size": "1",
-                    "price": clear.price.to_string(), "kBuy": "256", "kSell": "256" }] },
-            "nullifier": s["nullifier"],
-            "sell": false,
-            "amount": "2500000000",
-            "least": "400",
-            "until": "99",
-            "tick": clear.tick.to_string(),
-            "price": clear.price.to_string(),
-            "size": clear.size.to_string(),
-            "kBuy": clear.k_buy.to_string(),
-            "kSell": clear.k_sell.to_string(),
-        }
-    });
     let mut bent = settle_req.clone();
     bent["settleFlowOrder"]["price"] = json!("1");
     assert!(review(&bent)["refused"].as_str().unwrap().contains("pinned ladder"));
@@ -1257,6 +1271,59 @@ fn a_keeper_order_for_a_proof_settled_vault_uses_the_l1_spend_key() {
     let key = FlowEpochKey::from_bytes(&un(&flow_market()["epochKey"])).unwrap();
     let admit = FlowAdmissionProof::from_bytes(&parts[1]).unwrap();
     verify_flow_admission(&statement, &ct.escrow_note_cm, &key, &ct, &admit, inner.profile).unwrap();
+
+    let clear = FlowClear::new(&statement.ladder, 5, GRAINS, GRAINS).unwrap();
+    let (net, request) = waiting_for_owner(of, &spend, clear, true);
+    let reviewed = |pins: &Value, r: &Value| ask1("review", json!({ "request": r, "pins": pins })).unwrap();
+    lock();
+    me();
+    let approved = reviewed(&net, &request);
+    assert_eq!(approved["refused"], Value::Null, "{approved}");
+    let authorize = |r: &Value| ask1("authorize", json!({
+        "request": r, "shown": approved["shown"], "pins": net, "random": hex(&[0x73; 32])
+    }));
+    for field in ["vault", "instance"] {
+        let mut wrong = net.clone();
+        wrong[field] = json!(hex(&[0xfa; 32]));
+        assert!(reviewed(&wrong, &request)["refused"].is_string(), "{field}");
+    }
+    for (field, replacement) in [
+        ("of/exit/legs", json!(false)), ("of/exit/verifier", json!(hex(&[9; 32]))),
+        ("of/spent", json!([])), ("of/spent/1", json!(hex(&[3; 32]))),
+        ("of/leaves/10", json!(hex(&[7; 32]))), ("of/account", json!(hex(&[3; 32]))),
+        ("nullifier", json!(hex(&[9; 32]))), ("pending/entries/0/kSell", json!("128")),
+    ] {
+        let mut bad = request.clone();
+        *bad.pointer_mut(&format!("/settleFlowOrder/{field}")).unwrap() = replacement;
+        assert!(authorize(&bad).is_err() && take_job().is_none(), "{field}");
+    }
+    open(&mut [8; 32]);
+    assert!(authorize(&request).is_err() && take_job().is_none());
+    lock();
+    me();
+    let settled = authorize(&request).unwrap();
+    let job = take_job().unwrap();
+    assert_eq!(&job[..8], b"SSQSELF1");
+    assert_eq!(job[8], 0x80);
+    assert_eq!(&job[41..73], &at);
+    let parts = unframe(&solana2_prover::prove(&job).unwrap());
+    assert_eq!(parts.len(), 6);
+    let paid = cap.mint(&clear, &statement.money, &statement.goods).unwrap();
+    let cms = [spend.made[0], paid.money.commitment(), paid.goods.commitment()];
+    for i in 0..3 { assert_eq!(parts[i], cms[i]); }
+    for (i, name) in ["moneyRecord", "goodsRecord"].iter().enumerate() {
+        assert_eq!(un(&settled[*name]["commitment"]), parts[i + 1]);
+        assert_eq!(un(&settled[*name]["sealed"]), parts[i + 3]);
+        for field in ["ciphertext", "body"] { assert_eq!(settled[*name][field], signed["payout"][field]); }
+    }
+    let terms = solana2_prover::flow_settle::SelfTerms {
+        venue: cap.venue_id, money: statement.money, goods: statement.goods, clear,
+    };
+    let proof = Proven::from_bytes(&parts[5]).unwrap();
+    let bound = solana2_prover::shielded_note::flow_self_settle_binding(&at);
+    terms.check_for(&cms, &bound, inner.profile, &proof, true).unwrap();
+    assert!(terms.check_for(&cms, &bound, inner.profile, &proof, false).is_err());
+
 }
 
 /// Everybody sees which of a spend's notes have a record. One that takes a whole note has the same as any other, and the wallet does not count the note of nothing that it makes.
