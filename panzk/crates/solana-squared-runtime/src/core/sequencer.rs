@@ -6309,16 +6309,29 @@ mod tests {
     fn whoever_opens_a_batch_tells_the_watchtowers_what_each_member_signed() {
         use ed25519_dalek::Signer as _;
         let dir = tempfile::tempdir().unwrap();
-        let o = KeygenOptions {
-            max_seqs: 2, max_rounds: 1, ticket_bits: 0, execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), custody: true,
-            ..KeygenOptions::new(dir.path().join("net"))
-        };
-        let made = generate_cluster_configs(&o).unwrap();
-        // The circuits that its verifier takes are named by whoever deploys it.
-        let programs = crate::l1::clean::Programs { batch_circuit: [3; 32], escape_circuit: [4; 32], ..made.manifest.custody.clone().unwrap() };
-        let beside = crate::config::NetworkManifest { custody: Some(programs), ..made.manifest.clone() };
-        let told = |manifest: &crate::config::NetworkManifest, wal: &str| {
-            let cfg = RoleConfig { wal_dir: dir.path().join(wal), ..RoleConfig::load(&made.sequencer).unwrap() };
+        for custody in [true, false] {
+            // Each vault gets its own roster, keys and role files. Only the
+            // custody manifest binds a first set of forced-entry windows.
+            let mut options = KeygenOptions {
+                max_seqs: 2, max_rounds: 1, ticket_bits: 0, custody,
+                ..KeygenOptions::new(dir.path().join(if custody { "beside" } else { "own" }))
+            };
+            if custody {
+                options.execution = L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32])));
+                options.batch_circuit = Some([3; 32]);
+                options.escape_circuit = Some([4; 32]);
+            }
+            let made = generate_cluster_configs(&options).unwrap();
+            let manifest = &made.manifest;
+            assert_eq!(manifest.custody.is_some(), custody);
+            assert_eq!(manifest.first_windows().unwrap().is_some(), custody);
+            if custody {
+                // Dropping the vault but retaining its windows is not a
+                // valid way to construct the second network.
+                let mixed = crate::config::NetworkManifest { custody: None, ..manifest.clone() };
+                assert!(mixed.first_windows().is_err());
+            }
+            let cfg = RoleConfig::load(&made.sequencer).unwrap();
             let node = NodeCore::open(&cfg, manifest).unwrap();
             let c = &node.common;
             let seq = 1;
@@ -6336,18 +6349,13 @@ mod tests {
             assert!(gives(&mut s, 1, &vote(&AnchorSeal { inputs_root: [9; 32], ..signed })).is_err());
             assert!(gives(&mut s, 2, &vote(&signed)).is_err());
             assert!(Sequencer::counts(c, &mut s, seq, 1, Gave::default()).is_err());
+            assert!(s.told.is_empty());
             let first = heard(gives(&mut s, 1, &vote(&signed)).unwrap());
             assert!(heard(gives(&mut s, 1, &vote(&signed)).unwrap()).is_empty(), "each signature once");
             assert!(s.has(1) && !s.has(2));
-            (first, WireMsg::anchor_signed(&signed, &[(key.verifying_key().to_bytes(), key.sign(&signed.to_bytes()).to_bytes())]))
-        };
-        let (first, signed) = told(&beside, "wal");
-        assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value([&signed]).unwrap());
-        // A vault that holds its stakes itself cannot slash for a batch's seals,
-        // but watchtowers still hear of them so they can raise a two_seals alert.
-        let own = crate::config::NetworkManifest { custody: None, ..made.manifest.clone() };
-        let (own_first, own_signed) = told(&own, "own");
-        assert_eq!(serde_json::to_value(&own_first).unwrap(), serde_json::to_value([&own_signed]).unwrap());
+            let expected = WireMsg::anchor_signed(&signed, &[(key.verifying_key().to_bytes(), key.sign(&signed.to_bytes()).to_bytes())]);
+            assert_eq!(serde_json::to_value(&first).unwrap(), serde_json::to_value([expected]).unwrap(), "custody={custody}");
+        }
     }
 
     /// A sequencer that went down after it logged a settlement and before the checkpoint makes that batch again, and lets go of its
