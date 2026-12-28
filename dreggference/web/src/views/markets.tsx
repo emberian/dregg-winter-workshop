@@ -478,7 +478,7 @@ function BookStatus(p: { check: BookCheck; address: string; launch?: boolean }) 
 
 function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
   const check = bookCheck(p);
-  const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice);
+  const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice), opened = onceOpen(p);
   const ranges = createMemo(() => {
     const { ticks, tick } = pool();
     let liquidity = 0n;
@@ -492,7 +492,7 @@ function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; 
   const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
-      <Show when={!p.closed}>
+      <Show when={opened()}>
         <Order check={check} chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={null} mid={now()} />
       </Show>
       <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} across fixed liquidity. Prices are in SOL per {TOKEN}.</>}>
@@ -506,6 +506,10 @@ function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; 
     </div>
   </div>;
 }
+
+/** Whether the market has been open since the page showed it. For a moment after each batch it is not, until the light client has the batch too. The order's form stays through that with what
+ * came of the order: it takes none without a current quote. */
+const onceOpen = (p: { closed: boolean }) => createMemo<boolean>(was => was || !p.closed, false);
 
 /** One public order. Only an explicit review changes the selected venue. */
 function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boolean; fresh: boolean; all: All; book: string | null; mid: bigint; offer?: All["books"][number]["slots"][number] | undefined }) {
@@ -682,7 +686,7 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
     if (!slot?.maker || slot.qty === "0" || (match[2] && slot.seq !== match[2])) return;
     return slot;
   };
-  const url = () => "#/markets/book/" + base58(book().address);
+  const url = () => "#/markets/book/" + base58(book().address), opened = onceOpen(p);
   const receipt = () => book().shared && p.at.startsWith("collect/") ? p.at.slice(8) : undefined;
   const shared = () => p.of.books.find(b => b.shared && b.address !== book().address);
   return <div class="columns">
@@ -697,7 +701,7 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
         <a href={url()}>View the book</a>
       </Panel>
     </Show>
-    <Show when={!p.closed && receipt() === undefined}>
+    <Show when={opened() && receipt() === undefined}>
       <Show when={!p.at || offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
         <Order check={check} chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={book().address} offer={offer()} mid={mid()} />
       </Show>
