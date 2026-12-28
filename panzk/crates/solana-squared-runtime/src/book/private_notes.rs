@@ -104,10 +104,10 @@ mod tests {
         },
     };
 
-    #[test]
-    fn masp_renewal_binds_place_and_archive() {
+    use panzk_zkvm::solana_squared::{shielded_amm::{Spend, spend_circuit}, shielded_note::words};
+
+    fn local_spend(key: ShieldedKey) -> (Root, Root, Root, Shielded, Spend) {
         let (inst, acct, salt) = ([21; 4], [22; 4], [23; 4]);
-        let key = ShieldedKey::masp([0; 50], [0, 0], 1, 16, None);
         let (sk, guard) = ([1; 32], [2; 32]);
         let owner = owner_of(&sk, &guard);
         let asset = note_asset(7);
@@ -123,8 +123,103 @@ mod tests {
         let scope = pool.scope();
         let spend = Spending::new(scope, renew_binding(&scope), &owned, at, &tree, [paid, note(250, 3), note(0, 4)], 0)
             .unwrap().prove_machine([31; 32]).unwrap();
+        (inst, acct, salt, pool, spend)
+    }
+
+    /// Public output of wallet-wasm/tests/cycle_renew.rs. The prover job
+    /// and the two wallets' secrets never cross this boundary.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WalletRenewal {
+        version: u32,
+        instance: String,
+        account: String,
+        leaves: [String; 2],
+        records: [crate::wire::ShieldedRecordWire; 4],
+        spend: String,
+        after_root: String,
+        start: Vec<u64>,
+        state: Vec<u64>,
+        public: Root,
+        digest: Root,
+        circuit: String,
+    }
+
+    impl WalletRenewal {
+        fn restore(&self, key: ShieldedKey) -> (Root, Root, Root, Shielded, Spend) {
+            assert_eq!(self.version, 1);
+            // Match the independently chosen network and account in the wallet test.
+            assert_eq!(self.instance, hex::encode([10; 32]));
+            assert_eq!(self.account, hex::encode([0xc5; 32]));
+            assert_eq!(self.circuit, hex::encode(spend_circuit().digest50()));
+            let (inst, acct) = (words(&[10; 32]), words(&[0xc5; 32]));
+            let leaves = self.leaves.each_ref().map(|s| crate::config::decode_hex_exact::<32>("leaf", s).unwrap());
+            let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+            for leaf in leaves {
+                tree.insert(leaf).unwrap();
+            }
+            let mut anchors = Shielded::new(key, inst, acct, 0).anchors().to_vec();
+            anchors.push(tree.root());
+            let pool = Shielded::restore(key, inst, acct, 0, &leaves, anchors, &[], 0).unwrap();
+            let spend = Spend::from_bytes(&hex::decode(&self.spend).unwrap()).unwrap();
+            assert_eq!(hex::encode(spend.to_bytes()), self.spend);
+            assert_eq!(pool.note_root(), spend.anchor);
+            let scope = pool.scope();
+            let binding = renew_binding(&scope);
+            spend.check_machine(&scope, (&[0; 32], 0), &binding).unwrap();
+            let mut expected = spend.words(&scope, 0, &binding);
+            expected.extend(words(&binding));
+            assert_eq!(self.start, expected);
+            expected[37..].fill(0);
+            assert_eq!(self.state, expected);
+            assert_eq!(self.public, words(&binding));
+
+            // Independently replay the two digest domains in Sheetpan's
+            // transition/prefix/work.rs over the checked words.
+            let chain = |initial: Root, message: &[u64], domain: u64| {
+                message.chunks(16).fold(initial, |previous, chunk| {
+                    let mut block = [0; 25];
+                    block[..4].copy_from_slice(&previous);
+                    block[4..4 + chunk.len()].copy_from_slice(chunk);
+                    block[4 + chunk.len()] ^= domain;
+                    block[20] ^= 1 << 63;
+                    dsig_field::keccak::keccak_p12(&mut block);
+                    block[..4].try_into().unwrap()
+                })
+            };
+            let leaf = chain([0; 4], &self.start, 0x1d);
+            let message = [self.public.as_slice(), &self.state].concat();
+            assert_eq!(self.digest, chain(leaf, &message, 0x1f));
+            for (i, (record, cm)) in self.records.iter().zip(leaves.iter().chain(&spend.made)).enumerate() {
+                assert_eq!(record.leaf_index, i as u64);
+                assert!(record.sized());
+                crate::book::recorded(Some(record), cm).unwrap();
+            }
+            for cm in spend.made {
+                tree.insert(cm).unwrap();
+            }
+            assert_eq!(hex::encode(tree.root()), self.after_root);
+            (inst, acct, [1, crate::book::RENEW_SALT, 0, 0], pool, spend)
+        }
+    }
+
+    #[test]
+    fn masp_renewal_binds_place_and_archive() {
+        let key = ShieldedKey::masp([0; 50], [0, 0], 1, 16, None);
+        let wallet = std::env::var_os("SSQ_RENEW_INPUT").map(|path| {
+            serde_json::from_slice::<WalletRenewal>(&std::fs::read(path).unwrap()).unwrap()
+        });
+        let (inst, acct, salt, pool, spend) = match &wallet {
+            Some(w) => w.restore(key),
+            None => local_spend(key),
+        };
         let place = Place { tx: tx_of(&salt, &[], std::iter::once(acct)), nonce: 1, slot: 2, key: acct, inst };
         let archived = pool.renewed(spend.clone(), salt, place.slot).unwrap();
+        if let Some(w) = &wallet {
+            assert_eq!(hex::encode(archived.after.note_root()), w.after_root);
+            assert_eq!(archived.after.archived_note_count(), 5);
+            assert_eq!(archived.after.archived_nullifier_count(), 2);
+        }
         let (view, leg) = masp_renew(pool.view(), &key, place, salt, &spend, &archived.leg.routed, [32; 32]).unwrap();
         assert_eq!(view.commitment(), archived.after.commitment());
         let proof = leg.proof().unwrap();
@@ -203,5 +298,9 @@ mod tests {
         assert_eq!((span.statement().pre_root, span.statement().settled_root), (ledger.root(), batch.ledger().root()));
         assert!(span.claims.is_empty());
         assert_eq!(span.statement().outs[1..5], [0; 4]);
+        if let Some(w) = wallet {
+            eprintln!("wallet renewal closed: notes={} ledger={:?} cycle step digest={:?}",
+                w.after_root, span.statement().settled_root, w.digest);
+        }
     }
 }
