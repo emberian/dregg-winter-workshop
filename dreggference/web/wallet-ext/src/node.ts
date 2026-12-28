@@ -582,6 +582,10 @@ export class Node {
     for (const end = Date.now() + 30_000; ; )
       try { return await this.#ask("/next"); } catch (e) { if (!(e instanceof Unanswered) || !e.message.endsWith("does not say which batch is next") || Date.now() >= end) throw e; }
   }
+  launches(): Promise<unknown> { return this.#ask("/v1/launchpad/venues"); }
+  launch<T>(act: "prepare" | "create" | "session-open" | "session-close" | "trade" | "release" | "redeem", body: Record<string, unknown>): Promise<T> {
+    return this.#ask("/v1/launchpad/" + act, actionJson(body));
+  }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }
   /** Ask what a paid inbox entry would do without submitting it. */
   checkMessage(message: string, amount: bigint): Promise<MessageCheck> {

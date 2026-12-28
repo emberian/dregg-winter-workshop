@@ -176,6 +176,8 @@ collection, full refund and renewed unspent input are different outcomes.
 | `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
+| `POST /v1/launchpad/create`, `session-open`, `trade`, `session-close`, `release`, `redeem` | yes | [Token launches](#token-launches) |
+| `POST /v1/launchpad/prepare` | yes | What a launch would be after a trade, for the wallet that signs it. Moves nothing |
 | `GET /solana/programs` | yes | [Deployed programs](solana-programs.md#deploy-a-program-on-the-ledger). `runs` reports program support, `calls` admits direct calls, and `queuedCalls` admits messages for deployed programs on a local proof network with an open vault. Treat an absent flag as false. Also returns `lifetime_hex`, `perByte`, `overhead`, `mostBytes`, `programs` |
 | `GET /solana/programs/<64 hex>` | yes | One of them with its file, `elf_hex`. `null` where none is |
 | `POST /solana/programs/check` | yes | `{ "elf_hex", "number", "at" }`: address, name, price and `lacks` of a file. It changes nothing |
@@ -426,6 +428,19 @@ Use the same commands with `--evm-terms terms.bin --state-words 9 --asset ID`. T
 The registered circuit defines the transitions the proof authorizes. Check that its rules establish the intended token execution, signer and credential conditions before funding it.
 
 For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller. `batch_state` in `dreggference/lean/Dreggference/Evm/TokenBlockSound.lean` says the same for the other two tokens. The node checks a proof against the circuit whose digest the terms pin. It does not check how that circuit was made, so whoever relies on an account compares the digest with what `emit-evm-token-batch` gives for the batch.
+
+### Token launches
+
+`GET /v1/launchpad/venues` lists the launches with their curve, reserves, pockets and, for the next one, a free number and address. A network has 64.
+
+A launch is an account under the program `ssq_launchpad` (`SolanaSquaredLaunchpadLeg.lean`). It holds the reserves and up to 128 pockets, which are what traders have in it. `create` takes `symbol`, `supply`, `goal`, `grant` (at most a tenth, locked for 256 epochs under the signing account `creator`) `first`, the creator's first pocket (`public_key`, `salt`, `owner`, `exit_key`, `amount`), and `pays`, a spend of a shielded note for that and the fee in one transaction. The fee is in the list as `fee`: 0.001 SOL for each of the first eight launches of a network, and twice as much after every eighth, since a place is never free again. The curve follows from the supply and the goal: a third of the goal and a fifteenth of the supply are added to the real reserves, and the product of the two sides never falls. The trade that brings the reserve to the goal opens a pool with all of it, which buys back at one price and sells at one price.
+
+* `session-open` pays a shielded note into a new pocket and names its signing account, which must exist. A pocket holds at least a 128th of the goal (`least`), so 128 pockets that nobody trades from have the money to finish the launch.
+* `trade` takes `tokens` (negative to sell) and the signature of that account. It signs the launch's whole state after the trade and its slot, so it is good at one price and in one slot. A trade that is refused leaves the pocket as it was: nothing is reserved for an order. `prepare` answers what the wallet needs to compute that state (`slot`, `nonce`, `path`, `now`, `signerNonce`, `signerKey`, and the parts `state` and `tape` after it). It also has the state before (`before`, `old`, `was`, `tapeWas`, `saltWas`, `slotWas`): a wallet has to compute `before` from the pocket that its user saw, or a node could have another trade signed.
+* `session-close` pays all the lamports of a pocket into two new shielded notes that its opening fixed. It is refused while the launch buys all the pocket's tokens back. Tokens that it has no SOL for stay in the launch under the same signing account, and `redeem` brings them into a pocket again.
+* `release` gives the creator's pocket its locked tokens when their time has come.
+
+Each launch account takes its actions in the order of its nonce. Two people who act in the same slot have one act done and the other refused; the page's wallet signs again for the next slot, within what was approved.
 
 ### Agents
 

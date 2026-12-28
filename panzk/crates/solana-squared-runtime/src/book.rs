@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod private_notes;
 pub mod custody;
+pub mod launchpad;
 pub mod deployments;
 pub mod port;
 pub mod plan;
@@ -1162,6 +1163,8 @@ pub struct DeskState {
     pub spent: Arc<NoteLog<(Hash, u64)>>,
     /// The records of the notes that the last batch made. They are published with it, and whoever serves wallets keeps them: no batch asks for an old one.
     pub records: BatchNotes,
+    /// Openings of the bound launchpad accounts in the ledger.
+    pub launchpad: Arc<launchpad::Directory>,
     /// The circuits of treasuries admitted so far. Whether a treasury may pay is judged by this and not by what a node happens to have
     /// checked: a batch has to come out the same at all of them.
     pub admitted: BTreeSet<Admission>,
@@ -2115,7 +2118,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: crate::config::held(&m.genesis_accounts)?, programs: Deployments::default(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), sealed: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { launchpad: Arc::default(), seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: crate::config::held(&m.genesis_accounts)?, programs: Deployments::default(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), sealed: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2129,6 +2132,7 @@ impl DeskState {
 
     /// The ledger's accounts of the pool and the notes, and those with data, are under what this state has of them.
     fn holds(&self, env: &Env) -> Result<(), String> {
+        self.launchpad.check(env, &self.ledger)?;
         let with_data = self.ledger.accounts().filter_map(|(k, a)| match a {
             Account::Svm { token: None, data, .. } if *data != wide(&EMPTY_DATA) => Some((address_of(k), *data)),
             _ => None,
@@ -2285,13 +2289,14 @@ impl DeskState {
     pub(crate) fn same_side_state(&self, other: &Self, env: &Env) -> Result<(), &'static str> {
         let Self {
             seq, inbox_chain, tip, trail, made, ledger,
-            pool, proved_pool, notes, leaves, spent, records,
+            pool, proved_pool, notes, leaves, spent, records, launchpad,
             admitted, agents, brains, svm, programs, names, studio, doors,
             children, below, contracts, kernel_contracts, proven_contracts,
             cells,
             window, opened_notes, cleared,
             markets, seats, epoch_keys, sealed, consumed_inbox,
         } = self;
+        if !Arc::ptr_eq(launchpad, &other.launchpad) && launchpad != &other.launchpad { return Err("launchpad"); }
         if seq != &other.seq { return Err("seq"); }
         if inbox_chain != &other.inbox_chain { return Err("inbox_chain"); }
         if tip != &other.tip { return Err("tip"); }
@@ -2571,6 +2576,10 @@ impl DeskState {
                 w.bytes(p.piece.as_deref().unwrap_or_default());
             }
         }
+        if !self.launchpad.is_empty() {
+            w.u32(u32::MAX - 4);
+            self.launchpad.write(&mut w);
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -2739,6 +2748,12 @@ impl DeskState {
                 };
                 sealed = (0..r.u32()?).map(|_| pending(&mut r)).collect::<Option<BTreeMap<_, _>>>()?;
             }
+            let launchpad = if r.0.starts_with(&(u32::MAX - 4).to_le_bytes()) {
+                r.u32()?;
+                Arc::new(launchpad::Directory::read(&mut r)?)
+            } else {
+                Arc::default()
+            };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?, &env.bound_names)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -2755,10 +2770,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, trades, seats, (epoch_keys, sealed), consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, trades, seats, (epoch_keys, sealed), consumed_inbox, launchpad, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, (window, cleared), seats, (epoch_keys, sealed), consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, programs, children, below, contracts, kernel_contracts, proven_contracts, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, sealed, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, (window, cleared), seats, (epoch_keys, sealed), consumed_inbox, launchpad, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, programs, children, below, contracts, kernel_contracts, proven_contracts, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, sealed, consumed_inbox, launchpad, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -2889,6 +2904,11 @@ impl Beside {
     fn read(action: &MempoolAction) -> Result<Self, String> {
         let mut b = Self::default();
         match action {
+            MempoolAction::Launchpad { request } => {
+                if let Some(x) = request.pays() {
+                    b.spend = Some(Box::new(Spend::from_bytes(&unhex("a spend", &x.spend_wire_hex)?).ok_or("not a spend")?));
+                }
+            }
             MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } | MempoolAction::PayWordOpen { spend_wire_hex: x, .. } => {
                 b.spend = Some(Box::new(Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?));
             }
@@ -3116,6 +3136,10 @@ pub fn intent_of(a: &MempoolAction) -> Option<Hash> {
 
 /// The nullifiers of a spend of shielded notes.
 pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
+    if let MempoolAction::Launchpad { request } = a {
+        let x = &request.pays()?.spend_wire_hex;
+        return Some([decode_hex_exact("a nullifier", x.get(64..128)?).ok()?, decode_hex_exact("a nullifier", x.get(128..192)?).ok()?]);
+    }
     let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } | MempoolAction::PayWordOpen { spend_wire_hex: x, .. }
     | MempoolAction::ReverseOrderFund { pays: markets::NotePays { spend_wire_hex: x, .. }, .. }) = a
     else {
@@ -3824,7 +3848,12 @@ impl Work {
         if touches(env, action).iter().any(is_names) {
             return Err("the directory's account is nobody's to move".into());
         }
+        if !matches!(action, MempoolAction::Launchpad { .. })
+            && touches(env, action).iter().any(|k| self.state.launchpad.contains(k)) {
+            return Err("use the bound launchpad action for this venue".into());
+        }
         match action {
+            MempoolAction::Launchpad { request } => self.launchpad_action(env, request),
             MempoolAction::TreasuryOpen(policy) => {
                 if !env.proved || env.code_below().is_err() {
                     return Err("a treasury needs a proof network with recursive program calls".into());
@@ -3841,6 +3870,9 @@ impl Work {
                 Err("use a bound contract proof and a signed payment leg on this network".into())
             }
             MempoolAction::CreateAccount { vk, commitment, number, signer_pubkey_hex } => {
+                if launchpad::Directory::reserved(env, vk) {
+                    return Err("create a launch account through the launchpad".into());
+                }
                 if let Some(pk) = signer_pubkey_hex {
                     if vk_of(&VkDesc::Signer(decode_hex_exact("signer_pubkey_hex", pk)?)) != *vk {
                         return Err("the key is not the signer's".into());
@@ -3854,8 +3886,16 @@ impl Work {
             MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt),
             MempoolAction::ReverseOrderFund { terms_hex, salt, pays, fee } => self.reverse_fund(env, reverse_terms(terms_hex)?, *salt, pays, *fee),
             MempoolAction::ReverseOrderSettle { leg_hex, refund, record } => self.reverse_settle(env, reverse_leg(leg_hex)?, refund.as_ref(), record.as_ref()),
-            MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
+            MempoolAction::TransferOrExit { to_new_vk, .. } => {
+                if to_new_vk.is_some_and(|vk| launchpad::Directory::reserved(env, &vk)) {
+                    return Err("create a launch account through the launchpad".into());
+                }
+                self.transfer(action).map(|()| Value::Null)
+            }
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
+                if launchpad::Directory::reserved(env, next) {
+                    return Err("cannot change into a launch account".into());
+                }
                 deployments::is_not_given(next)?;
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
                 if vk_account(self.batch.ledger(), account)?.floor.is_some() {
@@ -5312,6 +5352,7 @@ fn reverse_leg(h: &str) -> Result<ReverseLeg, String> {
 /// The records of notes that come with an action.
 fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
     match a {
+        MempoolAction::Launchpad { request } => request.records(),
         MempoolAction::FlowCurveOrder { payout, change, .. } => std::iter::once(payout).chain(change).collect(),
         MempoolAction::FlowSelfSettle { money_record, goods_record, .. } => vec![money_record, goods_record],
         MempoolAction::ShieldedExit { change, .. } | MempoolAction::ShieldedTokensOut { change, .. } => change.iter().collect(),
@@ -5489,6 +5530,7 @@ pub(crate) fn fresh_consolidate(
 pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
     let address = |s: &str| decode_hex_exact::<32>("", s).ok().map(|k| key_of(&k));
     match a {
+        MempoolAction::Launchpad { request } => vec![request.home],
         MempoolAction::AgentMove { address_hex, what, with, .. } => {
             // The agent serializes its own stores. A separate receiver has an
             // independent nonce and must also be reserved by the sequencer.
@@ -5716,6 +5758,7 @@ impl Draft {
     /// What is at risk if the promise of `a` is broken, in lamports.
     pub fn at_risk(&self, a: &MempoolAction) -> u64 {
         match a {
+            MempoolAction::Launchpad { request } => request.at_risk(),
             MempoolAction::TransferOrExit { lamports, token_amount, fee, .. } => lamports.saturating_add(self.worth(*token_amount)).saturating_add(*fee),
             MempoolAction::ChangeKey { then, .. } => then.as_ref().map_or(0, |a| self.at_risk(a)),
             MempoolAction::FissionOrder { sell, amount, fee, .. } => (if *sell { self.worth(*amount) } else { *amount }).saturating_add(*fee),
@@ -6868,6 +6911,15 @@ fn tried_with<R, T: Clone>(
     env.takes()?;
     let r = w.try_append(|next| {
         let r = f(env, next, input)?;
+        // The append still has its rollback snapshot here. An indirect call
+        // may have created an account without going through the HTTP surface.
+        if let Ok(of) = launchpad::registry(env) {
+            let of = of.key().bound_vk();
+            let homes: BTreeSet<Root> = next.batch.claims().iter().filter_map(|c| match c { Claim::Leg { vk, key, .. } if *vk == of => Some(*key), _ => None }).collect();
+            if !homes.iter().all(|k| next.state.launchpad.opens(next.batch.ledger(), k)) {
+                return Err("a launch account moved outside the launchpad".into());
+            }
+        }
         next.fits(env)?;
         finish(env)?;
         Ok(r)

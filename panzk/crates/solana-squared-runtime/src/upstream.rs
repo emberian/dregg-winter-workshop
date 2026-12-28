@@ -86,6 +86,8 @@ pub fn once(a: &MempoolAction) -> bool {
         MempoolAction::PortTurn { .. } => true,
         // Its payer signed for one count, and its address is taken once.
         MempoolAction::DeployProgram { .. } => true,
+        // Its launch has a count, which each of them moves.
+        MempoolAction::Launchpad { .. } => true,
         // Its escrow is there once.
         MempoolAction::FlowSelfSettle { .. } => true,
         // It spends a note too, and is in one sum. One that brings its opening for a keeper would be read by a second node.

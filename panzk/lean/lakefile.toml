@@ -465,6 +465,10 @@ name = "gift-delivery-emit"
 root = "GiftDeliveryEmit"
 
 [[lean_exe]]
+name = "ssq-launchpad-emit"
+root = "SsqLaunchpadEmit"
+
+[[lean_exe]]
 name = "payword-leg-emit"
 root = "PanZk.Zkvm.PayWordLegEmit"
 

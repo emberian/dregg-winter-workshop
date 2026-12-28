@@ -3040,7 +3040,7 @@ impl NodeCore {
 
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
-        let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
+        let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetLaunchpad | RpcRequest::PrepareLaunchpad { .. } | RpcRequest::GetMarkets
             | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. } | RpcRequest::CheckMessage { .. } | RpcRequest::GetMessage { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
@@ -3066,6 +3066,8 @@ impl NodeCore {
             RpcRequest::GetDeployments => Ok(c.state().programs_at_vault(&c.env, &c.execution, c.l1.as_ref())),
             RpcRequest::GetDeployment { address } => Ok(c.state().program_view(&crate::book::address_of(&address))),
             RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
+            RpcRequest::PrepareLaunchpad { ask } => c.state().launchpad.prepare(&c.env, &c.state().ledger, &ask),
+            RpcRequest::GetLaunchpad => c.state().launchpad.view(&c.env, &c.state().ledger),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.
             RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::ClaimNotes { address } } => c.claim_notes(&address),

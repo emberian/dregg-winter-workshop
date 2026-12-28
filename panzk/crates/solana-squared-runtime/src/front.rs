@@ -27,6 +27,7 @@
 //! **Who asks.** The address is the connection's, or, of a connection from one of `behind`, the last that a proxy put into `X-Forwarded-For`. It is kept in
 //! memory for as long as its limits need it, and in no log.
 
+use solana_squared_wire::launchpad;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -184,7 +185,8 @@ const KINDS: [&str; 17] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 33] = [
+const NOT_HERE: [(&str, &str); 34] = [
+    ("launchpad", "submit a funded request under /v1/launchpad"),
     ("deploy_program", "a program is deployed at /solana/programs/deploy"),
     ("land_note", "send the invoice to a node of the network"),
     ("reverse_order_fund", "send the order to a node of the network"),
@@ -292,7 +294,7 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | DEPLOYED | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree")
+    path == launchpad::VENUES || matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | DEPLOYED | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree")
         || crate::faucet::asked_for(path).is_some()
         || deployed_at(path).is_some()
         || crate::explorer::asked(path)
@@ -342,10 +344,16 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 pub fn takes(path: &str) -> bool {
+    if launches(path) { return true; }
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
     crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | crate::net::swap::STATUS | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/messages/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | DEPLOY_CHECK | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+}
+
+/// The acts of a token launch, and what a wallet asks before it signs one.
+fn launches(path: &str) -> bool {
+    matches!(path, launchpad::PREPARE | launchpad::CREATE | launchpad::OPEN | launchpad::CLOSE | launchpad::TRADE | launchpad::RELEASE | launchpad::REDEEM)
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -441,6 +449,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
             }
         }
         p if shows(p) => Ok(()),
+        p if launches(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if k.kind == "across_instances" && k.then.is_none() => {
                 use crate::wire::{AcrossProof, MempoolAction};
@@ -540,6 +549,7 @@ pub fn opened(body: &[u8]) -> bool {
 /// Whether the ledger takes this once, however many nodes have it ([`once`]).
 pub fn runs_once(path: &str, body: &[u8]) -> bool {
     match path {
+        launchpad::CREATE | launchpad::OPEN | launchpad::CLOSE | launchpad::TRADE | launchpad::RELEASE | launchpad::REDEEM => true,
         "/submit" => serde_json::from_slice(body).is_ok_and(|a| once(&a)),
         "/swap" => !opened(body),
         // They spend a note or an escrow, or move nothing.
@@ -558,6 +568,8 @@ pub fn post_limit(path: &str) -> usize {
     if let Some(n) = crate::net::blind_names::limit(path) { return n; }
     match path {
         "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT => MOST_IMPROVEMENT,
+        launchpad::PREPARE => 8192,
+        launchpad::TRADE | launchpad::RELEASE | launchpad::REDEEM => 32 * 1024,
         DEPLOY | DEPLOY_CHECK => MOST_DEPLOYMENT,
         crate::net::swap::STATUS => crate::net::swap::LOOKUP_BYTES,
         _ if improves(path) => BODY_SHARE,
@@ -583,6 +595,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         p if p.starts_with("/layers/swaps") => What::Look,
         p if crate::net::note_sync::public(p, true) => What::Query,
         p if is_v2_ask(p) => What::Query,
+        launchpad::PREPARE => What::Query,
         crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
         crate::net::blind_names::TICKET => What::Ticket,
         PROVE => What::Prove,

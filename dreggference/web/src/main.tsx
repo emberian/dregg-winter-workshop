@@ -48,6 +48,7 @@ const Gate = part(() => import("./views/gate").then(m => ({ default: m.Gate })))
 const Layers = part(() => import("./views/layers").then(m => ({ default: m.Layers })));
 const Optimize = part(() => import("./views/optimize").then(m => ({ default: m.Optimize })));
 const Studio = part(() => import("./views/studio").then(m => ({ default: m.Studio })));
+const LaunchesView = part(() => import("./views/launchpad").then(m => ({ default: m.LaunchesView })));
 const You = part(() => import("./views/wallet").then(m => ({ default: m.You })));
 const TradeCash = part(() => import("./views/trade_cash").then(m => ({ default: m.TradeCash })));
 const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.Clearing })));
@@ -186,6 +187,7 @@ function MarketDeck(p: { chain: Chain }) {
         note={reserves() ? token(reserves()!.tokens) + " in pool" : "SOL / tUSD"}>
         <Show when={reserves()}><span class="market-sub">{some(waiting() ?? 0, "offer")} waiting</span></Show>
       </Destination>
+      <Destination mark="lp" title="Token launches" href="#/markets/launches" value="On a curve" note="Launch a token, or buy one privately" />
       <Destination mark="claims" title="Claim markets" href={route("claims")}
         value={markets() ? some(claims().length, "market") : missing()}
         note={markets() ? some(curves().length, "B-spline curve") : "B-spline payouts"}>
@@ -487,6 +489,7 @@ function App() {
         </Suspense></Match>
         <Match when={place() === "apps" && kind() === "optimize"}><Optimize chain={chain} session={session} at={address()} /></Match>
         <Match when={place() === "apps" && kind() === "gate"}><Gate /></Match>
+        <Match when={place() === "markets" && kind() === "launches"}><LaunchesView chain={chain} session={session} symbol={address()} /></Match>
         <Match when={place() === "markets" && kind() === "interchain"}><Interchain at={address()} chain={chain} session={session} /></Match>
         <Match when={place() === "apps" && kind() === "credentials"}><Credentials chain={chain} session={session} at={at().slice("credentials/".length)} /></Match>
         <Match when={place() === "network" && kind() === "receipts"}><Receipts chain={chain} session={session} /></Match>

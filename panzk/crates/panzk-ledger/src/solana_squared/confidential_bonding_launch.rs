@@ -279,9 +279,10 @@ impl Settlement {
     }
 }
 
-struct Floor {
-    key: VenueKey,
-    pool: AutopoieticVenue,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Floor {
+    pub key: VenueKey,
+    pub pool: AutopoieticVenue,
 }
 
 /// Only one of these owns the reserves. No path gives a holder the floor shares.
@@ -1012,12 +1013,44 @@ impl ConfidentialLaunchVenue {
         {
             return Err("invalid graduation".into());
         }
+        Floor::open(self.home, r, epoch)
+    }
+
+    /// Only trading is exposed after graduation. The caller must balance
+    /// these signed movements against its shielded settlement legs.
+    pub fn trade_pool(&mut self, epoch: u64, delta_lots: i64) -> Result<Balances, String> {
+        let Phase::Pool(f) = &mut self.phase else {
+            return Err("curve still active".into());
+        };
+        if epoch < self.epoch {
+            return Err("past epoch".into());
+        }
+        let action = AutopoieticMove::TradeWithFeeSplit {
+            route: Route::Ladder { delta_lots },
+        };
+        let step = f
+            .pool
+            .step_at(self.home, &f.key, epoch, &action, &[0; 4], &Seen::default())?;
+        if step.after.vault.depth() != f.pool.vault.depth() || !step.after.vault.is_backed(&f.key) {
+            return Err("broken LP floor".into());
+        }
+        f.pool = step.after;
+        self.epoch = epoch;
+        Ok(step.moved)
+    }
+}
+
+impl Floor {
+    pub(crate) fn open(home: Key, r: CurveReserveState, epoch: u64) -> Result<Self, String> {
+        if r.sol_reserve == 0 || r.token_reserve == 0 || epoch >= 1 << 62 {
+            return Err("invalid graduation reserves".into());
+        }
         let shares = r.sol_reserve.min(r.token_reserve);
         let bid = r.sol_reserve / shares;
         let ask = r.sol_reserve.div_ceil(shares);
         let (slbc, slrn) = demo_kernel();
         let key = VenueKey {
-            base: self.launch_asset(),
+            base: derive_drg_right_sub_asset(&home, 0),
             lot_size: 1,
             quote: NATIVE,
             reward: NATIVE,
@@ -1052,7 +1085,7 @@ impl ConfidentialLaunchVenue {
             start_slot: epoch,
             number: 0,
         };
-        let lp = lp_sub_asset(&self.home, epoch);
+        let lp = lp_sub_asset(&home, epoch);
         if lp == key.base || lp == NATIVE {
             return Err("aliased floor right".into());
         }
@@ -1062,7 +1095,7 @@ impl ConfidentialLaunchVenue {
         };
         let step =
             key.genesis(slbc, slrn)?
-                .step_at(self.home, &key, epoch, &opening, &[0; 4], &Seen::default())?;
+                .step_at(home, &key, epoch, &opening, &[0; 4], &Seen::default())?;
         let mut pool = step.after;
         let v = &mut pool.vault;
         if v.depth() != shares
@@ -1082,29 +1115,6 @@ impl ConfidentialLaunchVenue {
             return Err("unbacked LP floor".into());
         }
         Ok(Floor { key, pool })
-    }
-
-    /// Only trading is exposed after graduation. The caller must balance
-    /// these signed movements against its shielded settlement legs.
-    pub fn trade_pool(&mut self, epoch: u64, delta_lots: i64) -> Result<Balances, String> {
-        let Phase::Pool(f) = &mut self.phase else {
-            return Err("curve still active".into());
-        };
-        if epoch < self.epoch {
-            return Err("past epoch".into());
-        }
-        let action = AutopoieticMove::TradeWithFeeSplit {
-            route: Route::Ladder { delta_lots },
-        };
-        let step = f
-            .pool
-            .step_at(self.home, &f.key, epoch, &action, &[0; 4], &Seen::default())?;
-        if step.after.vault.depth() != f.pool.vault.depth() || !step.after.vault.is_backed(&f.key) {
-            return Err("broken LP floor".into());
-        }
-        f.pool = step.after;
-        self.epoch = epoch;
-        Ok(step.moved)
     }
 }
 

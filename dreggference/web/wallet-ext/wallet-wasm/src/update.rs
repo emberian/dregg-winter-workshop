@@ -476,7 +476,17 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Venue { .. } | What::Margin(_)));
+        let order = matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Venue { .. } | What::Margin(_));
+        let (change, leg, choice) = places(self.nonce.0, &self.signed, order, choice, draw, key)?;
+        // A payment to a margin plan has no place beside a change of key.
+        let alone = change.is_some() && matches!(self.what, What::Margin(_));
+        Ok((change, leg.filter(|_| !alone), choice))
+    }
+}
+
+/// The same of any account under one-time keys, whose wallet kept the counts `signed`; without them it does not know what it signed, and its key changes first.
+pub(crate) fn places(now: u64, signed: &Option<Vec<Num>>, order: bool, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
+        let list = nonces(signed);
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -488,7 +498,7 @@ impl Update {
             return Ok((None, Some(if order { now } else { now + drawn }), choice));
         }
         let changing = list.iter().filter(|n| **n >= now && **n / GENERATION == of).filter_map(|n| chose(*n)).min();
-        let known = self.signed.is_some() && (of == 0 || made) && changing.is_none() && now <= list.iter().max().map_or(0, |n| n + 1);
+        let known = signed.is_some() && (of == 0 || made) && changing.is_none() && now <= list.iter().max().map_or(0, |n| n + 1);
         let end = "The account has one one-time key left, which takes its lamports out of a ledger that has ended.";
         if known {
             let p = plan(now, Some(&list), choice, draw).ok_or(end)?;
@@ -502,12 +512,14 @@ impl Update {
         let (first, before) = ((of + 1) * GENERATION, last(of + 1));
         // A margin quote names the current key and nonce. A rotation
         // goes alone, then a fresh quote must name the new key.
-        let leg = if matches!(self.what, What::Margin(_)) { None } else if order { (known && before.is_none()).then_some(first) } else { Some(before.map_or(first + drawn, |n| n + 1)) };
+        let leg = if order { (known && before.is_none()).then_some(first) } else { Some(before.map_or(first + drawn, |n| n + 1)) };
         if leg.is_some_and(|n| n / GENERATION != of + 1 || chose(n).is_some()) {
             return Err(end.into());
         }
         Ok((change, leg, choice))
-    }
+}
+
+impl Update {
 
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
         pinned(pins.instance, "instance name")?;
@@ -963,7 +975,7 @@ impl Update {
 }
 
 #[inline(never)]
-fn push_sig(
+pub(crate) fn push_sig(
     keys: &Keys,
     account: [u8; 32],
     nonce: u64,

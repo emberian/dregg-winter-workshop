@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
+import { type LaunchPlace, launches as parseLaunches } from "./launchpad.ts";
 import { type PortRequest, preparePortExit } from "./frozen-port.ts";
 import { readFlow, type SavedFlow, type Terms } from "./flow-receipt.ts";
 import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
@@ -17,7 +18,7 @@ import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
 import { type BucketStore, decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
-import { type AdvertisedRelays, type L1ProofsStatus, FORCED_FOR, SIGNED_FOR, Node, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
+import { type AdvertisedRelays, type L1ProofsStatus, FORCED_FOR, SIGNED_FOR, Node, NotTaken, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus, U64, words } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
 import { base58, concat, encode, framed, hex, unhex } from "./wire.ts";
 
@@ -249,10 +250,11 @@ export type Disclosable = { commitment: string; leafIndex: string; asset: string
 type Use = { account: string; nonce: string; digest: string };
 /** What the wallet's one-time keys signed: of an account in a vault, by nonce, the digest. */
 type SignedFor = Record<string, Record<string, string>>;
+type LaunchTurn = { place: { home: string; index: string; opened: string }; symbol: string; cash: string; tokens: string; turns: string; act: { trade?: { tokens: string; limit: string }; release?: null; redeem?: null } };
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", payWordOpen: "spendNotes", payWordTick: "spendNotes", payWordSettle: "spendNotes", shieldedPay: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { launchFund: "spendNotes", launchTurn: "signMessage", launchPlace: "signMessage", launchClose: "signMessage", message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", payWordOpen: "spendNotes", payWordTick: "spendNotes", payWordSettle: "spendNotes", shieldedPay: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
@@ -635,7 +637,7 @@ export class Wallet {
         await evaluateName(reader, net, info, locator);
       } else {
       const blind = reader.call<{ step: string }>({ v2: { begin: {
-        instance: net.instance, locator, random: hex(random()), committee: exchange.committee, token: exchange.ticket,
+        instance: net.instance, locator, random: hex(crypto.getRandomValues(new Uint8Array(32))), committee: exchange.committee, token: exchange.ticket,
       } } }, exchange.params);
       if (blind.ok.step !== "blind") throw new Error("No blind request.");
       const shares = await exchange.evaluate(blind.blob);
@@ -746,7 +748,7 @@ export class Wallet {
         return this.#sealTibeEnvelope(origin, network, envelope.holds as Record<string, unknown>);
       }
       if (!network?.tickets) throw new Error("This network does not issue sealed tickets.");
-      const nonce = hex(random()), owner = this.core.call<string>({ ticketOwner: { nonce } });
+      const nonce = hex(crypto.getRandomValues(new Uint8Array(32))), owner = this.core.call<string>({ ticketOwner: { nonce } });
       const { slab, ticket, columns, by, lease } = await new Node(network.sequencer).ticket(owner);
       if (lease?.owner !== owner) throw new Error("The node did not lease this ticket to the wallet.");
       if (!Number.isSafeInteger(ticket) || ticket < 0 || !slab || typeof slab !== "object") {
@@ -756,6 +758,19 @@ export class Wallet {
       if (this.#usedTickets.has(ticketKey)) throw new Error("The node offered a sealed ticket that this wallet already used.");
       this.#usedTickets.add(ticketKey);
       request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
+    }
+    if (request.launchPlace || request.launchClose) {
+      // The first names the wallet's account in a launch, which is made so that nobody else knows whose it is. The second pays the wallet's own notes.
+      if (!this.own && origin !== OWN) throw new Error("A site does not see which pockets of a launch are this wallet's.");
+      const [kind, { made, ...of }] = Object.entries(request)[0] as [string, Record<string, unknown>];
+      const told = this.core.call<Record<string, unknown>>({ [kind]: { ...of, pins: await this.pins() } });
+      // The wallet has just made that account, so nothing was signed for it. Of one that it finds there it does not know that.
+      if (made === true) await this.#write(() => alone(async () => {
+        const all = (await this.store.get("signed") ?? {}) as SignedFor;
+        all[(await this.network())!.vault + "/" + String(told.signer)] ??= {};
+        await this.store.set("signed", all);
+      }));
+      return told;
     }
     if (request.flowReceipt && Object.keys(request).length === 1) {
       const { id, recorded, intent, inspect } = request.flowReceipt as { id: unknown; recorded?: boolean; intent?: unknown; inspect?: boolean };
@@ -990,6 +1005,7 @@ export class Wallet {
       if (review.refused !== null && presents && !this.own && origin !== OWN) throw new Error(DECLINED);
       if (review.refused !== null) throw new Error(presents || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
+      if (kind === "launchTurn") return await this.#launchTurn(request.launchTurn as LaunchTurn, pins, shown);
       const what = update?.what as Record<string, unknown> | undefined;
       const network = what?.shield || what?.shieldReturn ? await this.network() : undefined;
       const detection = network?.syncMirrors && network.vault === pins.vault ? await this.#plan(network) : undefined;
@@ -1211,6 +1227,66 @@ export class Wallet {
     const link = Object.values(update.what as Record<string, { link?: Record<string, unknown> } | null>)[0]?.link;
     if (link) link.signed = of(this.core.call<{ address: string }>({ link: { vault, seed: link.seed } }).address);
     return all;
+  }
+
+  /** Until the slot `slot` is over. */
+  async #over(node: Node, slot: string): Promise<void> {
+    for (const end = Date.now() + 60_000; ; await new Promise(r => setTimeout(r, 300))) {
+      const next = await node.next().catch(() => undefined);
+      if (next && BigInt(next.slot) > BigInt(slot)) return;
+      if (Date.now() > end) throw new Error("The network makes no batch.");
+    }
+  }
+
+  /** An approved act in a launch. The signature is of the launch's whole state after it, in one slot. So the node is asked for that state once the user has said yes, and once more
+   *  for each time that somebody else was first: within what was approved, which the wallet's module checks. A signature for a slot that is over does nothing. */
+  async #launchTurn(turn: LaunchTurn, pins: Record<string, unknown>, shown: string): Promise<Record<string, unknown>> {
+    const n = (await this.network())!, node = new Node(await privateNodeUrl(n));
+    const { place: at, act } = turn, home = words(at.home), index = Number(at.index);
+    const kind = Object.keys(act)[0] as "trade" | "release" | "redeem", tokens = act.trade && new U64(act.trade.tokens);
+    const look = async () => parseLaunches(await node.launches()).venues.find(v => v.home === at.home);
+    for (let tries = 0, changes = 0; ; tries++) {
+      const { slot } = await node.next(), salt = hex(crypto.getRandomValues(new Uint8Array(32))), venue = await look();
+      if (!venue) throw new Error("The node does not know this launch.");
+      const place = act.redeem === undefined ? at : { ...at, opened: venue.nonce };
+      const mine = this.core.call<LaunchPlace>({ launchPlace: { place, pins } });
+      const keys = { public_key: words(mine.publicKey), exit_key: words(mine.exitKey), view: [place.opened, 0n, 0n, 0n].map(x => new U64(x)) };
+      const ask = { home, index, slot: new U64(slot), next_salt: words(salt), act: tokens ? { trade: tokens } : kind === "release" ? kind : { redeem: keys } };
+      const state = await node.launch<Record<string, unknown>>("prepare", ask);
+      const signed = await this.#write(() => alone(async () => {
+        const all = (await this.store.get("signed") ?? {}) as SignedFor, list = all[n.vault + "/" + mine.signer], was = list ? Object.keys(list) : null;
+        const request = { launchTurn: { ...turn, place, state: { ...state, salt, signed: was } } };
+        const s = this.core.call<{ auth: string | null; change: { account: string; next: string; auth: string } | null; uses: Use[] }>({ authorize: { request, pins, shown, random: random() } });
+        await this.#keepUses(all, s.uses);
+        return s;
+      }));
+      if (signed.change) {
+        // This browser does not know all that the account signed: it was made on another device, or this one forgot. So the account gets its next key first.
+        if (changes++ === 3) throw new Error("This wallet trades here from another device. Try again in a moment.");
+        const { account, next, auth } = signed.change;
+        await node.submit({ kind: "change_key", account: words(account), next: words(next), auth_hex: auth, then: null }).catch(e => { if (e instanceof Unanswered) throw e; });
+        // Until the node has the account under its next key.
+        for (const end = Date.now() + 10_000; Date.now() < end && (await node.launch<{ signerKey: string }>("prepare", ask)).signerKey !== next;) await new Promise(r => setTimeout(r, 300));
+        tries--;
+        continue;
+      }
+      const auth = { auth_hex: signed.auth }, now = (state.now as string[]).join();
+      try {
+        const receipt = await node.launch<Record<string, unknown>>(kind, { number: venue.number, home, nonce: new U64(String(state.nonce)), index,
+          operation: { op: kind, ...(tokens ? { tokens, next_salt: words(salt) } : kind === "release" ? { next_salt: words(salt) } : { ...keys, salt: words(salt) }), ...auth } });
+        return { seq: String(receipt.seq), was: state.was, now: state.now };
+      } catch (e) {
+        // Whether it was done is seen in the launch, when the slot that it was signed for is over.
+        // The door is busy: nothing was looked at, and asking again at once makes it worse.
+        if (e instanceof NotTaken) throw e;
+        // Refused in so many words, it is in no batch: somebody was first, and the node shows that a moment later. Without an answer it may be in the batch of its slot.
+        if (e instanceof Unanswered) await this.#over(node, slot).catch(() => { throw e; });
+        else for (const end = Date.now() + 5_000; Date.now() < end && (await look())?.nonce === venue.nonce;) await new Promise(r => setTimeout(r, 300));
+        const p = (await look())?.pockets.find(p => p.index === index);
+        if (p && !p.parked && [p.cash, p.tokens, p.turns].join() === now) return { was: state.was, now: state.now };
+        if (tries >= 7) throw e;
+      }
+    }
   }
 
   /** The wallet has made its account under one-time keys in the pinned network, which had none there: so nothing was signed for it. */

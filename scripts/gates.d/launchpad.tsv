@@ -1,0 +1,4 @@
+launchpad	panzk-ledger	lib	-	step::closing::launchpad::	light	-	--nocapture
+launchpad	solana-squared-runtime	lib	-	book::tests::launchpad_funded::	light	-	--nocapture
+launchpad	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/launch-walk.mjs	light	GATE_GB=12	-
+launchpad	path:dreggference/web/wallet-ext/wallet-wasm	test:launchpad	-	a_node_cannot_have_more a_device_without_a_list	light	-	-

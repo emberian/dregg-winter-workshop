@@ -14,6 +14,7 @@ mod doors_tests;
 mod doors_vault;
 mod flow_collect;
 mod flow_orders_tests;
+mod launchpad_funded;
 mod locked_generated;
 mod locked_tests;
 mod masp_action;

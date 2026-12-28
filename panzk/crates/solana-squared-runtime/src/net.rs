@@ -2055,6 +2055,24 @@ impl Server {
 
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Reply {
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
+        use solana_squared_wire::launchpad as lp;
+        if method == Method::GET && path == lp::VENUES {
+            if q.is_some() || !body.is_empty() {
+                return bad("Invalid launchpad request.".into());
+            }
+            return self.asked(RpcRequest::GetLaunchpad).await;
+        }
+        if method == Method::POST && path == lp::PREPARE {
+            if q.is_some() || body.len() > front::post_limit(path) { return bad("Invalid launchpad request.".into()); }
+            let Ok(ask) = serde_json::from_slice(&body) else { return bad("Invalid launchpad request.".into()); };
+            return self.asked(RpcRequest::PrepareLaunchpad { ask }).await;
+        }
+        if method == Method::POST && matches!(path, lp::CREATE | lp::OPEN | lp::CLOSE | lp::TRADE | lp::RELEASE | lp::REDEEM) {
+            if q.is_some() || body.len() > front::post_limit(path) {
+                return bad("Invalid launchpad request.".into());
+            }
+            return self.act(path, body, |b| crate::book::launchpad::Request::parse(path, b)).await;
+        }
         if path.starts_with("/sync/") {
             return self.sync_request(method, path, q, body).await;
         }

@@ -1490,6 +1490,7 @@ impl SignedMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MempoolAction {
+    Launchpad { request: Box<crate::book::launchpad::Request> },
     /// A bound program whose immutable first circuit determines its floor.
     TreasuryOpen(crate::treasury::Policy),
     /// Register a verifier key and create an account under it, at the address [`panzk_zkvm::solana_squared::step::home_of`] makes of the two and `number`.
@@ -3146,6 +3147,8 @@ pub enum RpcRequest {
     /// `GET /chains`: what the network follows of other chains.
     GetChains,
     /// The other venues, and what an order there would come to.
+    GetLaunchpad,
+    PrepareLaunchpad { ask: crate::book::launchpad::Ask },
     GetMarkets,
     QuoteMarket { of: crate::markets::MarketQuote },
     /// Submit any [`MempoolAction`] to the Sequencer / Gateway.

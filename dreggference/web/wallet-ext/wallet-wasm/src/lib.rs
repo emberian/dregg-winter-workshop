@@ -25,6 +25,7 @@ pub mod interchain;
 pub mod guardian;
 pub mod intent;
 pub mod keys;
+pub mod launchpad;
 pub mod light;
 pub mod frozen;
 #[cfg(not(target_arch = "wasm32"))]
@@ -202,6 +203,10 @@ choice! {
         HoldsOneTime { vault: Hex<32>, key: Hex<32>, nonce: json::Num },
         /// The key of the `tree`th tree of one-time keys that this wallet is a device with, of a wallet of three devices in that ledger ([`port`]).
         PortDevice { vault: Hex<32>, tree: json::Num },
+        /// What anybody may know of a pocket that this wallet has or could have in a launch.
+        LaunchPlace { place: launchpad::Place, pins: intent::Pins },
+        /// The notes that a pocket of this wallet closes into. They are the wallet's own, so nobody is asked.
+        LaunchClose { of: launchpad::Close, pins: intent::Pins },
         /// The key and the address of a wallet of three devices, of its terms and its first state. It takes no wallet.
         CheckPortExit(Box<port::Exit>),
         PortAccount { terms: port::Terms, first: port::Opening, number: json::Num },
@@ -338,6 +343,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::HoldsOneTime { vault, key, nonce } => with_keys(|k| out(k.one_time_now(&vault.0, &engine::step::short(&key.0), nonce.0).is_some())),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
         Call::PortDevice { vault, tree } => with_keys(|k| out(Hex(update::key(&k.port(&vault.0, tree.0))))),
+        Call::LaunchPlace { place, pins } => with_keys(|k| out(place.opens(&pins, k.notes())?)),
+        Call::LaunchClose { of, pins } => with_keys(|k| out(of.payout(&pins, k.notes())?)),
         Call::CheckPortExit(exit) => out(exit.check()?),
         Call::PortAccount { terms, first, number } => out(port::account(&terms, &first, number.0)),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),

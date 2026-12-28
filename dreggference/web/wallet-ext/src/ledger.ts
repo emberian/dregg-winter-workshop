@@ -29,6 +29,7 @@ import { bookOrder, offerReturns, requireCollection, type Collection, paymentDel
 import { checkFields, portfolioOrder, type PortfolioIntent } from "./portfolio-order.ts";
 import { marginDelta, marginPayment, signedMargin, type Payment as VenuePayment, type PortfolioReview } from "./portfolio-payment.ts";
 import { evidence, steps, transactions } from "./tape.ts";
+import { type Launch, type LaunchPlace, type LaunchPocket, type Launches, launches as parseLaunches } from "./launchpad.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
@@ -845,6 +846,159 @@ export class Ledger {
     this.#checked(n, s);
     if (!s.of) throw new Error("This network has no shielded account.");
     return s as NodeState & { of: NonNullable<NodeState["of"]> };
+  }
+
+  // --- Launches ---
+
+  /** The launches, and of each the pockets that are this wallet's. A pocket does not say whose it is; only the wallet knows. */
+  async launches(): Promise<Launches> {
+    const { node } = await this.#sides(), all = parseLaunches(await node.launches());
+    if (!this.wallet.account) return all;
+    return { ...all, venues: await Promise.all(all.venues.map(async v => {
+      const { signer } = await this.#launchPlace(v.home, 0, "0");
+      return { ...v, mine: await this.#mineOf(v, signer), byMe: v.creator === signer };
+    })) };
+  }
+  /** Anybody can open a pocket that names this wallet's account. It is the wallet's where it closes into the wallet's notes. */
+  async #mineOf(v: Launch, signer: string): Promise<LaunchPocket[]> {
+    const mine = await Promise.all(v.pockets.map(async p => p.signer === signer && (p.parked || (await this.#launchPlace(v.home, p.index, p.opened)).exitKey === p.exitKey)));
+    return v.pockets.filter((_, i) => mine[i]);
+  }
+  readonly #launchPlaces = new Map<string, Promise<LaunchPlace>>();
+  #launchPlace(home: string, index: number, opened: string): Promise<LaunchPlace> {
+    const of = [this.wallet.account?.address, home, index, opened].join("/");
+    let p = this.#launchPlaces.get(of);
+    if (!p) {
+      p = this.wallet.approve({ launchPlace: { place: { home, index: String(index), opened } } }) as unknown as Promise<LaunchPlace>;
+      this.#launchPlaces.set(of, p);
+      p.catch(() => this.#launchPlaces.delete(of));
+    }
+    return p;
+  }
+  /** The launch after a refusal. The node may show what was before it for a moment more, so where nothing seems to have moved it is looked at again. */
+  async #launchAfter(node: Node, home: string, nonce: string): Promise<Launch> {
+    for (const end = Date.now() + 5_000; ; await wait(300)) {
+      const v = await this.#launch(node, home);
+      if (v.nonce !== nonce || Date.now() > end) return v;
+    }
+  }
+  /** The launch as it is now. */
+  async #launch(node: Node, home: string): Promise<Launch> {
+    const v = parseLaunches(await node.launches()).venues.find(v => v.home === home);
+    if (!v) throw new Error("The node does not know this launch.");
+    return v;
+  }
+
+  /** The account that this wallet signs with in a launch, made where it is not there. Only trades of that launch are signed with it. */
+  async #launchSigner(node: Node, n: Network, home: string): Promise<string> {
+    const { signer, signerKey } = await this.#launchPlace(home, 0, "0");
+    if (!await this.#account(signer)) {
+      const { seq } = await node.submit({ kind: "create_account", vk: words(signerKey), commitment: words(PLAIN), number: new U64(0n), signer_pubkey_hex: null });
+      await this.wallet.approve({ launchPlace: { place: { home, index: "0", opened: "0" }, made: true } });
+      await this.#until(node, n, BigInt(seq));
+    }
+    return signer;
+  }
+
+  /** A launch with its creator's first pocket, of `first` lamports. `keeps` of the supply are the creator's, locked. */
+  createLaunch(symbol: string, supply: bigint, goal: bigint, keeps: bigint, first: bigint): Promise<Entry> {
+    return this.#do("Launch " + symbol, async () => {
+      const { node, n } = await this.#pinned();
+      for (let tries = 0; ; tries++) {
+        const { next, venues, fee, epochSlots } = parseLaunches(await node.launches());
+        if (venues.some(v => v.symbol === symbol)) throw new Error("There is a launch of " + symbol + " already.");
+        if (!next) throw new Error("This network has all the launches that it has room for.");
+        const home = next.home, signer = await this.#launchSigner(node, n, home), { of } = await this.#shielded(node, n), p = await this.#launchPlace(home, 0, "1");
+        const epoch = String(BigInt((await node.next()).slot) / BigInt(epochSlots)), salt = hex(crypto.getRandomValues(new Uint8Array(32)));
+        const spend = await this.#withNotes(of, () => this.wallet.approve({ launchFund: { of, place: { home, index: "0", opened: "1" }, symbol, number: String(next.number), epochSlots,
+          new: { supply, goal, keeps, fee, epoch }, salt, amount: first } })) as { spend: string; change: unknown };
+        try {
+          const { seq } = await node.launch<{ seq: string }>("create", { number: next.number, home: words(home), nonce: 0, index: 0,
+            operation: { op: "create", symbol, supply: new U64(supply), goal: new U64(goal), grant: new U64(keeps), creator: words(signer),
+              first: { public_key: words(p.publicKey), salt: words(salt), owner: words(p.owner), exit_key: words(p.exitKey), amount: new U64(first) },
+              pays: { spend_wire_hex: spend.spend, change: recorded(spend.change) } } });
+          await this.#until(node, n, BigInt(seq));
+          return { seq: String(seq), detail: symbol + " can be bought now." };
+        } catch (e) {
+          // Somebody else's launch may have taken the address. Then nothing was paid.
+          const now = await this.#launch(node, home).catch(() => undefined);
+          if (now?.creator === signer && now.symbol === symbol) return { detail: symbol + " can be bought now." };
+          if (!now || e instanceof Unanswered || tries >= 3) throw e;
+        }
+      }
+    });
+  }
+
+  /** Private notes into a new pocket of a launch, which this wallet trades from. */
+  fundLaunch(home: string, amount: bigint): Promise<Entry> {
+    return this.#do("Put money into a launch", async () => {
+      const { node, n } = await this.#pinned();
+      if (amount < 2n) throw new Error("Enter an amount.");
+      const signer = await this.#launchSigner(node, n, home);
+      for (let tries = 0; ; tries++) {
+        const [v, { epochSlots }] = [await this.#launch(node, home), parseLaunches(await node.launches())], index = v.nextIndex;
+        if (amount < BigInt(v.least)) throw new Error("A pocket of this launch holds " + v.least + " lamports or more.");
+        if (index === null) throw new Error("All the pockets of this launch are taken.");
+        const { of } = await this.#shielded(node, n), place = { home, index: String(index), opened: v.nonce }, salt = hex(crypto.getRandomValues(new Uint8Array(32)));
+        const p = await this.#launchPlace(home, index, v.nonce);
+        const spend = await this.#withNotes(of, () => this.wallet.approve({ launchFund: { of, place, symbol: v.symbol, number: String(v.number), epochSlots, before: v.commitment, salt, amount } })) as { spend: string; change: unknown };
+        try {
+          const { seq } = await node.launch<{ seq: string }>("session-open", { number: v.number, home: words(home), nonce: new U64(v.nonce), index,
+            operation: { op: "open", public_key: words(p.publicKey), salt: words(salt), owner: words(p.owner), signer: words(signer), exit_key: words(p.exitKey),
+              view: [v.nonce, 0n, 0n, 0n].map(x => new U64(x)), amount: new U64(amount), pays: { spend_wire_hex: spend.spend, change: recorded(spend.change) } } });
+          await this.#until(node, n, BigInt(seq));
+          return { seq: String(seq), detail: "It is in your pocket of " + v.symbol + "." };
+        } catch (e) {
+          const now = await this.#launchAfter(node, home, v.nonce);
+          if (now.pockets.some(q => q.signer === signer && q.index === index && q.opened === v.nonce)) return { detail: "It is in your pocket of " + v.symbol + "." };
+          // The proof is of the launch as it was. Somebody traded meanwhile, and nothing was taken.
+          if (e instanceof Unanswered || now.nonce === v.nonce || tries >= 3) throw e;
+        }
+      }
+    });
+  }
+
+  async #launchTurn(title: string, v: Launch, p: LaunchPocket, act: Record<string, unknown>, told: (was: bigint[], now: bigint[]) => string): Promise<Entry> {
+    return this.#do(title, async () => {
+      const { node, n } = await this.#pinned();
+      const done = await this.wallet.approve({ launchTurn: { place: { home: v.home, index: String(p.index), opened: p.opened }, symbol: v.symbol, cash: p.cash, tokens: p.tokens, turns: p.turns, act } }) as { seq?: string; was: string[]; now: string[] };
+      if (done.seq !== undefined) await this.#until(node, n, BigInt(done.seq));
+      return { ...(done.seq === undefined ? {} : { seq: done.seq }), detail: told(done.was.map(BigInt), done.now.map(BigInt)) };
+    });
+  }
+  /** `tokens` bought for at most `limit` lamports, or sold, when negative, for at least that. */
+  tradeLaunch(v: Launch, p: LaunchPocket, tokens: bigint, limit: bigint): Promise<Entry> {
+    return this.#launchTurn((tokens > 0n ? "Buy " : "Sell ") + v.symbol, v, p, { trade: { tokens: String(tokens), limit: String(limit) } },
+      (was, now) => tokens > 0n ? `${now[1]! - was[1]!} ${v.symbol} for ${was[0]! - now[0]!} lamports.` : `${now[0]! - was[0]!} lamports for ${was[1]! - now[1]!} ${v.symbol}.`);
+  }
+  /** The creator's own tokens, when their time has come. */
+  releaseLaunch(v: Launch, p: LaunchPocket): Promise<Entry> {
+    return this.#launchTurn("Take the creator's " + v.symbol, v, p, { release: null }, (was, now) => `${now[1]! - was[1]!} ${v.symbol} are in your pocket.`);
+  }
+  /** Tokens that stayed behind when a pocket was emptied of its SOL, back into a pocket. */
+  unparkLaunch(v: Launch, p: LaunchPocket): Promise<Entry> {
+    return this.#launchTurn("Bring back " + v.symbol, v, p, { redeem: null }, (_, now) => `${now[1]} ${v.symbol} can be sold again.`);
+  }
+  /** All the SOL of a pocket into new private notes. Tokens in it stay in the launch, for this wallet alone. */
+  leaveLaunch(v: Launch, p: LaunchPocket): Promise<Entry> {
+    return this.#do("Take SOL out of " + v.symbol, async () => {
+      const { node, n } = await this.#pinned();
+      for (let tries = 0; ; tries++) {
+        const now = await this.#launch(node, v.home), q = now.pockets.find(q => q.index === p.index && q.signer === p.signer && q.opened === p.opened);
+        if (!q || q.parked) throw new Error("That pocket is empty already.");
+        const out = await this.wallet.approve({ launchClose: { of: { place: { home: v.home, index: String(q.index), opened: q.opened }, cash: q.cash, tokens: q.tokens, asset: v.asset } } }) as { ticket: string[]; records: unknown[] };
+        try {
+          const { seq } = await node.launch<{ seq: string }>("session-close", { number: v.number, home: words(v.home), nonce: new U64(now.nonce), index: q.index,
+            operation: { op: "close", session_cm: words(q.session), ticket: out.ticket.map(t => [...unhex(t)]), records: out.records.map(recorded) } });
+          await this.#until(node, n, BigInt(seq));
+          return { seq: String(seq), detail: q.cash + " lamports were paid into new private notes of yours." };
+        } catch (e) {
+          const after = await this.#launchAfter(node, v.home, now.nonce);
+          if (!after.pockets.some(r => r.index === q.index && r.opened === q.opened && !r.parked)) return { detail: q.cash + " lamports were paid into new private notes of yours." };
+          if (after.nonce === now.nonce || tries >= 3) throw e;
+        }
+      }
+    });
   }
 
   // --- Shielded notes ---

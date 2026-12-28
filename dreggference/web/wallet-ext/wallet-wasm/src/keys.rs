@@ -258,6 +258,7 @@ impl Keys {
             Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
             Signs::Envelope(e, _) => Ok(e.seal(pins, &self.ticket_owner(&e.nonce.0), &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
+            Signs::Launch(t) => Ok(t.sign(pins, random, &self.notes)?.write()),
             Signs::Port(t, _) => Ok(t.sign(pins, self)?.write()),
             Signs::PortExit(t, _) => Ok(t.sign(pins, self)?.write()),
             Signs::Name(name, _) => {

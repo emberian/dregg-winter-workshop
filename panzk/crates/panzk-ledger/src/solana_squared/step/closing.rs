@@ -32,6 +32,7 @@ pub mod directory;
 pub mod credential_door;
 pub mod cpi;
 pub mod flow_collect;
+pub mod launchpad;
 pub mod masp;
 pub mod payword;
 pub mod pool5_shield;

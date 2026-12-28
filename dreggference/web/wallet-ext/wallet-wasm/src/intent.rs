@@ -140,6 +140,8 @@ pub enum Signs {
     Consolidate(Box<spend::ConsolidatePlan>),
     /// An update of the wallet's account under its one-time keys.
     Update(Box<Update>),
+    /// A trade in a launch, by the one-time keys that the wallet has for that launch.
+    Launch(Box<crate::launchpad::Turn>),
     /// A name for the wallet's account: a proof takes it, as with a spend.
     Name(Box<Name>, Digest),
     /// A piece of the studio for somebody else: a proof moves it.
@@ -162,6 +164,7 @@ impl Signs {
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Several(l) => digest50(b"solana2-wallet.several/v1", &[l.as_flattened()]),
             Signs::Spend(p) => p.shown(),
+            Signs::Launch(t) => t.shown(),
             Signs::PayWordOpen(p) => p.shown(),
             Signs::PayWordTick(frame, nf) => digest50(b"solana2-wallet.payword-tick/v1", &[nf, &frame.0]),
             Signs::PayWordSettle(p) => p.shown(),
@@ -456,6 +459,8 @@ choice! {
         SubmitFlowOrder(Box<spend::Swap>),
         SettleFlowOrder(Box<spend::SelfSettle>),
         ShieldedExit(Box<spend::Exit>),
+        LaunchFund(Box<crate::launchpad::Fund>),
+        LaunchTurn(Box<crate::launchpad::Turn>),
         ReverseOrder(Box<crate::outbound::Reverse>),
         ShieldedRenew(Box<spend::Renew>),
         ShieldedPay(Box<spend::Pay>),
@@ -1000,6 +1005,11 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
             effects: std::mem::take(&mut p.effects),
             signs: Signs::FlowSelfSettle(Box::new(p)),
         }),
+        Request::LaunchFund(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::LaunchTurn(t) => {
+            let (title, effects) = t.read();
+            Ok(Read { title: title.into(), effects, signs: Signs::Launch(t.clone()) })
+        }
         Request::ShieldedExit(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ReverseOrder(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
