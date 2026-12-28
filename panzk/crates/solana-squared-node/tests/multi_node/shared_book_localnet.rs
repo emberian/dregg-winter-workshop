@@ -16,7 +16,7 @@ fn read(path: impl AsRef<Path>) -> Value {
 // Run the extension's native signing module once in a new process. The only
 // state it inherits is its own local test files. Never hand a node the seed.
 #[test]
-#[ignore = "child of the shared book localnet test"]
+#[ignore = "child of the localnet wallet tests"]
 fn wallet_session() {
     let dir = PathBuf::from(std::env::var_os("SSQ_BOOK_WALLET").unwrap());
     let pins = read(dir.join("pins"));
@@ -84,9 +84,9 @@ fn opened(n: &Net, key: Root) -> (Shown, u64) {
     (Shown { account, nonce, lamports }, fees)
 }
 
-struct Trader {
+pub(crate) struct Trader {
     dir: tempfile::TempDir,
-    at: Root,
+    pub(crate) at: Root,
     vk: Root,
     payer: [u8; 32],
 }
@@ -106,7 +106,7 @@ impl Trader {
         Self { dir, at, vk, payer: addr(&sk) }
     }
 
-    fn funded(n: &Net, amount: u64) -> Self {
+    pub(crate) fn funded(n: &Net, amount: u64) -> Self {
         let m = n.m().cipherclerk_network_json().unwrap();
         let who = Self::new(json!({"bridge":m["bridge"],"vault":m["vault"],"chain":m["chain"],"instance":m["instance"]}));
         let (vk, at, payer) = (who.vk, who.at, who.payer);
@@ -128,14 +128,14 @@ impl Trader {
         who
     }
 
-    fn account(&self, n: &Net) -> Shown {
+    pub(crate) fn account(&self, n: &Net) -> Shown {
         let a = opened(n, self.at).0;
         let v = a.account.as_vk().unwrap();
         assert_eq!((v.vk, v.commitment), (wide(&self.vk), wide(&COMMITMENT)));
         a
     }
 
-    fn sign(&self, nonce: u64, what: Value, cash: u64, until: u64, salt: Root) -> Value {
+    pub(crate) fn sign(&self, nonce: u64, what: Value, cash: u64, until: u64, salt: Root) -> Value {
         let signed = session(self.dir.path(), json!({"update":{
             "key":hex_of(&self.vk), "nonce":nonce.to_string(), "commitment":hex::encode(wide(&COMMITMENT)),
             "what":what, "lamports":cash.to_string(), "fee":FEE.to_string(), "maxFee":FEE.to_string(),
@@ -268,7 +268,7 @@ impl Venue {
     }
 }
 
-fn inventory(n: &Net, seller: &Trader, asset: u64) -> u64 {
+pub(crate) fn inventory(n: &Net, seller: &Trader, asset: u64) -> u64 {
     // Buy from the public proved pool. No house book, gifts or seed-demo.
     let pool = PoolEnv::of(n.m()).unwrap().unwrap().proved.unwrap();
     let start = pool.begins;

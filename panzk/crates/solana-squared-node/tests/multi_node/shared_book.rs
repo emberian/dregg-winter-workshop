@@ -80,3 +80,5 @@ fn partial_bid_invalidates_an_unexpired_collection() {
 
 #[path = "shared_book_localnet.rs"]
 mod localnet;
+
+pub(super) use localnet::{Trader, inventory};
