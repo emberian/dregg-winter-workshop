@@ -136,7 +136,6 @@ theorem transitionM_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     (htbl : EmptyTableValid P) (hpath : PathCallsChecked P mem C)
     {tx account inst post : DW} {opKind payToken amt0 fee outExit pubOut : Wire}
     {isRenew isExit isTokenPay : W .mask}
-    (h10 : 10 ≤ n)
     (htx : tx.Lt n) (hacc : account.Lt n) (hinst : inst.Lt n) (hpost : post.Lt n)
     (hop : opKind.id < n) (hpt : payToken.id < n) (hamt : amt0.id < n) (hfee : fee.id < n)
     (hoex : outExit.id < n) (hpout : pubOut.id < n)
@@ -708,9 +707,10 @@ theorem entry_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     (htbl : EmptyTableValid P) (hpath : PathCallsChecked P mem C) (h10 : 10 ≤ n) :
     SemBWP mem sponge C V g true n es entryProg (fun r _ _ =>
       Published mem 0 0 [] (V r.id) ∧ EntryValid H Q P C mem ((dwAt 6).v V) ((dwAt 2).v V)) :=
-  entry_frame h10 fun h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 =>
-    (transitionM_bwp hs hp htbl hpath h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14
-      e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13).weaken fun _ _ _ _ h => h.2
+  entry_frame h10 fun _ tx acc inst post op pt amt fee outExit pubOut renew exit token
+      etx eacc einst epost eop ept eamt efee eoex epout eren eext etok =>
+    (transitionM_bwp hs hp htbl hpath tx acc inst post op pt amt fee outExit pubOut renew exit token
+      etx eacc einst epost eop ept eamt efee eoex epout eren eext etok).weaken fun _ _ _ _ h => h.2
 
 /-- An accepted run of the entry, as the run of its program. -/
 theorem book_entry_run {r : SRec} {Post : Word → Prop} (run : BookSem book mem sponge r)
@@ -995,7 +995,7 @@ theorem entry_without_wide_stays_at_depth_12
   gapLeaf_of_d50 ltWordsSpec_iff ltNode_spec_iff keySpec_canonical
   path_up path_validator validator_of_path
   readNode_bwp ascendM_bwp sameNode_bwp path_region book_path
-  Ready.eq book_entry_accepted book_entry_spent_twice
+  ready_of_checked_growth Ready.bounds Ready.next_eq Ready.eq book_entry_accepted book_entry_spent_twice
   constDg_bwp eqDM'_bwp neZeroD_bwp constWordsM_bwp literalPart_bwp xorL_bwp take50_bwp
   packOnePartM_bwp packPartsLoop_bwp packParts_bwp framedLoop_bwp framed_bwp
   absorbBlockM_bwp absorbLoop_bwp absorbM_bwp rawM_bwp hash32FramedM_bwp
@@ -1009,7 +1009,7 @@ theorem entry_without_wide_stays_at_depth_12
   entry_frame transitionM_bwp entry_bwp book_entry_run book_entry_sound machine_entry_sound book_publishes
   book_entry_global_nullifiers_sound pool5_child_hiding_sound book_entry_hiding_child_sound
   credential_child_hiding_sound
-  tooth_wrong_right_half tooth_stale_anchor
+  tooth_wrong_right_half tooth_full_at_max_depth tooth_stale_anchor
   tooth_frontier_without_carry_collides_with_empty tooth_wide_desc_rejected_before_growth
   entry_without_wide_stays_at_depth_12 tooth_no_wide_refuses_growth
 

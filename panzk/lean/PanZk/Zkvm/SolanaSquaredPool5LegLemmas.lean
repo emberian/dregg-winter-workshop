@@ -783,7 +783,7 @@ end Region
 /-! ## 5. GlobalNullifiers insertion soundness -/
 
 section Inserts
-variable {D : Type} [DecidableEq D] {leaf : GapLeaf → D} {node : D → D → D}
+variable {D : Type} {leaf : GapLeaf → D} {node : D → D → D}
 
 /-- The right half added by the capacity check is the canonical empty
 subtree at the old depth. Slot numbers and history do not move. -/
@@ -792,7 +792,42 @@ def Ready (leaf : GapLeaf → D) (node : D → D → D) (s t : VState D) : Prop 
   (s.next = 2 ^ s.depth ∧ s.depth < maxDepth ∧
    t = ⟨s.depth + 1, node s.root (emptyRoot leaf node s.depth), s.next⟩)
 
-omit [DecidableEq D] in
+/-- The capacity word and the two checks of `growM` justify both selections.
+Only the full branch increments the depth, and there the increment fits. -/
+theorem ready_of_checked_growth (root : D) {depth next cap : Word}
+    (capacity : cap.toNat = 2 ^ depth.toNat) (fits : next.toNat ≤ cap.toNat)
+    (canGrow : next = cap → depth.toNat < maxDepth) :
+    Ready leaf node ⟨depth.toNat, root, next.toNat⟩
+      ⟨(if next = cap then depth + 1#64 else depth).toNat,
+        if next = cap then node root (emptyRoot leaf node depth.toNat) else root, next.toNat⟩ := by
+  by_cases full : next = cap
+  · have lt := canGrow full
+    have inc : (depth + 1#64).toNat = depth.toNat + 1 := by
+      rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+      unfold maxDepth at lt
+      omega
+    refine .inr ⟨(congrArg BitVec.toNat full).trans capacity, lt, ?_⟩
+    simp only [if_pos full, inc]
+  · have ne : next.toNat ≠ cap.toNat := fun e => full (BitVec.eq_of_toNat_eq e)
+    have lt := Nat.lt_of_le_of_ne fits ne
+    rw [capacity] at lt
+    refine .inl ⟨lt, ?_⟩
+    simp only [if_neg full]
+
+theorem Ready.bounds {s t : VState D} (h : Ready leaf node s t)
+    (lo : startDepth ≤ s.depth) (hi : s.depth ≤ maxDepth) :
+    t.next < 2 ^ t.depth ∧ startDepth ≤ t.depth ∧ t.depth ≤ maxDepth := by
+  rcases h with ⟨room, rfl⟩ | ⟨full, lt, rfl⟩
+  · exact ⟨room, lo, hi⟩
+  · refine ⟨?_, Nat.le_succ_of_le lo, lt⟩
+    dsimp only
+    rw [full, Nat.pow_succ]
+    have : 0 < 2 ^ s.depth := Nat.pow_pos (by decide)
+    omega
+
+theorem Ready.next_eq {s t : VState D} (h : Ready leaf node s t) : t.next = s.next := by
+  rcases h with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl
+
 theorem Ready.eq {s t : VState D} (h : Ready leaf node s t) :
     readyV leaf node s = t ∧ (s.next = 2 ^ s.depth → s.depth < maxDepth) := by
   unfold readyV
@@ -800,7 +835,6 @@ theorem Ready.eq {s t : VState D} (h : Ready leaf node s t) :
   · exact ⟨ite_eq_right (Nat.ne_of_lt lt), fun e => absurd e (Nat.ne_of_lt lt)⟩
   · exact ⟨ite_eq_left full, fun _ => lt⟩
 
-omit [DecidableEq D] in
 #tooth tooth_wrong_right_half :
     ∀ (s t : VState D), s.next = 2 ^ s.depth →
       node s.root s.root ≠ node s.root (emptyRoot leaf node s.depth) →
@@ -809,6 +843,14 @@ omit [DecidableEq D] in
   rcases h with ⟨lt, _⟩ | ⟨_, _, rfl⟩
   · exact (Nat.ne_of_lt lt) full
   · exact ne bad.symm
+
+#tooth tooth_full_at_max_depth :
+    ∀ (s t : VState D), s.depth = maxDepth → 2 ^ maxDepth ≤ s.next → ¬ Ready leaf node s t := by
+  intro s t depth full h
+  rcases h with ⟨room, _⟩ | ⟨_, grow, _⟩
+  · rw [depth] at room
+    exact Nat.not_lt_of_le full room
+  · exact (Nat.ne_of_lt grow) depth
 
 end Inserts
 
@@ -1816,65 +1858,16 @@ theorem growM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) {t : Tree} (
     Nat.pow_lt_pow_right (by decide) (by unfold maxDepth at *; omega)
   have hcap_nat : (V ce.1.id).toNat = 2 ^ (V t.depth.id).toNat := by
     rw [hcap_val.1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hpow_lt]
-  have hn_le : (V t.next.id).toNat ≤ 2 ^ (V t.depth.id).toNat := by
-    rw [← hcap_nat]; exact hle_cap rfl
-  refine ⟨by omega, ⟨by dsimp; omega, hroot', by dsimp; omega⟩, hd_ge, hd_le, hn_pos, ?_, ?_, ?_, ?_⟩
-  · by_cases hEq : (V t.next.id).toNat = 2 ^ (V t.depth.id).toNat
-    · have hveq : V t.next.id = V ce.1.id := BitVec.eq_of_toNat_eq (hEq.trans hcap_nat.symm)
-      have hfull_t : (V full.id).getLsbD 0 = true := by rw [hfull, maskOf_getLsbD_zero, hveq]; simp
-      have hd_lt : (V t.depth.id).toNat < maxDepth := by
-        have := hlt_max (by simp [hfull_t])
-        simpa [hkm2, maxDepth] using this
-      have hd'_nat : (V depth'.id).toNat = (V t.depth.id).toNat + 1 := by
-        rw [hdepth', hfull_t]; simp only [↓reduceIte, hd1, BitVec.toNat_add, BitVec.toNat_ofNat]
-        unfold maxDepth at *; omega
-      refine Or.inr ⟨hEq, hd_lt, ?_⟩
-      simp only [Tree.toV, hd'_nat, hvroot', hfull_t, ↓reduceIte, hvgrown, hcap_val.2, htbl _ hd_le]
-    · have hlt : (V t.next.id).toNat < 2 ^ (V t.depth.id).toNat := by omega
-      have hvne : V t.next.id ≠ V ce.1.id := fun h => hEq ((congrArg BitVec.toNat h).trans hcap_nat)
-      have hfull_f : (V full.id).getLsbD 0 = false := by rw [hfull, maskOf_getLsbD_zero]; simp [hvne]
-      refine Or.inl ⟨hlt, ?_⟩
-      simp only [Tree.toV, hdepth', hvroot', hfull_f, Bool.false_eq_true, ↓reduceIte]
-  · by_cases hEq : (V t.next.id).toNat = 2 ^ (V t.depth.id).toNat
-    · have hveq : V t.next.id = V ce.1.id := BitVec.eq_of_toNat_eq (hEq.trans hcap_nat.symm)
-      have hfull_t : (V full.id).getLsbD 0 = true := by rw [hfull, maskOf_getLsbD_zero, hveq]; simp
-      have hd_lt : (V t.depth.id).toNat < maxDepth := by
-        have := hlt_max (by simp [hfull_t]); simpa [hkm2, maxDepth] using this
-      have hd'_nat : (V depth'.id).toNat = (V t.depth.id).toNat + 1 := by
-        rw [hdepth', hfull_t]; simp only [↓reduceIte, hd1, BitVec.toNat_add, BitVec.toNat_ofNat]
-        unfold maxDepth at *; omega
-      dsimp only
-      rw [hd'_nat, hEq, Nat.pow_succ]
-      have : 0 < 2 ^ (V t.depth.id).toNat := Nat.pow_pos (by decide)
-      omega
-    · have hlt : (V t.next.id).toNat < 2 ^ (V t.depth.id).toNat := by omega
-      have hvne : V t.next.id ≠ V ce.1.id := fun h => hEq ((congrArg BitVec.toNat h).trans hcap_nat)
-      have hfull_f : (V full.id).getLsbD 0 = false := by rw [hfull, maskOf_getLsbD_zero]; simp [hvne]
-      dsimp only; rw [hdepth', hfull_f]; simpa using hlt
-  · by_cases hEq : (V t.next.id).toNat = 2 ^ (V t.depth.id).toNat
-    · have hveq : V t.next.id = V ce.1.id := BitVec.eq_of_toNat_eq (hEq.trans hcap_nat.symm)
-      have hfull_t : (V full.id).getLsbD 0 = true := by rw [hfull, maskOf_getLsbD_zero, hveq]; simp
-      have hd_lt : (V t.depth.id).toNat < maxDepth := by
-        have := hlt_max (by simp [hfull_t]); simpa [hkm2, maxDepth] using this
-      have hd'_nat : (V depth'.id).toNat = (V t.depth.id).toNat + 1 := by
-        rw [hdepth', hfull_t]; simp only [↓reduceIte, hd1, BitVec.toNat_add, BitVec.toNat_ofNat]
-        unfold maxDepth at *; omega
-      dsimp only; rw [hd'_nat]; omega
-    · have hvne : V t.next.id ≠ V ce.1.id := fun h => hEq ((congrArg BitVec.toNat h).trans hcap_nat)
-      have hfull_f : (V full.id).getLsbD 0 = false := by rw [hfull, maskOf_getLsbD_zero]; simp [hvne]
-      dsimp only; rw [hdepth', hfull_f]; simpa using hd_ge
-  · by_cases hEq : (V t.next.id).toNat = 2 ^ (V t.depth.id).toNat
-    · have hveq : V t.next.id = V ce.1.id := BitVec.eq_of_toNat_eq (hEq.trans hcap_nat.symm)
-      have hfull_t : (V full.id).getLsbD 0 = true := by rw [hfull, maskOf_getLsbD_zero, hveq]; simp
-      have hd_lt : (V t.depth.id).toNat < maxDepth := by
-        have := hlt_max (by simp [hfull_t]); simpa [hkm2, maxDepth] using this
-      have hd'_nat : (V depth'.id).toNat = (V t.depth.id).toNat + 1 := by
-        rw [hdepth', hfull_t]; simp only [↓reduceIte, hd1, BitVec.toNat_add, BitVec.toNat_ofNat]
-        unfold maxDepth at *; omega
-      dsimp only; rw [hd'_nat]; omega
-    · have hvne : V t.next.id ≠ V ce.1.id := fun h => hEq ((congrArg BitVec.toNat h).trans hcap_nat)
-      have hfull_f : (V full.id).getLsbD 0 = false := by rw [hfull, maskOf_getLsbD_zero]; simp [hvne]
-      dsimp only; rw [hdepth', hfull_f]; simpa using hd_le
+  have canGrow : V t.next.id = V ce.1.id → (V t.depth.id).toNat < maxDepth := by
+    intro fullEq
+    have lt := hlt_max (by simp [hfull, fullEq])
+    simpa [hkm2, maxDepth] using lt
+  have ready : Ready (gapLeaf P) (pair P 27) (t.toV V) (Tree.toV V ⟨depth', root', t.next⟩) := by
+    simp only [Tree.toV, hdepth', hd1, hvroot', hfull, maskOf_getLsbD_zero, decide_eq_true_eq,
+      hvgrown, hcap_val.2, htbl _ hd_le]
+    exact ready_of_checked_growth (t.root.val V) hcap_nat (hle_cap rfl) canGrow
+  exact ⟨by omega, ⟨by dsimp; omega, hroot', by dsimp; omega⟩, hd_ge, hd_le, hn_pos,
+    ready, ready.bounds hd_ge hd_le⟩
 
 /-- Hypothesis that any status-0 call to `pathId` in `C` satisfies `Checked P`. -/
 def PathCallsChecked (P : Permutation) (mem : Heap) (C : SRec → Prop) : Prop :=
@@ -1983,11 +1976,9 @@ theorem insertM_bwp (hp : IsPerm P sponge) (htbl : EmptyTableValid P) (hpath : P
     rfl
   have hu : (⟨(ready.toV V).depth, root.val V, (t.toV V).next + 1⟩ : VState D50) =
       Tree.toV V ⟨ready.depth, root, next'⟩ := by
-    have : (t.toV V).next = (V ready.next.id).toNat := by
-      rw [← show (ready.toV V).next = (V ready.next.id).toNat from rfl, ← hrv]
-      unfold readyV; split <;> rfl
-    simp only [Tree.toV] at this ⊢
-    rw [this, hnext'_nat]
+    have hn := hReady.next_eq
+    simp only [Tree.toV] at hn ⊢
+    rw [hnext'_nat, hn]
   unfold ShownAt
   rw [hedit]
   refine ⟨hgrow, root.val V, ?_, ?_⟩
