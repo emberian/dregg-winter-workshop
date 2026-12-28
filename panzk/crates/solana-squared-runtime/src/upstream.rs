@@ -113,9 +113,12 @@ pub(crate) fn error_of(b: &[u8]) -> Option<String> {
     serde_json::from_slice::<Says>(b).ok()?.error
 }
 
-/// Whether nodes differ in how much they keep of what is under `path`: a producer has the last batches, and a light client all of them, the letters and the proofs of pieces.
-fn kept_by_some(path: &str) -> bool {
-    ["/light/batch/", "/studio/proof/"].iter().any(|p| path.starts_with(p))
+/// Producers keep only recent batches. A light client may also have the
+/// blind directory gateway. A producer ahead of it can answer /state but
+/// return 404 for the public parameters. Keep other refusals, including 429.
+fn served_by_some(path: &str, status: StatusCode) -> bool {
+    (path == crate::net::blind_names::PARAMS && status == StatusCode::NOT_FOUND)
+        || ["/light/batch/", "/studio/proof/"].iter().any(|p| path.starts_with(p))
 }
 
 fn number(v: &Value) -> Option<u64> {
@@ -314,7 +317,7 @@ impl Nodes {
         for i in self.order(0) {
             match self.one(i, Method::GET, path, Bytes::new(), wait).await {
                 // It is the node's own trouble, or it does not have the ledger yet, or not what another keeps for longer.
-                Came::Answer(status, b) if status.is_server_error() || !status.is_success() && (kept_by_some(path) || error_of(&b).is_some_and(|e| e.starts_with(crate::health::LACKS))) => {
+                Came::Answer(status, b) if status.is_server_error() || !status.is_success() && (served_by_some(path, status) || error_of(&b).is_some_and(|e| e.starts_with(crate::health::LACKS))) => {
                     trouble.get_or_insert((status, b));
                 }
                 Came::Answer(status, b) => {
@@ -546,6 +549,35 @@ mod tests {
         let (a, _) = node(1, Some((502, r#"{"error":"no node behind this one answers: it does not answer"}"#))).await;
         let (s, _) = Nodes::new(vec![a, node(1, RAN).await.0], http(), 1 << 20).act("/faucet", Bytes::new(), WAIT, || false).await;
         assert_eq!(s, 200);
+    }
+
+    #[tokio::test]
+    async fn a_producer_without_a_directory_gateway_does_not_hide_the_parameters() {
+        use crate::net::blind_names::PARAMS;
+        let producer = async |status| {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = url(l.local_addr().unwrap());
+            tokio::spawn(listen(l, 8, move |_, _| async move {
+                reply(status, br#"{"error":"no such directory service"}"#.to_vec(), true)
+            }));
+            at
+        };
+        let gateway = node(5, None).await.0;
+        let ahead = producer(StatusCode::NOT_FOUND).await;
+        let n = Nodes::new(vec![gateway.clone(), ahead.clone()], http(), 4096);
+        n.seen()[0].batches = Some(5);
+        n.seen()[1].batches = Some(6);
+        n.shown.store(6, Ordering::Relaxed);
+        assert_eq!(n.first(), ahead);
+        let (status, answer) = n.look(PARAMS, WAIT).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer.as_ref(), br#"{"ok":{}}"#);
+        assert_eq!(n.look("/names", WAIT).await.0, StatusCode::NOT_FOUND);
+        let missing = Nodes::new(vec![ahead], http(), 4096);
+        assert_eq!(missing.look(PARAMS, WAIT).await.0, StatusCode::NOT_FOUND);
+        let busy = producer(StatusCode::TOO_MANY_REQUESTS).await;
+        let limited = Nodes::new(vec![busy, gateway], http(), 4096);
+        assert_eq!(limited.look(PARAMS, WAIT).await.0, StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// Whoever was shown a state is not shown an older one by a node that began again; and one node's word for a number that no other has draws nobody to it.
