@@ -46,11 +46,13 @@ struct Done {
     sent: BTreeMap<PeerId, u64>,
 }
 
-/// Takes jobs from the sequencer one at a time. Anybody may settle what the committee certified, and when who made a batch does not ([`RESCUE`]), a prover does.
+/// Takes jobs from the sequencer one at a time, and beside a long one the proof that a new batch's members wait for: with one prover, everybody waited through the minutes of a name's proof. Anybody may settle what the committee certified, and when who made a batch does not ([`RESCUE`]), a prover does.
 pub(super) struct Worker {
     id: u32,
     /// The job at hand and since when. It is that until the thread that proves says what came of it: a second one would wait behind the first.
     busy: Option<(u64, u64)>,
+    /// The proof of a batch for its members that it is at, since when, and whose job that is.
+    batch: Option<(u64, u64, PeerId)>,
     /// When it last said to who gave it the job that it is at it.
     said_ms: u64,
     /// Work on this job since assignment or the last renewal. A tick alone says nothing about the prover thread.
@@ -91,14 +93,14 @@ impl Worker {
     }
 
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, said_ms: 0, moved: false, done: VecDeque::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+        Worker { id, busy: None, batch: None, said_ms: 0, moved: false, done: VecDeque::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
     }
 
-    /// The result of the job `id` goes to whoever gave it, and is kept.
-    fn keep_result(&mut self, id: u64, msg: WireMsg, now_ms: u64) {
+    /// The result of the job `id` goes to `of`, who gave it, and is kept.
+    fn keep_result(&mut self, id: u64, of: PeerId, msg: WireMsg, now_ms: u64) {
         self.done.retain(|d| d.id != id);
         self.done.truncate(KEPT - 1);
-        self.done.push_front(Done { id, msg, sent: BTreeMap::from([(self.of, now_ms)]) });
+        self.done.push_front(Done { id, msg, sent: BTreeMap::from([(of, now_ms)]) });
     }
 
     /// What `from` is sent for a job that is done already, or no message while it may be on its way there: a proof is megabytes, and is not sent once for every time that the job is given.
@@ -112,11 +114,11 @@ impl Worker {
     }
 
     pub(super) fn status(&self) -> Value {
-        json!({ "prover": self.id, "job": self.busy.map(|b| b.0.to_string()), "rescues": self.rescue.map(|r| r.0) })
+        json!({ "prover": self.id, "job": self.busy.map(|b| b.0.to_string()), "batch": self.batch.map(|b| b.0.to_string()), "rescues": self.rescue.map(|r| r.0) })
     }
 
     pub(super) fn progress(&mut self, job_id: u64) {
-        if self.busy.is_some_and(|(id, _)| id == job_id) {
+        if self.busy.is_some_and(|(id, _)| id == job_id) || self.batch.is_some_and(|(id, ..)| id == job_id) {
             self.moved = true;
         }
     }
@@ -128,19 +130,24 @@ impl Worker {
         let at_it = submitting || self.busy.is_some_and(|(id, since)| {
             id & OWN_JOB == 0 && (c.manifest.execution.custody_room() || self.moved && c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS)
         });
-        if at_it && c.now_ms.saturating_sub(self.said_ms) >= super::sequencer::lease_ms(c) / 4 {
+        let at_batch = self.batch.filter(|(_, since, _)| self.moved && c.now_ms.saturating_sub(*since) < LONGEST_PROOF_MS).map(|b| b.2);
+        if (at_it || at_batch.is_some()) && c.now_ms.saturating_sub(self.said_ms) >= super::sequencer::lease_ms(c) / 4 {
             self.said_ms = c.now_ms;
             self.moved = false;
-            out.push(send(self.of, WireMsg::AtProverJob { prover_id: self.id }));
+            for of in at_it.then_some(self.of).into_iter().chain(at_batch.filter(|of| !at_it || *of != self.of)) {
+                out.push(send(of, WireMsg::AtProverJob { prover_id: self.id }));
+            }
         }
-        if !submitting && self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
+        let long = submitting || self.busy.is_some();
+        if self.batch.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
             // One question at a time for each. Who is behind reads them all at once, and would answer each with the same job of megabytes.
             self.open.retain(|_, at| c.now_ms.saturating_sub(*at) < c.retry_ms());
             let turns = self.asked + 1..=self.asked + c.makers()?.len().max(1) as u64;
             if let Some(turn) = turns.into_iter().find(|n| !self.open.contains_key(&c.maker(*n))) {
                 (self.asked_ms, self.asked) = (Some(c.now_ms), turn);
                 self.open.insert(c.maker(turn), c.now_ms);
-                out.push(send(c.maker(turn), WireMsg::PollProverJob { prover_id: self.id, within: None }));
+                let prover_id = self.id;
+                out.push(send(c.maker(turn), if long { WireMsg::PollBatchProof { prover_id } } else { WireMsg::PollProverJob { prover_id, within: None } }));
             }
         }
         Ok(out)
@@ -216,7 +223,7 @@ impl Worker {
             exits: exits.iter().map(|e| e.crossing()).collect(),
         };
         // It may be the sequencer's job for this very batch.
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.batch.is_some() {
             return Ok(vec![]);
         }
         self.busy = Some((OWN_JOB | seq, c.now_ms));
@@ -259,15 +266,16 @@ impl Worker {
             self.proved = Some((*first_seq, action.clone()));
             return Ok(vec![NodeEffect::SubmitL1(action)]);
         }
+        let of = self.batch.take_if(|b| b.0 == id).map_or(self.of, |b| b.2);
         let msg = WireMsg::SubmitProverOutput { output: o };
-        self.keep_result(id, msg.clone(), c.now_ms);
+        self.keep_result(id, of, msg.clone(), c.now_ms);
         self.asked_ms = None;
-        Ok(vec![send(self.of, msg)])
+        Ok(vec![send(of, msg)])
     }
 
     /// Nothing came of the job `id`. Whoever gave it gives it to another when the lease is over, and to this one again if it asked before that.
     pub(super) fn on_failed(&mut self, c: &Common, id: u64) {
-        if self.busy.take_if(|b| b.0 == id).is_some() {
+        if self.busy.take_if(|b| b.0 == id).is_some() || self.batch.take_if(|b| b.0 == id).is_some() {
             self.asked_ms = Some(c.now_ms + super::sequencer::lease_ms(c));
         }
     }
@@ -293,10 +301,18 @@ impl Worker {
                 if let Some(again) = self.result_for(from, id, c.now_ms, c.round_ms) {
                     return Ok(again.map(|msg| send(from, msg)).into_iter().collect());
                 }
-                if self.busy.is_some() {
+                let batch = matches!(job, ProverJob::OffchainStepBatch { .. });
+                if self.batch.is_some() || self.busy.is_some() && !batch {
                     return Ok(vec![]);
                 }
                 let job = super::custody::local_job(&c.manifest, job)?;
+                if batch {
+                    self.batch = Some((id, c.now_ms, from));
+                    if self.busy.is_none() {
+                        (self.said_ms, self.moved) = (c.now_ms, false);
+                    }
+                    return Ok(vec![NodeEffect::RunProverJob(job)]);
+                }
                 (self.busy, self.said_ms, self.moved, self.of) = (Some((id, c.now_ms)), c.now_ms, false, from);
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
@@ -890,13 +906,13 @@ mod tests {
         let (mut w, first, second) = (Worker::new(1), PeerId::Producer(1), PeerId::Producer(2));
         w.of = first;
         for id in 0..KEPT as u64 {
-            w.keep_result(id, output(id), 1_000);
+            w.keep_result(id, w.of, output(id), 1_000);
         }
         assert_eq!(of(w.result_for(second, 0, 1_001, 500)), 0);
         assert!(w.result_for(second, 0, 1_002, 500).unwrap().is_none() && w.result_for(first, 0, 1_002, 500).unwrap().is_none(), "sent to both a moment ago");
         assert_eq!(of(w.result_for(second, 0, 1_501, 500)), 0);
         // It keeps no more than so many, and lets go of the oldest.
-        w.keep_result(99, output(99), 2_000);
+        w.keep_result(99, w.of, output(99), 2_000);
         assert!(w.result_for(second, 0, 3_000, 500).is_none() && w.done.len() == KEPT);
         assert_eq!(of(w.result_for(second, 1, 3_000, 500)), 1);
     }

@@ -10,7 +10,7 @@
 //! * `POST /v1/prover/submit` takes a [`ProverOutput`] and answers `{"ok": …}` when the proof is accepted, or `{"error": …}` with what is wrong with it.
 //!
 //! With `start_seq=a&end_seq=b` a prover says itself which batches of the log it wants to prove: it gets the job of just `[a, b)` if there is one, and otherwise one inside. `to_prove` in the sequencer's `/status` has
-//! all jobs there are.
+//! all jobs there are. With `beside=1` it says that it is at a long proof already, and gets only one that a batch's members wait for: nothing is certified before that, and it takes a second.
 //!
 //! **Who may.** The provers in the sequencer's `prover_keys` are the operator's, and share the jobs among them: what one has the others are not given until its lease is over. Every
 //! other key may prove as well. Such a stranger may be at any job, whoever else is, and no lease keeps its proof out: the first good one is taken ([`crate::prover_market`]). So strangers make a batch sooner or leave it
@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +53,8 @@ const MOST_STRANGERS: usize = 4_096;
 pub const BUSY: &str = "as many proofs of strangers as this node checks at once are being checked: send it again";
 /// How long the sequencer holds a request for which there is no job.
 pub const MOST_WAIT: Duration = Duration::from_secs(25);
+/// How often a prover that is at a long proof asks for a batch's own beside it.
+const BESIDE_EVERY: Duration = Duration::from_millis(500);
 /// How far the clocks of a prover and the sequencer may be apart.
 const SKEW_MS: u64 = 60_000;
 /// Signed requests remembered per prover key within the replay window.
@@ -332,7 +334,10 @@ impl Outside {
 
     /// Ask for the job of just these batches, or for one inside them.
     pub fn lease_in(&self, span: Option<Range<u64>>, wait: Duration) -> Result<Lease, String> {
-        let span = span.map_or_else(String::new, |s| format!("&start_seq={}&end_seq={}", s.start, s.end));
+        self.lease_with(&span.map_or_else(String::new, |s| format!("&start_seq={}&end_seq={}", s.start, s.end)), wait)
+    }
+
+    fn lease_with(&self, span: &str, wait: Duration) -> Result<Lease, String> {
         self.ask("GET", &format!("{LEASE_PATH}?wait_ms={}&book={}{span}", wait.as_millis(), hex::encode(step_book().book_digest())), &[])
     }
 
@@ -354,6 +359,38 @@ impl Outside {
     /// Ask for a job, and do it: what is submitted has been checked here ([`execute_prover_job`]).
     pub fn turn(&self, wait: Duration, gpu: bool) -> Result<Turn, String> {
         let l = self.lease(wait)?;
+        if l.job.as_ref().is_none_or(|j| matches!(j, ProverJob::OffchainStepBatch { .. })) {
+            return self.does(l, gpu);
+        }
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // Members sign nothing before a batch's own proof: it does not wait for this long one.
+            let beside = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    match self.lease_with("&beside=1", Duration::ZERO) {
+                        // A sequencer from before this question answers it with the long job again.
+                        Ok(l) if l.job.as_ref().is_some_and(|j| !matches!(j, ProverJob::OffchainStepBatch { .. })) => return,
+                        // The device is the long proof's.
+                        Ok(l) if l.job.is_some() => match self.does(l, false) {
+                            Ok(Turn::Proved(what, took)) => println!("{what}: proved in {:.2} s and accepted, beside a longer one", took.as_secs_f64()),
+                            Ok(Turn::Failed(e)) | Err(e) => eprintln!("beside a longer proof: {e}"),
+                            Ok(Turn::Idle) => {}
+                        },
+                        Ok(_) => {}
+                        Err(e) => eprintln!("beside a longer proof: {e}"),
+                    }
+                    std::thread::park_timeout(BESIDE_EVERY);
+                }
+            });
+            let made = self.does(l, gpu);
+            done.store(true, Ordering::Release);
+            beside.thread().unpark();
+            made
+        })
+    }
+
+    /// Do the job of `l`, and send the proof.
+    fn does(&self, l: Lease, gpu: bool) -> Result<Turn, String> {
         let Some(job) = l.job else { return Ok(Turn::Idle) };
         let (what, start) = (name_of(&job), Instant::now());
         let made = execute_prover_job(&job, profile_named(&l.profile)?, l.prover_id, gpu);

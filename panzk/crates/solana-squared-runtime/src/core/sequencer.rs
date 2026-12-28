@@ -4728,7 +4728,8 @@ impl Sequencer {
     }
 
     /// What the prover `id` does next: what it has a lease on, or another of the jobs that are to be done. With `within`, the first and the last batch, one of those between them, and that of just them if there is one.
-    fn assign(&mut self, c: &Common, from: PeerId, id: u32, within: Option<(u64, u64)>) -> Result<Effects, String> {
+    /// `beside`: it is at a long proof already, and asks only for one that a batch's members wait for. It gets that if no other of the network's own is idle, who would make it sooner.
+    fn assign(&mut self, c: &Common, from: PeerId, id: u32, within: Option<(u64, u64)>, beside: bool) -> Result<Effects, String> {
         let now = c.now_ms;
         if !is_stranger(id) {
             self.provers.insert(id, now);
@@ -4759,8 +4760,9 @@ impl Sequencer {
                 true
             });
         }
-        let t = {
-            let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b));
+        let idle = |p: u32, heard: u64| p != id && now.saturating_sub(heard) < c.retry_ms() && !self.lent.values().any(|l| l.has(p));
+        let t = if beside && self.provers.iter().any(|(p, heard)| idle(*p, *heard)) { None } else {
+            let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b) && (!beside || matches!(t, Task::Committee(_))));
             let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);
             let may: Vec<Task> = tasks.iter().filter(wanted)
                 .filter(|t| !(!worker && c.manifest.execution.custody_room() && matches!(t, Task::Alone(_) | Task::Span { .. })))
@@ -5524,7 +5526,8 @@ impl Sequencer {
                 j.hears(&quorum, member, first, last, &sig)?;
                 Ok(vec![])
             }
-            WireMsg::PollProverJob { prover_id, within } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, within),
+            WireMsg::PollProverJob { prover_id, within } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, within, false),
+            WireMsg::PollBatchProof { prover_id } if from == PeerId::Prover(prover_id) => self.assign(c, from, prover_id, None, true),
             WireMsg::AtProverJob { prover_id } if from == PeerId::Prover(prover_id) => {
                 self.still_at(c, prover_id);
                 Ok(vec![])

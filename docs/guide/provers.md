@@ -228,7 +228,7 @@ A job holds the batch before it is published. The answers are not encrypted by t
 
 | Request | |
 |---|---|
-| `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. With `&start_seq=a&end_seq=b`, the job of the batches `a` to `b - 1` if there is one, otherwise one inside them, otherwise none. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
+| `GET /v1/prover/lease?wait_ms=N&book=B` | A job, at once or within `N` ms, 25,000 at most. With `&start_seq=a&end_seq=b`, the job of the batches `a` to `b - 1` if there is one, otherwise one inside them, otherwise none. With `&beside=1`, only a committee proof: a prover that is at a long proof asks so, and makes the short one beside it, since a batch is not certified before that. `B` is the digest of the prover's step book in hex. A prover whose program has another gets 409 and an error that names both: build the prover from the network's own commit. `{"ok": {"prover_id", "profile", "job"}}`, with `job` null when there is none |
 | `POST /v1/prover/submit` | The proof. `{"ok": "accepted"}`, or `{"error": …}` with what is wrong with it |
 
 Both are signed by the prover's key for one vault, method, target, body and time. The two clocks may be a minute apart. `solana-squared-runtime/src/prove.rs` has the bytes.

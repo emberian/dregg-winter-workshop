@@ -364,6 +364,8 @@ struct Sim {
     kept: Vec<(PeerId, ProverOutput)>,
     /// Jobs to run explicitly when controlling the proof's progress.
     paused: Option<Vec<(PeerId, ProverJob, u64)>>,
+    /// How much longer every proof takes that no member waits for.
+    slow: u64,
     crashes: Vec<Crash>,
     crashed: Vec<(PeerId, Moment, u64)>,
     /// The sequencer goes down when it is about to settle.
@@ -459,6 +461,7 @@ impl Sim {
             held: BTreeSet::new(),
             kept: vec![],
             paused: None,
+            slow: 0,
             crashes: vec![],
             crashed: vec![],
             dies_settling: false,
@@ -687,7 +690,8 @@ impl Sim {
                     if self.held.contains(&p) {
                         self.kept.push((p, output));
                     } else {
-                        let when = self.now + 100 + self.rng.below(200);
+                        let slow = if matches!(output, ProverOutput::OffchainStepBatch { .. }) { 0 } else { self.slow };
+                        let when = self.now + slow + 100 + self.rng.below(200);
                         self.at(when, Event::Proved { by: p, output });
                     }
                 }
@@ -1929,6 +1933,28 @@ fn a_prover_that_says_it_is_at_it_and_proves_nothing_holds_back_one_batch() {
     println!("ms from one settlement to the next: {took:?}; the liar had {held:?}");
     let long: Vec<_> = took.iter().filter(|ms| **ms > 20_000).collect();
     assert!(long.len() <= 1, "more than one batch waited for the liar: {took:?}");
+}
+
+/// The network's only prover is at a proof of minutes, as a name's is. Whoever pays meanwhile has an answer in seconds: members sign nothing before a batch's own proof, and the prover makes that one beside the long one.
+#[test]
+fn a_prover_asks_for_a_batch_s_own_proof_beside_a_long_one() {
+    let c = proof_cluster(|_| ());
+    let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
+    s.nodes.insert(PeerId::Prover(1), None);
+    s.slow = 400_000;
+    s.until("deposit certified", 30_000, |s| s.status("certified_seq") == Some(0));
+    let (u, mut took) = (user(0), vec![]);
+    for seq in 1..=3 {
+        s.run(2_000);
+        assert!(s.queue.values().any(|e| matches!(e, Event::Proved { output: ProverOutput::L1TransparentSpan { .. }, .. })), "it is at the long one");
+        let begun = s.now;
+        let id = s.submit(s.pay(&u, recipient(0x51), SOL, 0));
+        s.until("payment certified", 5_000, |s| s.replies.contains_key(&id) && s.status("certified_seq") == Some(seq));
+        assert_eq!(s.receipt(id).unwrap().seq, seq);
+        took.push(s.now - begun);
+    }
+    println!("simulated ms from a payment to its answer: {took:?}");
+    assert_eq!(s.vault().seq, 0, "nothing is settled before the long proof");
 }
 
 /// A producer that is behind has one question of a prover waiting and not hundreds, and is sent a proof once however often it gives the job: each answer is megabytes, and what the members say would wait behind them.

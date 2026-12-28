@@ -2759,6 +2759,10 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         within: Option<(u64, u64)>,
     },
+    /// A prover that is at a long proof asks for one that a batch's members wait for, to make beside it. They sign nothing before that proof, and it takes a second where a name's takes minutes.
+    PollBatchProof {
+        prover_id: u32,
+    },
     /// The prover is still at the job that the sequencer gave it last, so nobody else needs to make that proof.
     AtProverJob {
         prover_id: u32,

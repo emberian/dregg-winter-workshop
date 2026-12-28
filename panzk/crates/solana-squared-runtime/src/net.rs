@@ -161,6 +161,8 @@ struct Effects {
     l1: std_mpsc::Sender<L1Action>,
     look: Arc<AtomicBool>,
     prover: std_mpsc::Sender<ProverJob>,
+    /// The thread that proves a batch for its members, beside a long proof on the other.
+    batch_prover: std_mpsc::Sender<ProverJob>,
     slots: std_mpsc::Sender<Box<Making>>,
     /// A member's keys of an epoch, and those of a slab of tickets.
     keys: [std_mpsc::Sender<Box<KeyJob>>; 2],
@@ -335,7 +337,7 @@ fn is_bulk(m: &WireMsg) -> bool {
         CertifySettledBatch { .. } | PublishDaStrip { .. } | SampleDa { .. } | DaSampleReply { .. } | OpenedBatch { .. } | FetchOpened { .. } | GossipAction { .. }
             | ChainBlocks { .. } | FetchChain { .. } | BatchBody { .. } | FetchBody { .. } | FetchWhole { .. } | StatePart { .. } | FetchStatePart { .. }
             | Statements { .. } | FetchStatements { .. } | Handoffs { .. } | FetchHandoffs { .. } | AdmissionReply { .. } | FetchAdmission { .. }
-            | ProverJobAssigned { .. } | SubmitProverOutput { .. } | PollProverJob { .. } | FetchTicketColumn { .. } | TicketColumn { .. }
+            | ProverJobAssigned { .. } | SubmitProverOutput { .. } | PollProverJob { .. } | PollBatchProof { .. } | FetchTicketColumn { .. } | TicketColumn { .. }
             | FetchWindowColumns { .. } | WindowColumns { .. } | FetchSealedEntry { .. } | SealedEntry { .. }
     )
 }
@@ -458,7 +460,7 @@ impl Effects {
                     let _ = self.ws.send(ev);
                 }
                 NodeEffect::RunProverJob(job) => {
-                    let _ = self.prover.send(job);
+                    let _ = if matches!(job, ProverJob::OffchainStepBatch { .. }) { &self.batch_prover } else { &self.prover }.send(job);
                 }
                 NodeEffect::ProveSlot(making) => {
                     let _ = self.slots.send(making);
@@ -1717,10 +1719,11 @@ impl Server {
             },
             _ => return refuse(StatusCode::BAD_REQUEST, "start_seq and end_seq go together"),
         };
+        let beside = query(q, "beside") == Ok("1");
         let wait = query_num(q, "wait_ms").map_or(Duration::ZERO, Duration::from_millis).min(prove::MOST_WAIT);
         let (end, mut stop) = (Instant::now() + wait, self.stop.clone());
         loop {
-            let job = match self.of_prover(by, WireMsg::PollProverJob { prover_id: by.id, within }).await {
+            let job = match self.of_prover(by, if beside { WireMsg::PollBatchProof { prover_id: by.id } } else { WireMsg::PollProverJob { prover_id: by.id, within } }).await {
                 Ok(m) => m.into_iter().find_map(|m| if let WireMsg::ProverJobAssigned { job } = m { job } else { None }),
                 Err(r) => return r,
             };
@@ -2889,6 +2892,7 @@ pub async fn start_daemon(
     let (closed_tx, closed) = watch::channel(false);
     let (l1_tx, l1_rx) = std_mpsc::channel();
     let (prover_tx, prover_rx) = std_mpsc::channel::<ProverJob>();
+    let (batch_prover_tx, batch_prover_rx) = std_mpsc::channel::<ProverJob>();
     let (slots_tx, slots_rx) = std_mpsc::channel::<Box<Making>>();
     let (keys_tx, keys_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
@@ -2956,6 +2960,7 @@ pub async fn start_daemon(
             look: core_look,
             producers: core_manifest.producers.as_ref().map_or(0, |p| p.list.len() as u32),
             prover: prover_tx,
+            batch_prover: batch_prover_tx,
             slots: slots_tx,
             keys: [keys_tx, slabs_tx],
             checks: checks_tx,
@@ -3002,26 +3007,37 @@ pub async fn start_daemon(
         return Err(format!("the L1 client: {e}"));
     }
 
-    let (gpu, profile, prover_id, prover_core) = (cfg.gpu, manifest.bin_profile(), cfg.prover_id.unwrap_or(0), core_tx.clone());
-    thread("ssq-prover", &ended_tx, move || {
-        while let Ok(job) = prover_rx.recv() {
-            let (what, start) = (crate::prove::name_of(&job), Instant::now());
-            let result = run_prover_job(role, &job, profile, prover_id, gpu, move || start.elapsed(), progress_to(prover_core.clone()));
-            let came = match result {
-                Ok(out) => {
-                    println!("[{}] {what}: proved in {:.1} s", role.as_str(), start.elapsed().as_secs_f64());
-                    NodeIn::ProverCompleted(out)
+    // The second makes only what members wait for, beside a long proof on the first, and leaves the device to that. The state machine gives the first nothing while the second is at work.
+    let long = Arc::new(AtomicBool::new(false));
+    for (name, jobs, batch) in [("ssq-prover", prover_rx, false), ("ssq-batch", batch_prover_rx, true)] {
+        let (device, profile, prover_id, prover_core, long) = (cfg.gpu, manifest.bin_profile(), cfg.prover_id.unwrap_or(0), core_tx.clone(), long.clone());
+        thread(name, &ended_tx, move || {
+            while let Ok(job) = jobs.recv() {
+                if !batch {
+                    long.store(true, Ordering::Release);
                 }
-                Err(e) => {
-                    eprintln!("[{}] {what}: not proved: {e}", role.as_str());
-                    NodeIn::ProverFailed { job_id: job.id() }
+                let gpu = device && !(batch && long.load(Ordering::Acquire));
+                let (what, start) = (crate::prove::name_of(&job), Instant::now());
+                let result = run_prover_job(role, &job, profile, prover_id, gpu, move || start.elapsed(), progress_to(prover_core.clone()));
+                if !batch {
+                    long.store(false, Ordering::Release);
                 }
-            };
-            if prover_core.blocking_send(CoreCmd::Event(came)).is_err() {
-                return;
+                let came = match result {
+                    Ok(out) => {
+                        println!("[{}] {what}: proved in {:.1} s", role.as_str(), start.elapsed().as_secs_f64());
+                        NodeIn::ProverCompleted(out)
+                    }
+                    Err(e) => {
+                        eprintln!("[{}] {what}: not proved: {e}", role.as_str());
+                        NodeIn::ProverFailed { job_id: job.id() }
+                    }
+                };
+                if prover_core.blocking_send(CoreCmd::Event(came)).is_err() {
+                    return;
+                }
             }
-        }
-    })?;
+        })?;
+    }
 
     // What provers outside have earned, and their pay.
     if let Some(pay) = payments {
