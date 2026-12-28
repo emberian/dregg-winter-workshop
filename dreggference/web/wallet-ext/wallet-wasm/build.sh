@@ -41,7 +41,10 @@ wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/named.wasm" 
 wasm-opt $FEATURES --simplify-locals-nostructure --vacuum --simplify-locals-nostructure --vacuum "$OUT/wallet.wasm" -o "$WORK/compact.wasm"
 node order-functions.mjs "$WORK/compact.wasm" "$WORK/grouped.wasm"
 # shellcheck disable=SC2086
-wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/grouped.wasm" -o "$OUT/wallet.wasm"
+wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/grouped.wasm" -o "$WORK/ordered.wasm"
+# Remove redundant local assignments exposed by the last compaction pass.
+# shellcheck disable=SC2086
+wasm-opt $FEATURES --rse --vacuum "$WORK/ordered.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
 # Use the same window and length hint as scripts/pack.mjs. The production
 # build also checks the actual .br payload and its decompressed contents.

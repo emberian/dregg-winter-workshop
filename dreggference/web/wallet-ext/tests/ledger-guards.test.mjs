@@ -404,6 +404,12 @@ test("a streamed payment posts two proofs, never the private tick or refund witn
   assert.equal(calls.length, 1);
   const token = envelope((await ledger.tabs())[0]);
   assert.equal("refundNonce" in readTick(token), false);
+  const withCount = (k, maxTicks) => "DRGPAYW/v1/" + JSON.stringify({ ...readTick(token), k, maxTicks });
+  assert.equal(readTick(withCount("16", "16")).k, "16");
+  for (const bad of [withCount("17", "17"), withCount("99", "99"), withCount("3", "2"), withCount("1", "17")]) {
+    await assert.rejects(ledger.closeTab({ token: bad }), /payment tick/);
+    assert.equal(calls.length, 1);
+  }
   assert.throws(() => readTick(token.replace(frame, frame.slice(2))));
   await assert.rejects(ledger.closeTab({ token: token.replace(ANA, h(32, "f2")) }), /another network/);
   await ledger.closeTab({ token });

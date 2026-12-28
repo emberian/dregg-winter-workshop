@@ -3187,3 +3187,19 @@ fn directory_lease_matches_receivers_lease_paid_tx_and_handles_rollover_and_cont
     let self_rev = review(&self_pay);
     assert!(sign(&self_pay, &self_rev["shown"]).is_err(), "payer == directory must fail");
 }
+
+#[test]
+fn wallet_records_preserve_field_order_and_nested_lists() {
+    use solana2_wallet::json::{Json, Num, Value};
+    solana2_wallet::record! {
+        struct Tab { price_per_tick: Num, leaves: Vec<[u8; 2]>, accepted: bool }
+    }
+    let original = r#"{"pricePerTick":"9007199254740993","leaves":[[3,5],[4,6]],"accepted":true}"#;
+    let value = Value::parse(original.as_bytes()).unwrap();
+    let parsed = Tab::read(&value).unwrap();
+    assert_eq!(parsed.write().to_string(), original);
+    let bad = original.replace("[3,5]", "[3]");
+    assert_eq!(Tab::read(&Value::parse(bad.as_bytes()).unwrap()).err().unwrap(), "leaves: not a list of 2");
+    let empty = Tab { leaves: vec![], ..parsed };
+    assert_eq!(empty.write().to_string(), original.replace("[[3,5],[4,6]]", "[]"));
+}

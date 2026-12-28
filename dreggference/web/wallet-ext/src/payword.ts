@@ -21,11 +21,15 @@ export function envelope(tab: SavedTab): string {
   return tick.frame ? "DRGPAYW/v1/" + JSON.stringify(tick) : "";
 }
 
+function count(x: unknown): x is string {
+  return typeof x === "string" && /^(?:[1-9]|1[0-6])$/.test(x);
+}
+
 export function readTick(input: string): Tab & { frame: string } {
   const text = input.trim(), tag = "DRGPAYW/v1/";
   if (text.startsWith(tag) && text.length < 16384) {
     const tick = JSON.parse(text.slice(tag.length)) as Tab & { frame: string };
-    if (tick && typeof tick === "object" && /^[1-9][0-9]?$/.test(tick.k) && typeof tick.k === "string"
+    if (tick && typeof tick === "object" && count(tick.k) && count(tick.maxTicks) && Number(tick.k) <= Number(tick.maxTicks)
       && typeof tick.frame === "string" && /^4454494b30303031[0-9a-f]{200}$/.test(tick.frame)
       && Object.values(tick).every(x => typeof x === "string")) return tick;
   }

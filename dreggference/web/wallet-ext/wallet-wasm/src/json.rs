@@ -316,6 +316,14 @@ impl Json for String {
     }
 }
 
+// Arrays and vectors of the same element type share one writer.
+#[inline(never)]
+fn list<T: Json>(src: &[T]) -> Value {
+    let mut items = Vec::with_capacity(src.len());
+    for item in src { items.push(item.write()); }
+    Value::List(items)
+}
+
 impl<T: Json> Json for Vec<T> {
     fn read(v: &Value) -> Read<Self> {
         let Value::List(l) = v else { return Err("not a list".into()) };
@@ -327,7 +335,7 @@ impl<T: Json> Json for Vec<T> {
     }
 
     fn write(&self) -> Value {
-        Value::List(self.iter().map(T::write).collect())
+        list(self)
     }
 }
 
@@ -337,7 +345,7 @@ impl<T: Json, const N: usize> Json for [T; N] {
     }
 
     fn write(&self) -> Value {
-        Value::List(self.iter().map(T::write).collect())
+        list(self)
     }
 }
 
@@ -431,8 +439,8 @@ pub fn matches_variant(input: &str, name: &str) -> bool {
 }
 
 #[inline(never)]
-pub fn entry<T: Json>(name: &str, value: &T) -> (String, Value) {
-    (camel(name), value.write())
+pub fn append<T: Json>(fields: &mut Vec<(String, Value)>, name: &str, value: &T) {
+    fields.push((camel(name), value.write()))
 }
 
 /// A choice's name, and what comes with it.
@@ -466,7 +474,10 @@ macro_rules! record {
             }
 
             fn write(&self) -> $crate::json::Value {
-                $crate::json::Value::Record(vec![$($crate::json::entry(stringify!($f), &self.$f)),*])
+                let names: &[&str] = &[$(stringify!($f)),*];
+                let mut fields = Vec::with_capacity(names.len());
+                $($crate::json::append(&mut fields, stringify!($f), &self.$f);)*
+                $crate::json::Value::Record(fields)
             }
         }
     };

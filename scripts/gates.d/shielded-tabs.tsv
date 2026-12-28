@@ -2,3 +2,4 @@ shielded-tabs	panzk-ledger	lib	-	l1_payword_consumes_once_and_observes_expiry	li
 shielded-tabs	path:dreggference/web/wallet-ext/wallet-wasm	test:credentials	-	payword_open_stream_and_settle_roundtrip_and_refusals	light	-	--nocapture
 shielded-tabs	solana-squared-runtime	lib	-	front::tests	light	-	-
 shielded-tabs	solana-squared-runtime	lib	-	payword_proved_pool_open_close_and_expiry	heavy	-	--nocapture
+shielded-tabs	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	wallet_records_preserve_field_order_and_nested_lists	light	-	--nocapture
