@@ -43,7 +43,7 @@ The Rust prototypes are `oblivious_naming::{toprf::v4, vpir, living}`; nothing h
 3. **The name resolves** through a `LivingPrincipalRecord` in the order local petname, edge name, directory name,
    direct key.
    - `local_petname_immune_to_directory_rename`, `tooth_directory_rename_spoof_blocked_by_local_petname`.
-   - `subDirectoryMount_attenuates_opsMask`: a path of mounts never widens the rights of its root.
+   Paths through mounts are `PanZk.Zkvm.DirectoryTree`.
 -/
 
 namespace PanZk.Zkvm.ObliviousDirectoryLookup
@@ -2174,6 +2174,7 @@ inductive RoutedCapSlot where
   | subDirectoryMount
       (segment : List UInt8)
       (childOwnerRoot : PrincipalPin)
+      (childPath : List UInt8)
       (attenuatedOpsMask : BitVec 64)
   deriving DecidableEq, Repr
 
@@ -2226,29 +2227,6 @@ def zookoResolve (book : ZookoResolverBook) (label : List UInt8)
         | some pin => some (.fromDirectKey pin)
         | none => none
 
-/-- Look up a `SubDirectoryMount` slot matching `seg` inside `rec.slots`. -/
-def findSubMount? (seg : List UInt8) : List RoutedCapSlot → Option (PrincipalPin × BitVec 64)
-  | [] => none
-  | .subDirectoryMount s childRoot mask :: rest =>
-    if s == seg then some (childRoot, mask) else findSubMount? seg rest
-  | _ :: rest => findSubMount? seg rest
-
-/-- Traverse a hierarchical `@owner/sub₁/sub₂/...` SDSI mount path, narrowing `effectiveOpsMask`
-at each `SubDirectoryMount` hop via bitwise `&&&`. -/
-def resolveDelegatedMountPath (fetchChild : PrincipalPin → List UInt8 → Option LivingPrincipalRecord) :
-    LivingPrincipalRecord → BitVec 64 → List (List UInt8) → Option (LivingPrincipalRecord × BitVec 64)
-  | cur, mask, [] => some (cur, mask)
-  | cur, mask, seg :: rest =>
-    match findSubMount? seg cur.slots with
-    | none => none
-    | some (childRoot, childMask) =>
-      match fetchChild childRoot seg with
-      | none => none
-      | some childRec =>
-        if childRec.principalPin == childRoot then
-          resolveDelegatedMountPath fetchChild childRec (mask &&& childMask) rest
-        else none
-
 /-- **Pillar V.1 Anti-Phishing Theorem (`local_petname_immune_to_directory_rename`):**
 Once `label` is locally pinned in `book.localPetnames` to `pinnedPin`, **no** mutation, registration,
 hijack, or self-asserted `edgeLabel` in `edgeNames`, `directoryNames`, or `directFallback` can ever
@@ -2263,45 +2241,6 @@ theorem local_petname_immune_to_directory_rename
     zookoResolve ⟨localPets, edge₁, dir₁⟩ label fb₁ = some (.fromLocalPetname pinnedPin) ∧
     zookoResolve ⟨localPets, edge₂, dir₂⟩ label fb₂ = some (.fromLocalPetname pinnedPin) := by
   simp [zookoResolve, hPinned]
-
-/-- **Hierarchical Mount Attenuation (`subDirectoryMount_attenuates_opsMask`):**
-Any multi-hop `@owner/sub₁/...` path resolved through `resolveDelegatedMountPath` yields an
-`effectiveMask` whose permitted bits are a subset of the root `initialMask`
-(`effectiveMask &&& initialMask = effectiveMask` — a child mount never widens authority!). -/
-theorem subDirectoryMount_attenuates_opsMask
-    (fetchChild : PrincipalPin → List UInt8 → Option LivingPrincipalRecord) :
-    ∀ (segs : List (List UInt8)) (rootRec leafRec : LivingPrincipalRecord)
-      (initialMask effectiveMask : BitVec 64),
-      resolveDelegatedMountPath fetchChild rootRec initialMask segs = some (leafRec, effectiveMask) →
-      effectiveMask &&& initialMask = effectiveMask
-  | [], _, _, initialMask, effectiveMask, h => by
-    simp only [resolveDelegatedMountPath, Option.some.injEq, Prod.mk.injEq] at h
-    rw [h.2, BitVec.and_self]
-  | seg :: rest, rootRec, leafRec, initialMask, effectiveMask, h => by
-    unfold resolveDelegatedMountPath at h
-    cases hM : findSubMount? seg rootRec.slots with
-    | none => rw [hM] at h; cases h
-    | some pair =>
-      obtain ⟨childRoot, childMask⟩ := pair
-      rw [hM] at h
-      dsimp only at h
-      cases hC : fetchChild childRoot seg with
-      | none => rw [hC] at h; cases h
-      | some childRec =>
-        rw [hC] at h
-        dsimp only at h
-        split at h
-        · have ih := subDirectoryMount_attenuates_opsMask fetchChild rest childRec leafRec
-            (initialMask &&& childMask) effectiveMask h
-          -- `effectiveMask &&& (initialMask &&& childMask) = effectiveMask` implies `effectiveMask &&& initialMask = effectiveMask`!
-          apply BitVec.eq_of_getLsbD_eq
-          intro i _
-          have hBit := congrArg (fun x : BitVec 64 => x.getLsbD i) ih
-          simp only [BitVec.getLsbD_and] at hBit ⊢
-          revert hBit
-          cases effectiveMask.getLsbD i <;> cases initialMask.getLsbD i <;>
-            cases childMask.getLsbD i <;> decide
-        · cases h
 
 /-- **Negative Tooth (`tooth_directory_rename_spoof_blocked_by_local_petname`):**
 An attacker registers `"alice"` (`[0x61, 0x6C, 0x69, 0x63, 0x65]`) in the global directory AND
@@ -2348,7 +2287,6 @@ end PanZk.Zkvm.ObliviousDirectoryLookup
   PanZk.Zkvm.ObliviousDirectoryLookup.vpir_active_mirror_zero_selective_failure
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_post_decrypt_merkle_check_leaks_selective_failure_bit
   PanZk.Zkvm.ObliviousDirectoryLookup.local_petname_immune_to_directory_rename
-  PanZk.Zkvm.ObliviousDirectoryLookup.subDirectoryMount_attenuates_opsMask
   PanZk.Zkvm.ObliviousDirectoryLookup.tooth_directory_rename_spoof_blocked_by_local_petname
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.checked_sound
   PanZk.Zkvm.ObliviousDirectoryLookup.Request.admitted_request_sound

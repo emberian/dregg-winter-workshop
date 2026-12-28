@@ -239,12 +239,14 @@ fn resolve_discovery(
     let opened = row.open_living(blob, &read_key, scope).unwrap();
     let mut resolver = ZookoNameResolver::new();
     resolver.register_directory_record("@alice", row.owner_principal_commit, opened).unwrap();
-    let endpoint = resolver.resolve_hierarchical_slot("@alice/pay", 0).unwrap();
-    assert_eq!(endpoint.leaf_principal, pin);
-    let RoutedCapSlot::ShieldedPay { address, fmd_detect_tag, pool_home } = endpoint.slot else {
+    let alice = resolver.resolve_principal("@alice").unwrap();
+    assert_eq!(alice.principal_pin, pin);
+    let Some(RoutedCapSlot::ShieldedPay { address, fmd_detect_tag, pool_home }) =
+        alice.record.as_ref().and_then(|r| r.find_slot("pay"))
+    else {
         panic!("expected a shielded payment route");
     };
-    assert_eq!(pool_home, bytes(&NOTES));
+    assert_eq!(*pool_home, bytes(&NOTES));
     assert_eq!(address.0[16..], entry.ek_1024);
     MultiKeyFmdPublicKey::from_bytes(&published.to_bytes(), &fmd_detect_tag).unwrap()
 }

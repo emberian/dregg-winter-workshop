@@ -7,8 +7,8 @@
 //! only when the principal it declares is the owner root of the entry it was opened under.
 //!
 //! [`ZookoNameResolver`] resolves in the order `LocalPetname > EdgeName > DirectoryName > Direct`
-//! and keeps every record with the source it was read under: a petname, an edge label, a
-//! directory handle, or a mount of a parent. A source takes a record only for the owner root of
+//! and keeps every record with the source it was read under: a petname, an edge label or a
+//! directory handle. A source takes a record only for the owner root of
 //! the entry it was read under, and only with a sequence number not below the last one that
 //! source took. A record read under one name is never served for another.
 //!
@@ -36,7 +36,7 @@ const PUBLIC_PATH: &[u8] = b"DRGNAME/SPUB/PATH/v3";
 const PUBLIC_KEY: &[u8] = b"DRGNAME/SPUB/KEY/v3";
 const SPUB_AEAD_V2_TAG: &[u8] = b"DRGNAME/SPUB/AEAD/v2";
 
-const LIVING_WIRE_MAGIC: &[u8; 8] = b"DRGLPR03";
+const LIVING_WIRE_MAGIC: &[u8; 8] = b"DRGLPR04";
 const LIVING_AEAD_AD_TAG: &[u8] = b"DRGLPR/AEAD-AD/v2";
 const LIVING_AEAD_KS_TAG: &[u8] = b"DRGLPR/AEAD-KS/v2";
 const LIVING_AEAD_MAC_TAG: &[u8] = b"DRGLPR/AEAD-MAC/v2";
@@ -356,10 +356,12 @@ pub enum RoutedCapSlot {
     AnonymousGuardianSchedule {
         commitment_bytes: [u8; 56],
     },
-    /// `/sub/<segment>`: SDSI mount delegating child namespace `@owner/<segment>/*` to an attenuated child root.
+    /// A child of this name: `@owner/<segment>` is the record of the principal `child_owner_root` at `@<child_owner_root>/<child_path>`, and of what it says a path
+    /// through here reaches what `attenuated_ops_mask` lets through ([`crate::tree`]).
     SubDirectoryMount {
         segment: String,
         child_owner_root: [u8; 32],
+        child_path: String,
         attenuated_ops_mask: u64,
     },
 }
@@ -392,6 +394,7 @@ impl RoutedCapSlot {
         if let Self::SubDirectoryMount {
             segment,
             child_owner_root,
+            child_path,
             ..
         } = self
         {
@@ -401,6 +404,10 @@ impl RoutedCapSlot {
                 ));
             }
             validate_canonical_path(segment)?;
+            validate_canonical_path(child_path)?;
+            if crate::tree::SLOT_NAMES.contains(&segment.as_str()) {
+                return Err(NamingError::MalformedRecord("SubDirectoryMount segment is the name of a slot"));
+            }
             if segment.contains('/') {
                 return Err(NamingError::MalformedRecord(
                     "SubDirectoryMount segment must be a single path component",
@@ -460,14 +467,14 @@ impl RoutedCapSlot {
             Self::SubDirectoryMount {
                 segment,
                 child_owner_root,
+                child_path,
                 attenuated_ops_mask,
             } => {
                 out.push(Self::TAG_SUB_DIR_MOUNT);
-                let seg_bytes = segment.as_bytes();
-                let seg_len =
-                    u8::try_from(seg_bytes.len()).map_err(|_| NamingError::RecordTooLarge)?;
-                out.push(seg_len);
-                out.extend_from_slice(seg_bytes);
+                for label in [segment, child_path] {
+                    out.push(u8::try_from(label.len()).map_err(|_| NamingError::RecordTooLarge)?);
+                    out.extend_from_slice(label.as_bytes());
+                }
                 out.extend_from_slice(child_owner_root);
                 out.extend_from_slice(&attenuated_ops_mask.to_le_bytes());
             }
@@ -534,16 +541,18 @@ impl RoutedCapSlot {
                 Self::AnonymousGuardianSchedule { commitment_bytes }
             }
             Self::TAG_SUB_DIR_MOUNT => {
-                let seg_len = take(pos, 1)?[0] as usize;
-                let seg_raw = take(pos, seg_len)?;
-                let segment = core::str::from_utf8(seg_raw)
-                    .map_err(|_| NamingError::MalformedRecord("non-UTF8 SubDirectoryMount segment"))?
-                    .to_string();
+                let mut label = || {
+                    let n = usize::from(take(pos, 1)?[0]);
+                    String::from_utf8(take(pos, n)?.to_vec())
+                        .map_err(|_| NamingError::MalformedRecord("non-UTF8 SubDirectoryMount label"))
+                };
+                let (segment, child_path) = (label()?, label()?);
                 let child_owner_root = take(pos, 32)?.try_into().unwrap();
                 let attenuated_ops_mask = u64::from_le_bytes(take(pos, 8)?.try_into().unwrap());
                 Self::SubDirectoryMount {
                     segment,
                     child_owner_root,
+                    child_path,
                     attenuated_ops_mask,
                 }
             }
@@ -564,6 +573,14 @@ pub struct LivingPrincipalRecord {
     pub edge_label: Option<String>,
     /// Typed routed capability slots.
     pub slots: Vec<RoutedCapSlot>,
+}
+
+/// What a [`RoutedCapSlot::SubDirectoryMount`] leads to, and lets through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mounted<'a> {
+    pub child: [u8; 32],
+    pub path: &'a str,
+    pub mask: u64,
 }
 
 impl LivingPrincipalRecord {
@@ -608,19 +625,17 @@ impl LivingPrincipalRecord {
         self.slots.iter().find(|s| s.route_key() == route_key)
     }
 
-    /// Look up a `SubDirectoryMount` matching `segment`.
-    pub fn find_sub_mount(&self, segment: &str) -> Option<([u8; 32], u64)> {
+    /// The child at `segment`.
+    pub fn find_mount(&self, segment: &str) -> Option<Mounted<'_>> {
         self.slots.iter().find_map(|s| match s {
-            RoutedCapSlot::SubDirectoryMount {
-                segment: seg,
-                child_owner_root,
-                attenuated_ops_mask,
-            } if seg == segment => Some((*child_owner_root, *attenuated_ops_mask)),
+            RoutedCapSlot::SubDirectoryMount { segment: seg, child_owner_root, child_path, attenuated_ops_mask } if seg == segment => {
+                Some(Mounted { child: *child_owner_root, path: child_path, mask: *attenuated_ops_mask })
+            }
             _ => None,
         })
     }
 
-    /// Canonical deterministic binary serialization (`DRGLPR03`).
+    /// Canonical deterministic binary serialization (`DRGLPR04`).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, NamingError> {
         self.validate()?;
         let mut out = Vec::with_capacity(64 + self.slots.len() * 96);
@@ -648,7 +663,7 @@ impl LivingPrincipalRecord {
         Ok(out)
     }
 
-    /// Decode from canonical `DRGLPR03` binary bytes, rejecting any trailing bytes or duplicates.
+    /// Decode from canonical `DRGLPR04` binary bytes, rejecting any trailing bytes or duplicates.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, NamingError> {
         if bytes.len() < 8 + 8 + 32 + 1 + 2 || bytes.len() > MAX_LIVING_RECORD_BYTES {
             return Err(NamingError::MalformedRecord(
@@ -881,7 +896,7 @@ impl SealedLivingRecord {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 3. `ZookoNameResolver` (`LocalPetname > EdgeName > DirectoryName > Direct`) & `@owner/sub/slot`
+// 3. `ZookoNameResolver` (`LocalPetname > EdgeName > DirectoryName > Direct`)
 // ------------------------------------------------------------------------------------------------
 
 /// Priority tier from which [`ZookoNameResolver`] resolved a name.
@@ -915,18 +930,8 @@ pub struct ZookoPrincipalResolution {
     pub record: Option<LivingPrincipalRecord>,
 }
 
-/// Output of resolving a hierarchical `@owner/sub_1/.../slot` capability path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedCapEndpoint {
-    pub root_tier: ZookoTier,
-    pub root_principal: PrincipalPin,
-    pub leaf_principal: PrincipalPin,
-    pub effective_ops_mask: u64,
-    pub slot: RoutedCapSlot,
-}
-
-/// Isolated Cipherclerk Zooko resolver enforcing `LocalPetname > EdgeName > DirectoryName > Direct`
-/// and attenuated hierarchical `@owner/sub/slot` capability delegation.
+/// Isolated Cipherclerk Zooko resolver enforcing `LocalPetname > EdgeName > DirectoryName > Direct`.
+/// A path under a name is read anew each time ([`crate::tree::walk`]) and none of it is kept here.
 ///
 /// Every record is kept with the source it was read under and is served for that source only.
 /// Each function that takes a record also takes `entry_owner`, the owner root of the directory
@@ -943,7 +948,6 @@ pub struct ZookoNameResolver {
     petname_records: BTreeMap<String, LivingPrincipalRecord>,
     edge_by_skeleton: BTreeMap<String, EdgeNameEntry>,
     directory_by_handle: BTreeMap<String, LivingPrincipalRecord>,
-    sub_mounts: BTreeMap<(PrincipalPin, String), LivingPrincipalRecord>,
 }
 
 /// A record enters the resolver only as the record of the owner of the entry it was read under.
@@ -977,14 +981,6 @@ impl ZookoNameResolver {
 
     pub fn petnames(&self) -> &PetnameBook {
         &self.petnames
-    }
-
-    fn stored_records(&self) -> impl Iterator<Item = &LivingPrincipalRecord> + '_ {
-        self.petname_records
-            .values()
-            .chain(self.edge_by_skeleton.values().map(|e| &e.record))
-            .chain(self.directory_by_handle.values())
-            .chain(self.sub_mounts.values())
     }
 
     /// Pin a local human petname (`LocalPetname`, highest Zooko priority) to `principal_pin` and
@@ -1158,54 +1154,6 @@ impl ZookoNameResolver {
         self.directory_by_handle.remove(key).is_some()
     }
 
-    /// Keep the record of the child that `parent_pin` mounts at `segment`. `entry_owner` is the
-    /// owner root of the entry the child record was read under, and the record must declare it.
-    ///
-    /// A record kept for `parent_pin` must have a `SubDirectoryMount` for `segment`
-    /// ([`NamingError::NameNotRegistered`] otherwise) whose `child_owner_root` is `entry_owner`
-    /// ([`NamingError::PrincipalKeyMismatch`] otherwise). A record older than the one kept for
-    /// the same child at this mount is refused with [`NamingError::ExpectedRecordSeqMismatch`].
-    pub fn register_sub_directory_record(
-        &mut self,
-        parent_pin: PrincipalPin,
-        segment: &str,
-        entry_owner: PrincipalPin,
-        child_record: LivingPrincipalRecord,
-    ) -> Result<(), NamingError> {
-        check_entry_owner(&entry_owner, &child_record)?;
-        validate_canonical_path(segment)?;
-        let mut mounted = false;
-        let mut names_child = false;
-        for parent in self
-            .stored_records()
-            .filter(|r| ct_eq_32(&r.principal_pin, &parent_pin))
-        {
-            if let Some((child_root, _)) = parent.find_sub_mount(segment) {
-                mounted = true;
-                names_child |= ct_eq_32(&child_root, &entry_owner);
-            }
-        }
-        if !mounted {
-            return Err(NamingError::NameNotRegistered);
-        }
-        if !names_child {
-            return Err(NamingError::PrincipalKeyMismatch);
-        }
-        let key = (parent_pin, segment.to_string());
-        if let Some(prev) = self.sub_mounts.get(&key) {
-            if ct_eq_32(&prev.principal_pin, &entry_owner) {
-                if let Err(expected) = seq_continues(prev, &child_record) {
-                    return Err(NamingError::ExpectedRecordSeqMismatch {
-                        expected,
-                        got: child_record.record_seq,
-                    });
-                }
-            }
-        }
-        self.sub_mounts.insert(key, child_record);
-        Ok(())
-    }
-
     /// Resolve a root label or direct `0x<64-hex>` principal pin strictly following Zooko priority:
     /// `LocalPetname > EdgeName > DirectoryName > Direct`.
     ///
@@ -1273,78 +1221,6 @@ impl ZookoNameResolver {
 
         Err(NamingError::NameNotRegistered)
     }
-
-    /// Resolve a hierarchical capability path `<root>/<sub_1>/.../<slot_key>` (such as
-    /// `@alice/ops/agent`, `Alice/treasury/pay`, or `@org/eng/bot/agent`).
-    ///
-    /// The root record is the one [`Self::resolve_principal`] returns. Each further segment is
-    /// followed only through the child record kept for that mount of the current principal
-    /// ([`Self::register_sub_directory_record`]), which must declare the `child_owner_root` the
-    /// current record mounts there. `effective_ops_mask` is the AND of every mount's mask on the
-    /// path and of an `AgentSoonPort` slot's own.
-    pub fn resolve_hierarchical_slot(
-        &self,
-        hierarchical_query: &str,
-        required_ops_mask: u64,
-    ) -> Result<ResolvedCapEndpoint, NamingError> {
-        let parts: Vec<&str> = hierarchical_query
-            .trim()
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.len() < 2 {
-            return Err(NamingError::InvalidCanonicalName(
-                "hierarchical capability query requires <owner>/.../<slot>",
-            ));
-        }
-
-        let root_res = self.resolve_principal(parts[0])?;
-        let mut cur_rec = root_res
-            .record
-            .ok_or(NamingError::NameNotRegistered)?;
-        let mut cur_pin = root_res.principal_pin;
-        let mut effective_ops_mask = u64::MAX;
-
-        for &seg in &parts[1..parts.len() - 1] {
-            let (expected_child_pin, child_mask) = cur_rec
-                .find_sub_mount(seg)
-                .ok_or(NamingError::NameNotRegistered)?;
-            effective_ops_mask &= child_mask;
-
-            let child_rec = self
-                .sub_mounts
-                .get(&(cur_pin, seg.to_string()))
-                .ok_or(NamingError::NameNotRegistered)?
-                .clone();
-
-            if !ct_eq_32(&child_rec.principal_pin, &expected_child_pin) {
-                return Err(NamingError::PrincipalKeyMismatch);
-            }
-            cur_pin = expected_child_pin;
-            cur_rec = child_rec;
-        }
-
-        let terminal_key = parts[parts.len() - 1];
-        let slot = cur_rec
-            .find_slot(terminal_key)
-            .ok_or(NamingError::NameNotRegistered)?
-            .clone();
-
-        if let RoutedCapSlot::AgentSoonPort { ops_mask, .. } = &slot {
-            effective_ops_mask &= *ops_mask;
-        }
-        if (effective_ops_mask & required_ops_mask) != required_ops_mask {
-            return Err(NamingError::NotAuthorized);
-        }
-
-        Ok(ResolvedCapEndpoint {
-            root_tier: root_res.tier,
-            root_principal: root_res.principal_pin,
-            leaf_principal: cur_pin,
-            effective_ops_mask,
-            slot,
-        })
-    }
 }
 
 fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
@@ -1406,6 +1282,7 @@ mod tests {
                 RoutedCapSlot::SubDirectoryMount {
                     segment: "ops".to_string(),
                     child_owner_root: [0xBB; 32],
+                    child_path: "teams/ops".to_string(),
                     attenuated_ops_mask: 0b0011,
                 },
             ],
@@ -1670,152 +1547,6 @@ mod tests {
     }
 
     #[test]
-    fn hierarchical_sub_directory_mount_delegates_and_strictly_attenuates_ops_mask() {
-        let mut resolver = ZookoNameResolver::new();
-        let owner_pin = [0x10; 32];
-        let ops_pin = [0x20; 32];
-        let bot_pin = [0x30; 32];
-        let other_pin = [0x99; 32];
-
-        // Root `@aurora` mounts `/sub/ops` with attenuated mask `0b0110` (bits 1 and 2 only).
-        let root_rec = LivingPrincipalRecord {
-            record_seq: 1,
-            principal_pin: owner_pin,
-            edge_label: Some("AuroraRoot".to_string()),
-            slots: vec![RoutedCapSlot::SubDirectoryMount {
-                segment: "ops".to_string(),
-                child_owner_root: ops_pin,
-                attenuated_ops_mask: 0b0110,
-            }],
-        };
-        // `@aurora/ops` mounts `/sub/bot` further attenuating to `0b0010` (bit 1 ONLY).
-        let ops_rec = LivingPrincipalRecord {
-            record_seq: 1,
-            principal_pin: ops_pin,
-            edge_label: None,
-            slots: vec![
-                RoutedCapSlot::ShieldedPay {
-                    address: Box::new(crate::PaymentAddress([0xAA; dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES])),
-                    fmd_detect_tag: [0xBB; 32],
-                    pool_home: [0xCC; 32],
-                },
-                RoutedCapSlot::SubDirectoryMount {
-                    segment: "bot".to_string(),
-                    child_owner_root: bot_pin,
-                    attenuated_ops_mask: 0b0010,
-                },
-            ],
-        };
-        // Child bot attempts to claim `ops_mask: u64::MAX` in its `AgentSoonPort` — parent mounts
-        // MUST clamp effective authority down to `0b0010`!
-        let bot_rec = LivingPrincipalRecord {
-            record_seq: 1,
-            principal_pin: bot_pin,
-            edge_label: None,
-            slots: vec![RoutedCapSlot::AgentSoonPort {
-                agent_home: [0xDD; 32],
-                constraint_book_vk: [0xEE; 50],
-                ops_mask: u64::MAX,
-            }],
-        };
-
-        // A child is kept only once a record kept for its parent mounts it.
-        assert_eq!(
-            resolver.register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec.clone()),
-            Err(NamingError::NameNotRegistered)
-        );
-        resolver
-            .register_directory_record("aurora", owner_pin, root_rec)
-            .unwrap();
-        resolver
-            .register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec.clone())
-            .unwrap();
-        resolver
-            .register_sub_directory_record(ops_pin, "bot", bot_pin, bot_rec)
-            .unwrap();
-
-        // 1-hop `@aurora/ops/pay` requiring bit 2 (`0b0100`) succeeds!
-        let pay_ep = resolver
-            .resolve_hierarchical_slot("@aurora/ops/pay", 0b0100)
-            .unwrap();
-        assert_eq!(pay_ep.leaf_principal, ops_pin);
-        assert_eq!(pay_ep.effective_ops_mask, 0b0110);
-
-        // 2-hop `@aurora/ops/bot/agent` requiring bit 1 (`0b0010`) succeeds with clamped mask `0b0010`!
-        let bot_ep = resolver
-            .resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010)
-            .unwrap();
-        assert_eq!(bot_ep.root_principal, owner_pin);
-        assert_eq!(bot_ep.leaf_principal, bot_pin);
-        assert_eq!(bot_ep.effective_ops_mask, 0b0010);
-
-        // Requesting bit 2 (`0b0100`) or bit 0 (`0b0001`) on `@aurora/ops/bot/agent` is REFUSED!
-        assert_eq!(
-            resolver.resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0100),
-            Err(NamingError::NotAuthorized)
-        );
-        assert_eq!(
-            resolver.resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0001),
-            Err(NamingError::NotAuthorized)
-        );
-
-        // A record of a principal the mount does not name is REFUSED at the mount, whether it
-        // declares its own pin or the mounted child's.
-        let forged_bot = LivingPrincipalRecord {
-            record_seq: 2,
-            principal_pin: other_pin,
-            edge_label: None,
-            slots: vec![RoutedCapSlot::AgentSoonPort {
-                agent_home: [0xDD; 32],
-                constraint_book_vk: [0xEE; 50],
-                ops_mask: u64::MAX,
-            }],
-        };
-        assert_eq!(
-            resolver.register_sub_directory_record(ops_pin, "bot", other_pin, forged_bot.clone()),
-            Err(NamingError::PrincipalKeyMismatch)
-        );
-        let mut posing_as_bot = forged_bot.clone();
-        posing_as_bot.principal_pin = bot_pin;
-        assert_eq!(
-            resolver.register_sub_directory_record(ops_pin, "bot", other_pin, posing_as_bot),
-            Err(NamingError::OwnerAuthMismatch)
-        );
-        assert_eq!(
-            resolver
-                .resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010)
-                .unwrap()
-                .leaf_principal,
-            bot_pin
-        );
-
-        // When `@aurora/ops` mounts another child at `bot`, the record kept for the former child
-        // whose `principal_pin != child_owner_root` is REFUSED on the path!
-        let mut ops_rec_v2 = ops_rec;
-        ops_rec_v2.record_seq = 2;
-        ops_rec_v2.slots[1] = RoutedCapSlot::SubDirectoryMount {
-            segment: "bot".to_string(),
-            child_owner_root: other_pin,
-            attenuated_ops_mask: 0b0010,
-        };
-        resolver
-            .register_sub_directory_record(owner_pin, "ops", ops_pin, ops_rec_v2)
-            .unwrap();
-        assert_eq!(
-            resolver.resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010),
-            Err(NamingError::PrincipalKeyMismatch)
-        );
-        resolver
-            .register_sub_directory_record(ops_pin, "bot", other_pin, forged_bot)
-            .unwrap();
-        let moved_ep = resolver
-            .resolve_hierarchical_slot("@aurora/ops/bot/agent", 0b0010)
-            .unwrap();
-        assert_eq!(moved_ep.leaf_principal, other_pin);
-        assert_eq!(moved_ep.effective_ops_mask, 0b0010);
-    }
-
-    #[test]
     fn a_record_read_under_another_name_is_never_served_for_a_pinned_principal() {
         let alice_pin = [0x11; 32];
         let mallory_pin = [0xEE; 32];
@@ -1830,6 +1561,7 @@ mod tests {
                 RoutedCapSlot::SubDirectoryMount {
                     segment: "friend".to_string(),
                     child_owner_root: alice_pin,
+                    child_path: "alice".to_string(),
                     attenuated_ops_mask: u64::MAX,
                 },
             ],
@@ -1848,10 +1580,7 @@ mod tests {
             assert_eq!(res.tier, ZookoTier::LocalPetname);
             assert_eq!(res.principal_pin, alice_pin);
             assert_eq!(res.record, Some(alice_rec.clone()));
-            let pay = resolver.resolve_hierarchical_slot("Alice/pay", 0).unwrap();
-            assert_eq!(pay.root_tier, ZookoTier::LocalPetname);
-            assert_eq!(pay.leaf_principal, alice_pin);
-            assert_eq!(pay.slot, pay_to(0xA1));
+            assert_eq!(res.record.unwrap().find_slot("pay"), Some(&pay_to(0xA1)));
         };
 
         // Under the owner of the entry it was read under, every source refuses it.
@@ -1861,15 +1590,6 @@ mod tests {
         );
         assert_eq!(
             resolver.observe_edge_name("Mallory", mallory_pin, poses_as_alice.clone()),
-            Err(NamingError::OwnerAuthMismatch)
-        );
-        assert_eq!(
-            resolver.register_sub_directory_record(
-                mallory_pin,
-                "friend",
-                mallory_pin,
-                poses_as_alice.clone()
-            ),
             Err(NamingError::OwnerAuthMismatch)
         );
         assert_eq!(
@@ -1893,10 +1613,7 @@ mod tests {
             .register_directory_record("mallory-alt", alice_pin, poses_as_alice.clone())
             .unwrap();
         resolver
-            .observe_edge_name("Trudy", alice_pin, poses_as_alice.clone())
-            .unwrap();
-        resolver
-            .register_sub_directory_record(mallory_pin, "friend", alice_pin, poses_as_alice)
+            .observe_edge_name("Trudy", alice_pin, poses_as_alice)
             .unwrap();
         alice_is_unchanged(&resolver);
     }
@@ -2033,6 +1750,7 @@ mod tests {
                 RoutedCapSlot::SubDirectoryMount {
                     segment: "ops".to_string(),
                     child_owner_root: erin_pin,
+                    child_path: "erin".to_string(),
                     attenuated_ops_mask: u64::MAX,
                 },
             ],
@@ -2074,65 +1792,6 @@ mod tests {
         let dave = resolver.resolve_principal("@dave").unwrap();
         assert_eq!(dave.tier, ZookoTier::DirectoryName);
         assert_eq!(dave.record, Some(dave_v2));
-
-        // A mount.
-        let erin_v2 = record_of(erin_pin, 2, vec![pay_to(0xE2)]);
-        assert_eq!(
-            resolver.register_sub_directory_record(dave_pin, "nope", erin_pin, erin_v2.clone()),
-            Err(NamingError::NameNotRegistered)
-        );
-        resolver
-            .register_sub_directory_record(dave_pin, "ops", erin_pin, erin_v2.clone())
-            .unwrap();
-        assert_eq!(
-            resolver.register_sub_directory_record(
-                dave_pin,
-                "ops",
-                erin_pin,
-                record_of(erin_pin, 1, vec![pay_to(0xE1)])
-            ),
-            Err(NamingError::ExpectedRecordSeqMismatch {
-                expected: 2,
-                got: 1
-            })
-        );
-        assert_eq!(
-            resolver.register_sub_directory_record(
-                dave_pin,
-                "ops",
-                erin_pin,
-                record_of(erin_pin, 2, vec![pay_to(0xFF)])
-            ),
-            Err(NamingError::ExpectedRecordSeqMismatch {
-                expected: 3,
-                got: 2
-            })
-        );
-        resolver
-            .register_sub_directory_record(dave_pin, "ops", erin_pin, erin_v2)
-            .unwrap();
-        assert_eq!(
-            resolver
-                .resolve_hierarchical_slot("@dave/ops/pay", 0)
-                .unwrap()
-                .slot,
-            pay_to(0xE2)
-        );
-        resolver
-            .register_sub_directory_record(
-                dave_pin,
-                "ops",
-                erin_pin,
-                record_of(erin_pin, 3, vec![pay_to(0xE3)]),
-            )
-            .unwrap();
-        assert_eq!(
-            resolver
-                .resolve_hierarchical_slot("@dave/ops/pay", 0)
-                .unwrap()
-                .slot,
-            pay_to(0xE3)
-        );
 
         // A handle that changed hands is kept again only once it has been forgotten.
         assert!(resolver.forget_directory_record("@dave"));

@@ -25,7 +25,7 @@ fn record() -> Vec<u8> {
             ExternalChainVoucher { chain_id: 501, scheme_tag: 1, external_addr: [7; 32], vk_digest: [8; 32] },
             AgentSoonPort { agent_home: [9; 32], constraint_book_vk: [10; 50], ops_mask: 7 },
             AnonymousGuardianSchedule { commitment_bytes: [15; 56] },
-            SubDirectoryMount { segment: "shop".into(), child_owner_root: [16; 32], attenuated_ops_mask: 5 },
+            SubDirectoryMount { segment: "shop".into(), child_owner_root: [16; 32], child_path: "shop".into(), attenuated_ops_mask: 5 },
         ],
     }
     .to_canonical_bytes()
@@ -460,6 +460,26 @@ fn a_snapshot_is_of_the_directory_that_the_account_commits_to() {
     assert!(begins(&mut d, &forged.pin, snapshot).is_err(), "a digest of something else");
     let found = n.finds(&mut d, &s, "alice").unwrap();
     assert_eq!((&found["account"], &found["sequence"]), (&json!("01".repeat(32)), &json!("1")));
+
+    // Down from a name in the pinned snapshot: nothing goes out, and the look-up leaves a receipt.
+    let walk = |path: Value, slot: &str| json!({ "walk": { "path": path, "slot": slot, "batch": "9", "opening": "" } });
+    let (_, blind) = call(&mut d, n.begin("alice", &s.pin), snapshot).unwrap();
+    call(&mut d, json!("unblind"), &n.evaluates(&blind)).unwrap();
+    let (got, receipt) = call(&mut d, walk(json!([]), "pay"), &[]).unwrap();
+    assert_eq!((&got["place"]["sequence"], &got["end"]["slot"]), (&json!("1"), &json!("pay")));
+    assert_eq!(got["end"]["address"], got["place"]["payment"]);
+    assert_eq!(call(&mut d, walk(json!(["shop"]), ""), &[]).unwrap().0["ended"], json!({ "at": 1, "why": "noMount" }));
+    // A receipt without the header it is under shows nothing.
+    let nothing = "00".repeat(dsig_solana_wire::bridge_vault::HEADER_BYTES);
+    assert!(call(&mut d, json!({ "check": { "header": nothing } }), &receipt).unwrap_err().contains("another batch"));
+    // A secret name's receipt does not have the name in it.
+    let begin = json!({ "begin": { "instance": n.begin("alice", &s.pin)["begin"]["instance"], "random": "44".repeat(32), "pin": hex::encode(s.pin),
+        "locator": { "kind": "ScopedSecret", "salt": "45".repeat(32), "path": "private/desk" } } });
+    assert_eq!(call(&mut d, begin, snapshot).unwrap().0["step"], "ready");
+    let (none, receipt) = call(&mut d, walk(json!([]), ""), &[]).unwrap();
+    assert_eq!(none["ended"]["why"], "absent");
+    assert!(!receipt.windows(7).any(|w| w == b"private"));
+    call(&mut d, json!("cancel"), &[]).unwrap();
 
     // An answer that was altered opens nothing, and spends the question.
     let (_, blind) = call(&mut d, n.begin("alice", &s.pin), snapshot).unwrap();

@@ -5,7 +5,8 @@
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The row "tree" gives its receipt to the program at CHECK_NAME_RECEIPT (`cargo build -p oblivious-naming --bin check-name-receipt`), if it is set.
+// The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
@@ -13,7 +14,7 @@ import { agentProof } from "../src/lib/agent_proof.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { watchChange } from "./kept-settlement.mjs";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { preview } from "vite";
 import { createRequire } from "node:module";
 import { createServer as tcp } from "node:net";
@@ -458,6 +459,79 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   // The reader sees the owner's address on Solana, shortened as the page shortens it: its beginning and its end.
   await c.page.locator(`button[title="${solana}"]`).first().waitFor();
   await a.end(); await c.end();
+});
+
+row("tree: a handle's owner gives somebody a name below, who is paid by it, and is not once it is taken out; the receipt of the look-up checks with the header alone", async (t, visitor) => {
+  if (!net.names || !await supports("directoryV2")) return t.skip("this network has no proved directory");
+  const org = await visitor("org"), team = await visitor("team"), alice = await visitor("alice"), payer = await visitor("payer"), all = [org, team, alice, payer];
+  await Promise.all(all.map(v => v.account()));
+  const handle = "org" + Date.now().toString(36), field = (at, label) => at.getByLabel(label, { exact: true }).first();
+  /** Register `name`, and what the page then calls it. */
+  const register = async (v, name, shown) => {
+    await v.go("apps/names");
+    const own = v.panel("Take a name");
+    await field(own, "Name").fill(name);
+    await own.getByRole("button", { name: /^Register / }).click();
+    const line = v.panel("Your name").locator(".rows strong").filter({ hasText: shown }).first();
+    await line.waitFor(batch);
+    return (await line.innerText()).slice(1);
+  };
+  const [teamAt, aliceAt] = [await register(team, "team/hq", /^@[0-9a-f]{64}\/team\/hq$/), await register(alice, "me/alice", /^@[0-9a-f]{64}\/me\/alice$/)];
+  await register(org, handle, "@" + handle);
+  /** `v`, who has `at`, gives the name `below` to the owner path `to`. */
+  const give = async (v, at, below, to) => {
+    const names = v.panel("Names under @" + at);
+    await field(names, "Name below").fill(below);
+    await field(names, "Owner path").fill("@" + to);
+    await v.said(names, "Add the name", /is there once the batch settles/);
+    await names.locator(".rows strong").filter({ hasText: "/" + below }).waitFor(batch);
+  };
+  await give(org, handle, "team", teamAt);
+  await give(team, teamAt, "alice", aliceAt);
+
+  const { solana } = await alice.addresses(), path = `@${handle}/team/alice`, amount = 10_000_000n;
+  const pay = async () => {
+    await payer.go("you/pay");
+    await payer.page.reload();
+    await payer.page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
+    await payer.page.getByLabel("Amount").first().fill("0.01");
+    await payer.page.getByLabel("Solana address").first().fill(path);
+    await payer.page.getByRole("button", { name: "Look it up", exact: true }).first().click();
+  };
+  const had = await lamportsOnSolana(solana), asked = [];
+  payer.page.on("request", r => { if (r.url().includes("/names")) asked.push(new URL(r.url()).pathname + " " + (r.postDataBuffer()?.length ?? 0)); });
+  await pay();
+  await payer.page.locator(`button[title="${solana}"]`).first().waitFor();
+  assert.ok(!asked.some(a => a.includes("/ask")), "the way down a path is not asked of the node: " + asked);
+  await payer.page.locator("main .go button", { hasText: "Withdraw" }).first().click();
+  await until("alice has what was sent to " + path, async () => { await payer.noFailure(); return BigInt(await lamportsOnSolana(solana) - had) === amount; });
+
+  // The receipt that was kept with the payment, in the explorer, and by a program that has two files.
+  await payer.go("network/receipts");
+  await payer.panel("Your receipts").getByRole("button", { name: "Check", exact: true }).first().click();
+  await payer.page.locator(".receipt").getByText(path, { exact: true }).waitFor(batch);
+  await payer.page.locator('.receipt[data-settled="solana"], .receipt[data-settled="vault"]').waitFor(batch);
+  const [file] = await Promise.all([payer.page.waitForEvent("download"), payer.panel("Your receipts").getByRole("button", { name: "Save file", exact: true }).first().click()]);
+  const bytes = readFileSync(await file.path()), seq = bytes.readBigUInt64LE(40), { header_hex } = await ask("/light/batch/" + seq);
+  if (env.CHECK_NAME_RECEIPT) {
+    const at = mkdtempSync(join(tmpdir(), "receipt-")), header = join(at, "header"), receipt = join(at, "receipt"), check = () => execFileSync(env.CHECK_NAME_RECEIPT, [header, receipt], { encoding: "utf8", env: {}, stdio: "pipe" });
+    try {
+      writeFileSync(header, header_hex); writeFileSync(receipt, bytes);
+      assert.match(check(), new RegExp(`^name +${path}$`, "m"));
+      writeFileSync(header, (await ask("/light/batch/" + (seq - 1n))).header_hex);
+      assert.throws(check, /another batch/);
+    } finally { rmSync(at, { recursive: true, force: true }); }
+  } else t.diagnostic("CHECK_NAME_RECEIPT names no program: the page alone checked the receipt");
+
+  // The organization takes the team out, and alice, whom it never named, is gone from under it too.
+  await org.go("apps/names");
+  const names = org.panel("Names under @" + handle);
+  await names.getByRole("button", { name: "Remove", exact: true }).click();
+  await names.getByText("Nobody has a name under this one.").waitFor(batch);
+  await pay();
+  await payer.page.getByText(`@${handle} has nobody at “team”.`).waitFor();
+  assert.equal(await lamportsOnSolana(solana) - had, Number(amount), "nothing more was sent");
+  for (const v of all) await v.end();
 });
 
 row("citizen: one browser takes a name, gets a credential and votes, and Solana has the proofs of all of it", async (t, visitor) => {

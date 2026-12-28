@@ -14,6 +14,7 @@ import { Keys, Unsaved } from "./keys";
 import { DeviceWallets } from "./devices";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Who, addressed } from "./names";
+import { kept } from "./name-tree";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
 import { Discovery } from "./cash";
 import { TransportBadge, TransportNote } from "./transport";
@@ -590,7 +591,8 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
     if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
     const target = typed() ? await who.solanaAddress() : own();
     if (address32(target) === await session.accountKey()) throw new Error("That is your Solana² account. Enter the recipient’s Solana address.");
-    await session.act(x => x.withdraw(n, target));
+    const by = typed() ? who.receipt() : undefined, entry = await session.actEntry(x => x.withdraw(n, target), true);
+    if (by) await kept(chain, by.name, by, "Withdrew " + sol(n), entry.seq);
     setAmount("");
     return "Withdrawal submitted. Follow it under In progress.";
   });

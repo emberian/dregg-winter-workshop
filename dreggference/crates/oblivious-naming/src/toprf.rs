@@ -106,6 +106,17 @@ pub struct ToprfBlindState {
     web: Option<[u8; 32]>,
 }
 
+impl ToprfBlindState {
+    fn of(p: &ToprfPublicParams, scope: &[u8], input: &[u8], inner: v4::BlindState) -> Self {
+        Self {
+            scope: v4::scope_tag(scope),
+            web: scope.starts_with(b"WEB:").then(|| web_identity(scope, input)),
+            epoch: p.epoch(),
+            inner,
+        }
+    }
+}
+
 pub struct ToprfUnblindedKeys {
     pub name_key: Digest50,
     /// Opaque preimage of the web key, never the value or AEAD key.
@@ -202,12 +213,7 @@ impl ToprfClient {
             return Err(ToprfError::InvalidBlindRequest("request proof too long"));
         }
         let rate_token = token.bind(p.epoch(), request_digest(&inner.statement, &request))?;
-        let state = ToprfBlindState {
-            scope: v4::scope_tag(scope),
-            web: scope.starts_with(b"WEB:").then(|| web_identity(scope, input)),
-            epoch: p.epoch(),
-            inner,
-        };
+        let state = ToprfBlindState::of(p, scope, input, inner);
         Ok((
             ToprfBlindRequest {
                 epoch: p.epoch(),
@@ -216,6 +222,21 @@ impl ToprfClient {
             },
             state,
         ))
+    }
+
+    /// The keys of a look-up that was made with `blind_seed`, from the seats' answers to it. Whoever has these can make the keys
+    /// again: each share has its proof, for the request that the name and the seed make.
+    pub fn again(
+        p: &ToprfPublicParams,
+        scope: &[u8],
+        input: &[u8],
+        blind_seed: &[u8; 32],
+        seats: &[u16],
+        shares: &[ToprfSeatShare],
+    ) -> Result<ToprfUnblindedKeys, ToprfError> {
+        let seed = Zeroizing::new(v4::input_seed(scope, input)?);
+        let (_, inner) = v4::blind(p, &seed, blind_seed);
+        Self::unblind(p, &ToprfBlindState::of(p, scope, input, inner), seats, shares)
     }
 
     pub fn verify_seat_share(

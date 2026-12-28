@@ -10,7 +10,7 @@ use std::{
 
 /// Each export with the C prototype the Rust declares. The C compiler
 /// compares these with the prototypes Lean wrote.
-const EXPORTS: [(&str, &str); 17] = [
+const EXPORTS: [(&str, &str); 19] = [
     (
         "dww_authmesh_covers",
         "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
@@ -85,6 +85,12 @@ const EXPORTS: [(&str, &str); 17] = [
          uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
          uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
     ),
+    (
+        "dww_authmesh_mount",
+        "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t)",
+    ),
+    ("dww_authmesh_route", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
 ];
 
 fn run(command: &mut Command) -> Vec<u8> {

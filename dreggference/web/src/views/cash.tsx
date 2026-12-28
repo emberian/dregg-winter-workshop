@@ -12,6 +12,7 @@ import type { Cleared, ClearedFlow } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
+import { kept } from "./name-tree";
 import { ByPasskey, Locked } from "./passkey";
 import { flowLimit, flowLot, flowQuote, lotSize } from "../flow-order";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
@@ -110,7 +111,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
           </Match>
           <Match when={way() === "tabs"}><StreamingTabs chain={chain} session={session} /></Match>
           <Match when={way() === "add"}><Add session={session} /></Match>
-          <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
+          <Match when={way() === "send"}><Send chain={chain} session={session} hand={hand} /></Match>
           <Match when={way() === "receive"}>
             <Receive session={session} hand={hand} />
             <Show when={asset() !== "0"}><InvoiceDrawer session={session} chain={chain} /></Show>
@@ -415,7 +416,7 @@ function Add(p: { session: Session }) {
   </div>;
 }
 
-function Send(p: { session: Session; hand: Hand }) {
+function Send(p: { chain: Chain; session: Session; hand: Hand }) {
   const [amount, setAmount] = createSignal(""), to = addressed(p.session, "solana");
   const sendAmount = () => units(amount(), 9);
   const sendable = () => { const h = p.hand.held(true); return h === undefined ? undefined : h > FEE ? h - FEE : 0n; };
@@ -423,7 +424,8 @@ function Send(p: { session: Session; hand: Hand }) {
     const n = sendAmount();
     if (!n) throw new Error("Enter an amount of SOL above zero.");
     const target = await to.solanaAddress();
-    const detail = await p.session.act(x => x.exit(target, n));
+    const detail = await p.session.act(x => x.exit(target, n)), by = to.receipt();
+    if (by) await kept(p.chain, by.name, by, "Sent " + sol(n) + " to Solana");
     setAmount("");
     return detail || "Sent. Once the batch has settled it can be paid out on Solana. Follow it under Move SOL.";
   });

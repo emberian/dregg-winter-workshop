@@ -8,6 +8,7 @@ import type { Custody, Lookup, Operation, Person, Request, Response } from "./na
 import type { PhishingShadowRefusal } from "./zooko_resolver.ts";
 
 import type { Exchange } from "./naming_v2.ts";
+import { type CheckedReceipt, why } from "../../wallet-ext/src/name-tree.ts";
 
 type Directory = { network: Network; custody?: Custody | { scope: string } };
 export type StartNaming = { port: MessagePort } & (Directory | { stopped: string });
@@ -83,7 +84,7 @@ export class NamingClient {
 
   private async call(op: Operation) {
     const session = this.session;
-    if (!session) return (await this.send({ op })).result;
+    if (!session || op.kind === "check") return (await this.send({ op })).result;
     const turn = () => storedTurn(localStorage, session.prefix, () => !this.closed && session.still(), storage => this.send({ op, storage }));
     if (!navigator.locks) throw new Error("This browser cannot safely coordinate contact updates across tabs.");
     return navigator.locks.request("solana2/naming", turn);
@@ -108,15 +109,23 @@ export class NamingClient {
 
   async resolve(text: string): Promise<Lookup> {
     const answer = await this.call({ kind: "lookup", text });
-    if (answer.kind === "contacts" || answer.kind === "v2") throw new Error("Unexpected lookup response.");
+    if (answer.kind === "contacts" || answer.kind === "v2" || answer.kind === "receipt") throw new Error("Unexpected lookup response.");
     return answer;
   }
 
   async person(text: string): Promise<Person | null | undefined> {
     const answer = await this.resolve(text);
     if (answer.kind === "PhishingShadowRefusal") throw new ShadowError(answer);
+    if (answer.kind === "Ended") throw new Error(why(answer.names, answer.ended));
     if (answer.kind !== "Lookup") throw new Error("Use a registered handle or saved contact for this action.");
     return answer.of;
+  }
+
+  /** What a receipt shows under a header that the page has checked. */
+  async check(header: string, receipt: Uint8Array): Promise<CheckedReceipt> {
+    const answer = await this.call({ kind: "check", header, receipt });
+    if (answer.kind !== "receipt") throw new Error("Unexpected answer to a receipt.");
+    return answer.checked;
   }
 
   // Ledger rechecks the exact canonical handle before submitting a payment or registration.

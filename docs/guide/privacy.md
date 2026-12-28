@@ -100,6 +100,29 @@ A look-up asks for its rows by private information retrieval, in one query of th
 
 **A payment to a name is a private note.** Everybody sees that some notes were renewed, and not who paid, whom, or how much. Three things are left to see. A payer whose private balance is too small first moves the difference in from the open account, and everybody sees that amount and that account just before. The node that takes the payment sees an address on the network that sent it. And a payer and a payee know of each other's payment: the payee has the amount, and not the payer's name.
 
+### Names under a name
+
+The owner of a name decides who has a name under it, without a vote and without the network: `@org` puts `team` into its own record, whoever has that puts `alice` into theirs, and `@org/team/alice/pay` is then where Alice is paid. Each such entry says which principal's record it leads to and what it lets through: payments, addresses, agents, custody, further names. A path has no more than each entry on it lets through (`DirectoryTree.path_within_every_mount`), and taking an entry out ends every path through it, also those that somebody further down made (`ends_everything_under`). Whoever was reached that way keeps their own record, and their own name for it.
+
+* The browser takes the directory's sealed snapshot, checks it against the account under the last certified header, and goes down a path by itself. The node learns that somebody looked. It does not learn the names, nor how many there were. For the key of the handle at the front the directory's committee answers one blinded question.
+* **Whoever can look a name up can see the names under it.** Its record is sealed under a key that the name makes. Under a secret name (`secret:…`) only those who have the secret can look.
+* A name under yours is another person's record. It can say something else tomorrow. The wallet reads the whole path again before each payment.
+
+### A receipt of a look-up
+
+Every look-up can leave a receipt, which the page keeps with the payment that was made by it and shows under *Name receipts* in the explorer. Somebody who has it and the header of the batch it is of can check it with no node:
+
+```sh
+curl -s https://<host>/node/light/batch/<number> | jq -r .ok.header_hex > header
+cargo run --release -p oblivious-naming --bin check-name-receipt -- header alice.receipt
+```
+
+**What it proves**, for whoever has the header of batch N from Solana: in the ledger's state after batch N the directory had this name with this record, or had nobody by it. For a path it shows each record on the way and what the path allowed at its end. For a handle it has the committee's answers and what blinded them, so the name and not only its key is checked. For a secret name it shows the key and the owner, and neither the name nor what the record says.
+
+**What it does not prove.** Not that the name is so now, or was so after any other batch. Not who the owner is as a person. Not that batch N settled: the program prints the state that the vault on Solana has while N is its last batch, and the transaction that settled N names it. The explorer asks Solana for that transaction. A receipt of a batch that has not settled yet is a statement of the producers and no more.
+
+A receipt has the name in it, and for a handle the blinding of that look-up. Hand it only to those who may know that you looked.
+
 ## Credentials
 
 A presentation reveals the requested attributes. The generated pool uses a zero trade tag. A faucet claim or a vote has a tag specific to its scope. Tags of one credential in two scopes cannot be matched by a venue. The issuer of a blinded credential cannot match them either, since it has only a hash of the blinding factor. The issuer of an SD-JWT or a driving licence can: it wrote the salt that the tag is made of. See [Credentials](credentials.md).

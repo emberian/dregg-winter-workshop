@@ -25,7 +25,7 @@ impl<'a> Reader<'a> {
         self.fixed().map(u32::from_le_bytes)
     }
 
-    fn part(&mut self, most: usize) -> Option<&'a [u8]> {
+    pub fn part(&mut self, most: usize) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         if n > most { None } else { self.take(n) }
     }

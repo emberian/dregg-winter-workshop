@@ -4,6 +4,7 @@ import Lean
 import PanZk.Zkvm.ObliviousDirectoryAccount
 import PanZk.Zkvm.ObliviousDirectoryLookup
 import PanZk.Zkvm.DirectoryWitnesses
+import PanZk.Zkvm.DirectoryTree
 import PanZk.Bushel.SilentPreOnboarding
 import PanZk.Bushel.AnonymousGuardianRecovery
 import PanZk.Bushel.AnonymousGuardianTurns
@@ -113,12 +114,13 @@ def targets : Array (String × Name × Name) := #[
   ("Ambiguity", `Dsig.Crypto.PqMultiKeyFmd, `Dsig.Crypto.PqMultiKeyFmd.detection_ambiguity_cpa),
   ("Bucket", `Dsig.Crypto.PqMultiKeyFmd, `Dsig.Crypto.PqMultiKeyFmd.own_residual_near_bucket),
   ("Pin", `PanZk.Zkvm.ObliviousDirectoryLookup, `PanZk.Zkvm.ObliviousDirectoryLookup.local_petname_immune_to_directory_rename),
-  ("Mount", `PanZk.Zkvm.ObliviousDirectoryLookup, `PanZk.Zkvm.ObliviousDirectoryLookup.subDirectoryMount_attenuates_opsMask)
+  ("Mount", `PanZk.Zkvm.DirectoryTree, `PanZk.Zkvm.DirectoryTree.path_within_every_mount)
 ]
 
 /-- Modules whose theorems are listed by name only (the inventory a reader of the paper chooses from). -/
 def inventory : Array Name := #[
   `PanZk.Zkvm.ObliviousDirectoryAccount, `PanZk.Zkvm.ObliviousDirectoryLookup, `PanZk.Zkvm.DirectoryWitnesses,
+  `PanZk.Zkvm.DirectoryTree,
   `PanZk.Bushel.SilentPreOnboarding, `PanZk.Bushel.AnonymousGuardianRecovery, `PanZk.Bushel.AnonymousGuardianTurns,
   `Dsig.Crypto.PqMultiKeyFmd, `Dreggference.ObliviousNaming, `Dreggference.ObliviousNamingLookup,
   `Dreggference.ObliviousNamingCircuits, `Dreggference.ToprfRequestCircuit]

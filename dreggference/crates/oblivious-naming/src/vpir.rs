@@ -817,14 +817,16 @@ pub struct VpirSnapshot {
 
 pub(crate) struct Index {
     gaps: SortedGapTree,
+    /// The mirror's tree of records, and the one that the account commits to. Their leaves differ.
     records: SlotRecordMerkleTree,
+    kept: SparseTree400,
     slots: BTreeMap<Digest50, usize>,
     headers: Vec<[u8; 32]>,
     pub(crate) preimage: DirectoryPreimage,
     pub(crate) state: Digest50,
 }
 
-fn split_entry(bytes: &[u8]) -> Result<(CompactRecordHeaderRow, &[u8]), NamingError> {
+pub(crate) fn split_entry(bytes: &[u8]) -> Result<(CompactRecordHeaderRow, &[u8]), NamingError> {
     let (header, blob) = bytes.split_at_checked(COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?;
     Ok((CompactRecordHeaderRow::from_bytes(header)?, blob))
 }
@@ -906,11 +908,86 @@ impl Index {
             preimage,
             gaps,
             records,
+            kept: rec_tree,
             slots,
             headers,
             state,
         })
     }
+}
+
+impl Index {
+    /// The place of `key`: its gap with the siblings, and for a registered key the siblings of its record and the complete entry.
+    /// Both trees use the dense insertion position.
+    fn place_with(&self, entries: &[Vec<u8>], key: &Digest50, siblings: impl Fn(u64) -> Vec<Digest50>) -> Result<Vec<u8>, NamingError> {
+        let hit = self.slots.get(key).copied();
+        let slot = match hit {
+            Some(i) => i as u64,
+            None => self.gaps.find_containing_gap(key).ok_or(BAD)?.0,
+        };
+        let mut out = Vec::new();
+        CompactGapItem { slot_idx: slot, leaf: self.gaps.leaf(slot) }.encode_into(&mut out);
+        for sibling in self.gaps.merkle_path(slot) {
+            out.extend(sibling);
+        }
+        if let Some(i) = hit {
+            for sibling in siblings(slot) {
+                out.extend(sibling);
+            }
+            out.extend(&entries[i - 1]);
+        }
+        Ok(out)
+    }
+
+    /// Under the roots of the account's state ([`opened`]), for a directory of living records.
+    pub(crate) fn place(&self, entries: &[Vec<u8>], key: &Digest50) -> Result<Vec<u8>, NamingError> {
+        self.place_with(entries, key, |slot| self.kept.merkle_path(slot).to_vec())
+    }
+}
+
+/// What a place ([`crate::remote::active::Records::place`]) shows of `key` under the roots of the account state with this preimage: its complete entry, or that there is none.
+pub fn opened<'a>(raw: &DirectoryPreimage, key: &Digest50, place: &'a [u8]) -> Result<Option<&'a [u8]>, NamingError> {
+    account_fields(raw)?;
+    let root = |i: usize| raw[15 + i * DIGEST_BYTES..15 + (i + 1) * DIGEST_BYTES].try_into().expect("a digest");
+    // The account's leaf does not hash the header, and the digest of the sealed record that is in it does (`living_ciphertext_digest`).
+    opened_under(32, &root(0), &root(1), key, place, |h, _, blob| {
+        let sealed = h.living_ciphertext_digest(blob)?;
+        Ok(directory_entry_leaf(&h.name_key, h.mode_tag, h.record_seq, &h.owner_principal_commit, &sealed, &h.blob_digest, h.lease_expiry))
+    })
+}
+
+fn opened_under<'a>(
+    depth: usize,
+    gap_root: &Digest50,
+    record_root: &Digest50,
+    key: &Digest50,
+    place: &'a [u8],
+    leaf: impl Fn(&CompactRecordHeaderRow, u64, &[u8]) -> Result<Digest50, NamingError>,
+) -> Result<Option<&'a [u8]>, NamingError> {
+    let mut r = crate::wire::Reader(place);
+    let item = CompactGapItem::decode(r.take(COMPACT_GAP_ITEM_BYTES).ok_or(BAD)?)?;
+    let slot = item.slot_idx;
+    let path = |r: &mut crate::wire::Reader<'_>| -> Result<Vec<Digest50>, NamingError> {
+        (0..depth).map(|_| r.fixed().ok_or(BAD)).collect()
+    };
+    if *key == KEY_MIN || *key == KEY_MAX || slot >> depth != 0
+        || cmp_digest50(&item.leaf.lo, key) == Ordering::Greater
+        || cmp_digest50(key, &item.leaf.hi) != Ordering::Less
+        || merkle_root_from_path(item.leaf.hash(), slot, &path(&mut r)?) != *gap_root
+    {
+        return Err(BAD);
+    }
+    if item.leaf.lo != *key {
+        return r.0.is_empty().then_some(None).ok_or(BAD);
+    }
+    let siblings = path(&mut r)?;
+    let (header, blob) = split_entry(r.0)?;
+    if header.name_key != *key || header.flags & ROW_FLAG_LIVING_RECORD == 0
+        || merkle_root_from_path(leaf(&header, slot, blob)?, slot, &siblings) != *record_root
+    {
+        return Err(BAD);
+    }
+    Ok(Some(r.0))
 }
 
 impl VpirSnapshot {
@@ -1079,26 +1156,8 @@ impl Openings {
         &self.index.preimage
     }
 
-    /// Gap and its siblings, followed on hits by record siblings and the
-    /// complete living entry. Both trees use the dense insertion position.
     pub fn answer(&self, key: &Digest50) -> Result<Vec<u8>, NamingError> {
-        let hit = self.index.slots.get(key).copied();
-        let slot = match hit {
-            Some(i) => i as u64,
-            None => self.index.gaps.find_containing_gap(key).ok_or(BAD)?.0,
-        };
-        let mut out = Vec::new();
-        CompactGapItem { slot_idx: slot, leaf: self.index.gaps.leaf(slot) }.encode_into(&mut out);
-        for sibling in self.index.gaps.merkle_path(slot) {
-            out.extend(sibling);
-        }
-        if let Some(i) = hit {
-            for sibling in self.index.records.merkle_path(slot) {
-                out.extend(sibling);
-            }
-            out.extend(&self.snapshot.entries[i - 1]);
-        }
-        Ok(out)
+        self.index.place_with(&self.snapshot.entries, key, |slot| self.index.records.merkle_path(slot).to_vec())
     }
 }
 
@@ -1121,30 +1180,7 @@ impl ShortReader {
     }
 
     pub fn verify<'a>(&self, key: &Digest50, answer: &'a [u8]) -> Result<Option<&'a [u8]>, NamingError> {
-        let mut r = crate::wire::Reader(answer);
-        let item = CompactGapItem::decode(r.take(COMPACT_GAP_ITEM_BYTES).ok_or(BAD)?)?;
-        let slot = item.slot_idx;
-        let path = |r: &mut crate::wire::Reader<'_>| -> Result<Vec<Digest50>, NamingError> {
-            (0..self.0.depth).map(|_| r.fixed().ok_or(BAD)).collect()
-        };
-        if *key == KEY_MIN || *key == KEY_MAX || slot >= self.0.next_free_idx
-            || cmp_digest50(&item.leaf.lo, key) == Ordering::Greater
-            || cmp_digest50(key, &item.leaf.hi) != Ordering::Less
-            || merkle_root_from_path(item.leaf.hash(), slot, &path(&mut r)?) != self.0.gap_root
-        {
-            return Err(BAD);
-        }
-        if item.leaf.lo != *key {
-            return r.0.is_empty().then_some(None).ok_or(BAD);
-        }
-        let siblings = path(&mut r)?;
-        let (header, blob) = split_entry(r.0)?;
-        if header.name_key != *key || header.flags & ROW_FLAG_LIVING_RECORD == 0
-            || merkle_root_from_path(header.leaf(slot, blob)?.0, slot, &siblings) != self.0.record_root
-        {
-            return Err(BAD);
-        }
-        Ok(Some(r.0))
+        opened_under(self.0.depth, &self.0.gap_root, &self.0.record_root, key, answer, |h, slot, blob| Ok(h.leaf(slot, blob)?.0))
     }
 }
 

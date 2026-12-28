@@ -552,6 +552,7 @@ import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredSecurityCapstone
 import PanZk.Zkvm.SolanaSquaredSeatGuard
 import PanZk.Zkvm.SolanaSquaredPayWord
+import PanZk.Zkvm.DirectoryTree
 import PanZk.Zkvm.ObliviousDirectoryAccount
 import PanZk.Zkvm.ObliviousDirectoryLookup
 import PanZk.Bushel.PqQuorumWalletBook

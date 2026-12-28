@@ -19,6 +19,7 @@ dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["alloc"] }
 panzk-passkey = { path = "../../../../panzk/crates/panzk-passkey" }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", features = ["std"] }
 dsig-mldsa = { path = "../../../../dsig-v2/crates/dsig-mldsa" }
 oblivious-naming = { path = "../../../crates/oblivious-naming", default-features = false }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }

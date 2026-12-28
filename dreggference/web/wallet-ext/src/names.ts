@@ -10,9 +10,14 @@ import { framedShare } from "./name-registration.ts";
 import { Changed, type Node, type NodeNames } from "./node.ts";
 import type { Network } from "./wallet.ts";
 import { concat, hex, unhex } from "./wire.ts";
+import { type Asked, type CheckedReceipt, type Ended, type Place, type Shown, type Slot, type Walked, asked, frontAndPath, nameOf, why } from "./name-tree.ts";
 
 /** What a name says. `petname` is what the user calls them; `warning` says why they should not go by what they saved. */
-export type Found = { name: string; account: string | null; solana: string | null; payment: string | null; owner: string; changes: string; petname: string | null; warning: string | null; edge_label?: string | null };
+export type Found = { name: string; account: string | null; solana: string | null; payment: string | null; owner: string; changes: string; petname: string | null; warning: string | null; edge_label?: string | null;
+  /** The record that a path led to, the slot that was asked for, and the receipt of the look-up. */
+  place?: Place; end?: Slot | null; receipt?: Shown; root?: string };
+/** A path that ends before its last segment. */
+export type Nobody = { ended: Ended; receipt: Shown };
 export type Pin = { petname: string; name: string | null; owner: string };
 export type Book = { digest: string; snapshot: string };
 
@@ -80,32 +85,64 @@ export class Names {
 
   /** Look `name` up. `null`: nobody has it, as the gap between its neighbours shows. `undefined`: the node says that no name was registered yet. One look-up at a time. */
   find(name: string, core: Core, node: Node, n: Network): Promise<Found | null | undefined> {
+    if (name.includes("/")) {
+      const [front, ...path] = name.split("/"), what = asked(front!, path);
+      return this.walk(what, core, node, n).then(got => {
+        if ("ended" in got) throw new Error(why(frontAndPath(what), got.ended));
+        return got;
+      });
+    }
     const run = this.#turn.then(() => this.#find(name, core, node, n));
     this.#turn = run.catch(() => {});
     return run;
   }
+  /** Go down a path of names. Each record on it is read from the snapshot of the directory, which has all of them sealed and is checked under the certified account: the node is
+   * told of none, nor how many there are. For the key of a handle the directory's committee is asked, blindly. */
+  walk(what: Asked, core: Core, node: Node, n: Network): Promise<Found | Nobody> {
+    const run = this.#turn.then(async () => {
+      const m = await this.#names();
+      for (let tries = 1; ; tries++) {
+        this.looks = [];
+        try {
+          const got = await this.#ask(m, core, node, n, what);
+          if (!got) throw new Error("This network has no certified directory.");
+          return got;
+        } catch (e) { if (tries === 3 || !(e instanceof Changed)) throw e; }
+      }
+    });
+    this.#turn = run.catch(() => {});
+    return run;
+  }
+
   async #find(name: string, core: Core, node: Node, n: Network): Promise<Found | null | undefined> {
     const m = await this.#names();
     // The directory may change between two answers. Then all begins again.
     for (let tries = 1; ; tries++) {
       this.looks = [];
-      try { return await this.#ask(m, core, node, n, name); }
+      try { return this.#one(await this.#ask(m, core, node, n, name)); }
       catch (e) { if (tries === 3 || !(e instanceof Changed)) throw e; }
     }
+  }
+
+  /** Of one handle: nobody has it. */
+  #one(got: Found | Nobody | undefined): Found | null | undefined {
+    if (!got || !("ended" in got)) return got;
+    if (got.ended.why === "absent") return null;
+    throw new Error(got.ended.why === "lapsed" ? "The lease of this name is over." : "The record of this name does not read.");
   }
 
   /** Authenticate `/names/v2/params` against the certified account opening,
    *  verify `/names/v2/snapshot` (`DRGACT05`) against the pinned SHA-256 and certified account commitment,
    *  run a 1-round blind TOPRF evaluation across `threshold` seats, and execute a stateless 3-table vPIR
    *  query at `POST /names/v2/ask/<snapshot>`. */
-  async #ask(m: NamesDesk, core: Core, node: Node, n: Network, name: string): Promise<Found | null | undefined> {
+  async #ask(m: NamesDesk, core: Core, node: Node, n: Network, what: Asked | string): Promise<Found | Nobody | undefined> {
     const at = await node.names();
     this.looks.push({ what: "GET /names", up: 0, down: JSON.stringify(at).length });
     // Nothing proves that a directory is not set up. Nobody has a name in one that is not.
     if (!at.account || !at.v2) return undefined;
     const view = await node.nameParams();
     this.looks.push({ what: "GET /names/v2/params", up: 0, down: JSON.stringify(view).length });
-    if (!await this.#verifyAccountRoot(m, core, view, n) || !view.v2) throw new Error("This network has no certified directory.");
+    if (!await this.#verifyAccountRoot(m, core, view, n) || !view.v2 || !view.account) throw new Error("This network has no certified directory.");
     if (typeof view.params !== "string" || view.params.length > 16 << 20) throw new Error("Invalid committee parameters.");
     const params = unhex(view.params);
     const verifyTerms = async () => (await m.call<V2Terms>(
@@ -122,6 +159,21 @@ export class Names {
     const snapshot = await this.#octets(node, "/names/v2/snapshot");
     if (await sha256Hex(snapshot) !== snapPin) throw new Changed("The directory snapshot changed.");
 
+    const { root, path, slot } = typeof what === "string" ? { root: { handle: what }, path: [] as string[], slot: "" } : what, full = typeof what === "string" ? what : nameOf(what);
+    const a = view.account, opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
+    // Every record is in the snapshot, sealed. So the way down is not asked for, and what it was goes into a receipt.
+    const down = async (): Promise<Found | Nobody> => {
+      const { ok, blob } = await m.call<Walked>({ v2: { walk: { path, slot, batch: String(a.seq), opening: opening!.slice(2) } } }), receipt: Shown = { batch: String(a.seq), bytes: blob };
+      if (ok.ended) return { ended: ok.ended, receipt };
+      const { place, end } = ok, is = (name: string) => !slot || slot === name;
+      return { name: full, account: is("account") ? place.account : null, solana: is("sol") ? place.solana : null, payment: is("pay") ? place.payment : null, owner: place.owner, changes: place.sequence, petname: null, warning: null, place, end, receipt, root: ok.root };
+    };
+    if ("owner" in root) {
+      try {
+        await m.call({ v2: { begin: { instance: n.instance, locator: { kind: "ScopedPublic", owner: root.owner, path: root.path }, random: random(), pin: snapPin } } }, snapshot);
+        return await down();
+      } finally { try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ } }
+    }
     const committeePin = unhex(quote.committee), excluded = new Set<number>();
     const quorums = quorumsOf(quote.total, quote.threshold);
     try {
@@ -133,7 +185,7 @@ export class Names {
         const owner = (await m.call({ v2: { ticket: { random: random(), seats } } })).blob;
         const grant = await this.#octets(node, "/names/v2/ticket", concat([committeePin, Uint8Array.of(mask & 0xff, (mask >> 8) & 0xff), owner]));
         const request = (await m.call(
-          { v2: { begin: { instance: n.instance, locator: { kind: "GlobalHandle", handle: name }, random: random(), pin: snapPin, grant: hex(grant) } } },
+          { v2: { begin: { instance: n.instance, locator: { kind: "GlobalHandle", handle: root.handle }, random: random(), pin: snapPin, grant: hex(grant) } } },
           snapshot,
         )).blob;
         const responses = await Promise.all(seats.map(async id => {
@@ -160,26 +212,21 @@ export class Names {
       }
       if (!unblinded) throw new Error("Directory seats were busy or unavailable.");
 
+      const got = await down();
+      if (path.length || "ended" in got) return got;
+      // The one record is asked for as well: the answer has its edge label, and is held against the snapshot's.
       const query = (await m.call({ v2: { ask: { random: random() } } })).blob;
       const reply = await this.#octets(node, "/names/v2/ask/" + snapPin, query);
       const opened = (await m.call<V2Opened>({ v2: "finish" }, reply)).ok;
-      if (opened.step === "absent") return null;
-      if (opened.step !== "opened" || !opened.pinned) throw new Error("The directory reply did not verify.");
-      return {
-        name,
-        account: opened.account ?? null,
-        solana: opened.solana ?? null,
-        payment: opened.payment ?? null,
-        owner: opened.principal,
-        changes: opened.sequence,
-        petname: opened.petname ?? null,
-        warning: opened.warning ?? null,
-        ...(opened.edgeLabel != null ? { edge_label: opened.edgeLabel } : {}),
-      };
+      if (opened.step !== "opened" || !opened.pinned || opened.principal !== got.owner || opened.sequence !== got.changes) throw new Error("The directory reply did not verify.");
+      return { ...got, petname: opened.petname ?? null, warning: opened.warning ?? null, ...(opened.edgeLabel != null ? { edge_label: opened.edgeLabel } : {}) };
     } finally {
       try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ }
     }
   }
+
+  /** What a receipt shows under a batch's header, which the caller has checked. */
+  async check(header: string, receipt: Uint8Array): Promise<CheckedReceipt> { return (await (await this.#names()).call<CheckedReceipt>({ v2: { check: { header } } }, receipt)).ok; }
 
   // --- What the user calls people ---
 

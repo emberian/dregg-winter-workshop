@@ -13,6 +13,7 @@ import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryW
 import { medianMs, settlementSeries } from "./views/explorer/pace";
 import { Badge, DepthBar, Metric, MetricStrip, SparklineSvg, bad } from "./ui";
 import { Names } from "./views/names";
+import { Receipts } from "./views/name-tree";
 import { Tagged } from "./views/links";
 import { Offline } from "./views/node";
 import { Ledger, Search, NetworkTabs } from "./views/ledger";
@@ -486,6 +487,7 @@ function App() {
         <Match when={place() === "apps" && kind() === "gate"}><Gate /></Match>
         <Match when={place() === "markets" && kind() === "interchain"}><Interchain at={address()} chain={chain} session={session} /></Match>
         <Match when={place() === "apps" && kind() === "credentials"}><Credentials chain={chain} session={session} at={at().slice("credentials/".length)} /></Match>
+        <Match when={place() === "network" && kind() === "receipts"}><Receipts chain={chain} session={session} /></Match>
         <Match when={place() === "network" && !account() && kind() !== "accounts"}><Ledger chain={chain} session={session} at={at()} /></Match>
         <Match when={!families.some(f => f === section())}>{unavailable()}</Match>
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && chain.link().is === "down"}>

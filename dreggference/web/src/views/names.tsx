@@ -17,6 +17,8 @@ import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
 import type { Lookup } from "../lib/naming_book";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
+import { why } from "../../wallet-ext/src/name-tree";
+import { Ports, Record, kept } from "./name-tree";
 import { Copy, type Doing, type Fact, Facts, Field, Go, Lenses, Outcome, Panel, Tabs, bad, doing, good } from "../ui";
 
 // Refresh the contact list when a name is saved, even if the wallet address is unchanged.
@@ -40,6 +42,7 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
   return <div class="somebody">
     <p><strong>@{p.of.name}</strong> <Show when={p.of.saved} fallback={<span class="quiet">not saved</span>}><span class="saved">Saved contact</span></Show></p>
     <Facts of={addresses()} />
+    <Show when={p.destination === "directory"}><Ports of={p.of} /></Show>
     <Show when={p.of.warning}><p class="banner" role="alert">{p.of.warning} Confirm the change directly before paying.</p></Show>
     <Show when={p.destination === "directory" && !p.of.warning && p.of.account}>
       {a => <p class="fine"><a href={"#/network/account/" + base58(a())}>View account history</a> (shares the account address with the node)</p>}
@@ -49,6 +52,7 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
     </Show>
     <Switch>
       <Match when={!p.of.saved && !p.session.me()}><p class="fine">Anybody can take any free name. Check with them that this one is theirs.</p></Match>
+      <Match when={p.of.name.includes("/")}><p class="fine">Whoever has @{p.of.name.slice(0, p.of.name.lastIndexOf("/"))} decided who this is, and may change it. It is read again before each payment.</p></Match>
       <Match when={!p.of.saved}><p class="fine">Anybody can take any free name. Check with them that this one is theirs. Save a private name to check their identity on future lookups. Use ~ before it to find them.</p>
         <div class="form" onKeyDown={e => { if (e.key === "Enter" && e.target instanceof HTMLInputElement) { e.preventDefault(); void save.start(); } }}><Field name="Save as" value={petname()} set={setPetname} placeholder={p.of.name} /><Go of={save} name="Save" quiet /></div></Match>
     </Switch>
@@ -281,16 +285,21 @@ export function addressed(session: Session, want: "payment" | "solana") {
     const query = text(), result = await known(session, query);
     if (text() === query) setFound(result);
   });
+  /** Of the look-up that the last address came by. */
+  let receipt: { name: string; batch: string; bytes: Uint8Array } | undefined;
   return {
     text, named, found, look, want,
+    receipt: () => receipt,
     async solanaAddress(): Promise<string> {
       const query = text().trim(), shown = found();
+      receipt = undefined;
       if (named()) {
         if (!shown?.solana) throw new Error("Look up a Solana address first.");
         // As it is now: the user may have looked some time ago.
         const now = await session.find("@" + shown.name);
         if (query !== text().trim() || now?.owner !== shown.owner || now.solana !== shown.solana)
           throw new Error("The Solana address of @" + shown.name + " changed. Look it up again.");
+        receipt = now.receipt && { name: "@" + shown.name, ...now.receipt };
         return base58(shown.solana);
       }
       const direct = await session.resolve(query);
@@ -348,6 +357,7 @@ function Answer(p: { result: Lookup; session: Session; again: () => void; handle
   switch (result.kind) {
     case "WebAttested": return <p>A committee is required for <strong>{result.handle}</strong> on <strong>{result.origin}</strong>. Ownership is unverified. No payment or invitation was sent.</p>;
     case "ScopedSecret": return <p>Rendezvous format accepted ({result.depth} path segments). Secret lookup is unavailable on this directory. Nothing was sent.</p>;
+    case "Ended": return <p role="status">{why(result.names, result.ended)}</p>;
     case "ScopedPublic": return <p>Use a v2 record for <strong>@{result.owner}/{result.path.join("/")}</strong>. This directory has no verified route for this path.</p>;
     case "Direct": return <><p>Direct address. No directory identity was checked.</p><details><summary>Address</summary><Copy text={result.hex} what="the address in hex" /></details></>;
     case "PhishingShadowRefusal": return <p class="banner" role="alert">{new ShadowError(result).message}</p>;
@@ -428,7 +438,7 @@ function LivingExchange(p: { session: Session; mode: Mode; text: string; clearSe
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
   const next = () => step() === "blind" ? "Committee replies"
-    : step() === "ready" ? goal() === "seal" ? "Living record (DRGLPR03)" : "Sealed record"
+    : step() === "ready" ? goal() === "seal" ? "Living record (DRGLPR04)" : "Sealed record"
     : committee() ? "Committee parameters" : "";
   const opened = () => { const data = answer()?.data; return data?.step === "opened" ? data : undefined; };
   return <div class="stack">
@@ -647,7 +657,6 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
     const loc = parseNameLocator(query);
     if (loc.kind === "ScopedSecret") throw new Error("Use the private rendezvous form in Routes.");
     if (loc.kind === "WebAttested") throw new Error("Choose Web gifts for a web identity.");
-    if (loc.kind === "ScopedPublic" && !p.routes) throw new Error("Choose Routes to check a service.");
     const result = await session.resolve(query).catch(error => {
       if (current === revision) throw error;
     });
@@ -657,11 +666,11 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
     setFound({ result, handle: result.kind === "Lookup" && result.of === null ? handle : "" });
   });
   const pick = (name: string) => { setFiles(false); setMode(p.routes ? "slot" : "handle"); edit("@" + name); void go.start(); };
-  onMount(() => { if (/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/i.test(p.initial)) pick(p.initial); });
+  onMount(() => { const at = decodeURIComponent(p.initial); if (/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9](\/[a-z0-9-]{1,63}){0,16}$/i.test(at)) pick(at); });
   const route = (slot: string) => {
     const name = text().trim().replace(/^@/, "").split("/")[0];
     edit("@" + (name || "org") + "/" + slot);
-    setFiles(slot !== "pay" && slot !== "sol");
+    setFiles(false);
   };
   const set = (m: Mode) => { setMode(m); setFiles(false); edit(""); };
   return <div class="columns found">
@@ -679,7 +688,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
         <Show when={p.routes && mode() === "slot"}>
           <div class="actions"><For each={["pay", "evm", "agent", "guard", "sol", "custody"]}>{slot =>
             <button type="button" onClick={() => route(slot)}>/{slot}</button>}</For></div>
-          <p class="fine">Payments and Solana addresses can use the current directory. Other services need a signed record.</p>
+          <p class="fine">A name may have names under it: @org/team/alice/pay. Your browser goes down the path by itself, and the node sees no name on it.</p>
         </Show>
         <Show when={mode() !== "secret"}>
           <label class="check"><input type="checkbox" checked={useFiles()} onChange={e => { setFiles(e.currentTarget.checked); edit(text()); }} /> Use a sealed record file</label>
@@ -689,6 +698,8 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
       <Show when={files() && turn()} keyed>{_turn => <LivingExchange session={session} mode={mode()} text={text()} clearSecret={() => setText("")} />}</Show>
       <Show when={found()} keyed>{f => <div class="found" aria-live="polite">
         <Answer result={f.result} handle={f.handle} session={session} again={() => { if (f.result.kind === "Lookup" && f.result.of) pick(f.result.of.name); }} />
+        <Show when={f.result.kind === "Ended" ? f.result.receipt : f.result.kind === "Lookup" ? f.result.of?.receipt : undefined}>{r => <Go of={doing(async () => {
+          await kept(p.chain, text().trim() || (f.result.kind === "Lookup" ? f.result.of?.name ?? "" : ""), r(), "Looked up"); return "Kept. It is under Name receipts in the explorer."; })} name="Keep a receipt" quiet />}</Show>
       </div>}</Show>
     </Panel>
     <div class="stack">
@@ -703,6 +714,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
         <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
           <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
             <YourName chain={p.chain} session={session} />
+            <For each={session.view()?.names ?? []}>{n => <Record chain={p.chain} session={session} name={n} />}</For>
           </Show>
         </Show>
       </Show>

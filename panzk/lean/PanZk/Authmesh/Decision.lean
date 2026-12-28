@@ -2,8 +2,8 @@
 /-!
 # The scalar decisions of Authmesh
 
-The 17 word-level checks a verifier of an Authmesh grant makes on scalars: names, scopes, operation
-masks, expiry eras, budget slices and capability slots.
+The word-level checks a verifier of an Authmesh grant makes on scalars: names, scopes, operation
+masks, expiry eras, budget slices, capability slots, and the mounts and routes of a directory of names.
 `identity/crates/dregg-authmesh/build.rs` compiles this file by itself and links the exports; the
 Rust has no copy of any of them. Decisions about lists, such as whether a discharge is fresh or
 replayed, are not here: `PanZk.Bushel.Authmesh` states them and
@@ -25,6 +25,8 @@ This file imports nothing, so that the build needs only the toolchain.
 -/
 namespace PanZk.Authmesh.Decision
 set_option autoImplicit false
+-- A constant that is kept between calls needs Lean's runtime, which is not linked.
+set_option compiler.extract_closed false
 
 /-- Whether the names `a` and `b`, each as its 7 words, are one name. -/
 def nameEq64 (a0 a1 a2 a3 a4 a5 a6 b0 b1 b2 b3 b4 b5 b6 : UInt64) : Bool :=
@@ -180,6 +182,33 @@ def invokeSlot64 (holder actor mask bit tag b i0 i1 i2 i3 i4 i5 i6
   if holder != actor then 1
   else if !permits64 mask bit then 2
   else if !covers64 tag b i0 i1 i2 i3 i4 i5 i6 tb t0 t1 t2 t3 t4 t5 t6 then 3
+  else 0
+
+/-! ## The mounts and routes of a directory of names
+
+A path such as `@org/team/alice/pay` is walked with an authority, a word. A record's slot is of one
+of six kinds: `0` a payment address, `1` a custody charter, `2` an address on another chain, `3` an
+agent's port, `4` a guardian's schedule, `5` a mount of a child. Bit `63 - kind` of the authority is
+the right to use a slot of that kind, and bits `0` to `57` are the operations of an agent's port. -/
+
+/-- The bit of an authority that is the right to use a slot of kind `kind`. -/
+def routeRight (kind : UInt64) : UInt64 := 63 - kind
+
+/-- The authority under a mount. The mount has the mask `mask` and names the principal `c`; the
+record that was read for it is owned by `o`; it was reached with the authority `auth`. `0`, which
+allows nothing, when `auth` has no right to go through a mount or the record is another
+principal's. -/
+@[export dww_authmesh_mount]
+def mount64 (auth mask c0 c1 c2 c3 o0 o1 o2 o3 : UInt64) : UInt64 :=
+  if permits64 auth (routeRight 5) && c0 == o0 && c1 == o1 && c2 == o2 && c3 == o3 then auth &&& mask
+  else 0
+
+/-- What the authority `auth` allows at a slot of kind `kind`: at an agent's port, whose own mask is
+`ops`, the operations that both have; at any other slot, that slot's own right. `0`: nothing. -/
+@[export dww_authmesh_route]
+def route64 (auth kind ops : UInt64) : UInt64 :=
+  if decide (kind < 6) && permits64 auth (routeRight kind) then
+    if kind == 3 then auth &&& ops &&& 288230376151711743 else (1 : UInt64) <<< routeRight kind
   else 0
 
 /-! ## The meter -/

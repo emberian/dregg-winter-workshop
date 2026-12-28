@@ -298,6 +298,20 @@ impl Records {
         self.state == *trusted_dir_state_commit
     }
 
+    /// The state of the account that these records are all of, and its slot.
+    pub fn preimage(&self) -> &DirectoryPreimage {
+        &self.index.preimage
+    }
+
+    pub fn slot(&self) -> u64 {
+        self.snapshot.history.slot
+    }
+
+    /// The entry of `key`, with its place under the account's roots. The reader has every sealed record here and asks nobody.
+    pub fn place(&self, key: &Digest50) -> Result<Vec<u8>, NamingError> {
+        self.index.place(&self.snapshot.entries, key)
+    }
+
     pub fn root(&self) -> &DirectoryRoot {
         &self.snapshot.root
     }

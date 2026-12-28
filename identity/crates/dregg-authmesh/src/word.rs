@@ -212,11 +212,51 @@ unsafe extern "C" {
         holder: u64, actor: u64, mask: u64, bit: u64, tag: u64, b: u64, i0: u64, i1: u64, i2: u64, i3: u64, i4: u64, i5: u64,
         i6: u64, tb: u64, t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64, t6: u64,
     ) -> u8;
+    safe fn dww_authmesh_mount(
+        auth: u64, mask: u64, c0: u64, c1: u64, c2: u64, c3: u64, o0: u64, o1: u64, o2: u64, o3: u64,
+    ) -> u64;
+    safe fn dww_authmesh_route(auth: u64, kind: u64, ops: u64) -> u64;
 }
 
 /// `permits64`: operation `bit` is in `mask`. No word has a bit 64.
 pub fn permits(mask: u64, bit: u64) -> bool {
     dww_authmesh_permits(mask, bit) != 0
+}
+
+/// The kinds of slot of a name's record, and the right that an authority over a path has to each: bit `63 - kind`.
+/// Bits `0..58` of an authority are the operations of an agent's port (`PanZk.Authmesh.Decision`, `routeRight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Route {
+    Pay = 0,
+    Custody = 1,
+    Chain = 2,
+    Agent = 3,
+    Guard = 4,
+    Mount = 5,
+}
+
+impl Route {
+    /// The authority that has this right alone.
+    pub const fn right(self) -> u64 {
+        1 << (63 - self as u64)
+    }
+}
+
+fn pin_words(p: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|k| u64::from_le_bytes(p[8 * k..8 * k + 8].try_into().expect("eight bytes")))
+}
+
+/// `mount64` (`PanZk.Zkvm.DirectoryTree`): the authority under a mount with mask `mask` of the principal `child`, for the
+/// record owned by `owner`, reached with the authority `auth`; `0` allows nothing.
+pub fn mount(auth: u64, mask: u64, child: &[u8; 32], owner: &[u8; 32]) -> u64 {
+    let ([c0, c1, c2, c3], [o0, o1, o2, o3]) = (pin_words(child), pin_words(owner));
+    dww_authmesh_mount(auth, mask, c0, c1, c2, c3, o0, o1, o2, o3)
+}
+
+/// `route64`: what `auth` allows at a slot of kind `route`, whose own mask is `ops` if it is an agent's port.
+pub fn route(auth: u64, route: Route, ops: u64) -> u64 {
+    dww_authmesh_route(auth, route as u64, ops)
 }
 
 /// `live64`: something good until `expiry` is still good at `era`.

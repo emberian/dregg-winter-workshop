@@ -12,6 +12,7 @@ import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type
 import type { Core } from "./core.ts";
 import { interchain, type Prove } from "./prover.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
+import type { Written } from "./name-tree.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
@@ -2699,7 +2700,7 @@ export class Ledger {
 
   /** Who has `name`. `null`: nobody, as the directory shows. `undefined`: no name was ever registered here, as the node says. */
   async find(name: string): Promise<Found | null | undefined> {
-    const { n, node } = await this.#sides(), found = await this.#names.find(named(name), this.wallet.core, node, n);
+    const { n, node } = await this.#sides(), found = await this.#names.find(name.includes("/") ? name : named(name), this.wallet.core, node, n);
     // What the user has seen of a name they saved is kept: an older state of it is not taken later.
     if (found?.petname && "pins" in this.#names) await this.#keep(this.#names.pins());
     return found;
@@ -2789,6 +2790,7 @@ export class Ledger {
         ...(opts.salt ? { salt: opts.salt } : {}),
         ...(opts.nameKey ? { nameKey: opts.nameKey } : {}),
         ...(opts.encKey ? { encKey: opts.encKey } : {}),
+        ...(opts.slots ? { slots: opts.slots } : {}),
       };
       const request = { name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null,
         ...(parsed.origin ? { origin: parsed.origin } : {}), v2: meta } };
@@ -2876,6 +2878,8 @@ export class Ledger {
         throw error;
       }
       await this.#until(node, n, BigInt(seq));
+      // Its owner finds it again by the whole path, which is what they give to whoever is to mount it.
+      if (mode === "scoped_public") await this.#remember(signed.principalPin + "/" + name);
       // Scoped rows are not bare handles. A batch receipt alone also
       // does not establish that its directory contains this row.
       return { seq: String(seq), detail: mode === "scoped_public"
@@ -3067,6 +3071,8 @@ export type TakeNameV2Options = {
   nameKey?: string;
   encKey?: string;
   poolHome?: string;
+  /** What the record has beside what the wallet writes itself: the names under it, an agent, custody. An update that leaves one out takes it out. */
+  slots?: Written[];
 };
 
 /** Slots after its last one in which a market can still be settled, before each leg is paid an even part. */

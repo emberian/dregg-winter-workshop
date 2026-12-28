@@ -145,8 +145,9 @@ pub enum RoutedCapSlot {
     AgentSoonPort { agent_home: [u8; 32], constraint_book_vk: [u8; 50], ops_mask: u64 },
     /// `/guard`: published schedule for discovery. Anonymous enrollment uses a wallet-specific schedule.
     AnonymousGuardianSchedule { commitment_bytes: [u8; 56] },
-    /// `/sub/<seg>`: SDSI mount delegating child namespace `@owner/sub/*` to an attenuated child root!
-    SubDirectoryMount { segment: String, child_owner_root: [u8; 32], attenuated_ops_mask: u64 },
+    /// `@owner/<segment>` is the record of `child_owner_root` at `child_path`, and a path through here keeps what the mask lets through
+    /// (`oblivious_naming::tree`, Lean `PanZk.Zkvm.DirectoryTree`).
+    SubDirectoryMount { segment: String, child_owner_root: [u8; 32], child_path: String, attenuated_ops_mask: u64 },
 }
 ```
 

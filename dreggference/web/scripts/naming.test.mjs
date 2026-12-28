@@ -116,7 +116,7 @@ function storage() {
 }
 
 function reader(c, found = {}, state = roots(), saved = pin) {
-  const reads = [];
+  const reads = [], walks = [];
   const desk = {
     looks: [], names: 1, open: async b => {
       if (b && b.digest !== book.digest) throw new Error(pin.petname);
@@ -129,8 +129,13 @@ function reader(c, found = {}, state = roots(), saved = pin) {
   const worker = new NamingBook(desk, async name => {
     reads.push(name);
     return found && { name, owner: bob, changes: "7", account: alice, payment: "pay", solana: bob, warning: null, petname: null, ...found };
-  }, c, undefined, state);
-  return { roots: state, reads, worker, lookup: (text, sealed = null, witness = null, seen = undefined) =>
+  }, c, undefined, state, async what => {
+    walks.push(what);
+    const receipt = { batch: "3", bytes: new Uint8Array() };
+    if (found?.ended) return { ended: found.ended, receipt };
+    return { name: "", owner: bob, root: bob, changes: "7", account: null, payment: null, solana: bob, warning: null, petname: null, receipt, ...found };
+  });
+  return { roots: state, reads, walks, worker, lookup: (text, sealed = null, witness = null, seen = undefined) =>
     worker.handle({ op: { kind: "lookup", text }, storage: { ...empty, sealed, witness }, seen }) };
 }
 
@@ -405,14 +410,30 @@ test("Worker refuses before exposing endpoints, hides labels and revalidates cac
 
 test("Preview never queries the owner for unknown slots or sends the rendezvous secret", async () => {
   const c = await custody(), r = reader(c);
-  for (const text of ["github:alice", "@alice/guard", "@alice/sub/pay", "secret:" + alice + "/guard"]) {
+  for (const text of ["github:alice", "secret:" + alice + "/guard"]) {
     const preview = await r.lookup(text, null);
     assert.ok(!JSON.stringify(preview).includes(alice));
     assert.equal("of" in preview.result, false);
   }
-  assert.deepEqual(r.reads, []);
-  assert.equal((await r.lookup("@robert/pay", null)).result.of.solana, null);
-  assert.equal((await r.lookup("@robert/sol", null)).result.of.payment, null);
+  assert.deepEqual([r.reads, r.walks], [[], []]);
+});
+
+test("A path is walked from its front, and a saved contact holds for the front and for the end", async () => {
+  const c = await custody(), sealed = await encryptBook(c, { book, edges: [] });
+  const r = reader(c);
+  const { result } = await r.lookup("@robert/team/x/sol", null);
+  assert.deepEqual([result.of.name, result.of.slot, result.of.saved], ["robert/team/x", "sol", false]);
+  await r.lookup("@" + bob + "/desk/x", null);
+  assert.deepEqual(r.walks, [{ root: { handle: "robert" }, path: ["team", "x"], slot: "sol" }, { root: { owner: bob, path: "desk" }, path: ["x"], slot: "" }]);
+  // Alice is saved with her owner. Whoever has her handle now, or one like it, leads nowhere, whatever is at the end of the path.
+  for (const text of ["@alice/team/x", "@a1ice/team"]) {
+    assert.equal((await reader(c, { root: bob }).lookup(text, sealed)).result.kind, "PhishingShadowRefusal");
+    assert.equal((await reader(c, { root: alice, owner: "cc".repeat(32) }).lookup(text, sealed)).result.kind, "Lookup");
+  }
+  // An answer that does not say who is at the front is none.
+  assert.equal((await reader(c, { root: undefined }).lookup("@robert/team", sealed)).result.kind, "PhishingShadowRefusal");
+  const gone = (await reader(c, { ended: { at: 1, why: "noMount" } }).lookup("@robert/team/x", null)).result;
+  assert.deepEqual([gone.kind, gone.names, "of" in gone], ["Ended", ["robert", "team", "x"], false]);
 });
 
 test("Failed or superseded turns cannot export labels, replay a save or overwrite another tab", async () => {
@@ -567,7 +588,7 @@ if (existsSync(wasm)) test("A secret record seals and opens in names.wasm withou
   const begin = { action: "begin", text: "secret:" + alice + "/private", pin: "", token: "", descriptor: new Uint8Array() };
   const start = await send({ ...begin, goal: "seal" });
   assert.equal(start.data.step, "ready");
-  const record = Buffer.concat([Buffer.from("DRGLPR03"), Buffer.from([1,0,0,0,0,0,0,0]), Buffer.alloc(32, 9),
+  const record = Buffer.concat([Buffer.from("DRGLPR04"), Buffer.from([1,0,0,0,0,0,0,0]), Buffer.alloc(32, 9),
     Buffer.from([5]), Buffer.from("Molly"), Buffer.from([0,0])]);
   const sealed = await send({ action: "seal", id: start.id, slot: "0", expiry: "99", bytes: new Uint8Array(record) });
   assert.equal(sealed.bytes.length, 340);

@@ -1,2 +1,3 @@
 names	path:dreggference/web/wallet-ext/names-wasm	test:desk	-	-	light	-	-
 names	path:dreggference/web/wallet-ext/names-wasm	test:v2	-	-	light	-	-
+names	oblivious-naming	lib	-	tree::tests:: receipt::tests:: living::tests::	light	-	-

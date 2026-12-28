@@ -39,13 +39,13 @@ async function directory({ network, custody }: Extract<StartNaming, { network: u
   // A browser list beside an external wallet and an embedded wallet can
   // share an address. Keep their root slots distinct, including on migration.
   const external = custody && !("key" in custody);
+  const checked = () => core ??= fetched(walletModule).then(Core.load).catch(error => { core = undefined; throw error; });
   return new NamingBook(names, async name => {
     // Names verifies the account against the pinned header, and the directory under its state.
     // The private query, its keys and the retries stay here.
-    core ??= fetched(walletModule).then(Core.load).catch(error => { core = undefined; throw error; });
-    return names.find(name, await core, node, network);
+    return names.find(name, await checked(), node, network);
   }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }), new LivingReader(load, network.instance),
-    external ? externalRoots : contactRoots);
+    external ? externalRoots : contactRoots, async what => names.walk(what, await checked(), node, network));
 }
 
 self.onmessage = ({ data }: MessageEvent<StartNaming>) => {

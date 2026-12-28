@@ -3786,15 +3786,18 @@ mod attested;
 #[cfg(feature = "attested")]
 pub use attested::*;
 pub mod forced;
+pub mod frame;
 pub mod job;
 pub mod kept;
 pub mod ledger;
 pub mod living;
 mod persistence;
+pub mod receipt;
 pub mod remote;
 #[cfg(feature = "silent-preonboard")]
 pub mod silent_preonboard;
 pub mod toprf;
+pub mod tree;
 pub mod vpir;
 mod wire;
 pub use wire::MAX_TX_BYTES;

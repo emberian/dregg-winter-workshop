@@ -24,6 +24,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-realcrypto = { workspace = true }
 dsig-sheetpan = { workspace = true }
 dsig-slab = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", features = ["std"] }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true, optional = true }

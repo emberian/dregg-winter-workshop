@@ -7,6 +7,7 @@
 //!
 //! The module imports four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`): what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
 
+mod tree;
 mod v2;
 mod mirror;
 use hex as codec;

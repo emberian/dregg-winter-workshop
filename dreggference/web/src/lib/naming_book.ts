@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Worker side only. A Book is the opaque WASM snapshot and its digest. Never put
 // decrypted records, pin labels, or exception text from the desk on the page port.
-import type { Book, Found, Look, Names, Pin } from "../../wallet-ext/src/names.ts";
+import type { Book, Found, Look, Names, Nobody, Pin } from "../../wallet-ext/src/names.ts";
+import { type Asked, type CheckedReceipt, type Ended, type Shown, asked, frontAndPath, nameOf } from "../../wallet-ext/src/name-tree.ts";
 import { openText, sealText } from "../../wallet-ext/src/vault.ts";
 import { checkPetname, resolveZooko, shadow, type EdgeName, type PhishingShadowRefusal, type Route } from "./zooko_resolver.ts";
 
@@ -13,9 +14,11 @@ type Saved = { book: Book; edges: EdgeName[] };
 export type StorageInput = { sealed: string | null; previous: string | null; witness: string | null };
 export type Contact = Pick<Pin, "name" | "owner">;
 type Reviewed = Pick<Found, "name" | "owner" | "changes">;
-export type Person = Found & { saved: boolean; via: "LocalPetname" | "EdgeName" | "DirectoryName"; slot?: "pay" | "sol" };
+export type Person = Found & { saved: boolean; via: "LocalPetname" | "EdgeName" | "DirectoryName"; slot?: string };
 export type Lookup =
   | { kind: "Lookup"; of: Person | null | undefined; looks: Look[]; names: number }
+  /** A path that leads to nobody. `names` is the name and each segment. */
+  | { kind: "Ended"; names: string[]; ended: Ended; receipt: Shown; looks: Look[] }
   | PhishingShadowRefusal
   | Extract<Route, { kind: "WebAttested" | "ScopedPublic" | "Direct" }>
   | { kind: "ScopedSecret"; depth: number };
@@ -25,10 +28,11 @@ export type Operation =
   | { kind: "contacts" }
   | { kind: "save"; label: string; reviewed: Reviewed }
   | { kind: "remove"; owner: string }
-  | { kind: "lookup"; text: string };
+  | { kind: "lookup"; text: string }
+  | { kind: "check"; header: string; receipt: Uint8Array };
 /** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
 export type Request = { op: Operation; storage?: StorageInput; seen?: string };
-export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] }; migrated?: boolean; witness?: string };
+export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "receipt"; checked: CheckedReceipt }; migrated?: boolean; witness?: string };
 export type Custody = { key: CryptoKey; scope: string };
 
 const damaged = "Saved contacts could not be opened. Check the wallet and network before looking anyone up.";
@@ -110,7 +114,8 @@ async function restore(custody: Custody, input: StorageInput): Promise<Saved | u
 }
 
 type Read = (name: string) => Promise<(Found & { edge_label?: string | null }) | null | undefined>;
-type Desk = Pick<Names, "open" | "pin" | "pins" | "unpin" | "looks" | "names">;
+type Walk = (what: Asked) => Promise<Found | Nobody>;
+type Desk = Pick<Names, "open" | "pin" | "pins" | "unpin" | "check" | "looks" | "names">;
 const allowed = (label: string) => { try { return checkPetname(label) === label; } catch { return false; } };
 const refused = (source: PhishingShadowRefusal["source"]): PhishingShadowRefusal =>
   ({ kind: "PhishingShadowRefusal", source, match: "principal" });
@@ -126,8 +131,10 @@ export class NamingBook {
   private anchor: Anchor | undefined;
   private readonly roots: ContactRoots;
   private readonly living: LivingReader | undefined;
+  private readonly walk: Walk | undefined;
 
-  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader, roots: ContactRoots = contactRoots) {
+  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader, roots: ContactRoots = contactRoots, walk?: Walk) {
+    this.walk = walk;
     this.roots = roots;
     this.living = living;
     this.desk = desk;
@@ -137,6 +144,7 @@ export class NamingBook {
 
   async handle({ op, storage, seen }: Request): Promise<Response> {
     const { desk, custody } = this;
+    if (op.kind === "check") return { result: { kind: "receipt", checked: await desk.check(op.header, op.receipt) } };
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;
     let imports: string[] = [], witness: Anchor | undefined;
@@ -205,18 +213,30 @@ export class NamingBook {
         case "ScopedSecret": return finish({ kind: route.kind, depth: route.path.length });
         case "Direct": case "WebAttested": case "PhishingShadowRefusal": return finish(route);
         case "ScopedPublic":
-          // These two direct slots already exist on certified Solana² records.
-          // Never project an owner's endpoints onto a child mount or another slot.
-          if (route.path.length !== 1 || route.owner.length === 64 || (route.slot !== "pay" && route.slot !== "sol")) return finish(route);
+          if (!this.walk) throw new Error("No reader of the directory is available.");
+          {
+            const what = asked(route.owner, route.path), names = frontAndPath(what);
+            if (!custody) await desk.open(undefined);
+            // The sentence that a path ends with is the answer. An error is of the node or its directory.
+            const got = await this.walk(what).catch(() => { throw new Error("The directory lookup failed. Check the network and try again."); });
+            if ("ended" in got) return finish({ kind: "Ended", names, ended: got.ended, receipt: got.receipt, looks: desk.looks });
+            // Whoever is at the front decides all that follows. So a saved contact holds for the front of a path as for the name by itself, and for its end.
+            const name = nameOf(what), front = names[0]!, root = got.root;
+            if (root === undefined || got.warning) return finish(refused("DirectoryName"));
+            const conflict = shadow(pins, "DirectoryName", front, root) || shadow(pins, "DirectoryName", name, got.owner);
+            if (conflict) return finish(conflict);
+            return finish({ kind: "Lookup", looks: desk.looks, names: desk.names,
+              of: { ...got, name, via: "DirectoryName", saved: false, warning: null, petname: null, ...(what.slot ? { slot: what.slot } : {}) } });
+          }
       }
-      const name = route.kind === "ScopedPublic" ? route.owner : route.name;
+      const name = route.name;
       let found: Awaited<ReturnType<Read>>;
       try {
         if (!custody) await desk.open(undefined);
         found = await this.read(name);
       }
       catch { throw new Error("The directory lookup failed or disagrees with a saved contact. Check the network and contact."); }
-      const via = route.kind === "ScopedPublic" ? "DirectoryName" : route.kind;
+      const via = route.kind;
       const lookup = (of: Person | undefined | null) => finish({ kind: "Lookup", of, looks: desk.looks, names: desk.names });
       if (!found) {
         if (via !== "DirectoryName" || pins.some(p => p.name === name)) throw new Error("The saved identity is missing from this directory.");
@@ -243,10 +263,9 @@ export class NamingBook {
       const pinned = found.petname !== null;
       dirty ||= pinned;
       this.last = { name, owner, changes };
-      const slot = route.kind === "ScopedPublic" ? route.slot : undefined;
-      return lookup({ name, owner, changes, via: pinned ? "LocalPetname" : via, ...(slot === "pay" || slot === "sol" ? { slot } : {}),
-        account: slot ? null : account, payment: slot === "sol" ? null : payment,
-        solana: slot === "pay" ? null : solana, petname: null, warning: null, saved: pinned });
+      const { place, end, receipt } = found;
+      return lookup({ name, owner, changes, via: pinned ? "LocalPetname" : via, account, payment, solana, petname: null, warning: null, saved: pinned,
+        ...(place ? { place } : {}), ...(end !== undefined ? { end } : {}), ...(receipt ? { receipt } : {}) });
     }
     if (op.kind === "save") {
       const { reviewed } = op;
