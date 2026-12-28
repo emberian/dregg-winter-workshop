@@ -55,7 +55,7 @@ export async function readFlow(core: Core, n: Network, saved: SavedFlow): Promis
 
 export function describeFlow(r: FlowOutcome, { sell, to }: Terms): string {
   const at = "At " + r.settlements + " finalized vault settlements";
-  if (r.state === "unspent") return at + ", your inputs were unspent. Acceptance is unknown.";
+  if (r.state === "unspent") return "Solana had finalized " + r.settlements + " batches, and none of them has this order. A later one may. Do not send it again.";
   if (r.state === "ambiguous" && !r.change) return at + ", the evidence did not match a complete order outcome. Do not resubmit.";
   const units = (goods: boolean) => goods ? " units of asset " + r.asset : " lamports";
   const note = (x: Credit, goods: boolean) => x.amount + units(goods) + (x.spent ? " (later spent)" : "");

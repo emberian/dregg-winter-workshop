@@ -298,7 +298,7 @@ try {
   const prompts = first.opened.length;
   await unresolved.getByRole("button", { name: "Check settled notes" }).click();
   await until("the wallet's read-only reconciliation", async () =>
-    /inputs were unspent|evidence did not match|No fresh receipt/.test(await wallet.locator("body").innerText()));
+    /none of them has this order|evidence did not match|No fresh receipt/.test(await wallet.locator("body").innerText()));
   assert.match(await unresolved.innerText(), /Private swap unconfirmed/);
   assert.equal(first.opened.length, prompts, "reconciliation asked for another approval");
   assert.deepEqual([sentOrders, selectors], [1, 0], "the wallet must not repeat a spend or send a selector");
