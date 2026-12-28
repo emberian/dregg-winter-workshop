@@ -11,7 +11,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | `--wind-slots` | 6,480,000 on a cluster. Choose a nonzero interval longer than the outages you expect |
 | `--unbond-slots` | 216,000 on a cluster. Count from unbonding and check the recorded release slot |
 | `--slot-len` | 1 slot of Solana for each of the ledger's with `--producers`, and 5 without them or with `--lottery-only` |
-| `--max-seqs` and `--first-epoch` | The CLI defaults to 256 batches and a first epoch of the same size. Staging requests 16,384 and 64. These do not impose a lifetime on producer networks |
+| `--max-seqs` and `--first-epoch` | The CLI defaults to 256 batches and a first epoch of the same size. Staging requests 16,384 and 4,096. These do not impose a lifetime on producer networks. With members of unequal stakes they do bound private orders: the keys that open them are made for the first epoch and not renewed, so the network takes none from the batch `flow.proofWindow` names in `GET /network`. For 4,096 batches those keys take about two minutes once and 180 MB with five members |
 | `--tickets` | Staging requests 4,096, the number of single-use tickets in a slab. The members make the next slab before one is used up |
 | `--relays` | Staging requests two seat-vouched HORNET relays. Local addresses test routing only |
 | `--pool-lamports` and `--faucet-lamports` | Leave the pool enabled. The latter funds private notes. At zero it still gives test tokens. Bootstrap funds the public faucet separately |

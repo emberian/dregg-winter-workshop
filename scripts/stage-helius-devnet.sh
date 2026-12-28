@@ -124,7 +124,9 @@ LEASE_SLOTS="${SSQ_LEASE_SLOTS:-216000}"
 UNBOND_SLOTS="${SSQ_UNBOND_SLOTS:-216000}"
 WIND_SLOTS="${SSQ_WIND_SLOTS:-6480000}"
 MAX_SEQS="${SSQ_MAX_SEQS:-16384}"
-FIRST_EPOCH="${SSQ_FIRST_EPOCH:-64}"
+# Members of unequal stakes have keys for private orders for the first epoch alone, and nobody renews them yet: this is how long the network takes such orders. Every batch counts.
+# The keys of 4,096 take some two minutes to make, once, and 180 MB with all members; 64 took ten seconds, and a busy network was past them in six minutes.
+FIRST_EPOCH="${SSQ_FIRST_EPOCH:-4096}"
 GATHER_MS="${SSQ_GATHER_MS:-4000}"
 USE_GPU="${SSQ_USE_GPU:-1}"
 WITH_CREDENTIALS="${SSQ_WITH_CREDENTIALS:-0}"
