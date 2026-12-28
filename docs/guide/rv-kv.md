@@ -53,6 +53,30 @@ The [contract SDK](../../rvlift/guests/src/sdk/mod.rs) is for a contract that ne
 
 Emit the book with `panzk-verifier-emit --rvcfg-portfolio-kv-leg cfg.key cfg.mosvk SLOTS DELTAS ASSET DEST`, with 1 to 8 of each of slots and deltas. The guest embeds the marker `SSQKV-PORTFOL-01`, and the other registrations refuse it. `--rvcfg-wrap DEST` emits the book that verifies one such proof and states the same roots and outputs.
 
-**Settlement limit.** Calls of the lending guest execute and prove, and cannot settle on L1 yet. One proof has a room of 4,435 guest steps and 7,621,968 arena words, over the closing room's 3,145,728. The wrapper is to bring it under that, but the descriptor of the guest proof, which the wrapper needs, did not finish in 52 minutes: its wiring lists 196,624 word copies, nearly all operands of the multiplier.
+### Prove and close a lending borrow
+
+The [lending test](../../panzk/crates/panzk-ledger/tests/rv_lending_wrap.rs) runs the real guest on a store with 100,000 positions. A borrow, swap, oracle update and liquidation size one shared room of 4,435 guest steps and 7,621,968 arena words. The test proves the **borrow** of 1,200 B against 1,000 A. It registers three slots, four deltas and asset zero. `RvCfgWrapper::new` checks entry 0 and publishes the same roots and all 17 outputs at entry 9.
+
+Run this on a builder with the generated ledger artifacts, from the repository root.
+
+```sh
+(cd rvlift/lean && lake build rv-cfg-key rv-cfg-wit)
+(cd panzk/lean && lake build panzk-verifier-emit)
+cargo test --locked -p panzk-ledger --test rv_lending_wrap -- --ignored --exact lending_swap_through_closing --nocapture
+```
+
+Set `SSQ_LENDING_DIR` to a new private directory to keep the ELF, traces, statements, proofs and descriptor inputs. The two `--descriptor` directories are `pkv_inner` and `pkv_wrap`. The test pins both descriptor digests. Use its fixed keys and seeds only in tests.
+
+On burst-3 the guest verifier descriptor took 2.835 seconds to emit. The 16 irregular entry copies remain explicit. Each of 8,192 lanes has six products with four words apiece (two operands and both result words). The test expands the 24 strided copies, checks all 196,624 pairs against the original layout and checks all 37 fixed words against the statement.
+
+| Check on burst-3 | Used | Limit |
+|---|---:|---:|
+| Wrapped node call, bytes | 8,238,112 | 8,323,080 |
+| Wrapped proof, tree lanes | 3,330 | 3,840 |
+| Closing arena, words | 2,719,548 | 3,145,728 |
+| Closing region 6, activations | 203,878 | 229,376 |
+| Closing region 7, word checks | 3,159 | 5,120 |
+
+The direct proof exceeded the node wire limit. The wrapped call passed the node receiver. The local and transmitted calls produced the same closing statement. Lane 18 checked the bound contract leg and lane 19 covered the six remaining claims. The closing proof left zero claims. The test verified the resulting `Opening1::EVERYDAY` root proof locally. It sends no transaction to Solana and changes no vault.
 
 [SolanaSquaredPortfolioKvLegSound](../../panzk/lean/PanZk/Zkvm/SolanaSquaredPortfolioKvLegSound.lean) states what an accepted run of the book means. `portfolioKvBook_updates_store` gives the new store and leaves every other path unchanged. `portfolioKvBook_composes_with_rightsBook` says that the deltas the contract saw are those of the signed transaction, and that every asset sums to zero in it. The refinement of the RV64 steps to the guest's machine is not part of these theorems.

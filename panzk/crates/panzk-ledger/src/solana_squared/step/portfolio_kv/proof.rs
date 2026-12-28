@@ -244,8 +244,8 @@ impl PortfolioRegistration {
 
 /// Verify one inner `<4, 17>` proof and state the same roots and outputs.
 /// The MASP wrapper pins inner entry 9. The RV64 wrapper pins entry 0.
-/// No wrapped proof of the lending guest has been made. See
-/// `PanZk.Zkvm.RvCfgWrap` for the size of its child and descriptor.
+/// The lending guest producer and its capacity checks are in
+/// `tests/rv_lending_wrap.rs`. Each guest and opening needs its own measurement.
 pub struct RvCfgWrapper {
     wrap_book: &'static SemVmProgram,
     inner_desc: Descriptor,
@@ -349,8 +349,8 @@ impl RvCfgWrapper {
         Ok(proof)
     }
 
-    /// Finalize a locally pinned `WrappedRegistration` with `[wrap_shape.digest(), RIGHTS_MARK]`,
-    /// usable on BOTH ClosingBook lane 18 (`Shown::Bound`) AND lane 19 (`Shown::Rights`)!
+    /// Pin the wrapper descriptor and `RIGHTS_MARK`. Lane 18 checks the
+    /// bound leg. A separate proof on lane 19 covers the remaining claims.
     pub fn register(
         self,
         wrap_shape: Descriptor,
@@ -366,8 +366,9 @@ impl RvCfgWrapper {
     }
 }
 
-/// Complete wrapped registration ready for `ClosingBook::prove_child`, `ProgramCall::node_bytes`,
-/// and live `L1ZkProof` vault settlement!
+/// Registration for a wrapped account. Check the resulting leg with
+/// `ProvenLeg::node_bytes` and the receiver, then prove the full closing
+/// with the batch and its other claims in the deployed closing room.
 pub struct WrappedRegistration {
     wrapper: RvCfgWrapper,
     key: ProvenKey,
@@ -390,7 +391,7 @@ impl WrappedRegistration {
         &self.room
     }
 
-    /// Compress an inner `PortfolioKvLeg` proof into a ClosingBook-ready `ProvenLeg`!
+    /// Prove the registered wrapper over this inner proof for the named account key.
     pub fn wrap_leg(&self, vk: Root, inner: &LastWireProof, seed: [u8; 32]) -> Result<ProvenLeg> {
         if vk != self.vk() {
             return Err(StepError::Shape("different wrapped account key"));
