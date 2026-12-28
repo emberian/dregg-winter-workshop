@@ -2984,7 +2984,11 @@ impl Sequencer {
     ///
     /// It is made here with everything that it has sealed still shut, which is the batch as the members vote on it. What its lock opens is run when it is opened.
     fn close(&mut self, c: &mut Common, by: Option<u64>, view: Option<u32>, public: PublicPart, out: &mut Effects) -> Result<Option<Proposal>, String> {
-        let d = self.draft.as_ref().ok_or("no draft")?;
+        let d = self.draft.as_mut().ok_or("no draft")?;
+        if std::env::var_os("SSQ_PROOF_BUDGET").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let private = !self.blind.is_empty() || public.sealed() || public.opens();
+            let _ = d.write_proof_budget(&c.env, private, &mut std::io::stderr());
+        }
         let (items, entries) = (d.items().len(), d.deposits());
         let made = self.rehearse(c, &public);
         #[cfg(debug_assertions)]

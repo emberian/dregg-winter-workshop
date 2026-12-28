@@ -41,7 +41,10 @@ fn configure_on_its_own() {
         assert_eq!(budget.reserved_claim_bytes, SPARE_CLAIMS);
         assert!(other.offer(&mut env, action.clone().into()).unwrap_err().contains("duplicate ticket"));
         assert_eq!(budget.item_bytes, item_size(&action.clone().into()).unwrap());
-        opaque.push((budget.item_bytes, budget.step.unwrap().used));
+        let mut log = Vec::new();
+        other.write_proof_budget(&env, false, &mut log).unwrap();
+        assert_eq!(log, format!("proof budget pending, {SPARE_CLAIMS} claim bytes reserved\n").as_bytes());
+        opaque.push((budget.item_bytes, budget.step.unwrap().used, log));
     }
     assert_eq!(opaque[0], opaque[1]);
     let mut w = Draft::new(&mut env, &state, &[]).unwrap().w;
@@ -93,6 +96,15 @@ fn configure_on_its_own() {
         println!("program {i} + {:?}, left={free:?} words={} wire={:?}",
             d.companion, d.limits.arena_words - d.pair.arena_words, d.wire);
     }
+    let mut log = Vec::new();
+    draft.write_proof_budget(&env, false, &mut log).unwrap();
+    let text = String::from_utf8(log).unwrap();
+    assert!(text.contains("claim 0 beside Raw, 0 Left"));
+    assert!(text.contains(&format!("draft {} arena words", limit.arena_words - counts.arena_words)));
+    let mut concealed = Vec::new();
+    draft.write_proof_budget(&env, true, &mut concealed).unwrap();
+    assert_eq!(concealed, opaque[0].2, "blind work outside the draft also suppresses detail");
+    assert!(draft.write_proof_budget(&env, false, &mut &mut [][..]).is_err());
     assert_eq!(draft.w.batch.claims().len(), 0, "preview leaked the seal");
     assert_eq!(draft.w.batch.tile_counts().unwrap(), raw);
     let public = PublicPart { slot: 1, prices: [1, 1, 1_000], items: vec![item.clone().into()], ..Default::default() };

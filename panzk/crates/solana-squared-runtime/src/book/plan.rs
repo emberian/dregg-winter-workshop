@@ -145,6 +145,45 @@ impl Draft {
         refusal.starts_with(NO_ROOM).then(|| if self.is_empty() { Capacity::TooLargeAlone } else { Capacity::RetryAlone })
     }
 
+    fn pending_work(&self) -> bool {
+        !self.offered_tickets.is_empty() || !self.swaps.is_empty()
+            || !self.dealers.is_empty() || !self.ladders.is_empty() || !self.orders.is_empty()
+    }
+
+    /// Local, opt-in observation at proposal time. Never log a witness,
+    /// verifier error text or the contents of an envelope. This cannot
+    /// change what the sequencer takes, even if the output stream fails.
+    pub(crate) fn write_proof_budget(&mut self, env: &Env, private: bool, out: &mut impl io::Write) -> io::Result<()> {
+        if private || self.pending_work() {
+            let spare = if env.keeps_caps() { SPARE_CLAIMS } else { 0 };
+            return writeln!(out, "proof budget pending, {spare} claim bytes reserved");
+        }
+        let b = match self.proof_budget(env) {
+            Ok(b) if !b.pending => b,
+            Ok(_) => return writeln!(out, "proof budget pending producer work"),
+            Err(Refusal::Short(s)) => return writeln!(out, "proof budget shortage {s:?}"),
+            Err(Refusal::Proof(PlanError::Program { at, companion, reason })) =>
+                return writeln!(out, "proof budget claim {at} beside {companion:?} refused {reason}"),
+            Err(_) => return writeln!(out, "proof budget unavailable"),
+        };
+        if let (Some(step), Some(limit)) = (&b.step, &b.step_limit) {
+            writeln!(out, "draft {} arena words and {} hashes free, {} claim bytes reserved",
+                limit.arena_words - step.used.arena_words, limit.hash_ops - step.used.hash_ops, b.reserved_claim_bytes)?;
+            if let Some(room) = &b.recursive_limit {
+                writeln!(out, "recursive step {} arena words and {} hashes left, shortage {:?}",
+                    room.arena_words as i128 - step.used.arena_words as i128,
+                    room.hash_ops as i128 - step.used.hash_ops as i128, step.shortage(Stage::Recursive, room))?;
+            }
+        }
+        for p in b.programs {
+            let d = p.demand;
+            let free: [usize; 9] = std::array::from_fn(|j| d.limits.lanes[j] - d.pair.lanes[j]);
+            writeln!(out, "claim {} beside {:?}, {} Left, fixed lanes {free:?} and {} arena words free, wire {}..={} bytes",
+                p.at, d.companion, p.left, d.limits.arena_words - d.pair.arena_words, d.wire.min, d.wire.max)?;
+        }
+        Ok(())
+    }
+
     /// Measure only what the draft knows. Empty proof slots with no installed
     /// descriptor must not silently disappear and change a later companion.
     pub fn proof_budget(&mut self, env: &Env) -> Result<Budget, Refusal> {
@@ -156,8 +195,7 @@ impl Draft {
             step, step_limit: env.room.clone(), recursive_limit: None,
             programs: vec![], item_bytes: self.bytes,
             reserved_claim_bytes: if env.keeps_caps() { SPARE_CLAIMS } else { 0 },
-            pending: !self.offered_tickets.is_empty() || !self.swaps.is_empty()
-                || !self.dealers.is_empty() || !self.ladders.is_empty() || !self.orders.is_empty(),
+            pending: self.pending_work(),
         };
         // Populate deferred door work without draining producer slots.
         let w = &self.w;
