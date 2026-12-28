@@ -4,3 +4,4 @@ agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_clos
 agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_stranger_improves_the_verifier_and_is_paid	heavy	GATE_GB=32	--exact --nocapture
 agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::the_holder_replaces_the_verifier	heavy	GATE_GB=32	--exact --nocapture
 agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_stranger_defers_and_the_holder_steps_then_settles	heavy	GATE_GB=32	--exact --nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_long_program_is_not_counted_as_a_short_one	light	-	--exact --nocapture

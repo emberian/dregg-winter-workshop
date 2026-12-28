@@ -12,8 +12,8 @@ the equivalence that names the finder at block 12, and the change of layout, the
 verifier that the root is written for.
 
 The prize is the reward for each step saved over the verifier in force, up to the bounty, and the
-transaction is of the account and the one at block 12. The steps are what region 13 counted; that its
-count is `AgileVerifier`'s of the program is not shown here.
+transaction is of the account and the one at block 12. The steps are what region 13 counted, which are the
+program's own (`Deferred.prize_of_steps` in `SolanaSquaredAgileSteps`).
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Agile

@@ -159,6 +159,7 @@ private theorem unary_bwp (hs : IsComp (comp H) (asked Q) sponge)
         let h ← appM h1 hc
         let m ← mul aux sc
         requireEqW m.2 zero
+        requireEqW (← shrW m.1 stepBits) zero
         let st ← m.1 +w one
         pure (h, st))
       let s1 ← sc +w one
@@ -203,9 +204,7 @@ private theorem unary_bwp (hs : IsComp (comp H) (asked Q) sponge)
     bfrag constK_bwp (H := H) (Q := Q) .codeLoop with loopK klp
     bfrag appM_bwp hs (by dlt) (by dlt) with h1 e1
     bfrag appM_bwp hs (by dlt) (by dlt) with h2 e2
-    costStep
-    costStep
-    costStep
+    iterate 5 costStep
     refine .pure fun _ _ _ => ⟨by omega, by dlt, fun t d => ?_⟩
     obtain ⟨on, yes⟩ := active t
     obtain ⟨f, s, hf⟩ := hch on d
@@ -650,6 +649,8 @@ theorem ast_bwp (hs : IsComp (comp H) (asked Q) sponge)
   costStep
   refine SemBWP.step mux_lt ?_
   intro steps _ _ _ hsteps
+  bstep sh _esh
+  costStep
   bfrag allocD_bwp (by dlt) with hp ehp
   bstep ret eret
   refine .pure fun _ _ _ d => ?_

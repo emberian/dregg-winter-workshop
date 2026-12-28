@@ -2011,4 +2011,37 @@ mod tests {
             }
         }
     }
+
+    /// Whether the book takes a move of an account under `code`, and whether it then counted `steps(code)` reduced to a word.
+    fn counted(code: &Code) -> Option<bool> {
+        let key = [5; 4];
+        let by = Impl { code: code.clone(), ..chain() };
+        let terms = AgileTerms {
+            identity: wallet(), asset1: 1, committed: true, reward: 1, number: 0, statement: Statement { root: [7; 6], depth: 1 }, zolean_shard_shape: [8; 4],
+        };
+        let held = AgileHeld { by: by.clone(), written: by, root: [6; 4], bounty: 0, inbox: [0; 2], steward: key };
+        let place = Place { tx: [1; 4], nonce: 0, slot: 1, key: [2; 4], inst: [3; 4] };
+        let fund = AgileMove::Fund { bounty: 5 };
+        let leg = AgileLeg { terms: &terms, before: Some(&held), action: &fund, place: &place, vk: [4; 4], with: None, zolean_desc: None };
+        let (_, _, exec) = leg.run().ok()?;
+        let n = crate::solana_squared::agile::steps(code) as u64;
+        Some(exec.arena_words.chunks_exact(2).any(|cell| cell[1] == n))
+    }
+
+    /// The prize and the order of verifiers go by the count of steps, so a program of 2^64 of them or more may not pass for a short one.
+    #[test]
+    fn a_long_program_is_not_counted_as_a_short_one() {
+        use crate::solana_squared::agile::steps;
+        for code in [chain().code, tree().code, fold().code] {
+            assert_eq!(counted(&code), Some(true));
+        }
+        let bits = |n: u64| Bits((0..64 - n.leading_zeros()).map(|i| n >> i & 1 == 1).collect());
+        let again = |n, c| Code::Loop(bits(n), Box::new(c));
+        // Eight loops round an assertion that always holds.
+        let long = again(100, (0..7).fold(Code::Assert(Fm::Tt), |c, _| again(256, c)));
+        let twice = Code::Seq(Box::new(long.clone()), Box::new(long.clone()));
+        assert!(steps(&long) > 1 << 63 && steps(&long) < 1 << 64 && steps(&twice) > 1 << 64);
+        println!("one: {} steps, taken {:?}; two: {} steps, as a word {}, taken {:?}", steps(&long), counted(&long), steps(&twice), steps(&twice) as u64, counted(&twice));
+        assert_eq!((counted(&long), counted(&twice)), (None, None), "a count that is not the program's");
+    }
 }

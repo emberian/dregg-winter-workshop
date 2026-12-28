@@ -39,8 +39,8 @@ fn terms([step, upgrade]: [Root; 2], args: Root) -> Root {
 // Twelve input words precede the block. The result allocates a root and 18 cells.
 fn wrap_room() -> SemTileCounts {
     SemTileCounts {
-        activations: vec![1, 25_049, 2_906, 4_212, 21, 30_265, 162_276, 3_072, 3, 1],
-        arena_words: 2_059_856,
+        activations: vec![1, 25_050, 2_906, 4_212, 21, 30_265, 162_290, 3_072, 3, 1],
+        arena_words: 2_059_976,
         hash_ops: 3,
     }
 }

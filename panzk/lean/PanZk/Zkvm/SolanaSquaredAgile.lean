@@ -96,6 +96,9 @@ def portTag : Word := 0x3154524f50515353#64
 /-- Cost charged for one signature term in `agile::steps` (`1 + SIGNATURE_STEPS`). -/
 def sigStepCost : Nat := 513
 
+/-- A program of `2 ^ stepBits` steps or more is none that this book counts. -/
+def stepBits : UInt8 := 61
+
 /-- Fold bitwise OR over a list of wires. -/
 def orAllW {α : SemTy} (init : W α) (xs : List (W α)) : SemM (W α) :=
   xs.foldlM orW init
@@ -437,6 +440,7 @@ def astProg : SemM (W .u64) := do
       let h ← appM h1 hc
       let m ← mul64M aux sc
       requireEqW m.2 zero
+      requireEqW (← shrW m.1 stepBits) zero
       let st ← m.1 +w one
       pure (h, st))
     let s1 ← sc +w one
@@ -526,6 +530,9 @@ def astProg : SemM (W .u64) := do
              muxW isBin sBin (←
              muxW isSig sSig (←
              muxW isTt one zero))))))
+
+  -- Every count is below `2 ^ stepBits`, so no sum of the counts of children above wraps.
+  requireEqW (← shrW sOut stepBits) zero
 
   let hp ← allocD hOut
   let ret ← consAllocW hp.fromHashPtr sOut
