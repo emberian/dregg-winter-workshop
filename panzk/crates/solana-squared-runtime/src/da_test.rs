@@ -388,14 +388,17 @@ fn frozen_span_reader_stops_at_the_certified_state() {
     assert!(unsigned.contains("batch 4: no stake-certified header"), "{unsigned}");
 }
 
-/// Only the manifest, a new fee payer, the bank and a surviving seat's rows
-/// remain after two proofs (one header, then eight). No node or shelf.
+/// Compare a local retained table and surviving coded rows after two
+/// settlements (one header, then eight). Neither reader gets the node
+/// or its ledger. Pay the matching opening exactly once.
 #[test]
 #[ignore = "proves two custody spans and runs the emitted span and escape verifiers"]
 fn frozen_custody_span_from_certified_stripes() {
     use crate::book::assemble_coded;
     use crate::l1::CustodySpanProver;
-    use crate::quorum_seat::{Part, SeatKeys, joined, settlement};
+    use crate::quorum_seat::{Part, SeatKeys, joined, joint, settlement};
+    use dsig_solana_wire::kept::{self, Accounts, Kept};
+    use panzk_zkvm::solana_squared::step::on_solana;
     use dsig_solana_wire::claim_run::dg;
     use panzk_zkvm::solana_squared::step::closed::{
         Opening,
@@ -404,7 +407,19 @@ fn frozen_custody_span_from_certified_stripes() {
 
     let owner = Keypair::new_from_array([11; 32]);
     let address = owner.pubkey().to_bytes();
-    let (m, l, replies) = {
+    // Independently stage the records from the live ledger while the
+    // history checker derives its digest by replay. V3 itself still pays
+    // by its existing proof. These table bytes are local to the test.
+    fn snapshot(table: &Kept) -> Vec<u8> {
+        let rows = table.accounts.records();
+        assert!(rows.len() <= kept::CELLS as usize);
+        let mut bytes = vec![0; kept::HEAD];
+        kept::Head { used: rows.len() as u64, loaded: 1, blocks: table.blocks, ..kept::Head::new(0) }.write(&mut bytes);
+        bytes.extend(rows.iter().flat_map(kept::record_bytes));
+        bytes
+    }
+
+    let (m, l, replies, mut table_bytes) = {
         let dir = tempfile::tempdir().unwrap();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let sem = here.join("../panzk-zkvm/artifacts/sem_vm");
@@ -425,9 +440,20 @@ fn frozen_custody_span_from_certified_stripes() {
         let mut env = Env::new(&m, None, &made.keys_dir).unwrap();
         let mut state = DeskState::genesis(&env, &m).unwrap();
         let mut replies = Vec::new();
+        let mut cut = joint::Cut::default();
+        let context = joint::Context {
+            vault: l.vault_address, step: inst, headers: m.shares(), custody: shares,
+            flow: joint::Flow::Unavailable,
+        };
+        let genesis = state.ledger.all_entries().unwrap();
+        let mut table_bytes = snapshot(&Kept {
+            accounts: Accounts::first(genesis.into_iter().map(|e| e.record).collect()).unwrap(),
+            blocks: state.ledger.beside(),
+        });
         for (batch, range) in [(0, 0..1), (1, 1..9)] {
             let pre = state.ledger.clone();
             let prev = l.head().unwrap().tip;
+            let mut history = joint::History::begin(context, cut, &pre);
             let mut parts = vec![];
             let mut children = vec![];
             let mut records = vec![];
@@ -450,12 +476,51 @@ fn frozen_custody_span_from_certified_stripes() {
                 assert!(a.exits.is_empty());
                 let s = settlement(&quorum, &shares, &inst, &a, &before).unwrap().unwrap();
                 parts.push(Part::of(s, &a).unwrap());
+                history.push(&a).unwrap();
                 children.push(a.tape.prove_child("open", [seq as u8 + 1; 32]).unwrap());
 
                 replies.push(certified_reply(&m, &made.keys_dir, &h, &coded));
                 state = a.after;
             }
             let s = joined(&shares, &inst, &parts).unwrap();
+            let prior = vault::VaultV3::from_bytes(&l.vault_data().unwrap()).unwrap();
+            let candidate = history.finish(&prior, &s).unwrap();
+            assert_eq!(prior.batch_seq, batch);
+            assert_eq!(candidate.end(), joint::Cut { next: state.seq, trail: state.trail, link: state.inbox_chain });
+            assert_eq!(candidate.end().next, if batch == 0 { 1 } else { 9 });
+            let wire = dsig_solana_wire::kept::joint::Opening::read(candidate.input()).unwrap();
+            assert_eq!(wire.statement(), &s.statement);
+            let mut public = s.statement.to_words().to_vec();
+            public.extend(dg(&candidate.digest()));
+            assert_eq!(wire.public_words(&HostKeccak256).as_slice(), public.as_slice());
+            assert!(wire.matches_run(&HostKeccak256, &public[..4], &public[4..8], &public[8..12], &public[12..]));
+            assert!(!wire.matches_run(&HostKeccak256, &public[..4], &public[4..8], &public[8..12], &public[12..32]));
+            // Reconstruct the context from the live state and predecessor,
+            // not from the history replay's serialized opening.
+            let mut words = vec![batch, cut.next, state.seq, pre.inbox];
+            for link in [&cut.trail, &state.trail, &cut.link, &state.inbox_chain] {
+                words.extend(dg(link));
+            }
+            words.extend(inst);
+            words.push(prior.epoch);
+            words.extend(dg(&prior.committee_root));
+            words.extend(dg(&prior.epoch_enc_key_hash));
+            words.extend([u64::from(prior.seal_window_log2), 0, 0, 0, 0, 0]);
+            let expected: [u8; dsig_solana_wire::kept::joint::CONTEXT] = words.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!(wire.context(), &expected);
+            let records_hash = wire.records_digest();
+            let table = Kept::read(&[&table_bytes], &prior.state_root).unwrap();
+            let changes = state.ledger.net_since(&pre).unwrap();
+            let user = changes.iter().find(|e| e.key() == &dg(&address)).unwrap();
+            assert_eq!(user.new, batch == 0);
+            let section = on_solana::kept_bytes(&state.ledger.beside(), &changes);
+            assert_eq!(history.record_bytes().unwrap(), section);
+            let via_wire = wire.plan_records(&HostKeccak256, &public, &expected, table.clone(), section.clone()).unwrap();
+            let plan = table.plan(&HostKeccak256, &prior.state_root, &s.statement.post_root, records_hash, section).unwrap();
+            assert_eq!(plan.section, via_wire.section);
+            assert_eq!(plan.after, via_wire.after);
+            assert_eq!(plan.shards, via_wire.shards);
+            assert_eq!(plan.shards.len(), 1);
             let signed = seats.iter_mut().enumerate().map(|(i, k)| (i as u32, k.sign(s.nonce, &s.word).unwrap())).collect();
             let frame = clean::Frame { batch, statement: s.statement, rotation: None };
             let child = fold_children(&inst, &prover.keys, children, 20).unwrap();
@@ -467,6 +532,11 @@ fn frozen_custody_span_from_certified_stripes() {
             let head = l.head().unwrap();
             assert_eq!((head.batch, head.consumed), (batch + 1, state.ledger.inbox));
             assert_eq!(head.state, ledger_run::bytes(&state.ledger.root()));
+            // Only advance after the proof actually settles. The next span
+            // must reopen its predecessor from the serialized table alone.
+            assert_eq!(head.state, ledger_run::bytes(&plan.after.root()));
+            table_bytes = snapshot(&plan.after);
+            cut = candidate.end();
             assert!(l.outbox(batch).unwrap().is_none());
             eprintln!("verified settlements={}, headers={}, consumed={}", head.batch, state.seq, head.consumed);
         }
@@ -474,7 +544,7 @@ fn frozen_custody_span_from_certified_stripes() {
         l.warp_slots(m.wind_slots + 1).unwrap();
         l.reclaim(2, None).unwrap();
         let cold = fee_payer(&m, &l);
-        (m, cold, replies)
+        (m, cold, replies, table_bytes)
     };
     let v = l.observe_vault().unwrap();
     assert!(v.frozen && v.settled.is_empty());
@@ -485,7 +555,20 @@ fn frozen_custody_span_from_certified_stripes() {
     let recovered = read_prefix(&m, &v, &replies, 9).unwrap();
     assert_eq!(recovered.batches, 9);
     let key = dg(&address);
-    let opening = recovered.ledger.escape(&key, SELF).unwrap();
+    let root = dg(&l.head().unwrap().state);
+    let retained = on_solana::Recovered::read(&[&table_bytes], root).unwrap();
+    let stored = Kept::read(&[&table_bytes], &ledger_run::bytes(&root)).unwrap();
+    assert_eq!(stored.blocks, recovered.ledger.beside());
+    assert_eq!(stored.accounts.records().len(), recovered.ledger.accounts().count());
+    for (account_key, account) in recovered.ledger.accounts() {
+        assert_eq!(retained.get(account_key).as_ref(), Some(account));
+        assert_eq!(retained.open(account_key).unwrap(), recovered.ledger.open(account_key));
+        assert_eq!(retained.escape(account_key, SELF), recovered.ledger.escape(account_key, SELF));
+    }
+    let opening = retained.escape(&key, SELF).unwrap();
+    assert_eq!(opening, recovered.ledger.escape(&key, SELF).unwrap());
+    table_bytes[kept::HEAD + 32] ^= 1;
+    assert!(on_solana::Recovered::read(&[&table_bytes], root).is_none());
     let to = [0xb0; 32];
     let pay = || l.way_out(&m, &WayOut { key, to, opening: &opening[1..], unmade: None, holder: Holder::Itself(&owner) });
     let before = (l.head().unwrap().reserve, l.balance(&to).unwrap());
