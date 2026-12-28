@@ -436,8 +436,125 @@ theorem halve_mle : ∀ (ts mu : List F), mu.length = 2 ^ ts.length →
     have := h.char2 (mu[2 * k]?.getD 0)
     grind
 
+/-! ## The top claim's weight on the 1,600 places -/
+
+omit h [LawfulIntegralDomain F] in
+theorem S_split (f : Nat → F) (a : Nat) : ∀ b, S (a + b) f = S a f + S b fun i => f (a + i)
+  | 0 => by show S a f = S a f + 0; grind
+  | b + 1 => by
+    show S (a + b) f + f (a + b) = S a f + (S b (fun i => f (a + i)) + f (a + b))
+    rw [S_split f a b]; grind
+
+omit h [LawfulIntegralDomain F] in
+theorem S_even_odd (f : Nat → F) : ∀ m, S (2 * m) f = (S m fun j => f (2 * j)) + S m fun j => f (2 * j + 1)
+  | 0 => by show (0 : F) = 0 + 0; grind
+  | m + 1 => by
+    rw [show 2 * (m + 1) = 2 * m + 1 + 1 by omega]
+    show S (2 * m) f + f (2 * m) + f (2 * m + 1) = (S m (fun j => f (2 * j)) + f (2 * m)) + (S m (fun j => f (2 * j + 1)) + f (2 * m + 1))
+    rw [S_even_odd f m]; grind
+
+/-- `Σ_j eq(r, j) eq(x, j)` over the cube: `Π (1 + r_i + x_i)` in characteristic two. -/
+theorem eqT_dot : ∀ (rs xs : List F), rs.length = xs.length →
+    (S (2 ^ rs.length) fun j => eqT rs j * eqT xs j) =
+      ((List.range rs.length).map fun i => 1 + rs.getD i 0 + xs.getD i 0).foldr (· * ·) 1
+  | [], [], _ => by show (0 : F) + eqT [] 0 * eqT [] 0 = 1; simp [eqT]; grind
+  | [], _ :: _, hl => absurd hl (by simp)
+  | _ :: _, [], hl => absurd hl (by simp)
+  | r :: rs, x :: xs, hl => by
+    have hl' : rs.length = xs.length := by simpa using hl
+    rw [List.length_cons, Nat.pow_succ, Nat.mul_comm, S_even_odd]
+    have e0 : (S (2 ^ rs.length) fun j => eqT (r :: rs) (2 * j) * eqT (x :: xs) (2 * j)) =
+        (1 + r) * (1 + x) * S (2 ^ rs.length) fun j => eqT rs j * eqT xs j := by
+      rw [S_mul]; exact S_congr fun j _ => by
+        show (if 2 * j % 2 = 1 then r else 1 + r) * eqT rs (2 * j / 2) * ((if 2 * j % 2 = 1 then x else 1 + x) * eqT xs (2 * j / 2)) = _
+        rw [if_neg (by omega), if_neg (by omega), show 2 * j / 2 = j by omega]; grind
+    have e1 : (S (2 ^ rs.length) fun j => eqT (r :: rs) (2 * j + 1) * eqT (x :: xs) (2 * j + 1)) =
+        r * x * S (2 ^ rs.length) fun j => eqT rs j * eqT xs j := by
+      rw [S_mul]; exact S_congr fun j _ => by
+        show (if (2 * j + 1) % 2 = 1 then r else 1 + r) * eqT rs ((2 * j + 1) / 2) *
+          ((if (2 * j + 1) % 2 = 1 then x else 1 + x) * eqT xs ((2 * j + 1) / 2)) = _
+        rw [if_pos (by omega), if_pos (by omega), show (2 * j + 1) / 2 = j by omega]; grind
+    rw [e0, e1, eqT_dot rs xs hl', List.range_succ_eq_map, List.map_cons, List.foldr_cons, List.map_map]
+    have : ((List.range rs.length).map ((fun i => 1 + (r :: rs).getD i 0 + (x :: xs).getD i 0) ∘ Nat.succ)) =
+        (List.range rs.length).map fun i => 1 + rs.getD i 0 + xs.getD i 0 :=
+      List.map_congr_left fun i _ => by simp
+    rw [this]
+    simp only [List.getD_cons_zero]
+    have := h.char2 (r * x)
+    grind
+
+/-- A block of `2^n` places at `c 2^n`: the low bits run over the cube, the high ones are `c`'s. -/
+theorem block_sum (a b a' b' : List F) (c : Nat) (hl : a.length = a'.length) :
+    (S (2 ^ a.length) fun i => eqT (a ++ b) (c * 2 ^ a.length + i) * eqT (a' ++ b') (c * 2 ^ a.length + i)) =
+      ((List.range a.length).map fun i => 1 + a.getD i 0 + a'.getD i 0).foldr (· * ·) 1 * (eqT b c * eqT b' c) := by
+  rw [← eqT_dot h a a' hl, show ((S (2 ^ a.length) fun j => eqT a j * eqT a' j) * (eqT b c * eqT b' c)) =
+    (eqT b c * eqT b' c) * S (2 ^ a.length) (fun j => eqT a j * eqT a' j) by grind, S_mul]
+  refine S_congr fun i hi => ?_
+  have hm : (c * 2 ^ a.length + i) % 2 ^ a.length = i := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hi]
+  have hd : (c * 2 ^ a.length + i) / 2 ^ a.length = c := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (Nat.two_pow_pos _), Nat.div_eq_of_lt hi, Nat.zero_add]
+  rw [eqT_append, eqT_append, ← hl, hm, hd]
+  grind
+
+/-- `v` at bit `i` of `z`, or `v + 1`. -/
+def pl (v : F) (i z : Nat) : F := if z.testBit i then v else v + 1
+
+/-- **The top claim's weight on the 1,600 places** is what lane 31 of the rows adds up (`KeccakRowsSound.ends31_spec`):
+the three dyadic blocks `[0, 1024)`, `[1024, 1536)`, `[1536, 1600)`. -/
+theorem weight_eq (r x : Nat → F) :
+    (Row.top (eqA [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9, r 10])).dot
+        (look (eqA [x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8, x 9, x 10])) =
+      (([(0, 10), (1024, 9), (1536, 6)] : List (Nat × Nat)).map fun bf =>
+        ((List.range bf.2).map fun i => 1 + r i + x i).foldl (· * ·) 1 *
+        (((List.range 11).drop bf.2).map fun i => pl (r i) i bf.1 * pl (x i) i bf.1).foldl (· * ·) 1).foldl (· + ·) 0 := by
+  have past : ∀ i, i < 448 → (if 1600 + i < 1600 then CommRingOps.mul (look (eqA [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7,
+      r 8, r 9, r 10]) (1600 + i)) (look (eqA [x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8, x 9, x 10]) (1600 + i))
+      else CommRingOps.zero) = CommRingOps.zero := fun i _ => if_neg (by omega)
+  simp only [Row.dot]
+  rw [show (2 ^ 11 : Nat) = 1600 + 448 from rfl, sumTo_split, sumTo_eq_zero 448 past, h.add, h.zero, sumTo_S h,
+    show ∀ y : F, y + 0 = y from fun y => by grind]
+  rw [S_congr (g := fun j => eqT [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9, r 10] j *
+      eqT [x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8, x 9, x 10] j) fun j hj => by
+    rw [if_pos hj, look_eqA, look_eqA, h.mul, eqTab_eqT h _ _ (by simp; omega), eqTab_eqT h _ _ (by simp; omega)]]
+  rw [show 1600 = 1024 + (512 + 64) from rfl, S_split, S_split]
+  have b1 := block_sum h [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9] [r 10]
+    [x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8, x 9] [x 10] 0 rfl
+  have b2 := block_sum h [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8] [r 9, r 10]
+    [x 0, x 1, x 2, x 3, x 4, x 5, x 6, x 7, x 8] [x 9, x 10] 2 rfl
+  have b3 := block_sum h [r 0, r 1, r 2, r 3, r 4, r 5] [r 6, r 7, r 8, r 9, r 10]
+    [x 0, x 1, x 2, x 3, x 4, x 5] [x 6, x 7, x 8, x 9, x 10] 24 rfl
+  simp only [List.length_cons, List.length_nil, Nat.reduceAdd, Nat.reducePow, Nat.reduceMul, List.cons_append,
+    List.nil_append, Nat.zero_add] at b1 b2 b3
+  simp only [← Nat.add_assoc, Nat.reduceAdd]
+  rw [b1, b2, b3]
+  simp [pl, eqT, List.range_succ, List.foldl, List.foldr, Nat.testBit]
+  simp only [show ∀ y : F, y + 1 = 1 + y from fun y => by grind]
+  generalize 1 + r 0 + x 0 = a0
+  generalize 1 + r 1 + x 1 = a1
+  generalize 1 + r 2 + x 2 = a2
+  generalize 1 + r 3 + x 3 = a3
+  generalize 1 + r 4 + x 4 = a4
+  generalize 1 + r 5 + x 5 = a5
+  generalize 1 + r 6 + x 6 = a6
+  generalize 1 + r 7 + x 7 = a7
+  generalize 1 + r 8 + x 8 = a8
+  generalize 1 + r 9 + x 9 = a9
+  generalize 1 + r 6 = b6
+  generalize 1 + x 6 = c6
+  generalize 1 + r 7 = b7
+  generalize 1 + x 7 = c7
+  generalize 1 + r 8 = b8
+  generalize 1 + x 8 = c8
+  generalize 1 + r 9 = b9
+  generalize 1 + x 9 = c9
+  generalize 1 + r 10 = b10
+  generalize 1 + x 10 = c10
+  grind
+
 #assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_gen side_sum reindex dot_eq piInv bit_single delta_sum lane_delta moved_reads wnext_eq rc_dot pw_eq placeW_eq
   evalCoeffs_eq S_swap proj_eq eqT_bits top_rc
-  mle_congr halve_mle
+  mle_congr halve_mle S_split S_even_odd eqT_dot block_sum
+  weight_eq
 
 end Dsig.Sheetpan.KeccakRowsLayer
