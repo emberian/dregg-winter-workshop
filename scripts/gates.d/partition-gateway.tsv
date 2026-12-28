@@ -1,0 +1,1 @@
+partition-gateway	solana-squared-node	test:all_protocol_journeys	-	partition_open::a_stranger_opens_a_partition_and_another_bids_through_the_gateway	heavy	GATE_GB=36	--exact --nocapture --test-threads=1

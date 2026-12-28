@@ -154,6 +154,9 @@ mod venues;
 #[path = "multi_node/shared_book.rs"]
 mod shared_book;
 
+#[path = "multi_node/partition_open.rs"]
+mod partition_open;
+
 use solana_squared_node::{claims::Act, markets::MarketAct};
 
 fn root(v: &Value) -> Root {
