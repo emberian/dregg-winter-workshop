@@ -3,7 +3,7 @@ import PanZk.Zkvm.BoundSetSound
 import PanZk.Zkvm.SolanaSquaredPool5Shield
 import PanZk.Zkvm.SolanaSquaredPool5FlowCollect
 
-/-! Cross-check the four recordings of the Shield and collection test.
+/-! Cross-check Shield and its following collection or D12 exit.
 Check each verifier against its own book, reconstruct the ordered registration
 and compare all 36 selected words and 31 wires with the native absorbed streams.
 These files do not contain witness rows. -/
@@ -74,9 +74,14 @@ private def checkPair (ps : List Program) (key : Dg) (inner outer : Recording) :
     if forwards inner.words changed then throw (IO.userError s!"accepted changed word {i}")
 
 def main (args : List String) : IO Unit := do
-  let [dir] := args | throw (IO.userError "usage: bound-set-check <recording directory>")
+  let (dir, name, vm) ← match args with
+    | [dir] => pure (dir, "collect", Pool5FlowCollect.book)
+    | ["--spend", dir] => pure (dir, "spend", Pool5Leg.book)
+    | _ => throw (IO.userError "usage: bound-set-check [--spend] <recording directory>")
   let a ← readRecording s!"{dir}/shield" Pool5Shield.book 0
-  let b ← readRecording s!"{dir}/collect" Pool5FlowCollect.book 9
+  let b ← readRecording s!"{dir}/{name}" vm 9
+  if name == "spend" && b.words[outsAt]? != some 1 then
+    throw (IO.userError "expected the exit operation")
   let ps := [a.program, b.program]
   let some key := register compress (ps.map Program.slot) | throw (IO.userError "invalid set")
   unless dgAt a.words settledAt == dgAt b.words preAt && a.program.args != b.program.args do
@@ -88,7 +93,7 @@ def main (args : List String) : IO Unit := do
       (register compress [x,y,x]).isSome then throw (IO.userError "crossed or duplicate registration accepted")
   let u ← readRecording s!"{dir}/outer" BoundSet.book 9
   checkPair ps key a u
-  let v ← readRecording s!"{dir}/outer_collect" BoundSet.book 9
+  let v ← readRecording s!"{dir}/outer_{name}" BoundSet.book 9
   checkPair ps key b v
   unless u.program.descriptor.D == v.program.descriptor.D do throw (IO.userError "different outer descriptors")
   IO.println s!"Shared terms {repr key}. Both root pairs and all 17 outputs agree."

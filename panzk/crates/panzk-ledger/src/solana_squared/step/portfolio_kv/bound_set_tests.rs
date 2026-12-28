@@ -132,6 +132,7 @@ fn pending(key: &ShieldedKey) -> (View, FlowSelfSettle) {
 }
 
 struct Fixture {
+    notes: [DrgPool5Note; 2],
     key: ShieldedKey,
     salt: Root,
     before: Root,
@@ -195,7 +196,7 @@ impl Fixture {
         put(836, &words(&way.verifier));
         put(838, &words(&way.key));
         put(840, &[way.tier.into(), 1]);
-        Self { key, salt, before, after, heap, view: received.view().clone(), settle }
+        Self { notes, key, salt, before, after, heap, view: received.view().clone(), settle }
     }
 
     fn place(&self) -> Place {
@@ -471,3 +472,6 @@ fn shield_and_collect_under_one_key() {
         fs::remove_dir_all(&work).unwrap();
     }
 }
+
+#[path = "bound_set_spend.rs"]
+mod spend;
