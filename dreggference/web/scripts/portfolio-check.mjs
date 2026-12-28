@@ -29,7 +29,9 @@ try {
   }));
   await page.route(u => u.origin !== origin, r => r.abort());
   await page.goto(origin + "/test");
-  const setup = async handoff => {
+  const setup = async input => {
+    const proposal = input?.proposal;
+    const handoff = proposal ? undefined : input;
     const { MarketInstruments, render, createSignal } = await import("/src/views/market_instruments.tsx");
     const { Ledger } = await import("/wallet-ext/src/ledger.ts");
     const { Node, Unanswered, Unconfirmed, actionJson, words } = await import("/wallet-ext/src/node.ts");
@@ -47,11 +49,12 @@ try {
     }
     // Fixed, disposable test wallets. Each fresh browser opens only its own
     // signer. The payer learns the claimant's public account before funding.
-    const other = handoff ? undefined : testAccount(7);
+    const other = handoff || proposal ? undefined : testAccount(7);
     if (other) signer.lock();
-    const me = testAccount(handoff ? handoff.owner === handoff.row.claimant ? 7 : 9 : 8);
+    const me = testAccount(proposal?.author ? 7 : handoff ? handoff.owner === handoff.row.claimant ? 7 : 9 : 8);
     const here = me.home, signingKey = me.vk, mode = "l1_proof";
-    const pay = handoff?.row.payer ?? here, claimant = handoff?.row.claimant ?? other.home;
+    const pay = handoff?.row.payer ?? here;
+    const claimant = handoff?.row.claimant ?? proposal?.record?.home ?? other?.home ?? here;
     const bearerPartitions = [1, 2].map(i => ({
       address: key(i), basisOf: key(10), name: "Index " + i, legs: ["Low", "High"], q: "101", cut: String(10*i),
       prices: null, proofMode: mode, deadline: i === 1 ? "85" : "90", publicationSlot: "80", resolution: "awaiting_publication",
@@ -81,7 +84,7 @@ try {
         if (r.accountAt) return signer.call(r);
         if (r.verifyLight) return chain.light();
         if (r.verifyAccount) return r.verifyAccount.account.address === here ? owner() :
-          { ...owner(), mine: false, under: other.vk };
+          { ...owner(), mine: false, under: proposal?.record?.vk ?? other.vk };
         throw Error("Unknown wallet operation");
       } },
       async approve({ update }) {
@@ -98,6 +101,10 @@ try {
           const receive = update.what.margin.receive;
           if (f || receive.escrow !== q.home || receive.markets !== null || update.lamports !== 51n ||
               update.fee !== 0n || update.salt !== q.salt || q.keys.length !== 2) throw Error("Wrong pickup");
+        } else if (proposal) {
+          if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== here || update.lamports !== 253n ||
+              update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt ||
+              JSON.stringify(f.coef) !== '[["-2","1"],["0","-1"]]') throw Error("Wrong proposed approval");
         } else if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
             update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt) throw Error("Wrong approval");
         // A recovered wallet has no record of signed nonces. The other
@@ -150,9 +157,10 @@ try {
         }
         if (venue !== "margin" || a.do !== "fund") throw Error("Wrong venue");
         const salt = a.salt.map(v => v.n.toString(16).padStart(16,"0").match(/../g).reverse().join("")).join("");
-        const plan = planPair(portfolioMarkets(markets()), [[-1n,0n],[0n,-1n]]);
+        const coef = proposal ? [[-2n,1n],[0n,-1n]] : [[-1n,0n],[0n,-1n]];
+        const plan = planPair(portfolioMarkets({ ...markets(), bearerPartitions }), coef);
         last = portfolioOrder("proof", state(), markets(), net.instance, pay, owner(), {
-          kind: "fund", claimant, markets: [key(1),key(2)], coef: [["-1","0"],["0","-1"]], terms: termsOf(plan), salt,
+          kind: "fund", claimant, markets: [key(1),key(2)], coef: coef.map(row => row.map(String)), terms: termsOf(plan), salt,
         });
         if (actionJson(order) !== actionJson(last.order)) throw Error("Wrong order");
         return corrupt ? { ...last.expected, posted: "151" } : last.expected;
@@ -175,6 +183,7 @@ try {
     const session = { ledger: () => ledger, actEntry: run => run(ledger), me: () => wallet.account,
       accountKey: () => ledger.here(), elsewhere: () => false, view: () => ({ account: owner() }) };
     window.portfolio = {
+      payer: base58(pay),
       // A public listing only. No payer storage, signed order or prior review.
       listing() {
         const { address, claimant, payer, posted, coef, markets, positionSalt, termsHex, systemHex,
@@ -204,6 +213,26 @@ try {
       enable: () => set(m => ({ ...m, marginShape: key(11) })), changeBalance,
       corrupt: on => { corrupt = on; }, calls, activity: () => ledger.activity(),
     };
+    if (proposal) {
+      // Real portfolio routing below the app shell. The connected browser
+      // has never seen either this proposal or a position for these terms.
+      const { TradeCash } = await import("/src/views/trade_cash.tsx");
+      const [network, choose] = createSignal(net);
+      chain.network = network;
+      chain.node = () => ({ markets: async () => markets() });
+      window.portfolio.wrongNetwork = on => choose(on ? { ...net, vault: key(99) } : net);
+      window.portfolio.changed = on => set(m => ({ ...m, slot: String(Number(m.slot) + 1),
+        bearerPartitions: [{ ...bearerPartitions[1], deadline: on ? "91" : "90" }, bearerPartitions[0]],
+      }));
+      window.portfolio.enable();
+      if (!proposal.author) set(m => ({ ...m, bearerPartitions: [...bearerPartitions].reverse() }));
+      changeBalance(proposal.author ? "0" : "5253");
+      const route = () => location.hash.slice("#/markets/portfolio/".length);
+      const [address, move] = createSignal(route());
+      addEventListener("hashchange", () => move(route()));
+      render(() => TradeCash({ chain, session, kind: "portfolio", get address() { return address(); } }), document.querySelector("main"));
+      return { home: here, vk: signingKey };
+    }
     if (handoff) {
       const { PortfolioPage } = await import("/src/views/portfolio.tsx");
       changeBalance("0");
@@ -218,6 +247,7 @@ try {
     return base58(claimant);
   };
   const beneficiary = await page.evaluate(setup);
+  await walkProposal(browser, origin, page, errors, setup, beneficiary);
   const button = name => page.getByRole("button", { name, exact: true });
   await button("Portfolio margin").click();
   const panel = page.getByRole("region", { name: "Plan a two-market payout" });
@@ -354,12 +384,120 @@ try {
   assert.deepEqual(errors, []);
   console.log("PASS synthetic node recording, real wallet.wasm signatures, lost key-only reply, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
 } catch (e) {
-  const page = browser?.contexts()[0]?.pages()[0];
-  if (page) console.error(await page.evaluate(() => ({
+  for (const page of browser?.contexts().flatMap(context => context.pages()) ?? []) console.error(await page.evaluate(() => ({
     calls: window.portfolio?.calls, page: document.querySelector("main")?.innerText.slice(-2600),
   })).catch(() => "The page closed."));
   throw e;
 } finally {
   await browser?.close();
   await server.close();
+}
+
+async function walkProposal(browser, origin, page, errors, setup, beneficiary) {
+  // Two new contexts. The claimant sends an unsigned link, and the payer
+  // gets only the public node fixture plus that URL. Neither has an escrow.
+  const blank = { quotes: 0, approvals: 0, posts: 0 };
+  const fresh = async (url, proposal) => {
+    const p = await browser.newPage({ viewport: { width: 390, height: 850 } });
+    p.on("pageerror", e => { errors.push(e.message); console.error(e); });
+    await p.route(u => u.origin !== origin, r => r.abort());
+    await p.route(origin + "/", r => r.fulfill({
+      contentType: "text/html", body: '<link rel="stylesheet" href="/src/style.css"><main></main>',
+    }));
+    await p.goto(url);
+    const account = await p.evaluate(setup, { proposal });
+    return { p, account };
+  };
+  const { p: sender, account: record } = await fresh(origin + "/#/markets/portfolio", { author: true });
+  const payer = await page.evaluate(() => window.portfolio.payer);
+  const draft = sender.getByRole("region", { name: "Plan a two-market payout" });
+  await draft.getByLabel("Market A · Low").fill("-2");
+  await draft.getByLabel("Market A · High").fill("1");
+  await draft.getByText("Share a proposal before funding").click();
+  await draft.getByLabel("Proposed payer and refund account").fill(payer);
+  const reviewLink = draft.getByRole("link", { name: "Review proposal" });
+  await draft.getByLabel("Proposed claimant account").fill("ff".repeat(32));
+  const substituted = await reviewLink.evaluate(a => a.href);
+  await draft.getByRole("button", { name: "I’m the claimant" }).click();
+  const url = await reviewLink.evaluate(a => a.href);
+  assert.notEqual(url, substituted);
+  await reviewLink.click();
+  await sender.getByText(/Only the named payer/).waitFor();
+  assert.equal(await sender.getByRole("button", { name: "Check funding" }).count(), 0);
+  assert.ok(url.startsWith(origin + "/#/markets/portfolio/proposal/v1."));
+  await sender.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+  await sender.getByRole("button", { name: "Copy proposal link" }).click();
+  await sender.getByRole("button", { name: "Copied" }).waitFor();
+  assert.equal(await sender.evaluate(() => navigator.clipboard.readText()), url);
+  assert.deepEqual(await sender.evaluate(() => window.portfolio.calls), blank);
+  await sender.close();
+
+  const { p: receiver } = await fresh(url, { record });
+  const panel = receiver.getByRole("region", { name: "Two-market proposal" });
+  const check = panel.getByRole("button", { name: "Check funding" });
+  const approve = panel.getByRole("button", { name: "Approve and lock 0.000000253 SOL" });
+  const address = panel.getByLabel(/Confirm the claimant’s account/);
+  const calls = () => receiver.evaluate(() => window.portfolio.calls);
+  await address.waitFor();
+  for (const text of [payer, beneficiary, "0.000000253 SOL", "0.000005253 SOL", "5,000 lamports",
+    "85", "90", "19", "Below 10 · Low", "At or above 20 · High", "-2 units · 50 lamports per unit on failure",
+    "1 unit · 51 lamports per unit on failure"]) {
+    await panel.getByText(text, { exact: true }).first().waitFor();
+  }
+  const { base58 } = await import("../wallet-ext/src/wire.ts");
+  const ids = [1,2].map(i => base58(Buffer.alloc(32, i).toString("hex")));
+  assert.deepEqual(await panel.locator("dt").filter({ hasText: /^Issuer$/ }).locator("xpath=following-sibling::dd[1]").allTextContents(), ids);
+  assert.equal(await panel.locator("tbody tr").count(), 8);
+  for (const [name, values] of [["Low / Failure", ["-253","253","0"]], ["Failure / High", ["-150","150","103"]],
+    ["Failure / Failure", ["-100","100","153"]]]) {
+    assert.deepEqual(await panel.getByRole("row", { name: new RegExp(name) }).locator("td").allTextContents(), values);
+  }
+  assert.equal(await panel.locator("select").count(), 0);
+  assert.equal(await address.inputValue(), "");
+  assert.ok(await check.isDisabled());
+  assert.ok(await receiver.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  // The substitute is itself well formed and has a fresh checksum.
+  await receiver.goto(substituted);
+  await panel.getByText(base58("ff".repeat(32)), { exact: true }).waitFor();
+  await address.fill(beneficiary);
+  await panel.getByText(/does not match the proposed claimant/).waitFor();
+  assert.ok(await check.isDisabled());
+  assert.deepEqual(await calls(), blank);
+  await receiver.goto(url);
+  await panel.getByText(beneficiary, { exact: true }).waitFor();
+  await receiver.evaluate(() => window.portfolio.wrongNetwork(true));
+  await panel.getByText(/different network/).waitFor();
+  assert.equal(await check.count(), 0);
+  await receiver.evaluate(() => window.portfolio.wrongNetwork(false));
+  await address.waitFor();
+  assert.equal(await address.inputValue(), "");
+  await receiver.evaluate(() => window.portfolio.current(false));
+  await panel.getByText(/need current L1 proof/).waitFor();
+  assert.equal(await check.count(), 0);
+  assert.deepEqual(await calls(), blank);
+  await receiver.evaluate(() => window.portfolio.current(true));
+  await address.fill(beneficiary);
+  await check.click();
+  await approve.waitFor();
+  assert.deepEqual(await calls(), { ...blank, quotes: 1 });
+  await receiver.evaluate(() => window.portfolio.changed(true));
+  await panel.getByText(/terms changed/).waitFor();
+  assert.equal(await approve.count(), 0);
+  assert.equal(await check.count(), 0);
+  await receiver.evaluate(() => window.portfolio.changed(false));
+  await address.waitFor();
+  assert.equal(await address.inputValue(), "");
+  assert.equal(await approve.count(), 0);
+  await address.fill(beneficiary);
+  await check.click();
+  await approve.click();
+  await panel.getByText(/payment may still enter a batch/).waitFor();
+  assert.equal(await approve.count(), 0);
+  assert.deepEqual(await calls(), { quotes: 4, approvals: 1, posts: 1 });
+  const row = await receiver.evaluate(() => window.portfolio.listing());
+  assert.deepEqual(row.markets.map(base58), ids);
+  assert.deepEqual(row.coef, [["-2","1"],["0","-1"]]);
+  assert.deepEqual([base58(row.payer), base58(row.claimant), row.posted], [payer, beneficiary, "253"]);
+  await receiver.close();
+  console.log("PASS pre-escrow claimant to fresh payer, reversed listings, both expiries, independent address, wrong network, proof refusal, stale review, wallet.wasm and one recorded POST");
 }

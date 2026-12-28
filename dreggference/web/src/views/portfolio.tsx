@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Index, Show, createMemo, createSignal } from "solid-js";
 import type { Desk } from "./market_instruments";
+import { readProposal, type Proposal } from "../lib/portfolio_proposal";
+import { ProposalTerms, ShareProposal } from "./portfolio_proposal";
 import { matchesHall } from "../lib/partition_open";
 import { Funding, Positions, SharedPosition, portfolioOwner } from "./portfolio_actions";
 import { planPair, portfolioMarkets, units, type PortfolioPlan, type RangeMarket } from "../../wallet-ext/src/portfolio";
@@ -11,7 +13,7 @@ function position(m: RangeMarket | undefined, high: boolean): { address: string;
   return { address: m?.address ?? "", values: m?.legs.map((_, i) => i === (high ? m.legs.length - 1 : 0) ? "-1" : "0") ?? [] };
 }
 
-function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined }) {
+function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined; proposal?: Proposal }) {
   const plan = () => p.plan;
   const [reserve, select] = createSignal("final"), [page, turn] = createSignal(0);
   const prompt = () => reserve() === "prompt";
@@ -29,7 +31,7 @@ function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined
       ? "Both markets read the same observation. Only overlapping outcomes can occur together."
       : "We allow every combination across the two observations."}
       {" "}Either market can fail on its own. Prompt cover also allows each unpaid offset to count as zero until it arrives.</p>
-    <Choice name="Reserve for scenarios" of={[["final", "At settlement"], ["prompt", "Prompt cover"]]} value={reserve()} set={select} />
+    <Show when={!p.proposal}><Choice name="Reserve for scenarios" of={[["final", "At settlement"], ["prompt", "Prompt cover"]]} value={reserve()} set={select} /></Show>
     <p class="desk-line"><span>Reserved {sol(posted())}</span><strong>{sol(plan().separate - posted())} less than separate</strong></p>
     <h3>Final payouts in lamports</h3>
     <p class="fine">The claimant gets the shortfall after offsets. The payer gets the rest of the reserve. A positive net pays no extra. Fees are separate.</p>
@@ -55,8 +57,25 @@ function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined
         <Facts of={m.legs.map((name, j) => [(i() ? "B · " : "A · ") + name, count(plan().failure[i()]![j]!) + " lamports"])} />
       }</For>
     </details>
-    <Funding plan={plan()} desk={p.desk} owner={p.owner} prompt={prompt()} />
+    <Show when={!p.proposal && !prompt() && plan().posted > 0n && plan().markets.every(m => m.issuer)}>
+      <ShareProposal plan={plan()} desk={p.desk} owner={p.owner} />
+    </Show>
+    <Funding plan={plan()} desk={p.desk} owner={p.owner} prompt={prompt()} proposal={p.proposal} />
   </>;
+}
+
+function SharedProposal(p: { desk: Desk; address: string; owner: string | undefined }) {
+  const proposal = createMemo(() => {
+    try { return readProposal(p.address, p.desk.chain.network(), p.desk.all); }
+    catch (e) { return { error: said(e) }; }
+  });
+  return <Panel title="Two-market proposal" class="market-desk margin-desk">
+    <Show when={bad(proposal())}>{e => <p role="alert">{e()}</p>}</Show>
+    <Show when={good(proposal())}>{q => <>
+      <ProposalTerms proposal={q()} />
+      <Results plan={q().plan} desk={p.desk} owner={p.owner} proposal={q()} />
+    </>}</Show>
+  </Panel>;
 }
 
 export function PortfolioPage(p: { desk: Desk; address: string }) {
@@ -72,7 +91,11 @@ export function PortfolioPage(p: { desk: Desk; address: string }) {
         <p><a href="#/markets/new">Open a public binary market</a></p>
         <Planner desk={p.desk} owner={owner()} />
       </>}>{address => <>
-        <SharedPosition desk={p.desk} owner={owner()} address={address()} />
+        <Show when={address().startsWith("proposal/")} fallback={
+          <SharedPosition desk={p.desk} owner={owner()} address={address()} />
+        }>
+          <SharedProposal desk={p.desk} owner={owner()} address={address()} />
+        </Show>
         <p><a href="#/markets/portfolio">View all your positions</a></p>
       </>}</Show>
     </div>

@@ -117,7 +117,7 @@ function Review(p: Here & { intent: PortfolioIntent | undefined; reason: string 
   </>;
 }
 
-function publicAddress(input: string) {
+export function publicAddress(input: string) {
   const s = input.trim();
   try {
     const key = s.length <= 44 ? address32(s) : s;
@@ -125,12 +125,16 @@ function publicAddress(input: string) {
   } catch { return undefined; }
 }
 
-export function Funding(p: Here & { plan: PortfolioPlan; prompt: boolean }) {
+export function Funding(p: Here & {
+  plan: PortfolioPlan; prompt: boolean; proposal?: { payer: string; claimant: string } | undefined;
+}) {
   const [to, edit] = createSignal("");
   const target = () => publicAddress(to());
   const debit = () => p.plan.posted + portfolioFee;
   const reason = () => {
     const d = p.desk;
+    if (p.proposal && p.owner !== p.proposal.payer)
+      return "Only the named payer can fund this proposal. Open that account here and revisit the link.";
     if (p.prompt) return "Prompt cover is for comparison only. Public positions settle after both outcomes.";
     if (!p.plan.markets.every(m => m.issuer)) return "Planning only. Funding requires two public issuers.";
     if (!p.plan.posted) return "There is no shortfall to fund.";
@@ -148,6 +152,7 @@ export function Funding(p: Here & { plan: PortfolioPlan; prompt: boolean }) {
   };
   const intent = createMemo<PortfolioIntent | undefined>(() => {
     const key = target();
+    if (p.proposal && (p.owner !== p.proposal.payer || key !== p.proposal.claimant)) return;
     if (!key || key === p.owner || p.plan.markets.some(m => m.address === key)) return;
     return { kind: "fund", markets: p.plan.markets.map(m => m.address), coef: p.plan.coef.map(row => row.map(String)),
       claimant: key, terms: termsOf(p.plan), salt: "" };
@@ -156,9 +161,11 @@ export function Funding(p: Here & { plan: PortfolioPlan; prompt: boolean }) {
     <h3>Fund a public position</h3>
     <Show when={!reason()}>
       <p>Lock {sol(p.plan.posted)} until both markets resolve or fail. The fee is {count(portfolioFee)} lamports. Each party can collect their own share.</p>
-      <Field name="Claimant’s Solana² account" value={to()} set={edit}
-        help="Use the public ledger account of the person you’ll pay. Your wallet receives the refund." />
-      <Show when={to() && !intent()}><p role="alert">Enter a valid, distinct Solana² account.</p></Show>
+      <Field name={p.proposal ? "Confirm the claimant’s account" : "Claimant’s Solana² account"} value={to()} set={edit}
+        help={p.proposal ? "Enter the address received independently from the claimant. Don’t copy it from this link."
+          : "Use the public ledger account of the person you’ll pay. Your wallet receives the refund."} />
+      <Show when={to() && !intent()}><p role="alert">{p.proposal
+        ? "The address does not match the proposed claimant." : "Enter a valid, distinct Solana² account."}</p></Show>
     </Show>
     <Review desk={p.desk} owner={p.owner} reason={reason()} intent={intent()} />
   </>;
