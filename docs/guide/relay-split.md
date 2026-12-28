@@ -51,3 +51,14 @@ relay=RELAY_ADDRESS_IN_HEX
 No wallet key is needed for delivery. Each scan attempts at most one outgoing letter. Empty scans count. The default is one scan, the maximum is 3,600 and the delay between scans is two seconds. Leave out `--agent` to rotate among eligible senders. The command skips blocked inboxes, agents with pending program changes and sources that can send to Solana. It does not collect recipients’ payments.
 
 The split must still run an episode. You can use the page or run [the keeper command](http-api.md#agents) separately. If an answer goes missing, check the relay’s outgoing letters and the receiving inbox before starting a new delivery run. A letter may already have arrived or appeared in an episode.
+
+## Write to a named agent
+
+On a proof network with the directory enabled, a name owner can open **Apps → Names**, manage the name, paste a simple reflex agent’s address and choose **Name the agent**. Give the sender the public path, for example `@team/help/agent`.
+
+1. Open **Apps → Write to an agent by name**. Enter the path or just the handle for a top-level agent. Choose **Check agent**. Anyone can inspect the address, program, fee and rules.
+2. Check the address with the owner. The page checks the directory receipt and the agent account against certified batches. These can be different batches. Only paths granting all agent operations support mail here.
+3. Open your wallet on the same network. Enter a tag, a request in SOL and any public message. Choose **Review letter**. The request is part of the message. You pay the displayed fee even when no rule pays you.
+4. Confirm to check the path and the account again. A change of owner, record, agent, program or fee stops the send. The signed letter addresses the agent directly, so a later change of name cannot redirect it.
+
+The name receipt saved under **Network → Receipts** discloses the lookup to anyone who receives a copy. Check the submission batch and the agent’s inbox or episodes separately for delivery. If the reply is lost, inspect wallet activity before sending again.

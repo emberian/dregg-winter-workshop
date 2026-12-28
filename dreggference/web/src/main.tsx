@@ -54,6 +54,7 @@ const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.C
 const Programs = part(() => import("./views/programs"));
 const SolanaPrograms = part(() => import("./views/solana_programs").then(m => ({ default: m.SolanaPrograms })));
 const Kernels = part(() => import("./views/kernel_evm").then(m => ({ default: m.Kernels })));
+const NamedAgent = part(() => import("./views/named_agent").then(m => ({ default: m.NamedAgent })));
 const NewApp = part(() => import("./views/protocol_actions").then(m => ({ default: m.NewApp })));
 const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
 const LedgerState = part(() => import("./views/ledger_state").then(m => ({ default: m.LedgerState })));
@@ -494,6 +495,9 @@ function App() {
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && chain.link().is === "down"}>
           <h1>Pool offline</h1><p role="status">Connect to a node to see current reserves and prices. <a href="#/network/node">Check connection</a></p>
         </Match>
+        <Match when={place() === "apps" && at() === "named-agent"}>
+          <NamedAgent chain={chain} session={session} />
+        </Match>
         <Match when={place() === "apps" && (at() === "new" || ["agent", "identity", "contract", "treasury", "across"].includes(kind()) && address() === "new")}>
           <Show when={appEnabled(chain, "agents") && (at() === "new" || kind() === "agent") || appEnabled(chain, "contracts") && kind() !== "agent"}
             fallback={<><h1>App accounts are unavailable on this network</h1><a href="#/apps">View apps</a></>}>
@@ -568,6 +572,7 @@ function App() {
             </nav></Show>
           </div>
           <Show when={place() === "apps"}><nav class="actions">
+            <Show when={appEnabled(chain, "agents") && chain.runs().names}><a href="#/apps/named-agent">Write to an agent by name</a></Show>
             <Show when={appEnabled(chain, "agents") || appEnabled(chain, "contracts")}><a href="#/apps/new">Create an app account</a></Show>
             <Show when={appEnabled(chain, "programCalls")}><a href="#/apps/programs">Deploy or call a program</a></Show>
             <Show when={chain.network()?.solana}><a href="#/apps/solana">Solana programs</a></Show>
