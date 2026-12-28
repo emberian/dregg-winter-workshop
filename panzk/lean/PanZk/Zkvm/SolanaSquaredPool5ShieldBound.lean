@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.BoundStateTrace
+import PanZk.Zkvm.SolanaSquaredPool5FlowClearTransition
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3RelayRegistry
 import PanZk.Zkvm.SolanaSquaredClosingBound
 import PanZk.Zkvm.SolanaSquaredPool5ShieldSound
 
@@ -154,19 +156,31 @@ private instance (mem : Heap) (base : Word) (r : SRec) : Decidable (received mem
   unfold received
   infer_instance
 
-def checkCall (parent : Trace) (base : Word) : Bool :=
+/-- The local call check for a parent whose full trace may be checked once
+for several receipts. -/
+def checkEnabled (parent : Trace) (base : Word) : Bool :=
   let mem := heapOf parent.arena
   decide (base.getLsbD 0 = false ∧ base.toNat < 2 ^ 32 ∧ dgS (Closing.outOf mem base) 0 = shapeName) &&
   ((tableLanes parent.tabs).any fun l => decide (l.2 wEn = BitVec.allOnes 64 ∧
-    received mem base (recOfVals ((SemReg.compile l.1).record.map l.2)))) &&
+    received mem base (recOfVals ((SemReg.compile l.1).record.map l.2))))
+
+def checkCall (parent : Trace) (base : Word) : Bool :=
+  checkEnabled parent base &&
   ((tableLanes parent.tabs).all fun l => decide (l.1 ∈ Closing.closingBook.srcs) &&
     decide ((SemReg.compile l.1).circuit.Sat l.2) && checkProducts192 (SemReg.compile l.1) l.2) &&
-  links Closing.closingBook parent && hashes parent
+  links Closing.closingBook parent && Pool5FlowClear.TraceHashes.check parent
+
+theorem checkCall_of_state {parent : Trace} {abi : StateAbi} {id : Nat}
+    (ok : Pool5FlowClear.checkState Closing.closingBook abi id parent = true)
+    (en : checkEnabled parent base = true) :
+    checkCall (Pool5FlowClear.stateFor abi id parent) base = true := by
+  simp only [Pool5FlowClear.checkState, checkCall, Bool.and_eq_true] at ok ⊢
+  exact ⟨⟨⟨en, ok.1.1.2⟩, ok.1.2⟩, ok.2⟩
 
 theorem checkCall_sound {parent : Trace} (ok : checkCall parent base = true) :
     let c := heapOf parent.arena
     Closing.Checked (BookSem Closing.closingBook c (realSponge 12 0x1f)) c base shapeName := by
-  simp only [checkCall, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, List.all_eq_true] at ok
+  simp only [checkCall, checkEnabled, Pool5FlowClear.TraceHashes.check_eq, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, List.all_eq_true] at ok
   obtain ⟨⟨⟨⟨⟨even, low, name⟩, ⟨l, hl, en, call⟩⟩, rows⟩, ports⟩, hash⟩ := ok
   have run := (checked_links_sound192 _ closing_compatible.field closing_compatible.costs parent
     (fun m hm => ⟨(rows m hm).1.1, (rows m hm).1.2, (rows m hm).2⟩) (links_ok ports)).1 l hl en
@@ -195,6 +209,28 @@ abbrev Inner := Registered book 0
 
 variable {wD D : List Word} {wSrc src : Source} {wt t : Trace} {wd : Outer}
 
+/-- Use the verified word duplex for both descriptors. Evaluating the
+specification directly recomputes earlier round states on each read. -/
+def recordedName {b : SemBook} {entry : Nat} (d : Registered b entry) : Dg :=
+  Relay.descriptorName d.D
+
+theorem recordedName_eq {b : SemBook} {entry : Nat} (d : Registered b entry) :
+    recordedName d = d.name := by
+  rw [recordedName, Relay.descriptorName_eq]
+  rfl
+
+/-- Share the checked state implementation with the parent. Compare all
+36 selected words before checking the rows, links and hash records. -/
+def checkPayload (b : SemBook) (entry : Nat) (st : Nat → Word) (t : Trace) : Bool :=
+  ((List.range 36).all fun i => t.entry (entryWord 4 i) == st i) &&
+    Pool5FlowClear.checkState b BoundStateTrace.abi entry t
+
+theorem checkPayload_eq (b : SemBook) (entry : Nat) (st : Nat → Word) (t : Trace) :
+    checkPayload b entry st t = checkSelected b entry st t := by
+  simp only [checkPayload, Pool5FlowClear.checkState, Pool5FlowClear.TraceHashes.check_eq,
+    checkSelected, checkRows, Bool.and_assoc]
+  rfl
+
 /-- Compare both full descriptors at the verifier's actual pointers and
 both sets of 36 selectors. This also covers the local return and fuel words
 that the wrapper deliberately excludes from the forwarded state. -/
@@ -203,11 +239,11 @@ def checkChild (c : Heap) (base : Word) (wD : List Word) (wSrc : Source) (wt : T
   let w ← register rvCfgWrapBook 9 wD wSrc
   let d ← register book 0 D src
   let wm := heapOf wt.arena
-  guard (decide (w.name = shapeName ∧ readBy c base.toNat = wD ∧
-    d.name = Pool5Shield.shapeName ∧ readBy wm (wm 0#64).1.toNat = D ∧
-    dgS (childOut wm) 0 = d.name) &&
-    checkSelected rvCfgWrapBook 9 (selected (Closing.outOf c base)) wt &&
-    checkSelected book 0 (selected (childOut wm)) t)
+  guard (decide (recordedName w = shapeName ∧ readBy c base.toNat = wD ∧
+    recordedName d = Pool5Shield.shapeName ∧ readBy wm (wm 0#64).1.toNat = D ∧
+    dgS (childOut wm) 0 = recordedName d) &&
+    checkPayload rvCfgWrapBook 9 (selected (Closing.outOf c base)) wt &&
+    checkPayload book 0 (selected (childOut wm)) t)
   pure (w, d)
 
 private theorem of_values {b : SemBook} {entry : Nat} {x : Registered b entry}
@@ -290,7 +326,7 @@ theorem bound_receive (hs : IsComp H All (realSponge 12 0x1f))
   split at pass
   case isFalse => cases pass
   next checks =>
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at checks
+    simp only [Bool.and_eq_true, decide_eq_true_eq, recordedName_eq, checkPayload_eq] at checks
     obtain ⟨⟨⟨wPin, wRead, pin, read, name⟩, wRows⟩, rows⟩ := checks
     obtain ⟨wBytes, _, _, _, _⟩ := register_sound regW
     obtain ⟨bytes, _, _, _, _⟩ := register_sound regX
@@ -366,7 +402,7 @@ theorem Delivered.execute {l : Ledger} {v : VkAccount} {q : Dg}
       show (creditLeg m ()).proof = () from rfl, h.2.2.authorized, ite_true]
   · simp only [VkAccount.after, creditLeg, Nat.add_zero]
 
-#assert_std_axioms compatible receipt_of_run credit_of_frame bound_receive
+#assert_std_axioms checkCall_of_state checkPayload_eq recordedName_eq compatible receipt_of_run credit_of_frame bound_receive
   checkCall_sound compression_ok from_traces BoundCredit.authorized Delivered.execute
 
 end Wrapped
