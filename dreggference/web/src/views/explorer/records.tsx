@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Node reports outside the account tree. Never allocate a single-use ticket to inspect its slab.
 import { For, Match, Show, Switch, createMemo, createResource } from "solid-js";
-import { type Chain, type Round, asked } from "../../chain";
+import { watchProposal } from "../../lib/next_proposal";
+import { type Chain, asked } from "../../chain";
 import { base58, count, said, some } from "../../format";
 import { type RecordSpan, chainHeads, ticketSlabs } from "../../objects";
 import { Copy, Facts, Panel, type Fact } from "../../ui";
@@ -15,14 +16,7 @@ export function Envelopes(p: Page) {
   const { chain } = p;
   const pin = () => chain.network()?.tickets;
   const stock = () => chain.status()?.ticket_slabs;
-  // Only the sealed-orders view needs the producer's live round. Refresh on
-  // each status update and keep a previous network's answer off this page.
-  const [round] = createResource(() => chain.status()?.sealed && { network: chain.network() },
-    async ({ network }) => ({
-      network,
-      now: await asked<{ sealed_round: Round | null }>(chain.node(), "/next").then(n => n.sealed_round, () => null),
-    }));
-  const current = () => round.latest?.network === chain.network() ? round.latest?.now : undefined;
+  const proposal = watchProposal(chain, () => !!chain.state()?.of, true);
   const slabs = createMemo(() => ticketSlabs(chain.status(), !!pin()));
   const orders = () => chain.state()?.window ?? [];
   const selected = () => slabs().find(s => p.at === "slab/" + s.slab);
@@ -68,6 +62,16 @@ export function Envelopes(p: Page) {
     </Show>
     <Show when={notes() || orders().length}>
       <Panel title="Private order window" side={<Show when={notes()}>{n => <a href={"#/markets/notes/" + base58(n().account)}>Private swaps</a>}</Show>}>
+        <Show when={proposal.window()}>{w => <>
+          <Facts of={[
+            ["Next proposal", proposal.seq() ?? unknown],
+            ["Batches with opening keys", w().first + "–" + (BigInt(w().endExclusive) - 1n)],
+          ]} />
+          <Show when={proposal.stop() || proposal.ahead()}>{line => <p role="status">{line()}</p>}</Show>
+          <Show when={proposal.check()}>{check =>
+            <button type="button" class="text" onClick={() => check()()}>Check next proposal</button>
+          }</Show>
+        </>}</Show>
         <Show when={orders().length} fallback={<p class="empty">No orders in the current window.</p>}>
           <table class="stacks">
             <thead><tr><th scope="col">Order</th><th scope="col">Last slot</th><th scope="col">Status</th></tr></thead>
@@ -83,7 +87,7 @@ export function Envelopes(p: Page) {
       </Panel>
     </Show>
     <Show when={chain.status()?.sealed} fallback={<p class="empty">This node has no slot order data.</p>}>
-      {s => <SealedOrders chain={chain} of={s()} now={current()} many={!!chain.producers()} />}
+      {s => <SealedOrders chain={chain} of={s()} now={proposal.round()} many={!!chain.producers()} />}
     </Show>
     <Reference chain={chain} paths={["/status", "/next", "/state", "/network", ...(pin() ? ["/manifest"] : [])]}>
       <BookScope />

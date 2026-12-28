@@ -747,12 +747,20 @@ try {
     checkAgain().click();
     await wait(() => !sendSplit()?.disabled && !checkAgain(), "an available proposal after reconnect");
     check("refresh never submits either draft", amount().value === "0.005" && giveDraft() === "0.003");
+    check("the final proposal warns that proving may outlast coverage", root.innerText.includes("Batch 63 is the last covered batch"));
     net2.flow.proofWindow = { first: "64", endExclusive: "128", required: true };
     node.next = async () => ({ seq: "80", slot: "1000", flow_window: {
       next_seq: "80", first: "64", end_exclusive: "128", covered: true, refused: null } });
     connect({ ...market, venueProofs: [row], batches: "3" });
     check("the previous scope cannot authorize the new proposal", sendSplit().disabled);
     await wait(() => sendSplit() && !sendSplit().disabled, "current private order window");
+    check("a later interval counts from the producer, not the last local batch", root.innerText.includes("48 covered batches remain"));
+    location.hash = "#/network/sealed";
+    await wait(() => root.innerText.includes("Check next proposal"), "coverage in the order window");
+    check("the explorer and wallet show the same coverage without allocating a ticket",
+      root.innerText.includes("64–127") && root.innerText.includes("48 covered batches remain") && !allocations);
+    location.hash = "#/markets/notes/" + base58(b);
+    await wait(() => el('[aria-label="Order type"]') && splitOrder(), "return to notes");
     delete net2.flow.proofWindow;
     connect({ ...market, of: { ...market.of, proofMode: "circuit_checked" } });
     await wait(() => root.innerText.includes("Private orders are unavailable"), "proof withdrawn");
