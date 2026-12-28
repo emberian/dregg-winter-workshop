@@ -283,8 +283,8 @@ export type Markets = {
   venueProofs?: VenueSettlement[];
   flowCurve?: VenueStatus & { cleared: ClearedFlow | null };
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
-  clmm: VenueStatus & { takersOnly?: boolean; address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
-  books: (VenueStatus & { shared?: boolean; nextOrderId?: string; batchStepLimit?: number; takersOnly?: boolean; address: string; house: boolean; makers: string[]; slots: { maker: number; orderId?: string; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
+  clmm: VenueStatus & { batchStepLimit?: number | null; takersOnly?: boolean; address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
+  books: (VenueStatus & { shared?: boolean; nextOrderId?: string; batchStepLimit?: number | null; takersOnly?: boolean; address: string; house: boolean; makers: string[]; slots: { maker: number; orderId?: string; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
   claims: ClaimMarket[];
   darkLadder?: DarkLadder;
   autopoieticVenues?: VenueSummary[];

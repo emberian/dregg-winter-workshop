@@ -1863,10 +1863,18 @@ export class Ledger {
   }
 
   /** An order to the pool with concentrated liquidity, or to the order book at `book`, filled whole or not at all. `limit` is a price of that venue. */
-  trade(book: string | null, sell: boolean, amount: bigint, least: bigint, limit?: bigint): Promise<Entry> {
+  trade(book: string | null, sell: boolean, amount: bigint, least: bigint, limit?: bigint, reviewed?: {
+    anchor: string; commitment: string; slot: string; asset: string; feeParts: string; address: string; pays: bigint;
+  }): Promise<Entry> {
     return this.#do(book === null ? "Order to the pool" : "Order to a book", async () => {
       const { node, n } = await this.#pinned(), m = await this.#markets(node), venue = book ?? m.clmm.address, before = await node.state();
       const targetVenue = book === null ? m.clmm : m.books.find(b => b.address === book);
+      // The pool is selected by null. Never let a new /markets response choose a different pool for a reviewed order.
+      if (reviewed && (n.anchor !== reviewed.anchor || before.commitment !== reviewed.commitment ||
+          before.slot !== reviewed.slot || m.slot !== reviewed.slot || m.asset !== reviewed.asset ||
+          m.feeParts !== reviewed.feeParts || targetVenue?.address !== reviewed.address)) {
+        throw new Error("The market snapshot changed. Review the order again.");
+      }
       const targetMode = book === null
         ? venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm")
         : venueMode(targetVenue?.proofMode, m.venueProofs, book, "orderbook");
@@ -1876,6 +1884,7 @@ export class Ledger {
         if (limit === undefined) throw new Error("Give a price limit for the offer.");
         const q = await node.marketQuote<{ pays: string }>({ venue: "book", address: book, sell, amount: String(amount) });
         const paid = BigInt(q.pays);
+        if (reviewed && paid !== reviewed.pays) throw new Error("The book quote changed. Review the order again.");
         if (paid < least) throw new Error("That offer does not pay your minimum.");
         const slip = [sell ? 3n : 2n, amount, least, paid, limit, 0n, 0n, 0n];
         const got = await this.#signedVenue<{ paid: string; filled?: boolean; proof?: VenueProof }>(node, n,
@@ -1910,6 +1919,7 @@ export class Ledger {
     let choice = 0, rotations = 0, retries = 0;
     for (;;) {
       const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
+      if (action.act === "order" && !sameDeployment(n, await this.wallet.network())) throw new Error("Network changed during order review.");
       const signed = await this.wallet.approve({
         update: {
           nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),

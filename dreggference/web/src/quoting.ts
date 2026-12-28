@@ -1226,11 +1226,11 @@ export function quoteClmmSwapLocal(params: {
   feePartsBps: bigint;
   sellTokens: boolean;
   giveAtoms: bigint;
-}): { paysAtoms: bigint; crosses: number; nextSqrtPriceQ64: bigint; quoteMs: number } {
+}): { paysAtoms: bigint; feeAtoms: bigint; steps: number; crosses: number; nextSqrtPriceQ64: bigint; quoteMs: number } {
   const t0 = performance.now();
   const { ticks, sellTokens, giveAtoms, feePartsBps } = params;
   const empty = () => ({
-    paysAtoms: 0n, crosses: 0, nextSqrtPriceQ64: params.sqrtPriceQ64, quoteMs: performance.now() - t0,
+    paysAtoms: 0n, feeAtoms: 0n, steps: 0, crosses: 0, nextSqrtPriceQ64: params.sqrtPriceQ64, quoteMs: performance.now() - t0,
   });
   if (giveAtoms <= 0n || giveAtoms >= AMOUNT_LIMIT || params.sqrtPriceQ64 <= 0n ||
       feePartsBps < 0n || feePartsBps > 10_000n || !Number.isInteger(params.activeTick) ||
@@ -1238,11 +1238,14 @@ export function quoteClmmSwapLocal(params: {
   let L = params.liquidity ?? ticks.slice(0, params.activeTick + 1).reduce((sum, t) => sum + BigInt(t.net), 0n);
   let curSqrt = params.sqrtPriceQ64;
   let idx = params.activeTick;
-  let remIn = sellTokens ? giveAtoms : giveAtoms - poolFee(giveAtoms, feePartsBps);
+  const feeIn = sellTokens ? 0n : poolFee(giveAtoms, feePartsBps);
+  let remIn = giveAtoms - feeIn;
   let totalOut = 0n;
-  let crosses = 0;
+  let crosses = 0, steps = 0;
 
   while (remIn > 0n) {
+    // fission_clmm::take also spends a step on a final partial range.
+    steps++;
     const low = ticks[idx], high = ticks[idx + 1];
     if (!low || !high || L <= 0n || L >= AMOUNT_LIMIT) return empty();
     const lo = BigInt(low.sqrtPrice), hi = BigInt(high.sqrtPrice);
@@ -1276,9 +1279,10 @@ export function quoteClmmSwapLocal(params: {
   const r = params.reserves;
   if (r && (BigInt(sellTokens ? r.tokens : r.lamports) + giveAtoms >= AMOUNT_LIMIT ||
             BigInt(sellTokens ? r.lamports : r.tokens) < totalOut)) return empty();
-  const paysAtoms = totalOut - (sellTokens ? poolFee(totalOut, feePartsBps) : 0n);
+  const feeOut = sellTokens ? poolFee(totalOut, feePartsBps) : 0n;
+  const paysAtoms = totalOut - feeOut;
   if (remIn !== 0n || paysAtoms <= 0n) return empty();
-  return { paysAtoms, crosses, nextSqrtPriceQ64: curSqrt, quoteMs: performance.now() - t0 };
+  return { paysAtoms, feeAtoms: feeIn + feeOut, steps, crosses, nextSqrtPriceQ64: curSqrt, quoteMs: performance.now() - t0 };
 }
 
 /** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
@@ -1303,10 +1307,10 @@ export function quoteOrderbookLocal(params: {
   limitPriceLamports?: bigint;
   /** Only for simulating depth. Executable orders must consume the full input. */
   allowPartial?: boolean;
-}): { paysAtoms: bigint; crosses: number; quoteMs: number } {
+}): { paysAtoms: bigint; feeAtoms: bigint; lastPrice: bigint; crosses: number; quoteMs: number } {
   const t0 = performance.now();
   const { slots, sellTokens, giveAtoms, feePartsBps, limitPriceLamports } = params;
-  const empty = () => ({ paysAtoms: 0n, crosses: 0, quoteMs: performance.now() - t0 });
+  const empty = () => ({ paysAtoms: 0n, feeAtoms: 0n, lastPrice: 0n, crosses: 0, quoteMs: performance.now() - t0 });
   if (giveAtoms <= 0n || giveAtoms >= AMOUNT_LIMIT || feePartsBps < 0n || feePartsBps > 10_000n) return empty();
   const SCALE = 1_000_000n;
   // If trader is buying tokens (`!sellTokens`), walk `ask === true` from lowest price up.
@@ -1321,8 +1325,9 @@ export function quoteOrderbookLocal(params: {
     });
 
   // fission_lob::take charges the SOL side once, rounding the fee upward.
-  let remIn = sellTokens ? giveAtoms : giveAtoms - poolFee(giveAtoms, feePartsBps);
-  let gross = 0n, crosses = 0;
+  const feeIn = sellTokens ? 0n : poolFee(giveAtoms, feePartsBps);
+  let remIn = giveAtoms - feeIn;
+  let gross = 0n, crosses = 0, lastPrice = 0n;
   for (const s of matching) {
     if (!remIn) break;
     const price = BigInt(s.price), qty = BigInt(s.qty);
@@ -1334,11 +1339,13 @@ export function quoteOrderbookLocal(params: {
     gross += sellTokens ? give * price / SCALE : give === whole ? qty : give * SCALE / price;
     if (gross >= AMOUNT_LIMIT) return empty();
     remIn -= give;
+    lastPrice = price;
     crosses++;
   }
-  const paysAtoms = gross - (sellTokens ? poolFee(gross, feePartsBps) : 0n);
+  const feeOut = sellTokens ? poolFee(gross, feePartsBps) : 0n;
+  const paysAtoms = gross - feeOut;
   if ((!params.allowPartial && remIn !== 0n) || paysAtoms <= 0n) return empty();
-  return { paysAtoms, crosses, quoteMs: performance.now() - t0 };
+  return { paysAtoms, feeAtoms: feeIn + feeOut, lastPrice, crosses, quoteMs: performance.now() - t0 };
 }
 
 /** MarketQuote::Hall puts unposted house offers before the batch's waiting orders.

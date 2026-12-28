@@ -700,6 +700,34 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     assert.equal(mixed.approvals(), 0, "unmatched book address must not inherit another book's l1_proof");
   }
 
+  // The pool is fetched afresh even for a reviewed order. Matching proceeds, every mismatch stops before approval.
+  {
+    const pinned = setup(true, { clmm: "l1_proof", book: "l1_proof" });
+    const quote = { anchor: network.anchor, commitment: "s", slot: "9", asset: "1", feeParts: "30", address: clmmAddr, pays: 50n };
+    for (const changed of [{ anchor: "elsewhere" }, { commitment: "t" }, { slot: "8" }, { asset: "2" }, { feeParts: "31" }, { address: bookAddr }]) {
+      await assert.rejects(pinned.ledger.trade(null, false, 100n, 49n, undefined, { ...quote, ...changed }), /snapshot changed/);
+    }
+    await assert.rejects(pinned.ledger.trade(bookAddr, false, 100n, 49n, undefined, quote), /snapshot changed/);
+    assert.equal(pinned.approvals(), 0);
+    await assert.rejects(pinned.ledger.trade(null, false, 100n, 49n, undefined, quote), /STOP_AFTER_APPROVE/);
+    assert.equal(pinned.approvals(), 1);
+
+    const original = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path === "/markets/quote") return Response.json({ ok: { pays: "51" } });
+      if (path === "/markets") {
+        const m = baseMarkets({ book: "l1_proof" });
+        m.books[0].house = false;
+        return Response.json({ ok: m });
+      }
+      return original(url, init);
+    };
+    await assert.rejects(pinned.ledger.trade(bookAddr, false, 100n, 49n, 10n, { ...quote, address: bookAddr }), /book quote changed/);
+    assert.equal(pinned.approvals(), 1, "even a better listing payout must be reviewed");
+    globalThis.fetch = original;
+  }
+
   // An l1_proof venue proceeds to wallet.approve on proved: true (and unproved proceeds when dev override is set).
   const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "unproved", contract: "unproved" });
   await allowed.ledger.trade(null, false, 100n, 1n).catch(() => {});
