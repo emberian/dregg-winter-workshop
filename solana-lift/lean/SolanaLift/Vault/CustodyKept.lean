@@ -29,7 +29,7 @@ def Pages (H : Comp) (Q : Asked) (post : Dg) (t : L2State) (table : Table) : Pro
     p.record = enc e.1 e.2 ∧ p.done = table.done ∧ p.registry = table.registry ∧
     p.counts = table.counts ∧ p.sums = table.sums ∧ p.Shows H Q post
 
-private theorem pages {H : Comp} {Q : Asked} (nb : ¬ Broken H Q)
+theorem pages {H : Comp} {Q : Asked} (nb : ¬ Broken H Q)
     {post : Dg} {t : L2State} {table : Table} (kt : Book.Kept H Q t) (root : rootOf H t = post)
     (h : table.Has H Q t) : Pages H Q post t table := by
   intro e he
