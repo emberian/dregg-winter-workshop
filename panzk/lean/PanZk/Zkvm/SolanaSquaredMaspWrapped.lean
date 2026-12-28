@@ -288,8 +288,8 @@ private theorem closing_compatible : Compatible Closing.closingBook := by
   -- Check every region after the verifier, including new closing lanes.
   refine extra (b := Closing.closingBook)
     (Closing.closingBook.srcs.drop TransparentMachine.machineBook.srcs.length) ?_ ?_
-  · simp only [Closing.closingBook, List.drop_left]
-  · simp only [Closing.closingBook, List.drop_left, List.forall_mem_cons,
+  · simp only [Closing.closingBook, Closing.closingBookOf, List.drop_left]
+  · simp only [Closing.closingBook, Closing.closingBookOf, List.drop_left, List.forall_mem_cons,
       List.not_mem_nil, false_implies, implies_true, and_true]
     repeat' first | exact typed | apply And.intro
 

@@ -21,11 +21,12 @@
 //! * `rights`: `verifier/rights`, the claims of a transaction that moves bearer rights;
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
+//! * `closing-root` and `closing-root-key`: the same two of `solana_squared_l1/closing`, a closing that L1 checks itself. They read `solana_squared_closing_root.semstate`;
 //!
 //! * `micro`, `small`: the two smaller custody rooms under `last_proof/<room>`, with the same custody output layout.
 //! * `custody`: `last_proof/custody`, the room of the custody vault's batches on the last proof's wire, which `ssq-lastproof-emit <dir> custody` reads.
 //!
-//! These but `orders`, `rights`, `fold`, `keys`, `root`, `root-key`, `micro`, `small` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `orders`, `rights`, `fold`, `keys`, `root`, `root-key`, `closing-root`, `closing-root-key`, `micro`, `small` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -123,6 +124,19 @@ fn run() -> Result<(), Failed> {
                 let rooms = sem_vm.join("solana_squared_l1");
                 let key = fold::FoldBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, fold::ROOT)?)?;
                 std::fs::write(rooms.join(fold::ROOT).join(fold::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+            "closing-root" => {
+                let sem_vm = artifacts.join("sem_vm");
+                let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
+                let root = closing::ClosingBook::read_root(&sem_vm, &keys)?;
+                write(&format!("solana_squared_l1/{}", closing::root::ROOT), &mut || Ok(root.root_shape_files(&keys)?))?;
+            }
+            "closing-root-key" => {
+                let sem_vm = artifacts.join("sem_vm");
+                let keys = fold::Keys::read(&sem_vm.join("verifier"))?;
+                let rooms = sem_vm.join("solana_squared_l1");
+                let key = closing::ClosingBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, closing::root::ROOT)?)?;
+                std::fs::write(rooms.join(closing::root::ROOT).join(fold::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
             }
             "venues" => venues()?,
             "l1" => {

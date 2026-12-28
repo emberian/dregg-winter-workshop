@@ -490,12 +490,12 @@ def doneProg : SemM (W .u64) := do
 
 /-! ## The entry -/
 
-/-- The entry: carried are the root before, the instance and the hash of the keys. The heap starts as that of a fold of one child
+/-- The entry: carried are the root before, the instance and the hash of the keys unless it is `fixed`. The heap starts as that of a fold of one child
 does, with cell `1` for where the claims' records are. The outputs are the child's with the digest of the claims left. -/
-def closingProg : SemM (W .u64) := do
+def closingProgOf (fixed : Option Dg) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let inst : DW := dwAt 6
-  let keys : DW := dwAt 10
+  let keys ← keysM fixed
   let zero ← constW 0#64
   let z : DW := ⟨zero, zero, zero, zero⟩
   let bound ← constW (BitVec.ofNat 64 actsBound)
@@ -532,7 +532,7 @@ def closingProg : SemM (W .u64) := do
 
 /-! ## The book -/
 
-def entrySrc : SemSrc := SemM.regionC entryId "ssq_closing" 1 12 closingProg
+def entrySrcOf (fixed : Option Dg) : SemSrc := SemM.regionC entryId "ssq_closing" 1 (carried fixed) (closingProgOf fixed)
 def chainSrc : SemSrc := SemM.regionC chainId "ssq_fold_chain" 1 8 (chainProg chainId)
 def enteredSrc : SemSrc := SemM.regionC enteredId "ssq_below_entered" 1 5 enteredProg
 def exitedSrc : SemSrc := SemM.regionC exitedId "ssq_below_exited" 1 14 exitedProg
@@ -546,16 +546,26 @@ def rightsSrc : SemSrc := SemM.regionC rightsId "ssq_claims_rights" 1 20 rightsP
 def executedSrc : SemSrc := SemM.regionC rSbpfEvidence "ssq_claims_executed" 1 20 (sbpfEvidenceProg takenM nextM)
 def pairedSrc : SemSrc := SemM.regionC pairedId "ssq_claim_paired" 1 20 pairedProg
 
-/-- The book. The hash of its keys is in its statement, as in a fold's. -/
-def closingBook : SemBook :=
-  { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc, executedSrc, pairedSrc] }
+/-- The book. With no `fixed` keys their hash is in its statement, as in a fold's, and it can be a child. With them fixed its statement is a batch's, word for word, and it is
+no child of anything: Solana checks that one, and a batch whose last claims it takes in needs no root over it. -/
+def closingBookOf (fixed : Option Dg) : SemBook :=
+  { name := if fixed.isSome then "solana_squared_closing_root" else "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrcOf fixed, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc, executedSrc, pairedSrc] }
 
-/-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
+/-- The book of the closings that other proofs take in. -/
+abbrev closingBook : SemBook := closingBookOf none
+
+/-- `ssq-closing-emit <dir>`: `solana_squared_closing`. `ssq-closing-emit <dir> <four words>`: `solana_squared_closing_root`, whose keys hash to the words. -/
 def main (args : List String) : IO Unit := do
-  let [dir] := args | throw (IO.userError "usage: ssq-closing-emit <dir>")
-  writeBook dir "solana_squared_closing" closingBook (foldAbi none)
+  let bad {α : Type} : IO α := throw (IO.userError "usage: ssq-closing-emit <dir> [<four words of the keys' hash>]")
+  let dir :: keys := args | bad
+  match keys.mapM String.toNat? with
+  | some [] => writeBook dir "solana_squared_closing" closingBook (foldAbi none)
+  | some [a, b, c, d] =>
+    let k := some ⟨BitVec.ofNat 64 a, BitVec.ofNat 64 b, BitVec.ofNat 64 c, BitVec.ofNat 64 d⟩
+    writeBook dir "solana_squared_closing_root" (closingBookOf k) (foldAbi k)
+  | _ => bad
 
-#assert_std_axioms leftProg provedProg boundProg tradedProg rightsProg pairedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
+#assert_std_axioms leftProg provedProg boundProg tradedProg rightsProg pairedProg doneProg enteredProg exitedProg belowProg closingProgOf closingBookOf main
 
 end PanZk.Zkvm.SolanaSquared.Closing

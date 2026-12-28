@@ -148,11 +148,11 @@ set_option maxHeartbeats 1000000 in
 theorem closingCompatible : BoundStateTrace.Compatible closingBook := by
   let xs := closingBook.srcs.drop TransparentMachine.machineBook.srcs.length
   have good : ∀ s ∈ xs, UnitRegion s := by
-    simp only [xs, closingBook, List.drop_left, List.forall_mem_cons, List.not_mem_nil,
+    simp only [xs, closingBook, closingBookOf, List.drop_left, List.forall_mem_cons, List.not_mem_nil,
       false_implies, implies_true, and_true]
     repeat' first | exact typed | apply And.intro
   refine BoundStateTrace.compatible_of xs ?_ ?_ ?_
-  · simp only [xs, closingBook, List.drop_left]
+  · simp only [xs, closingBook, closingBookOf, List.drop_left]
   · exact List.all_eq_true.mpr fun s hs => (good s hs).1
   · refine List.all_eq_true.mpr fun s hs => ?_
     rw [(good s hs).2]

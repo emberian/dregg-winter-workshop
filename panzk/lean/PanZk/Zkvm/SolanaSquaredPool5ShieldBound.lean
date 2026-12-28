@@ -60,11 +60,11 @@ theorem compatible : Compatible book :=
 private theorem closing_compatible : Compatible Closing.closingBook := by
   let extra := Closing.closingBook.srcs.drop TransparentMachine.machineBook.srcs.length
   have good : ∀ s ∈ extra, s.ops.all rowless = true ∧ s.cost = 1 := by
-    simp only [extra, Closing.closingBook, List.drop_left, List.forall_mem_cons,
+    simp only [extra, Closing.closingBook, Closing.closingBookOf, List.drop_left, List.forall_mem_cons,
       List.not_mem_nil, false_implies, implies_true, and_true]
     repeat' first | exact typed _ _ _ _ | apply And.intro
   refine compatible_of extra ?_ (List.all_eq_true.mpr fun s hs => (good s hs).1) ?_
-  · simp only [extra, Closing.closingBook, List.drop_left]
+  · simp only [extra, Closing.closingBook, Closing.closingBookOf, List.drop_left]
   · refine List.all_eq_true.mpr fun s hs => ?_
     rw [(good s hs).2]
     decide

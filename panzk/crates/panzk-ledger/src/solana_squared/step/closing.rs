@@ -37,6 +37,7 @@ pub mod masp;
 pub mod payword;
 pub mod pool5_shield;
 pub mod reverse_order;
+pub mod root;
 pub mod shielded;
 
 use dsig_binfield::{BinZkProfile, Destination};
@@ -275,9 +276,11 @@ impl Shown<'_> {
     }
 }
 
-/// The program, whose keys' digest is in its statement ([`closing_book`]). L1 settles by a root over such a proof ([`super::fold::FoldBook::read_root`]).
+/// The program, whose keys' digest is in its statement ([`closing_book`]) or, for L1 to check it, in the program ([`ClosingBook::read_root`]). L1 settles by the second, or by a root
+/// over the first ([`super::fold::FoldBook::read_root`]).
 pub struct ClosingBook {
     program: SemVmProgram,
+    fixed: Option<Root>,
 }
 
 /// A batch, or a span of them, proved with the proofs of its claims.
@@ -302,7 +305,7 @@ pub fn closing_book() -> &'static ClosingBook {
             room().activations.len(),
             "stale closing program, refresh the closing book and verifier descriptors"
         );
-        ClosingBook { program }
+        ClosingBook { program, fixed: None }
     })
 }
 
@@ -471,12 +474,14 @@ impl ClosingBook {
     }
 
     fn execute(&self, inst: &Root, keys: &Root, pre: Root, heap: Vec<u64>) -> Result<SemExecution, SemVmError> {
-        self.program.execute_with_args(ENTRY, 0, 0, [*inst, *keys].as_flattened(), FUEL, pre, heap)
+        let args = [*inst, *keys];
+        let args = if self.fixed.is_some() { &args[..1] } else { &args[..] };
+        self.program.execute_with_args(ENTRY, 0, 0, args.as_flattened(), FUEL, pre, heap)
     }
 
     /// Wrap a decoded closing state book directly (e.g., an emitted test book).
     pub fn from_program(program: SemVmProgram) -> Self {
-        Self { program }
+        Self { program, fixed: None }
     }
 
     /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.

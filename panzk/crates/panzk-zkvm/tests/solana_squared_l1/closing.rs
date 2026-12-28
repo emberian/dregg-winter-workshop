@@ -126,47 +126,60 @@ fn settle_market(venue: &str, seeds: [u8; 2]) {
     };
     let (child, after) = b.prove_child("open", [63; 32]).unwrap();
     let kids = t.elapsed();
+    let shown = [Shown::Traded(&order_legs, &last, &leg)];
     let t = Instant::now();
-    let all = closing_book().prove_child(&inst, &keys, &child, &[Shown::Traded(&order_legs, &last, &leg)], [66; 32]).unwrap();
+    let all = closing_book().prove_child(&inst, &keys, &child, &shown, [66; 32]).unwrap();
     let closed = t.elapsed();
     let t = Instant::now();
     let proof = root.prove_l1(&inst, &keys, &all, Opening1::EVERYDAY, [64; 32]).unwrap();
-    let proved = t.elapsed();
+    println!("{venue}: the proofs of the batch, the orders and the market in {kids:.1?}; a closing in {closed:.1?} and a root over it in {:.1?}", t.elapsed());
     let left = root.prove_l1(&inst, &keys, &child, Opening1::EVERYDAY, [65; 32]).unwrap();
+    let mut ways = vec![("a root over the closing", fold::ROOT, proof, left)];
+    // The closing with its keys in it is what L1 checks, and no root is made.
+    if venue == closing::MARKET {
+        let direct = closing::ClosingBook::read_root(sem_vm, &keys).unwrap();
+        assert!(closing_book().prove_l1(&inst, &keys, &child, &shown, Opening1::EVERYDAY, [67; 32]).is_err(), "a closing that carries its keys is no proof for L1");
+        let t = Instant::now();
+        let proof = direct.prove_l1(&inst, &keys, &child, &shown, Opening1::EVERYDAY, [67; 32]).unwrap();
+        println!("{venue}: the closing alone, for L1, in {:.1?}", t.elapsed());
+        let left = direct.prove_l1(&inst, &keys, &child, &[Shown::Left; 3], Opening1::EVERYDAY, [68; 32]).unwrap();
+        ways.push(("the closing itself", closing::root::ROOT, proof, left));
+    }
+    for (what, room, proof, left) in ways {
+        let programs = room_programs(room);
+        let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+        let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
+        l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+        l.deposit(pool.lamports, MARKET);
+        l.deposit(5_000_000, A);
+        let key = l.seal(&proof, &programs);
+        assert_eq!(key.digest, digest);
+        let above = [Exit::pay(bob, 1_000_000)];
+        // The same batch with its claims left: the proof is good, and L1 asks for what establishes them.
+        let words = left.words().unwrap();
+        let (check, _) = l.upload(&key, &words, 91);
+        l.check(&key, check, &words).unwrap();
+        assert_eq!(l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
 
-    let programs = room_programs(fold::ROOT);
-    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
-    let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
-    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    l.deposit(pool.lamports, MARKET);
-    l.deposit(5_000_000, A);
-    let key = l.seal(&proof, &programs);
-    assert_eq!(key.digest, digest);
-    let above = [Exit::pay(bob, 1_000_000)];
-    // The same batch with its claims left: the proof is good, and L1 asks for what establishes them.
-    let words = left.words().unwrap();
-    let (check, _) = l.upload(&key, &words, 91);
-    l.check(&key, check, &words).unwrap();
-    assert_eq!(l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
-
-    let words = proof.words().unwrap();
-    let bad = changed(&key.words, &programs.book, &words, words.len() - 2);
-    let (mutated, _) = l.upload(&key, &bad, 93);
-    assert!(refused_by(l.check(&key, mutated, &bad), Unchecked::Root));
-    let (check, opened) = l.upload(&key, &words, 92);
-    let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
-    assert!(checked.most <= CRANK_LIMIT as u64);
-    let told = l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap();
-    let good = header_of(&l, &genesis, after.commitment(), &above);
-    let mut settled = Spent::default();
-    settled.add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check])).unwrap();
-    l.claim(&good, &above, 0, 1_000_000).unwrap();
-    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
-    println!(
-        "a market with two traders: the three proofs in {kids:.1?}, one of them in {closed:.1?}, the root in {proved:.1?}, {} bytes; {} units in {} transactions ({} written, {program} in the program, {weight} in the ring switch's weight, {openings} in the openings, at most {} a call; {} told, {} settled); a key of {} bytes",
-        8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1,
-        opened.units, checked.most, told.units, settled.units, 8 * key.words.len()
-    );
+        let words = proof.words().unwrap();
+        let bad = changed(&key.words, &programs.book, &words, words.len() - 2);
+        let (mutated, _) = l.upload(&key, &bad, 93);
+        assert!(refused_by(l.check(&key, mutated, &bad), Unchecked::Root));
+        let (check, opened) = l.upload(&key, &words, 92);
+        let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
+        assert!(checked.most <= CRANK_LIMIT as u64);
+        let told = l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap();
+        let good = header_of(&l, &genesis, after.commitment(), &above);
+        let mut settled = Spent::default();
+        settled.add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check])).unwrap();
+        l.claim(&good, &above, 0, 1_000_000).unwrap();
+        assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(1_000_000));
+        println!(
+            "{venue}, by {what}: {} bytes; {} units in {} transactions ({} written, {program} in the program, {weight} in the ring switch's weight, {openings} in the openings, the most in one {}, {} telling, {} settling); the key {} bytes",
+            8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1,
+            opened.units, checked.most, told.units, settled.units, 8 * key.words.len()
+        );
+    }
 }
 
 #[test]

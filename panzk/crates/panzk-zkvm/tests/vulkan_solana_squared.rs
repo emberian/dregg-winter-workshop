@@ -181,3 +181,42 @@ fn a_hiding_batch_made_on_the_gpu_is_taken() {
     assert!(check(&from, Crossing::value(WHO[0], 1_000_000)).is_err(), "a deposit that names nobody to go back to is refused");
     assert!(check(&[from[0] ^ 1, from[1], from[2], from[3]], entry(1_000_000)).is_err(), "another ledger is refused");
 }
+
+/// The root that L1 settles by, over a batch's own proof and over a closing's: the CPU's bytes, whichever makes it.
+#[test]
+fn a_root_has_the_cpu_bytes() {
+    use panzk_zkvm::solana_squared::step::closing::{Shown, closing_book};
+    use panzk_zkvm::solana_squared::step::fold::{Child, FoldBook, Keys as FoldKeys, room};
+    let Some(gpu) = gpu("a_root") else { return };
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let keys = FoldKeys::read(&sem_vm.join("verifier")).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
+    let timed = |what: &str, f: &dyn Fn() -> Child| {
+        let t = Instant::now();
+        let cpu = f();
+        let cpu_time = t.elapsed();
+        let t = Instant::now();
+        let (made, _) = try_with_gpu(&gpu.client(), f).expect("a GPU scope");
+        eprintln!("[{what}] CPU {cpu_time:.2?} | GPU {:.2?}", t.elapsed());
+        assert!(made.to_bytes() == cpu.to_bytes(), "{what}: the GPU's proof bytes differ");
+        cpu
+    };
+    let batch = timed("a batch of the room open", &|| filled(&room("open").unwrap()).1.prove_child("open", [5; 32]).unwrap().0);
+    // Its table of 2^32 bits is more than a card of 12 GB takes.
+    let closed = closing_book().prove_child(&INST, &keys, &batch, &vec![Shown::Left; batch.claims.len()], [6; 32]).unwrap();
+    for (what, child) in [("a batch", &batch), ("a closing", &closed)] {
+        let prove = || {
+            let t = Instant::now();
+            (root.prove_l1(&INST, &keys, child, Opening1::EVERYDAY, [7; 32]).unwrap(), t.elapsed())
+        };
+        let (cpu, cpu_time) = prove();
+        let ((first, cold), stats) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
+        let ((again, warm), _) = try_with_gpu(&gpu.client(), prove).expect("a GPU scope");
+        eprintln!("[a root over {what}] CPU {cpu_time:.2?} | GPU {cold:.2?}, then {warm:.2?} | {stats:?}");
+        on_the_device(&stats);
+        for p in [&first, &again] {
+            assert!(p.statement == cpu.statement && p.proof.to_bytes() == cpu.proof.to_bytes(), "a root over {what}: the GPU's proof bytes differ");
+            p.verify().expect("the receiver takes the GPU's root");
+        }
+    }
+}

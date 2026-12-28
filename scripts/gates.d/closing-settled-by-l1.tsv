@@ -1,0 +1,2 @@
+closing-settled-by-l1	panzk-ledger	lib	-	closing::root::tests::half_a_closing_holds_a_batch_and_its_market	light	-	-
+closing-settled-by-l1	panzk-zkvm	test:vulkan_solana_squared	vulkan	a_root_has_the_cpu_bytes	heavy	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1 --nocapture

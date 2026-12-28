@@ -150,7 +150,7 @@ impl Programs {
     /// The room of the book of `name` that has every circuit any of the book's rooms has.
     fn whole(name: &str) -> &str {
         match name {
-            super::l1_floor::ROOM | super::fold::ROOT | super::l1_wallet::ROOM => name,
+            super::l1_floor::ROOM | super::fold::ROOT | super::closing::root::ROOT | super::l1_wallet::ROOM => name,
             "panel" | super::closed::mosaic::ROOM => name,
             _ if super::closed::ROOMS.iter().any(|r| r.0 == name) => "keyed",
             _ => "claims",
