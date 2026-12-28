@@ -1368,6 +1368,25 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Keep all three pieces of admission evidence together even on a light
+/// client whose certified head is behind the producer. Old producers had
+/// no Flow field. An explicit null is different from an absent field.
+fn next_proposal(status: &Value) -> Option<Value> {
+    let seq = status.get("next_seq")?.as_u64()?.to_string();
+    let slot = status.get("next_slot")?.as_u64()?.to_string();
+    let mut next = json!({ "seq": seq, "slot": slot, "sealed_round": status.get("sealed_round") });
+    if let Some(window) = status.get("flow_window") {
+        // A stale window must not disable unrelated transfers or turn into
+        // permission for a private order by looking like an older producer.
+        next["flow_window"] = if window.get("next_seq").and_then(Value::as_str) == Some(seq.as_str()) {
+            window.clone()
+        } else {
+            Value::Null
+        };
+    }
+    Some(next)
+}
+
 impl Server {
     async fn ask(&self, req: RpcRequest) -> Result<RpcResponse, Reply> {
         let (reply, got) = oneshot::channel();
@@ -1404,17 +1423,8 @@ impl Server {
         } else {
             self.status().await.ok()
         };
-        let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
-        match (number("next_seq"), number("next_slot")) {
-            (Some(seq), Some(slot)) => {
-                // Forward the same producer's decision for this proposal. A
-                // light client's certified head may be several batches behind.
-                let mut next = json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) });
-                if let Some(window) = status.as_ref().and_then(|s| s.get("flow_window")) {
-                    next["flow_window"] = window.clone();
-                }
-                answer(RpcResponse::Ok(next))
-            }
+        match status.as_ref().and_then(next_proposal) {
+            Some(next) => answer(RpcResponse::Ok(next)),
             _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
         }
     }
@@ -3113,6 +3123,28 @@ pub async fn run_with_payments(open: OpenPayments, role_cfg: RoleConfig, manifes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_proposal_keeps_private_refusal_on_the_producers_sequence() {
+        let mut status = json!({
+            "certified_seq": 61, "next_seq": 79, "next_slot": 9007199254740993u64,
+            "sealed_round": {"batch": 79}, "l1_seq": 12,
+        });
+        assert_eq!(next_proposal(&status).unwrap(), json!({
+            "seq":"79", "slot":"9007199254740993", "sealed_round":{"batch":79},
+        }));
+        status["flow_window"] = json!({"first":"0", "end_exclusive":"64",
+            "next_seq":"79", "covered":false, "refused":crate::inputs::NO_PAD});
+        let next = next_proposal(&status).unwrap();
+        assert_eq!(next["flow_window"], status["flow_window"]);
+        assert!(next.get("l1_seq").is_none());
+        status["next_seq"] = json!(80);
+        let later = next_proposal(&status).unwrap();
+        assert_eq!(later["seq"], "80");
+        assert_eq!(later.get("flow_window"), Some(&Value::Null));
+        status["next_seq"] = Value::Null;
+        assert!(next_proposal(&status).is_none());
+    }
 
     #[test]
     fn prover_progress_retries_a_full_queue_only_on_more_work() {
