@@ -532,7 +532,7 @@ class Shares(unittest.TestCase):
         jobs = [{"name": "red", "outputs": "r"}, {"name": "good", "outputs": "g"}]
         for have, want in (({"g"}, "E"), (set(), None)):
             with tempfile.TemporaryDirectory() as d, patch.object(I, "ARTS", Path(d)), patch.object(I, "parse_jobs", return_value=jobs), \
-                    patch.object(I.registries, "at", return_value=""), patch.dict(I.S, {"emitted": {"commit": "E", "failed": ["red"]}, "emit": {}}):
+                    patch.object(I.registries, "at", return_value=""), patch.object(I, "ensure"), patch.dict(I.S, {"emitted": {"commit": "E", "failed": ["red"]}, "emit": {}}):
                 for f in have:
                     (Path(d) / f).touch()
                 self.assertEqual(I.whole("P"), want)

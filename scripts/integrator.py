@@ -2239,6 +2239,8 @@ def whole(pick):
     # Without the files of a few red jobs, as the batches: the live custody test, of a feature set, had no run for hours for two red recorders (2026-12-27).
     e = S["emitted"]
     red = {*S["emit"], *e.get("failed", ())} if e else set()
+    if e:
+        ensure(e["commit"])                      # hbox's mirror is shallow
     return e["commit"] if e and len(red) < FEW and not lacks(e["commit"], red) else None
 
 
