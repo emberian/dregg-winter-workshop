@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Node reports outside the account tree. Never allocate a single-use ticket to inspect its slab.
 import { For, Match, Show, Switch, createMemo, createResource } from "solid-js";
-import { type Chain, asked } from "../../chain";
+import { type Chain, type Round, asked } from "../../chain";
 import { base58, count, said, some } from "../../format";
 import { type RecordSpan, chainHeads, ticketSlabs } from "../../objects";
 import { Copy, Facts, Panel, type Fact } from "../../ui";
@@ -15,6 +15,14 @@ export function Envelopes(p: Page) {
   const { chain } = p;
   const pin = () => chain.network()?.tickets;
   const stock = () => chain.status()?.ticket_slabs;
+  // Only the sealed-orders view needs the producer's live round. Refresh on
+  // each status update and keep a previous network's answer off this page.
+  const [round] = createResource(() => chain.status()?.sealed && { network: chain.network() },
+    async ({ network }) => ({
+      network,
+      now: await asked<{ sealed_round: Round | null }>(chain.node(), "/next").then(n => n.sealed_round, () => null),
+    }));
+  const current = () => round.latest?.network === chain.network() ? round.latest?.now : undefined;
   const slabs = createMemo(() => ticketSlabs(chain.status(), !!pin()));
   const orders = () => chain.state()?.window ?? [];
   const selected = () => slabs().find(s => p.at === "slab/" + s.slab);
@@ -75,7 +83,7 @@ export function Envelopes(p: Page) {
       </Panel>
     </Show>
     <Show when={chain.status()?.sealed} fallback={<p class="empty">This node has no slot order data.</p>}>
-      {s => <SealedOrders chain={chain} of={s()} now={chain.round()} many={!!chain.producers()} />}
+      {s => <SealedOrders chain={chain} of={s()} now={current()} many={!!chain.producers()} />}
     </Show>
     <Reference chain={chain} paths={["/status", "/next", "/state", "/network", ...(pin() ? ["/manifest"] : [])]}>
       <BookScope />

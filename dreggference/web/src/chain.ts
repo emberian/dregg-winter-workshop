@@ -125,7 +125,7 @@ export function createChain() {
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<State>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
-  const [seen, setSeen] = createSignal<readonly Seen[]>([]), [round, setRound] = createSignal<Round | null>();
+  const [seen, setSeen] = createSignal<readonly Seen[]>([]);
   /** Seconds a batch takes to settle, as this page saw it last. */
   const [pace, setPace] = createSignal(SETTLES);
   /** Whether the network of this page's own server is a new one since this browser was here last, and no account was opened on it from here yet. */
@@ -166,8 +166,6 @@ export function createChain() {
     }
     setStatus(s);
     if (s.vault) void keep(n, mine, s.vault.seq, headers.get("X-Solana2-Exit") === "1");
-    // The node asks a producer for this. When none answers, the rest is still there.
-    if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
     // A failed opening changes window[].shut, and arriving beacon secrets flip a cut agent from waiting to "crank", without advancing the certified batch.
     const sameBatch = s.certified_seq === null ? !!state() : state()?.batches === String(s.certified_seq + 1);
     const awaitingBeacon = !!state()?.agents?.some(a => a.cut && a.next !== "crank" && a.next !== "pass");
@@ -220,7 +218,7 @@ export function createChain() {
     update(() => {
       setUrl(at); setUnsupported(false); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
       setNetwork(undefined); setAgentBeacon(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
-      setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
+      setLight(undefined); setSeen([]); setPace(SETTLES);
       setSavedExit(undefined); setExitProblem(undefined);
     });
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
@@ -341,7 +339,7 @@ export function createChain() {
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
-    url, link, network, agentBeacon, transport, status, state, light, seen, stranger, restarted, round, batch, savedExit, exitProblem,
+    url, link, network, agentBeacon, transport, status, state, light, seen, stranger, restarted, batch, savedExit, exitProblem,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),
