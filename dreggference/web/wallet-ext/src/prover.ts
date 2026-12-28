@@ -91,6 +91,23 @@ export async function frameMove(job: Uint8Array, circuit = "move.words.slbc", or
   return input;
 }
 
+/** Both page workers receive a raw move from the wallet. Attach the public
+ * circuit before dispatch, then clear both copies of the private witness. */
+export async function withProvingInput<T>(
+  job: Uint8Array, words: readonly [string, string], use: (input: Uint8Array) => Promise<T>,
+): Promise<T> {
+  let input = job;
+  try {
+    if (isMoveJob(job)) input = await frameMove(job, ...words);
+    return await use(input);
+  } catch (e) {
+    throw e instanceof WebAssembly.RuntimeError ? new Error(STOPPED) : e;
+  } finally {
+    if (input !== job && input.byteLength) input.fill(0);
+    if (job.byteLength) job.fill(0);
+  }
+}
+
 /** Zero a WebAssembly instance's linear memory before dropping it (e.g. after a `panic = "abort"` trap or wallet lock). */
 export function wipeMemory(memory: WebAssembly.Memory | undefined): void {
   if (!memory) return;

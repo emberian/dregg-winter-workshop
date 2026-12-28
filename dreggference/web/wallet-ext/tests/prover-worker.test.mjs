@@ -637,3 +637,45 @@ test("Studio workers frame the Move witness once and load only the two public fi
     await run.close();
   } finally { globalThis.fetch = original; }
 });
+
+test("page workers give the art prover the bound move and clear both witness buffers", async () => {
+  const { withProvingInput, STOPPED, moduleOf } = await import("../src/prover.ts");
+  const files = ["public/circuit.slbc", "public/order.slrn"];
+  const original = globalThis.fetch, calls = [];
+  const raw = () => new TextEncoder().encode("DRGAJOB1private");
+  try {
+    globalThis.fetch = async name => {
+      calls.push(name);
+      return new Response(Uint8Array.of(name === files[0] ? 2 : 3));
+    };
+    const expected = Uint8Array.of(
+      ...new TextEncoder().encode("DRGAJBW1"), 15,0,0,0,...raw(), 1,0,0,0,2, 1,0,0,0,3,
+    );
+    for (const fail of ["", "refusal", "trap"]) {
+      const job = raw();
+      let used;
+      const result = withProvingInput(job, files, async input => {
+        used = input;
+        await Promise.resolve();
+        assert.deepEqual(input, expected);
+        assert.equal(moduleOf(input, { pieces: "art" }), "art");
+        if (fail === "trap") throw new WebAssembly.RuntimeError("unreachable");
+        if (fail) throw new Error("refused by prover");
+        return 42;
+      });
+      if (fail === "trap") await assert.rejects(result, e => e.message === STOPPED);
+      else if (fail) await assert.rejects(result, /refused by prover/);
+      else assert.equal(await result, 42);
+      assert.deepEqual(calls.splice(0), files);
+      assert.ok(job.every(b => b === 0) && used.every(b => b === 0));
+    }
+    for (const job of [expected, new TextEncoder().encode("DRGNV2J1name")]) {
+      await withProvingInput(job, files, async input => assert.equal(input, job));
+      assert.equal(calls.length, 0);
+    }
+    const job = raw();
+    globalThis.fetch = async () => new Response(null, { status: 404 });
+    await assert.rejects(withProvingInput(job, files, async () => assert.fail()), /did not load/);
+    assert.ok(job.every(b => b === 0));
+  } finally { globalThis.fetch = original; }
+});

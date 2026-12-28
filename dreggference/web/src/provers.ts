@@ -11,6 +11,10 @@ import namesModule from "./wasm/names.wasm?url";
 import namesThreads from "./wasm/names.threads.wasm?url";
 import proverModule from "./wasm/prover.wasm?url";
 import proverThreads from "./wasm/prover.threads.wasm?url";
+import moveslbc from "../../../panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.words.slbc?url";
+import moveslrn from "../../../panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.words.slrn?url";
+
+export const moveWords = [moveslbc, moveslrn] as const;
 
 export const provers: Record<"spends" | "credentials" | "names" | "pieces" | "escape", Built> = {
   spends: { one: proverModule, threads: proverThreads },

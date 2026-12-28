@@ -3,12 +3,12 @@
 // spends and credentials from when the page is idle. After a proof it tells the page what the proof ran on, and nothing of what it was.
 import { openDirectory, proveRegistration, type WalletRequest } from "./lib/naming_client";
 import { serveClerk, type StartClerk } from "../wallet-ext/src/clerk-host";
-import { answered, type Exports, moduleOf, type Prove } from "../wallet-ext/src/prover";
+import { answered, type Exports, moduleOf, type Prove, withProvingInput } from "../wallet-ext/src/prover";
 import type { Proving, Ran } from "../webgpu-prover/plan";
 import { Desk } from "../wallet-ext/src/module";
 import { alone, closeWarmSessions, compiled, prewarm, run, timed } from "../webgpu-prover/run";
 import passkeyModule from "../../../panzk/docs/panzk_passkey.wasm?url";
-import { provers } from "./provers";
+import { moveWords, provers } from "./provers";
 
 self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
   self.onmessage = null;
@@ -20,15 +20,18 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
     let ran: Ran | null = null;
     tell({ proving: true });
     try {
-      const module = moduleOf(job, provers);
-      const all = module === provers.names ? await proveRegistration(job, data.stopped) : await run(await compiled(module), data.stopped, (exports, used) => timed(used, () => {
-        const x = exports as unknown as Exports;
-        if (used.gpu) x.ssq_gpu();
-        return answered(x, job);
-      }), true, { stopped: data.stopped });
+      const all = await withProvingInput(job, moveWords, async input => {
+        const module = moduleOf(input, provers);
+        if (module === provers.names) return proveRegistration(input, data.stopped);
+        return run(await compiled(module), data.stopped, (exports, used) => timed(used, () => {
+          const x = exports as unknown as Exports;
+          if (used.gpu) x.ssq_gpu();
+          return answered(x, input);
+        }), true, { stopped: data.stopped });
+      });
       ran = all.ran;
       return all.made;
-    } finally { if (job.byteLength) job.fill(0); tell({ proving: false, ran }); }
+    } finally { tell({ proving: false, ran }); }
   }, {
     prewarm: (kind: "spends" | "credentials" | "names" | "pieces" | "escape" = "spends") =>
       prewarm(provers[kind], { stopped: data.stopped }).then(() => {}),

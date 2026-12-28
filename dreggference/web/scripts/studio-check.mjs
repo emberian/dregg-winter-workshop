@@ -256,7 +256,7 @@ try {
   // --- To ana, by her name ---
   const moved = await watchPiece(ben, "studioMove");
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
-  await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
+  await ben.shows(ben.page.getByText("Kept private", { exact: true }), "the piece to be hers"); await ben.shot("5-gave-it");
   await ana.go("apps/studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");
   nowhere(ben, [seed, name]);
   await moved();
