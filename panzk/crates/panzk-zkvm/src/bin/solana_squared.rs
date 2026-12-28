@@ -11,7 +11,10 @@ use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::samasika::{Block, Preconf};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::devnet::{BOND, Devnet, Dregg, LEASE_SLOTS, Slash};
+use panzk_zkvm::solana_squared::batch::publish;
+use panzk_zkvm::solana_squared::devnet::{BOND, Devnet, Dregg, LEASE_SLOTS, Slash, prove_step};
+use panzk_zkvm::solana_squared::step::Batch;
+use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::self_upgrade::{self, Candidates, Operator, hex};
 use panzk_zkvm::solana_squared::lifecycle;
 
@@ -21,9 +24,9 @@ dsig_field::huge_pages_allocator!();
 const USAGE: &str = "usage: solana_squared <demo | self-upgrade | slash-demo> [--gpu] [--root DIR] [--program SO] [--certs DIR]
 
   demo          an instance's life: deposit, transfers, a post-quantum wallet, a child under a language
-                model's gate, settlement by committee and by proof on L1, exits, a light client
+                model's gate checked by the committee, proof-settled balances on L1, exits, a light client
   self-upgrade  a treasury replaces its own verifier key by a .zolean proof; the upgrades that must fail do
-  slash-demo    the court on L1 takes an operator's bond for two promises, a broken one and a lapsed lease
+  slash-demo    L1 slashes conflicting blocks and promises and a broken promise. Absence keeps the bond.
 
   --gpu         prove on the Vulkan device (a build with --features vulkan); a device that fails ends the run
   --root DIR    the workshop's checkout (default: WORKSHOP_ROOT, or where this was built)
@@ -97,7 +100,7 @@ fn upgrade(so: &[u8], o: &Options) -> Result<(), String> {
         let made = c.proving.map_or("kept".into(), |t| format!("proved in {t:.1?}"));
         println!("  {what:<36} {:>9} B  {made}", c.cert.len());
     }
-    let r = self_upgrade::run(so, &o.root.join("panzk/crates/panzk-zkvm/artifacts"), &c, &mut say)?;
+    let r = self_upgrade::run_kept(so, &o.root.join("panzk/crates/panzk-zkvm/artifacts"), &c, Some(&o.certs), &mut say)?;
     let last = r.steps.last().ok_or("no batch")?;
     println!("\nthe treasury's key went from {} to {}", hex(&r.keys[0][..8]), hex(&r.keys[1][..8]));
     println!("its floor is still {}, it has released {} lamports, and {} attempts were refused", hex(&r.floor_digest[..8]), last.released, r.refusals.len());
@@ -118,10 +121,34 @@ fn taken(before: Dregg, after: Dregg) -> Result<(), String> {
     if after == should { Ok(()) } else { Err(format!("the bond went elsewhere: {after:?}")) }
 }
 
-fn slash(so: &[u8]) -> Result<(), String> {
+fn slash(so: &[u8], root: &Path) -> Result<(), String> {
+    // All four cases start at the same genesis. The last two check the same
+    // tick independently, once with a late third-party settler and once on time.
+    let op = Operator::new(&Devnet::vault_address(), BinZkProfile::Standard128);
+    let mut batch = Batch::new(op.of.instance(), &op.ledger);
+    batch.tick();
+    let data = batch.published();
+    let (proof, programs, after) = prove_step(&root.join("panzk/crates/panzk-zkvm/artifacts"), "small", batch)?;
+    let verifier = proof.key(&programs).map_err(|e| format!("{e:?}"))?;
+    let open = || Devnet::open_step(so, &op.of, &op.ledger, &verifier);
+    let settle = |l: &mut Devnet, operator: bool| -> Result<_, String> {
+        let (zoda, _) = publish(&data).map_err(|e| format!("{e:?}"))?;
+        let h = header_of(&l.place(), l.inbox(), &l.state(), &after.commitment(), &[], &[], zoda).map_err(|e| format!("{e:?}"))?;
+        let (check, spent) = l.check_proof(&proof, &programs)?;
+        let told = l.tell(&check, &[], &[], &[Devnet::key_digest(&verifier)])?;
+        let cert = l.certificate(&h, &[0, 1, 2]);
+        if !operator {
+            l.warp(10 * LEASE_SLOTS);
+        }
+        let units = l.settle(&h, &cert, operator, Some(check))?;
+        if l.frontier() != (h.seq + 1, after.inbox, after.commitment()) {
+            return Err("the vault did not settle the proved tick".into());
+        }
+        Ok((h, spent.units + told + units))
+    };
+
     println!("equivocation: a staker promises two batches under one number");
-    let op = Operator::new(&Devnet::vault_address(), BinZkProfile::Everyday80);
-    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let mut l = open()?;
     let (key, instance) = (l.operator_key(), Devnet::vault_address());
     let promise = |by: &SigningKey, seq, digest| {
         let p = Preconf { instance, slot: seq + 1, seq, digest: [digest; 32] };
@@ -137,7 +164,7 @@ fn slash(so: &[u8]) -> Result<(), String> {
     taken(before, l.dregg())?;
 
     println!("two blocks: a staker answers for one slot twice");
-    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let mut l = open()?;
     let before = l.dregg();
     show("bonded", before);
     let block = |slot, digest| {
@@ -151,30 +178,32 @@ fn slash(so: &[u8]) -> Result<(), String> {
     taken(before, l.dregg())?;
 
     println!("away: the operator does nothing for {} slots", 10 * LEASE_SLOTS);
-    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let mut l = open()?;
     let before = l.dregg();
-    let mut d = op.draft();
-    d.tick();
-    let s = d.prove(BinZkProfile::Everyday80)?.settled(&l.place())?;
-    let cert = l.certificate(&s.header, &[0, 1, 2]);
-    l.warp(10 * LEASE_SLOTS);
-    let units = l.settle(&s.header, &cert, false, None)?;
-    println!("  whoever has the batch settles it ({units} units)");
+    let (_, units) = settle(&mut l, false)?;
+    println!("  another payer checks the proof and settles the batch ({units} units)");
     show("the operator keeps its bond", l.dregg());
     if l.dregg() != before {
         return Err("a staker lost its bond by being away".into());
     }
 
     println!("broken promise: a staker promises one batch, once, and settles another");
-    let mut l = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
+    let mut l = open()?;
     let before = l.dregg();
-    l.settle(&s.header, &cert, true, None)?;
-    let kept = Preconf { instance, slot: s.header.tip.slot, seq: s.header.seq, digest: s.header.digest(&HostKeccak256) };
+    let (h, _) = settle(&mut l, true)?;
+    let kept = Preconf { instance, slot: h.tip.slot, seq: h.seq, digest: h.digest(&HostKeccak256) };
     let why = l.slash(&Slash::BrokenPreconf((kept, key.sign(&kept.to_bytes()).to_bytes()))).err().ok_or("a kept promise was slashed")?;
     println!("  the promise of what it settled convicts nobody: {why}");
-    let units = l.slash(&Slash::BrokenPreconf(promise(&key, s.header.seq, 2)))?;
+    let units = l.slash(&Slash::BrokenPreconf(promise(&key, h.seq, 2)))?;
     show(&format!("slashed ({units} units)"), l.dregg());
     taken(before, l.dregg())
+}
+
+#[test]
+fn slashing_and_late_settlement_with_a_checked_proof() {
+    let o = options(&[]).unwrap();
+    let so = std::fs::read(&o.program).unwrap_or_else(|e| panic!("{}: {e}", o.program.display()));
+    slash(&so, &o.root).unwrap();
 }
 
 fn main() -> ExitCode {
@@ -191,7 +220,7 @@ fn main() -> ExitCode {
         let run = || match command {
             "demo" => demo(&so, &o.root),
             "self-upgrade" => upgrade(&so, &o),
-            _ => slash(&so),
+            _ => slash(&so, &o.root),
         };
         if o.gpu { on_the_device(run) } else { run() }
     };

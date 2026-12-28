@@ -3,12 +3,13 @@
 //! and an instance's life. The runs are the program's own (`solana_squared::self_upgrade`, `solana_squared::lifecycle`); what
 //! they left on L1 and in the ledger is checked here.
 //!
-//! Needs `scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1`, the L1 program (`SOLANA_SQUARED_SBF_SO`), and for the
-//! four certificates 14 GB and a few minutes once; `SSQ_ADMISSIONS` names a directory that keeps them.
+//! Needs `scripts/emit-all panzk/zklean-vaultfloor panzk/solana-squared-l1` and the L1 program (`SOLANA_SQUARED_SBF_SO`).
+//! `SSQ_ADMISSIONS` caches four committee certificates and the two transparent admission proofs checked by L1.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use panzk_zkvm::solana_squared::self_upgrade::{Candidates, FUNDED, receiver, run};
+use panzk_zkvm::solana_squared::self_upgrade::{Candidates, FUNDED, receiver, run_kept};
 use panzk_zkvm::solana_squared::{lifecycle, vault};
 
 dsig_field::huge_pages_allocator!();
@@ -27,14 +28,19 @@ fn program() -> Vec<u8> {
     std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))
 }
 
-fn candidates() -> Candidates {
-    Candidates::load(&artifacts(), std::env::var_os("SSQ_ADMISSIONS").map(PathBuf::from).as_deref()).unwrap()
+fn cache() -> Option<PathBuf> {
+    std::env::var_os("SSQ_ADMISSIONS").map(PathBuf::from)
+}
+
+fn candidates() -> &'static Candidates {
+    // Both tests verify the same certificates independently. Prove them only once, even on a cold cache.
+    static CANDIDATES: OnceLock<Candidates> = OnceLock::new();
+    CANDIDATES.get_or_init(|| Candidates::load(&artifacts(), cache().as_deref()).unwrap())
 }
 
 #[test]
 fn a_treasury_replaces_its_own_key() {
-    let c = candidates();
-    let r = run(&program(), &artifacts(), &c, &mut |s| println!("{s}")).unwrap();
+    let r = run_kept(&program(), &artifacts(), candidates(), cache().as_deref(), &mut |s| println!("{s}")).unwrap();
     let [made, upgraded, paid] = &r.steps[..] else { panic!("three batches: {:?}", r.steps) };
     assert_eq!((r.floor.unit, r.floor.count), (1_000, 20));
     assert_eq!(r.l1_state, r.l2_state);
@@ -42,6 +48,7 @@ fn a_treasury_replaces_its_own_key() {
     assert_ne!(r.keys[0], r.keys[1]);
     assert_eq!([made, upgraded, paid].map(|s| s.treasury.vk), [r.keys[0], r.keys[1], r.keys[1]]);
     for s in &r.steps {
+        assert!(s.check_units > 0 && s.settle_units > 0);
         let floor = s.treasury.floor.expect("a floor");
         assert_eq!(floor[..32], r.floor_digest[..32]);
         // Lamports held and lamports released are what was put in (Lean `treasury_conserves`).
@@ -53,8 +60,9 @@ fn a_treasury_replaces_its_own_key() {
     assert_eq!([made, upgraded, paid].map(|s| (s.released, s.treasury.nonce)), [(3_000, 1), (3_000, next), (16_055, next + 1)]);
     assert_eq!([made, upgraded, paid].map(|s| s.claims), [2, 2, 1]);
     // L1 paid one amount under v1 and four under v2.
-    let amounts = |s: &panzk_zkvm::solana_squared::self_upgrade::Step| s.paid.iter().map(|p| p.1).collect::<Vec<_>>();
-    assert_eq!((amounts(made), amounts(upgraded), amounts(paid)), (vec![3_000], vec![], vec![5_000, 1_234, 4_321, 2_500]));
+    assert_eq!(made.paid, [([0xA1; 32], 3_000)]);
+    assert!(upgraded.paid.is_empty());
+    assert_eq!(paid.paid, [([0xA2; 32], 5_000), ([0xA3; 32], 1_234), ([0xA4; 32], 4_321), ([0xA5; 32], 2_500)]);
     // Each refusal for its own reason.
     let why: Vec<&str> = r.refusals.iter().map(|f| f.why.as_str()).collect();
     let expected = [
@@ -110,5 +118,11 @@ fn an_instance_lives_on_l1() {
     let r = lifecycle::run(&program(), &root(), &mut |s| println!("{s}")).unwrap();
     assert_eq!(r.paid, [([0xAB; 32], 1_000_000_000), ([0xAC; 32], 1_000_000)]);
     assert_eq!(r.states.len(), 2);
+    assert_eq!(r.proof_checks.len(), 3);
+    // Three single-signer kernel messages, then two. The standalone Step batch has no fee.
+    assert_eq!(r.fees, [15_000, 10_000, 0]);
+    assert!(r.proof_checks.iter().all(|s| s.calls > 1 && s.units > 0));
+    assert_ne!(r.states[0].0, r.states[1].0);
+    assert!(r.light.0 > 0 && r.light.1 > 0);
     assert!(r.states.iter().all(|(l1, l2)| l1 == l2));
 }

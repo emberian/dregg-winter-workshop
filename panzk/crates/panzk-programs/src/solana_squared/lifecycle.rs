@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! An instance's life against L1, end to end: what `solana_squared demo` runs.
 //!
-//! [`run`] has two vaults, one for each way L1 takes a batch.
-//!
-//! * **By its committee.** An instance of the kernel ([`super::batch`]) takes lamports in from L1, moves them between Solana
-//!   accounts by the System program's rule, and keeps a wallet of three ML-DSA-65 devices whose signatures one proof a batch
-//!   stands for. A child of it is a step ledger, whose batch is one proof to its parent. In the child a gate under a language model holds
-//!   1,000 SOL and releases 2 of them on a verdict its operator posted, once the time to refute it has passed, with 10 SOL of the operator's behind it. (A
-//!   receipt of the model names the ledger it is for, and a child's name is of its account, so the recorded one is for another: `solana_squared_qwen24l_gate` checks it.)
-//! * **By its proof.** L1 checks the proof of a step ledger's batch itself, call by call, and the committee's signatures alone
-//!   would not settle it.
+//! Both vaults settle by proof. In the first the committee also runs the Solana kernel, checks the aggregate of
+//! the wallet's ML-DSA-65 signatures, and verifies a child batch and its gate. The gate releases 2 SOL of 1,000
+//! on a verdict backed by 10 SOL after the time to refute it. L1 checks the corresponding Step balances,
+//! signatures and exits. It does not run the model or check the wallet aggregate. The second vault proves a
+//! deposit, transfer and exit directly, with no kernel batch beside them.
 
+use std::collections::BTreeMap;
+use dsig_solana_wire::bridge_vault::Header;
 use dsig_solana_wire::ledger_run::Crossing;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -18,21 +16,21 @@ use std::time::{Duration, Instant};
 use dreggference_qwen_verify::WeightModelRoot24L;
 use dreggference_qwen_verify::claim::{Ruling, Screen, evm_address};
 use dsig_binfield::BinZkProfile;
-use dsig_solana_wire::keccak::HostKeccak256;
-use dsig_solana_wire::semvm::settle;
+use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle as _};
+use dsig_solana_wire::semvm::machine::Refused;
 use ed25519_dalek::{Signer as _, SigningKey};
 use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 
-use super::batch::{LightProof, Node, Proposer, Settled, light_verify, publish};
-use super::devnet::Devnet;
+use super::batch::{Availability, BatchProof, Node, Proposer, publish, published, receive};
+use super::devnet::{Devnet, Spent, prove_step};
+use super::operator::Certificate;
 use super::evidence::{home, Address, BRIDGE_PROGRAM, Chain, Exit, Instruction, Proof, StepChain, StepProof, VkDesc, World, deposit_data, exit_data, message};
 use super::pq_wallet::{Aggregate, Keyset, WALLET_CTX, strip};
 use super::qwen_gate::{Config, Gate, GateKey, GateLeg, Move, OPTIMISTIC, Opening, Place, VALIDITY_PROOF, address_of, signer};
 use super::step::claims::{ClaimBundle, key_of, vk_of};
-use super::step::l1::{self as l1_proof, Opening1, ROOMS};
-use super::step::settle::header_of;
-use super::step::{Auth, Batch, Keys, Ledger, Moves, StepLeg, Transaction, account, short, tx_of, wide};
-use super::{Account, Action, Delta, Deposit, Digest, Leg, NATIVE, solana_key};
+use super::step::settle::{LightProof, crossings, header_of, light_verify};
+use super::step::{Auth, Batch, Keys, Ledger, Moves, StepLeg, Transaction, Root, account, narrow, short, tx_of, wide};
+use super::{Account, Action, Delta, Deposit, Digest, Leg, NATIVE, net, solana_key};
 use crate::sbpf_zk_exec::cpi::{Programs, Reserved};
 use crate::solana_slot::partial_zk::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
 
@@ -54,6 +52,10 @@ pub struct Report {
     pub paid: Vec<(Address, u64)>,
     /// The state each vault holds at the end, and its operator's.
     pub states: Vec<(Digest, Digest)>,
+    /// One completed L1 proof check per settled batch, in order.
+    pub proof_checks: Vec<Spent>,
+    /// Lamports credited to the Step fee balance by each settled batch.
+    pub fees: Vec<u64>,
     /// Bytes of the light client's proof: samples, and path.
     pub light: (usize, usize),
 }
@@ -199,12 +201,12 @@ impl Out<'_> {
 /// Run all of it against the L1 program `so`, with the files of the workshop at `root`.
 pub fn run(so: &[u8], root: &Path, say: &mut dyn FnMut(&str)) -> Result<Report, String> {
     let mut out = Out { say, report: Report::default() };
-    by_committee(so, root, &mut out)?;
+    with_kernel(so, root, &mut out)?;
     by_proof(so, root, &mut out)?;
     Ok(out.report)
 }
 
-fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
+fn with_kernel(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     let fixture = |name: &str| {
         let path = root.join("dreggference/crates/dreggference-qwen-verify/tests/fixtures").join(name);
         std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -212,7 +214,7 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let (alice, bob) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
     let above: Address = [0xAB; 32];
 
-    out.title("an instance, its wallet and its child, settled by the committee");
+    out.title("wallet and child checked by the committee, payments proved to L1");
     // What every receiver knows.
     let mut w = World::default();
     let programs = Programs { deployed: Vec::new(), token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT };
@@ -240,13 +242,11 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let of = child_at(w.chains[&chain].child_id(&solana_key(&child)));
     w.add_step(of);
     let mut node = Node::new(&w, chain, Vec::new())?;
-    let t = Instant::now();
-    let mut l = Devnet::open(so, &node.state.commitment(), [0; 32])?;
-    let units = l.deposit(5_000 * SOL, &address(&alice))?;
-    out.line("L1: vault opened, operator bonded, 5,000 SOL deposited", t.elapsed(), Some(units));
+    let mut backing = Backing::new([address(&alice), address(&bob), wallet, child, payee()], node.state.commitment())?;
 
-    // Batch 1.
-    let mut p = node.propose(&w, l.queue());
+    // The room key comes from this batch. Check the anticipated deposit against the actual L1 queue before settlement.
+    let amount = 5_000 * SOL;
+    let mut p = node.propose(&w, vec![Deposit::value(amount, solana_key(&address(&alice)))]);
     let kept = std::cell::RefCell::new(Vec::new());
     out.time("L2 batch 1: a transfer, a wallet made, paid and paying", || {
         p.act(Action::Deposit).map_err(why)?;
@@ -276,7 +276,14 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
     let claims = batch.claims(&w, &w.chains[&chain]).map_err(why)?;
     let what = format!("{} ML-DSA-65 signatures out of the batch, one proof in", claims.len());
     batch.pq = Some(out.time(&what, || Aggregate::prove(&w.devices, &claims, &kept.borrow(), seed()?))?);
-    settle_kernel(&w, &chain, &mut l, batch, out)?;
+    let first = backing.payments(root, &w, &node, &batch, out)?;
+    let t = Instant::now();
+    let mut l = Devnet::open_step(so, &backing.of, &backing.ledger, &first.key)?;
+    let units = l.deposit(amount, &address(&alice))?;
+    out.line("L1: vault opened, operator bonded, 5,000 SOL deposited", t.elapsed(), Some(units));
+    first.settle(&mut l, &backing.ledger, out)?;
+    backing.ledger = first.after;
+    backing.kernel = node.state.commitment();
 
     // The child's batch.
     let mut b = Batch::new(of.instance(), &kid);
@@ -314,55 +321,212 @@ fn by_committee(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String>
         send(&mut p, &bob, 4, &[leave], |_, _| Ok(Vec::new()))
     })?;
     let batch = p.finish();
-    let (s, cert) = settle_kernel(&w, &chain, &mut l, batch, out)?;
+    let second = backing.payments(root, &w, &node, &batch, out)?;
+    let (header, cert, availability) = second.settle(&mut l, &backing.ledger, out)?;
 
-    // A light client.
-    let k = solana_key(&payee());
-    let light = LightProof {
-        walk: Vec::new(),
-        header: s.header,
-        cert,
-        availability: s.availability,
-        state: node.state.header(),
-        path: node.state.accounts.tree().prune([&k]).to_bytes(),
-    };
-    let account = node.state.accounts.get(&k).map_err(why)?.cloned();
-    if !matches!(account, Some(Account::Svm { lamports: RELEASED, .. })) {
+    // Open the payee under the very header L1 settled. Its Step account names the kernel
+    // account (including its data) and holds the same two SOL.
+    let key = key_of(&payee());
+    let light = LightProof { walk: Vec::new(), header, cert, availability, opening: second.after.open(&key) };
+    let a = node.state.accounts.get(&wide(&key)).map_err(why)?.ok_or("missing payee")?;
+    let paid = second.after.get(&key).ok_or("missing Step payee")?;
+    if !matches!(a, Account::Svm { lamports, .. } if *lamports == RELEASED)
+        || balance(paid) != RELEASED as i128 || paid.as_vk().map(|v| v.commitment) != Some(wide(&receipt(&node.state.commitment(), a)))
+    {
         return Err("the gate's payee was not paid".into());
     }
     let mut took = Duration::MAX;
     for _ in 0..5 {
         let t = Instant::now();
-        light_verify(l.roster(), &light, &k, account.as_ref()).map_err(why)?;
+        light_verify(l.roster(), &light, &key, paid).map_err(why)?;
         took = took.min(t.elapsed());
     }
-    out.report.light = (light.availability.sample.byte_len(), light.path.len());
+    if light_verify(l.roster(), &light, &key_of(&child), paid).is_ok() {
+        return Err("the payee opening also verified for the child".into());
+    }
+    out.report.light = (light.availability.sample.byte_len(), light.opening.byte_len());
     let what = format!("light client: payee's 2 SOL, 144 B header, {} B samples, {} B path", out.report.light.0, out.report.light.1);
     out.line(what, took, None);
-    out.report.states.push((l.state(), node.state.commitment()));
+    out.report.states.push((l.state(), second.after.commitment()));
     Ok(())
 }
 
-/// Publish a batch of the kernel, have a member check it, settle it on L1 and pay its exits.
-fn settle_kernel(
-    w: &World, chain: &Digest, l: &mut Devnet, batch: super::batch::BatchProof, out: &mut Out<'_>,
-) -> Result<(Settled, super::operator::Certificate), String> {
-    let (at, chain) = (l.place(), &w.chains[chain]);
-    let (s, got) = Settled::new(w, chain, &at, batch).map_err(why)?;
-    out.time("a committee member's whole check", || s.verify(w, chain, &at, &l.state()).map(|_| ()).map_err(why))?;
-    let cert = l.certificate(&s.header, &[0, 1, 2]);
-    let t = Instant::now();
-    let units = l.settle(&s.header, &cert, true, None)?;
-    out.line(format!("L1: batch {} settled on 3 of 4 signatures", at.seq), t.elapsed(), Some(units));
-    pay(l, &s.header, &got.exits, out)?;
-    Ok((s, cert))
+/// The L1 proof checks Step signatures, the exact flows and the resulting balances.
+/// The committee checks the kernel computation, including each wallet and child proof.
+/// Each touched Step account commits to its kernel account and the full kernel root.
+fn receipt(state: &Digest, account: &Account) -> Root {
+    key_of(&HostKeccak256.keccak256_slices(&[b"solana-squared/receipt/v1", state, &account.to_bytes()]))
 }
 
-fn pay(l: &mut Devnet, h: &dsig_solana_wire::bridge_vault::Header, exits: &[Exit], out: &mut Out<'_>) -> Result<(), String> {
+fn balance(a: &Account) -> i128 {
+    net(&a.holds(), NATIVE)
+}
+
+struct Backing {
+    of: StepChain,
+    ledger: Ledger,
+    keys: BTreeMap<Root, Keys>,
+    kernel: Digest,
+}
+
+impl Backing {
+    fn new(holders: [Address; 5], kernel: Digest) -> Result<Self, String> {
+        let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None, floors: None };
+        let keys: BTreeMap<_, _> = holders.into_iter().enumerate().map(|(i, k)| (key_of(&k), Keys::new([30 + i as u8; 32]))).collect();
+        let accounts = keys.iter().map(|(k, v)| (*k, account(&v.vk(), &[0; 4]))).collect();
+        Ok(Self { of, ledger: Ledger::genesis(accounts, &[]).map_err(why)?, keys, kernel })
+    }
+
+    /// Re-execute the proposed batch against the last accepted kernel root before signing
+    /// any Step leg. The deposit has already increased the Step balance when computing deltas.
+    fn payments(&self, root: &Path, w: &World, node: &Node, batch: &BatchProof, out: &mut Out<'_>) -> Result<Payments, String> {
+        let got = out.time("committee: verify the kernel batch and all its proofs", || {
+            receive(w, &w.chains[&node.chain], batch, &self.kernel).map_err(why)
+        })?;
+        let post = got.post.commitment();
+        if post != node.state.commitment() {
+            return Err("the receiver and operator disagree on the kernel state".into());
+        }
+        let mut b = Batch::new(self.of.instance(), &self.ledger);
+        for d in &batch.deposits {
+            b.deposit_back(short(&d.to), d.amount, key_of(&d.back)).map_err(why)?;
+        }
+        let exits: Vec<_> = got.exits.iter().map(Exit::crossing).collect();
+        let salt = key_of(&HostKeccak256.keccak256_slices(&[b"solana-squared/payments/v1", &self.kernel, &post]));
+        let tx = tx_of(&salt, &exits, batch.after.keys().map(short));
+        let mut legs = Vec::new();
+        for (address, a) in &batch.after {
+            let key = narrow(address).ok_or("a kernel account outside the Step address space")?;
+            let holder = self.keys.get(&key).ok_or("no Step holder for this kernel account")?;
+            let before = b.ledger().get(&key).ok_or("missing Step balance")?;
+            let nonce = before.as_vk().ok_or("no holder key")?.nonce;
+            let moves = Moves::lamports((balance(a) - balance(before)).try_into().map_err(why)?);
+            let commitment = receipt(&post, a);
+            let usage = b.leg_digest(&tx, &key, &commitment, &moves).ok_or("no Step account")?;
+            let auth = Auth::Signed(holder.sign(nonce, &usage).ok_or("used up")?);
+            legs.push(StepLeg { key, commitment, moves, auth });
+        }
+        // The kernel already debited the message payers. Credit the same fees once in
+        // the Step transaction so its signed legs, exits and fee balance together.
+        let fee = got.post.fees.checked_sub(batch.pre.fees).ok_or("unexpected fee withdrawal")?;
+        b.transaction(&Transaction { salt, legs, exits, fee, ..Transaction::default() }).map_err(why)?;
+        let ledger = b.ledger();
+        if ledger.fees != got.post.fees || ledger.inbox != got.post.inbox || i128::from(ledger.vault) != net(&got.post.vault, NATIVE) {
+            return Err("Step fees, inbox or vault balance differ from the kernel".into());
+        }
+        for (k, a) in &batch.after {
+            let actual = b.ledger().get(&short(k)).ok_or("missing payment")?;
+            if balance(actual) != balance(a) || actual.as_vk().map(|v| v.commitment) != Some(wide(&receipt(&post, a))) {
+                return Err("the payment does not match its kernel account".into());
+            }
+        }
+        let mut payment = Payments::prove(root, "large", b, out)?;
+        payment.data.extend(published(batch));
+        Ok(payment)
+    }
+}
+
+/// A batch without outstanding claims. Retain the exact advice, entries and exits proved
+/// so the first proof can supply the key before any money is put into the vault.
+struct Payments {
+    key: Vec<u64>,
+    book: Vec<u64>,
+    words: Vec<u64>,
+    data: Vec<u8>,
+    step_len: usize,
+    pre: Digest,
+    after: Ledger,
+    deposits: Vec<Crossing>,
+    exits: Vec<Exit>,
+}
+
+impl Payments {
+    fn prove(root: &Path, name: &str, batch: Batch, out: &mut Out<'_>) -> Result<Self, String> {
+        if !batch.claims().is_empty() {
+            return Err("payments require a proof with no outstanding claims".into());
+        }
+        let data = batch.published();
+        let deposits = batch.deposits().to_vec();
+        let exits = batch.exits().iter().map(Exit::of).collect();
+        let (proof, programs, after) = out.time("Step payments proved for L1 (transparent, Common128)", || {
+            prove_step(&root.join("panzk/crates/panzk-zkvm/artifacts"), name, batch)
+        })?;
+        let key = proof.key(&programs).map_err(why)?;
+        let words = proof.words().map_err(why)?;
+        Ok(Self { key, book: programs.book, words, step_len: data.len(), data, pre: wide(&proof.statement.pre_root), after, deposits, exits })
+    }
+
+    fn settle(&self, l: &mut Devnet, before: &Ledger, out: &mut Out<'_>) -> Result<(Header, Certificate, Availability), String> {
+        let at = l.place();
+        if self.pre != before.commitment() || l.state() != self.pre || l.inbox() != before.inbox || crossings(&l.queue()).map_err(why)? != self.deposits {
+            return Err("the payment proof does not start at this vault and queue".into());
+        }
+        let mut replay = before.clone();
+        replay.replay(&self.data[..self.step_len]).map_err(why)?;
+        if replay.commitment() != self.after.commitment() {
+            return Err("published Step payments give another state".into());
+        }
+        let (zoda, state) = publish(&self.data).map_err(why)?;
+        let h = header_of(&at, before.inbox, &self.pre, &self.after.commitment(), &self.deposits, &self.exits, zoda).map_err(why)?;
+        let availability = Availability::open(&h, &self.data, &state).map_err(why)?;
+        if !availability.binds(&h, &self.data) {
+            return Err("the header does not bind the batch".into());
+        }
+        let t = Instant::now();
+        let ((sealed, uploads), (book, more)) = (l.seal(&self.key)?, l.seal(&self.book)?);
+        if uploads + more > 0 {
+            let bytes = 8 * (self.key.len() + self.book.len());
+            out.line(format!("L1: verifier and rows sealed, {bytes} B in {} transactions", uploads + more), t.elapsed(), None);
+        }
+        let t = Instant::now();
+        let (check, spent) = l.check(&self.key, &sealed, &book, &self.words)?;
+        let what = format!("L1: {} B proof checked in {} calls, at most {} units each", 8 * self.words.len(), spent.calls, spent.most);
+        out.line(what, t.elapsed(), Some(spent.units));
+        let digest = Devnet::key_digest(&self.key);
+        let exits: Vec<_> = self.exits.iter().map(Exit::crossing).collect();
+        let units = l.flows(&check, &self.deposits, &exits)?;
+        // The same key is present, but the execution name commits to the entire list.
+        let err = l.settle_check(&check, &[digest, digest], None).err().ok_or("accepted another execution name")?;
+        if err != format!("InstructionError(0, Custom({}))", Refused::Key as u32) {
+            return Err(format!("unexpected execution refusal: {err}"));
+        }
+        let units = units + l.settle_check(&check, &[digest], None)?;
+        let mut wrong = h;
+        wrong.post_state[0] ^= 1;
+        let mut foreign = h;
+        foreign.instance[0] ^= 1;
+        for (header, shown, reason) in [
+            (h, None, "InvalidInstructionData"),
+            (wrong, Some(check), "MissingRequiredSignature"),
+            (foreign, Some(check), "InvalidAccountData"),
+        ] {
+            let cert = l.certificate(&header, &[0, 1, 2, 3]);
+            let result = l.settle(&header, &cert, true, shown);
+            if result != Err(format!("InstructionError(1, {reason})")) || l.frontier() != (at.seq, before.inbox, self.pre) {
+                return Err(format!("unexpected result for an invalid settlement ({reason}): {result:?}"));
+            }
+        }
+        (out.say)("  L1 refused a different execution, a certificate alone, a false state and another vault");
+        let cert = l.certificate(&h, &[0, 1, 2]);
+        let t = Instant::now();
+        let units = units + l.settle(&h, &cert, true, Some(check))?;
+        if l.frontier() != (at.seq + 1, self.after.inbox, self.after.commitment()) {
+            return Err("L1 did not settle these payments".into());
+        }
+        let fee = self.after.fees.checked_sub(before.fees).ok_or("unexpected Step fee withdrawal")?;
+        out.line(format!("L1: batch {} settled by its proof, {fee} lamports in fees", at.seq), t.elapsed(), Some(units));
+        out.report.fees.push(fee);
+        out.report.proof_checks.push(spent);
+        pay(l, &h, &self.exits, out)?;
+        Ok((h, cert, availability))
+    }
+}
+
+fn pay(l: &mut Devnet, h: &Header, exits: &[Exit], out: &mut Out<'_>) -> Result<(), String> {
     for (i, e) in exits.iter().enumerate() {
-        let (had, t) = (l.lamports(&e.recipient), Instant::now());
-        let units = l.claim(h, exits, i)?;
-        out.report.paid.push((e.recipient, l.lamports(&e.recipient) - had));
+        let t = Instant::now();
+        let (paid, units) = l.claim_payment(h, exits, i)?;
+        out.report.paid.push((e.recipient, paid));
         out.line(format!("L1: an exit of {} lamports claimed", e.amount), t.elapsed(), Some(units));
     }
     Ok(())
@@ -370,9 +534,6 @@ fn pay(l: &mut Devnet, h: &dsig_solana_wire::bridge_vault::Header, exits: &[Exit
 
 fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     out.title("a step ledger's batch, settled by its proof on L1");
-    let name = "small";
-    let programs = l1_proof::Programs::read(&root.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), name)?;
-    let room = ROOMS.iter().find(|r| r.0 == name).ok_or("the room")?.1.counts().map_err(why)?;
     let of = StepChain { id: solana_key(&Devnet::vault_address()), profile: PROFILE, solana: None, floors: None };
     let (a, b, to): (Address, Address, Address) = ([0xA1; 32], [0xB2; 32], [0xAC; 32]);
     let keys = [21, 22].map(|n| Keys::new([n; 32]));
@@ -397,39 +558,11 @@ fn by_proof(so: &[u8], root: &Path, out: &mut Out<'_>) -> Result<(), String> {
     };
     run(1, &[(0, -1_000), (1, 1_000)], Vec::new())?;
     run(2, &[(0, -(leaves as i64))], vec![Crossing::value(key_of(&to), leaves)])?;
-    let data = batch.published();
-    let (proof, after) = out.time("batch of 3 actions proved for L1 (transparent, Common128)", || batch.prove_l1(Opening1::COMMON, &room, seed()?).map_err(why))?;
-    let (words, key) = (proof.words().map_err(why)?, proof.key(&programs).map_err(why)?);
-
-    // The vault's name has the key's digest: the committee cannot settle anything else.
-    let digest = Devnet::key_digest(&key);
-    let mut l = Devnet::open(so, &genesis.commitment(), settle::name(&HostKeccak256, &of.instance(), &digest))?;
+    let payment = Payments::prove(root, "small", batch, out)?;
+    let mut l = Devnet::open_step(so, &of, &genesis, &payment.key)?;
     l.airdrop(&to, 1_000_000)?;
     l.deposit(brought, &a)?;
-    let t = Instant::now();
-    let ((sealed, uploads), (book, more)) = (l.seal(&key)?, l.seal(&programs.book)?);
-    let bytes = 8 * (key.len() + programs.book.len());
-    out.line(format!("L1: the key and its circuits' rows sealed once, {bytes} B in {} transactions", uploads + more), t.elapsed(), None);
-    let t = Instant::now();
-    let (check, spent) = l.check(&key, &sealed, &book, &words)?;
-    let what = format!("L1: the {} B proof checked in {} calls, at most {} units each", 8 * words.len(), spent.calls, spent.most);
-    out.line(what, t.elapsed(), Some(spent.units));
-    let (deposits, exits) = ([Deposit::value(brought, solana_key(&a))], [Exit::pay(to, leaves)]);
-    let units = l.tell(&check, &[deposits[0].crossing().expect("32 bytes")], &[Crossing::value(key_of(&to), leaves)], &[digest])?;
-    let (at, zoda) = (l.place(), publish(&data).map_err(why)?.0);
-    let h = header_of(&at, l.inbox(), &genesis.commitment(), &after.commitment(), &[deposits[0].crossing().expect("32 bytes")], &exits, zoda).map_err(why)?;
-    // The same header with a state the proof does not leave, signed by all four.
-    let mut false_header = h;
-    false_header.post_state[0] ^= 1;
-    let cert = l.certificate(&false_header, &[0, 1, 2, 3]);
-    if l.settle(&false_header, &cert, true, Some(check)).is_ok() {
-        return Err("L1 took a state its check does not show".into());
-    }
-    (out.say)("  L1: a false state signed by all four members, refused");
-    let t = Instant::now();
-    let units = units + l.settle(&h, &l.certificate(&h, &[0, 1, 2]), true, Some(check))?;
-    out.line("L1: batch 0 settled by its proof", t.elapsed(), Some(units));
-    pay(&mut l, &h, &exits, out)?;
-    out.report.states.push((l.state(), after.commitment()));
+    payment.settle(&mut l, &genesis, out)?;
+    out.report.states.push((l.state(), payment.after.commitment()));
     Ok(())
 }

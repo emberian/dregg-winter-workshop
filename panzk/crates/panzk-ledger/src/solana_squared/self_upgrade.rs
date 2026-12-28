@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A treasury that replaces its own verifier key, live: three batches of a step ledger, each one proof, settled in the L1 vault.
+//! A treasury replaces its own verifier key in three proof-settled Step batches. The committee verifies the hiding proofs.
+//! The L1 vault checks transparent proofs of the same transitions, admissions, owner signatures and payment circuits.
 //!
 //! The treasury is made under a floor ([`vault`](super::vault)): no update releases more than 20,000 lamports, and none of its
 //! keys may be unable to pay. Its first circuit releases exactly 3,000 lamports. Its owner then gives it a circuit of four
@@ -10,7 +11,7 @@
 //! [`Candidates`] are the statements and their proofs: the two circuits, and two that must not get in, each with a genuine
 //! proof of something weaker. [`Operator`] makes batches, good and bad: a batch's own proof says that an upgrade left a consent
 //! and a floor to be shown, not that they hold, so a batch with a bad upgrade can be proved and is refused by whoever checks its
-//! claims ([`settle::Settled::verify`]). [`run`] is all of it against L1.
+//! claims ([`Settled::verify`]). [`run`] is all of it against L1.
 
 use dsig_solana_wire::ledger_run::Crossing;
 use std::path::Path;
@@ -278,7 +279,11 @@ pub use live::*;
 #[cfg(feature = "devnet")]
 mod live {
     use super::super::Account;
-    use super::super::devnet::Devnet;
+    use super::super::devnet::{Devnet, prove_step};
+    use super::super::step::{l1::{L1Proof, Opening1, Programs}, l1_claims::{self, Show}, l1_floor};
+    use crate::sem_vm::SemVmBinPcsProof;
+    use crate::zklean::ZkLeanTables;
+    use crate::zolean::{ZoleanWitness, kept, zklean_semvm_program};
     use super::super::step::settle::{LightProof, light_verify};
     use super::*;
 
@@ -303,6 +308,8 @@ mod live {
         pub proved: Duration,
         /// One committee member's whole check.
         pub checked: Duration,
+        /// L1 batch verifier, flows, individual claims and final check, excluding uploads and admissions.
+        pub check_units: u64,
         pub settle_units: u64,
         /// The treasury after it.
         pub treasury: VkAccount,
@@ -327,11 +334,54 @@ mod live {
         pub l2_state: Digest,
     }
 
+    // Reuse only a proof of the current execution, checked under the current book.
+    fn admit(dir: &Path, cache: Option<&Path>, iface: &FloorInterface, stem: &str) -> Result<L1Proof, String> {
+        let tables = ZkLeanTables::parse(&read(dir, &format!("{stem}.zlwit"))?).map_err(|e| format!("{e:?}"))?;
+        let env = iface.env();
+        let wit = ZoleanWitness::from_zlwit_in_env(&tables, env, &Default::default()).map_err(|e| format!("{e:?}"))?;
+        let (exec, _) = wit.execute(env).map_err(|e| format!("{e:?}"))?;
+        let statement = exec.statement;
+        let program = zklean_semvm_program();
+        let decode = |bytes: &[u8]| {
+            let proof = L1Proof {
+                program, statement: statement.clone(), opening: Opening1::COMMON,
+                proof: SemVmBinPcsProof::decode(bytes)?,
+            };
+            proof.verify().ok().map(|()| proof)
+        };
+        let of = [&statement.settled_root.map(u64::to_le_bytes).concat()[..], &statement.fuel_out.to_le_bytes(), program.book_digest()];
+        kept::kept(cache, (stem, "l1"), &of, decode, || {
+            let seed = crate::fresh_zk_seed(b"solana-squared/self-upgrade/floor", [0; 32]).map_err(|e| e.to_string())?;
+            Ok(l1_floor::prove(env, &wit, Opening1::COMMON, seed)?.proof.to_bytes())
+        }).map(|(p, _)| p)
+    }
+
+    struct Prepared {
+        local: Proved,
+        proof: L1Proof,
+        programs: Programs,
+        wires: Wires,
+    }
+
+    /// Both the committee and the vault check the same draft.
+    fn prepare(dir: &Path, profile: BinZkProfile, draft: Draft) -> Result<Prepared, String> {
+        let (proof, programs, after) = prove_step(dir, "claims", draft.batch.clone())?;
+        let wires = draft.wires.clone();
+        let local = draft.prove(profile)?;
+        if after.commitment() != local.after.commitment() {
+            return Err("committee and vault derived different ledgers".into());
+        }
+        Ok(Prepared { local, proof, programs, wires })
+    }
+
     struct Live<'a> {
         l1: Devnet,
         op: Operator,
         /// The committee's own receiver, which starts with no circuit admitted.
         committee: World,
+        batch_key: [u8; 32],
+        // Only these two public admissions have been checked on this vault.
+        admissions: [((Digest, Digest), Address); 2],
         say: &'a mut dyn FnMut(&str),
         steps: Vec<Step>,
         refusals: Vec<Refusal>,
@@ -344,20 +394,65 @@ mod live {
         }
 
         /// The committee checks the batch, three of four sign, L1 settles it and everybody it pays is paid.
-        fn settle(&mut self, what: &'static str, t: &Treasury, p: Proved) -> Result<(), String> {
+        fn settle(&mut self, what: &'static str, t: &Treasury, prepared: Prepared) -> Result<(), String> {
+            let Prepared { local: p, proof, programs, wires } = prepared;
             let at = self.l1.place();
             let s = p.settled(&at)?;
             let clock = Instant::now();
             s.verify(&self.committee, &self.op.of, &at, self.l1.inbox(), &self.l1.state())?;
             let checked = clock.elapsed();
             let cert = self.l1.certificate(&s.header, &[0, 1, 2]);
-            let settle_units = self.l1.settle(&s.header, &cert, true, None)?;
+            let script = l1_claims::script(&self.committee, &self.op.of, &s.batch.claims, &p.proofs, &wires)?;
+            let opening = l1_claims::opening(&self.committee, &self.op.of, &script)?;
+            let deposits = super::super::step::settle::crossings(&p.deposits).map_err(|e| format!("{e:?}"))?;
+            let exits: Vec<_> = p.exits.iter().map(Exit::crossing).collect();
+            let (check, spent) = self.l1.check_proof(&proof, &programs)?;
+            let mut units = spent.units + self.l1.flows(&check, &deposits, &exits)?;
+            let before = self.l1.frontier();
+            let absent = dsig_solana_wire::semvm::machine::Refused::Claims as u32;
+            match self.l1.settle_check(&check, &[self.batch_key], None) {
+                Err(e) if e == format!("InstructionError(0, Custom({absent}))") => {}
+                other => return Err(format!("expected missing-claims refusal, got {other:?}")),
+            }
+            let claims = self.l1.open_claims(&opening, &script)?;
+            for item in &script.shows {
+                let admission = match item {
+                    Show::Admitted { floor, circuit, .. } => {
+                        let at = self.admissions.iter().position(|(pair, _)| pair == &(*floor, *circuit))
+                            .ok_or("missing checked floor admission")?;
+                        // A real certificate under the same key for the other circuit.
+                        let wrong = self.l1.open_claims(&opening, &script)?;
+                        let denied = dsig_solana_wire::claim_run::Refused::Floor as u32;
+                        match self.l1.show(&wrong, item, Some(self.admissions[1 - at].1)) {
+                            Err(e) if e.ends_with(&format!(", Custom({denied}))")) => {}
+                            _ => return Err("expected wrong-circuit refusal on L1".into()),
+                        }
+                        Some(self.admissions[at].1)
+                    }
+                    Show::Call { .. } => None,
+                    _ => return Err("unexpected treasury claim".into()),
+                };
+                units += self.l1.show(&claims, item, admission)?.units;
+            }
+            units += self.l1.settle_check(&check, &[self.batch_key], Some(claims))?;
+            // The proof is complete here. Change only the quorum.
+            let one = self.l1.certificate(&s.header, &[3]);
+            match self.l1.settle(&s.header, &one, true, Some(check)) {
+                Err(e) if e == "InstructionError(1, MissingRequiredSignature)" => {}
+                other => return Err(format!("expected quorum refusal, got {other:?}")),
+            }
+            if self.l1.frontier() != before {
+                return Err("the vault moved on a refused batch".into());
+            }
+            let settle_units = self.l1.settle(&s.header, &cert, true, Some(check))?;
+            if self.l1.frontier() != (before.0 + 1, p.after.inbox, p.after.commitment()) {
+                return Err("L1 did not install the checked state".into());
+            }
             self.op.ledger = p.after.clone();
             let mut paid = Vec::new();
             for (i, e) in s.exits.iter().enumerate() {
-                let had = self.l1.lamports(&e.recipient);
-                self.l1.claim(&s.header, &s.exits, i)?;
-                paid.push((e.recipient, self.l1.lamports(&e.recipient) - had));
+                let (received, _) = self.l1.claim_payment(&s.header, &s.exits, i)?;
+                paid.push((e.recipient, received));
             }
             let treasury = p.after.get(&key_of(&t.address)).and_then(Account::as_vk).ok_or("no treasury")?.clone();
             let step = Step {
@@ -367,14 +462,15 @@ mod live {
                 proof_bytes: s.batch.proof.byte_len(),
                 proved: p.took,
                 checked,
+                check_units: units,
                 settle_units,
                 treasury,
                 released: t.released,
                 paid,
             };
             self.say(format!(
-                "  settled on L1: {} actions in one proof of {} B (proved in {:.2?}), {} claims shown; a member's check {:.2?}; {} units",
-                step.actions, step.proof_bytes, step.proved, step.claims, step.checked, step.settle_units
+                "  {} actions, {} B committee proof ({:.2?}), {} claims, member check {:.2?}, L1 checks {} CU, settlement {} CU",
+                step.actions, step.proof_bytes, step.proved, step.claims, step.checked, step.check_units, step.settle_units
             ));
             for (k, n) in &step.paid {
                 self.say(format!("  L1 paid {n} lamports to {}", hex(&k[..4])));
@@ -391,19 +487,23 @@ mod live {
             Ok(())
         }
 
-        /// An operator proves a batch with a bad upgrade in it and asks the committee, then L1 with the one corrupt signature.
+        /// Even a proved batch needs valid evidence of the claims it leaves.
         fn attack(&mut self, what: &'static str, p: &Proved) -> Result<(), String> {
             let at = self.l1.place();
             let s = p.settled(&at)?;
             let r = s.verify(&self.committee, &self.op.of, &at, self.l1.inbox(), &self.l1.state());
             self.refused(what, "the committee", r)?;
-            let cert = self.l1.certificate(&s.header, &[3]);
-            let before = self.l1.state();
-            let r = self.l1.settle(&s.header, &cert, true, None).map(|_| ());
-            if self.l1.state() != before {
-                return Err("L1 moved on one signature".into());
+            // Even unanimity cannot substitute for the missing proof account.
+            let cert = self.l1.certificate(&s.header, &[0, 1, 2, 3]);
+            let before = self.l1.frontier();
+            match self.l1.settle(&s.header, &cert, true, None) {
+                Err(e) if e == "InstructionError(1, InvalidInstructionData)" => {}
+                other => return Err(format!("expected a missing proof account for {what}, got {other:?}")),
             }
-            r.err().map(|_| ()).ok_or("L1 settled on one signature".into())
+            if self.l1.frontier() != before {
+                return Err(format!("a certificate alone changed L1 for {what}"));
+            }
+            Ok(())
         }
     }
 
@@ -413,36 +513,56 @@ mod live {
 
     /// Run the demonstration against the L1 program `so`, with the artifacts in `dir`. `say` gets each line as it happens.
     pub fn run(so: &[u8], dir: &Path, c: &Candidates, say: &mut dyn FnMut(&str)) -> Result<Report, String> {
+        run_kept(so, dir, c, None, say)
+    }
+
+    /// Keep validated L1 admission proofs alongside the committee certificates.
+    pub fn run_kept(so: &[u8], dir: &Path, c: &Candidates, cache: Option<&Path>, say: &mut dyn FnMut(&str)) -> Result<Report, String> {
         let profile = BinZkProfile::Standard128;
         let iface = interface(dir)?;
         let floor = iface.floor_digest(&c.v1.floor);
-        let op = Operator::new(&Devnet::vault_address(), profile);
-        let l1 = Devnet::open(so, &op.ledger.commitment(), [0; 32])?;
-        let mut live = Live { l1, op, committee: receiver(dir)?, say, steps: Vec::new(), refusals: Vec::new(), last: None };
+        let programs = Programs::read(&dir.join("sem_vm/solana_squared_l1"), l1_floor::ROOM)?;
+        let fixed = admit(dir, cache, &iface, "zklean_vaultfloor_fixed")?;
+        let split = admit(dir, cache, &iface, "zklean_vaultfloor_split")?;
+        let key = fixed.key(&programs).map_err(|e| format!("{e:?}"))?;
+        if split.key(&programs).map_err(|e| format!("{e:?}"))? != key {
+            return Err("the admission proofs have different verifier keys".into());
+        }
+        let checker = Devnet::key_digest(&key);
+        let mut committee = receiver(dir)?;
+        let mut op = Operator::new(&Devnet::vault_address(), profile);
+        op.of.floors = Some(committee.add_checker(iface.checker(&checker)));
         let owner = SigningKey::from_bytes(&[0x0A; 32]);
         let thief = SigningKey::from_bytes(&[0x7F; 32]);
         let mut t = Treasury { address: Treasury::home(&floor, &c.v1.circuit, &owner), floor, owner, circuit: c.v1.circuit.clone(), released: 0 };
         let people: [Address; 5] = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5].map(|n| [n; 32]);
-        for k in &people {
-            // The rent of an empty account, which a payment below it could not open.
-            live.l1.airdrop(k, 1_000_000)?;
-        }
-        let cap = c.v1.floor.cap();
-        live.say(format!("floor {}: no update releases more than {cap} lamports, and every key can pay", hex(&floor[..8])));
-
-        live.say("batch 1: the treasury is made under v1, funded from L1, and pays".into());
-        live.l1.deposit(FUNDED, &t.address)?;
-        let mut d = live.op.draft();
+        let mut d = op.draft();
         d.create(&t, &c.v1)?;
-        d.deposits(live.l1.queue())?;
-        // v1 releases one amount and no other.
+        d.deposits(vec![Deposit::value(FUNDED, solana_key(&t.address))])?;
         let mixed = [(people[1], 5_000), (people[2], 1_234), (people[3], 4_321), (people[4], 2_500)];
-        let r = d.pay(&mut t, &mixed);
-        live.refused("four payments of different amounts under v1", "v1's circuit", r)?;
-        let r = d.pay(&mut t, &[(people[0], 3_001)]);
-        live.refused("3,001 lamports under v1", "v1's circuit", r)?;
+        let mix = d.pay(&mut t, &mixed);
+        let other = d.pay(&mut t, &[(people[0], 3_001)]);
         d.pay(&mut t, &[(people[0], 3_000)])?;
-        live.settle("create, fund, pay under v1", &t, d.prove(profile)?)?;
+        let first = prepare(dir, profile, d)?;
+        let key = first.proof.key(&first.programs).map_err(|e| format!("{e:?}"))?;
+        let batch_key = Devnet::key_digest(&key);
+        let mut l1 = Devnet::open_step(so, &op.of, &op.ledger, &key)?;
+        for k in &people {
+            l1.airdrop(k, 1_000_000)?;
+        }
+        l1.deposit(FUNDED, &t.address)?;
+        if l1.queue() != first.local.deposits {
+            return Err("funding differs from the deposit proved for the first batch".into());
+        }
+        let admissions = [
+            ((floor, c.v1.circuit.digest()), l1.check_proof(&fixed, &programs)?.0),
+            ((floor, c.v2.circuit.digest()), l1.check_proof(&split, &programs)?.0),
+        ];
+        let mut live = Live { l1, op, committee, batch_key, admissions, say, steps: Vec::new(), refusals: Vec::new(), last: None };
+        live.say(format!("floor {} permits at most {} lamports per update", hex(&floor[..8]), c.v1.floor.cap()));
+        live.refused("four payments of different amounts under v1", "v1's circuit", mix)?;
+        live.refused("3,001 lamports under v1", "v1's circuit", other)?;
+        live.settle("create, fund, pay under v1", &t, first)?;
         let v1 = t.desc();
 
         live.say("the upgrades that must not happen".into());
@@ -474,6 +594,7 @@ mod live {
         bent[mid] ^= 1;
         let floor_proof = |cert| Proof::Floor { desc: next(&c.v2.circuit), admission: Some((c.v2.statement.clone(), cert)) };
         live.committee = receiver(dir)?;
+        live.committee.add_checker(iface.checker(&checker));
         live.attack("v2 with one bit of its proof changed", &with(1, floor_proof(bent)))?;
         live.attack("v2 with no proof", &with(1, Proof::Floor { desc: next(&c.v2.circuit), admission: None }))?;
         let vk = vk_of(&next(&c.v2.circuit));
@@ -481,7 +602,9 @@ mod live {
         live.attack("v2 with its genuine proof and a thief's consent", &with(0, Proof::Signed { desc: t.desc(), signature: forged.to_bytes() }))?;
 
         live.say("batch 2: the owner consents, the proof is shown, and the key is replaced".into());
-        live.settle("upgrade to v2", &t, good)?;
+        let mut d = live.op.draft();
+        d.upgrade(&t, &next(&c.v2.circuit), &t.owner, shown(&c.v2))?;
+        live.settle("upgrade to v2", &t, prepare(dir, profile, d)?)?;
         t.circuit = c.v2.circuit.clone();
 
         live.say("batch 3: v2 pays four people in one update".into());
@@ -493,7 +616,7 @@ mod live {
         live.attack("a payment under v1 after the upgrade", &p)?;
         let mut d = live.op.draft();
         d.pay(&mut t, &mixed)?;
-        live.settle("four payments under v2", &t, d.prove(profile)?)?;
+        live.settle("four payments under v2", &t, prepare(dir, profile, d)?)?;
 
         // A light client that trusts the first committee.
         let (s, cert) = live.last.take().ok_or("no batch")?;

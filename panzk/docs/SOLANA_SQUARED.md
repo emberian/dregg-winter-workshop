@@ -29,15 +29,31 @@ On hbox or persvati, put `swarm-slot` before the build (`~/swarm/RULES.md`). `--
 
 | Option | Environment | Default |
 |---|---|---|
-| `--root DIR`: the checkout, for artifacts and the Qwen receipt | `WORKSHOP_ROOT` | where the program was built |
+| `--root DIR`: the checkout, for artifacts and the Qwen model root | `WORKSHOP_ROOT` | where the program was built |
 | `--gpu`: prove on the Vulkan device | | off; needs a build with `--features devnet,vulkan` |
 | `--program SO`: the L1 program | `SOLANA_SQUARED_SBF_SO` | `dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so` |
-| `--certs DIR`: `.zolean` certificates, kept once made | | `ROOT/target/solana-squared-certs` |
+| `--certs DIR`: cache for the committee and L1 admission proofs | | `ROOT/target/solana-squared-certs` |
 
-A step that does not go as it should ends the run with status 1. The same runs, with what they leave checked, are
-`cargo test -p panzk-zkvm --test solana_squared_zolean_self_upgrade` (`SSQ_ADMISSIONS` names the certificates' directory).
+A failed step ends the run with status 1. To check the resulting accounts, payments and refusals, run
+`cargo test -p panzk-zkvm --test solana_squared_zolean_self_upgrade -- --test-threads=1`.
+`SSQ_ADMISSIONS` selects the test's proof cache. For the operator cases run
+`cargo test -p panzk-zkvm --features devnet --bin solana_squared -- slashing_and_late_settlement_with_a_checked_proof --exact`.
 
-Measured on persvati while other work ran on it (`measure` profile, 2026-12-22). Read the times as upper bounds.
+All three commands use proof-settled vaults in LiteSVM. Each vault pins the Step instance and verifier when it opens.
+
+* In `demo`, the committee replays the Solana kernel and checks the ML-DSA-65 wallet aggregate, child proof
+  and optimistic gate. The demo uses a separate one-time signing key for each affected Step account.
+  Each signed update commits to the corresponding kernel account and kernel state root. The header binds
+  both the Step data and the published kernel data. L1 verifies the Step proof of the signed balance changes,
+  fees, deposits and exits. The committee remains responsible for checking the kernel computation behind those
+  commitments. A light client opens the payee's two SOL under the second settled Step root. A separate
+  example proves a deposit, transfer and exit directly on a Step ledger.
+* In `self-upgrade`, L1 also checks the treasury claims described below.
+* In `slash-demo`, an operator loses its bond for conflicting blocks, conflicting promises or breaking a promise.
+  It keeps the bond when another payer settles a proved batch during its absence.
+
+**Historical measurements.** These figures from persvati (`measure` profile, 2026-12-22) predate mandatory
+proof settlement. The old timings omit proof work that the current commands perform.
 
 | Run | Time | Peak memory |
 |---|---|---|
@@ -50,7 +66,7 @@ Measured on persvati while other work ran on it (`measure` profile, 2026-12-22).
 |---|---|
 | A certificate: size, time to prove | 1.07 to 1.23 MB; 11 s (never pays), 56 s (v1), 60 s (one lamport over), 146 s (v2) |
 | A treasury batch: proof, time to prove, a member's whole check | 294 to 434 KB; 0.14 to 0.56 s; 31 to 200 ms |
-| L1 settles a batch on three signatures; pays an exit | 4,936 units (15,482 for one that takes a deposit in); 3,464 to 9,464 units |
+| Legacy signature-only settlement and exit payment | 4,936 units (15,482 for one that takes a deposit in); 3,464 to 9,464 units |
 | L1 checks a batch's proof itself | 37.3M units in the room `small`, 43.1M in `large` (Common128, in LiteSVM: `docs/notes/proof-size.md`); 59.1M in `open` at Everyday80 on the public Devnet network, median of 158 batches |
 | A light client's check of one account: treasury; Solana account | 1.7 to 2.1 ms, 33,656 B of samples and 1,128 B of path; 0.9 to 1.5 ms, 17,672 B and 167 B |
 | L1 slashes: two blocks for a slot; a broken promise; a false strip | 133,426 units; 131,708; 143,816 (LiteSVM; twenty levels of the table are hashed again) |
@@ -76,10 +92,12 @@ every action but a deposit to the account, across any number of changes of key.
 | 2 | `Action.upgrade` to v2 (four payments of 0 to 5,000 each). Address, floor, balance and count stay | the owner's consent under v1; v2's `.zolean` certificate |
 | 3 | v2 pays four people 5,000, 1,234, 4,321 and 2,500 in one update | the leg |
 
-Each batch is one proof of the step book. A committee member checks it with its claims, three of four sign, L1 settles, and each
-recipient claims on L1. A light client then opens the treasury under the last header.
+The committee checks each draft with its claims. Three of four members sign the header. L1 checks a transparent
+Step proof of the same draft, matches deposits and exits, and establishes the claimed admissions, signatures and
+updates before advancing the root. Each recipient claims on L1. A light client opens the treasury under the last header.
 
-What is refused, each with a batch whose own proof is good, because a batch's proof says which claims it leaves and not that they hold:
+A valid batch proof identifies the claims that still need evidence. The committee refuses these attempts even when
+the batch proof itself verifies.
 
 | Attempt | Why it is refused |
 |---|---|
@@ -90,12 +108,12 @@ What is refused, each with a batch whose own proof is good, because a batch's pr
 | v2 with its genuine proof and a thief's signature | the present key does not consent |
 | A payment under v1 after the upgrade | the account has another key |
 
-All of these are the committee's refusals. L1 then gets one signature of four and does not settle. L1 does not check these claims
-itself: this vault trusts its quorum to have done it (section 6).
-
-**The same without trust in the committee** is a vault whose instance names a *checker of floors* (`StepChain::floors`, `vault::Checker`): the key
-under which L1 checks proofs of the `.zolean` book, the environment's root and the ids the statement is written with. There L1 establishes each
-claim of the treasury itself:
+For each of those attempts, all four members sign a header and the demo omits the proof account.
+L1 rejects the request at the account check, before inspecting the signatures or the disputed claim.
+In separate checks on the valid batches, L1 refuses a missing claims account, an admission proof for
+the other circuit, and a completed proof with just one valid committee signature. The instance pins
+a *checker of floors* (`StepChain::floors`, `vault::Checker`), including
+the verifier key for the `.zolean` book, the environment root and the identifiers used in the statement.
 
 | Claim | What L1 does |
 |---|---|
@@ -429,7 +447,7 @@ through views, in each of which another of them speaks first, for what one of `l
   instead: the end of a term signed by a key of its own, with every other key of the term lost before.
 * A node takes these legs as `AcrossInstances` and gives a certified account by `GET /light/certified/<number>/<account>`. A table of stakes that a batch writes in the book is in its public part, and
   a member votes for it only as it sees that table on L1. Nobody but the parties drives a step on: there is no command for it.
-* For vaults that settle by certificate. L1 does not check these legs, and no proof does yet: a vault that names a step ledger does not settle a batch with one (section 6). Two accounts of one ledger need no arbiter: one transaction has a leg of each.
+* These legs depended on the retired certificate-only path. The vault cannot establish them, so a batch containing one cannot settle (section 6). Two accounts on one ledger can still use one transaction with a leg for each.
 
 **The numbers of the slot lottery** (Lean `Samasika/Parameters.lean`, with the argument). A slot in forty has a winner when all stake draws; a sub-window is `2^14` slots, a window ten of them, an epoch 63,
 and the seed is gathered in the first 42. They are made for a block that reaches every producer within four slots, its proof made and checked: then the inequalities that Theorem 2 of Ouroboros Samasika
@@ -468,8 +486,7 @@ escrow pays the solver by the first record and gives the ether back by the secon
 members. It never gives ether back without a record, so it waits for as long as Solana or the gate does.
 
 **Pay for settling.** An exit addressed to the 32 bytes `SSQ exit to whoever settled this` (`bridge_vault::SETTLER`) is paid to the key that carried
-the check, or the run, beside which its batch settled. Who signs `SETTLE` or `CLAIM` changes nothing about that; where a quorum alone settles, it is
-the signer of `SETTLE`. So a batch the committee certified with such an exit pays whoever brings it to L1. Anybody can pay for it with a transfer that leaves the ledger (`TransferOrExit`) for those 32 bytes. No node makes this exit by itself, and
+the check beside which its batch settled. Signing `SETTLE` or `CLAIM` does not redirect that payment. So a batch the committee certified with such an exit pays whoever brings it to L1. Anybody can pay for it with a transfer that leaves the ledger (`TransferOrExit`) for those 32 bytes. No node makes this exit by itself, and
 the fees the kernel collects cannot be drawn to fund it.
 
 So a batch that nobody pays for is a gift of whoever settles it, and a deposit of one lamport asks for one. The sequencer of a public network gives them out of an allowance (`[purse]` in its
@@ -490,21 +507,23 @@ encryption are of the first epoch, and orders are sealed to reserved tickets aft
 epoch `e` brings both words for epoch `e + 2`, once a seat, and to no key that has another. So the roster of the coming epoch is fixed when this one begins, and members register under it. The next entry that members sign has
 the root of the state's roster, and a node goes by no other. A holder who is not the operator has no token: it signs what it sends to `/peer`, and is sent what the operator's key signed (`peers.rs`).
 
-## 6. The two kinds of vault
+## 6. What the vault requires
 
-| | Legacy vault without a step ledger | Vault with a step ledger (`V_EXECUTION`) |
-|---|---|---|
-| L1 settles on | a quorum of the committee, or the stakers' certificate | the quorum, and L1's own run of the batch or check of its proof |
-| A dishonest quorum | can settle a false state | cannot; it can still withhold data or stop |
-| A batch with claims | settles: each member checks them | settles when L1 has established the same claims itself (`CLAIMS_*`, `claim_run`): legs and consents of Ed25519 keys, legs of programs' keys, transactions of Solana programs, and, where the instance names a checker of floors, treasuries' updates and upgrades; and legs of the account of private notes and of the pool it trades with |
-| A closed batch | | settles by its proof: it has no claims, and no `CLAIMS_*` call is made. Its vault names the key of the room `closed`, of `keyed` for batches with claims of keys, or of both |
-| Claims L1 cannot establish | | A batch cannot settle with an outstanding claim that L1 cannot verify. For example, the default proof network accepts taker orders under its pinned keys but cannot spend a demo house signature to fund a new position. See `Env::shows` and `step/l1_claims.rs`. |
-| A dead committee | the same as on the right, if whoever opened the vault named a time for it (`V_WIND_SLOTS`), whose word it then is that the state is a step ledger's: the state is the last one that the committee signed for. If not, the vault stops | anybody winds it out after the lease and `V_WIND_SLOTS` more (`WIND_OUT`): `RECLAIM` returns deposits, `ESCAPE` pays accounts: whole, but a treasury by updates its floor allows. An account under a key of the row above has no way out, and had none before |
-| In `demo` | the first half | the second half, a batch with no claims |
-| In `self-upgrade` | yes: **L1 takes the committee's word that the upgrade's certificate holds** | shown by `solana_squared_e2e` `treasury::` |
+`OPEN` requires a nonzero execution identity and wind-out period. `SETTLE` requires a completed proof check.
+An old vault with a zero execution identity cannot advance. A dishonest quorum can withhold data or stop,
+but its signatures alone cannot install a false state.
 
-L1's own check of claims, a treasury's among them, spans, and the wind-out are shown by `solana_squared_e2e` (gates `ssq26-*`, `ssq34-*`), not by
-this program.
+| Batch | What L1 checks |
+|---|---|
+| Step with claims | The proof and the matching claims in order (`CLAIMS_*`, `claim_run`). These can include legs and consents under Ed25519 keys, program transactions, treasury updates and upgrades, private notes and pool trades. |
+| Step without claims | The proof under a pinned key. The batch needs no `CLAIMS_*` calls. Both examples in `demo` use this path. |
+| Closed batch | The proof includes its claim checks. The vault can pin the key for `closed`, `keyed`, or both. |
+| Unverified claims | The batch cannot settle. See `Env::shows` and `step/l1_claims.rs`. |
+
+When the committee stops, anybody can wind out the vault after the lease plus `V_WIND_SLOTS`.
+`RECLAIM` returns deposits. `ESCAPE` pays accounts that can demonstrate their right to leave, with treasury
+updates still subject to the floor. An unsupported key may have no escape path. The `solana_squared_e2e`
+tests (`ssq26-*`, `ssq34-*`) cover spans, treasury claims and wind-out.
 
 ## 7. The network
 
@@ -781,5 +800,5 @@ network with Solana programs every member runs a message's programs again.
   `ProofFission` have its parts, `L1Claims` takes the whole as `Native.proves`, and the theorem between them is still to be written. Tests compare it with the engine's check.
 * The Rust receivers and the L1 program are compiled Rust. The theorems are about the Lean kernel, book and judge they follow.
 
-**What the demonstration does not make:** the Qwen3.5 receipt in `demo` is a recorded one, verified in the run and proved
-elsewhere. LiteSVM's Ed25519 precompile is a builtin that decides as the real one does and costs one unit.
+**The gate in `demo`** uses the recorded Qwen model root and an optimistic verdict backed by a bond.
+The separate `solana_squared_qwen24l_gate` tests verify the recorded receipt for its own ledger. LiteSVM's Ed25519 precompile is a builtin that decides as the real one does and costs one unit.
