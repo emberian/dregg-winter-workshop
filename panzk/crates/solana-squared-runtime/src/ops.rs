@@ -1138,7 +1138,11 @@ pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTre
             NativePayout::Lamports if e.recipient != SETTLER && has.saturating_add(e.amount) < least => {
                 return Ok(format!("exit {index}: {} lamports wait for {to}, which has {has}: Solana opens an address with {least} or more", e.amount));
             }
-            NativePayout::Lamports => (batch.pay(index, None), "to"),
+            NativePayout::Lamports => match batch.pay_lamports(index) {
+                Ok(None) => return Ok(format!("exit {index}: the finalized vault record shows {} lamports claimed", e.amount)),
+                Ok(Some(units)) => (Ok(units), "to"),
+                Err(e) => (Err(e), "to"),
+            },
         };
         let units = payment.map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
         there.insert(to, (has.saturating_add(e.amount), shell));

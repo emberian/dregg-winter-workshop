@@ -456,9 +456,14 @@ impl Faucet {
             };
             match crate::ops::pay_out(&self.l1, &self.node, at, true) {
                 Err(e) if tried < ASKS => {
-                    eprintln!("batch {at} is not all paid out yet: {e}");
+                    if self.l1.is_direct_vault() {
+                        eprintln!("batch {at} payout attempt failed: {e}");
+                    } else {
+                        eprintln!("batch {at} is not all paid out yet: {e}");
+                    }
                     late.push_back((at, tried, Instant::now() + Duration::from_secs(u64::from(2 * tried))));
                 }
+                Err(e) if self.l1.is_direct_vault() => eprintln!("batch {at} payout attempt failed, no more attempts scheduled: {e}"),
                 Err(e) => eprintln!("batch {at} is left to whoever it pays: {e}"),
                 // What settled with it is paid with it.
                 Ok(last) => next = next.max(last.map(|l| l + 1)),

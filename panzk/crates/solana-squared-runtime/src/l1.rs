@@ -331,11 +331,12 @@ pub(crate) struct PreparedPayout<'a, R> {
     tree: PayoutTree,
 }
 
-type LegacyPaths = std::cell::OnceCell<Vec<[Address; vault::EXIT_DEPTH]>>;
+type LegacyPaths = std::cell::OnceCell<(Address, Vec<[Address; vault::EXIT_DEPTH]>)>;
 
 enum PayoutTree {
     Clean(ExitTreeV3<'static>),
-    Legacy(LegacyPaths),
+    // The prefix through B_PAYER is immutable while the record is live.
+    Legacy { paths: LegacyPaths, identity: Option<[u8; vault::B_LEFT]>, next: u64 },
 }
 
 impl<R: L1Rpc> PreparedPayout<'_, R> {
@@ -348,14 +349,46 @@ impl<R: L1Rpc> PreparedPayout<'_, R> {
     }
 
     pub(crate) fn lands_accounts(&self) -> bool {
-        matches!(self.tree, PayoutTree::Legacy(_))
+        matches!(self.tree, PayoutTree::Legacy { .. })
+    }
+
+    /// Units for a successful submission, or None when the finalized record
+    /// shows the exit claimed after a failed attempt. We do not know by whom.
+    pub(crate) fn pay_lamports(&self, index: usize) -> Result<Option<u64>, String> {
+        match self.pay(index, None) {
+            Err(_) if self.claimed(index) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn claimed(&self, index: usize) -> bool {
+        let PayoutTree::Legacy { paths, identity: Some(expected), next } = &self.tree else { return false };
+        let Some((root, _)) = paths.get() else { return false };
+        if !self.all.exits.get(index).is_some_and(|e| matches!(e.kind, ledger_run::VALUE | ledger_run::BACK))
+            || expected[vault::B_EXITS..vault::B_SETTLER] != root[..]
+        {
+            return false;
+        }
+        // One finalized bank, even when the original submission was unanswered.
+        // The last claim erases the bitmap. A missing record cannot confirm it.
+        let l = self.client;
+        let keys = [l.vault(), l.record(vault::BATCH_SEED, self.all.first)];
+        let Ok(read) = l.rpc.finalized_accounts(&keys) else { return false };
+        let Ok([Some(v), Some(b)]): Result<[_; 2], _> = read.try_into() else { return false };
+        if v.executable || v.lamports == 0 || l.batch_identity(&b).as_ref() != Some(expected) {
+            return false;
+        }
+        let Ok(v) = l.of_vault(Some(v)) else { return false };
+        u64_at(&v, vault::V_SEQ).is_ok_and(|seq| seq >= *next)
+            && vault::settled_digest(&v, self.all.last).is_some_and(|d| d[..] == expected[vault::B_DIGEST..vault::B_EXITS])
+            && b.data[vault::B_CLAIMED + index / 8] & (1 << (index % 8)) != 0
     }
 
     pub(crate) fn pay(&self, index: usize, landing: Option<(&Address, &[u8])>) -> Result<u64, String> {
         match &self.tree {
             PayoutTree::Clean(_) if landing.is_some() => Err("this action requires the legacy vault".into()),
             PayoutTree::Clean(tree) => self.client.claim_prepared_exit(tree, index, None),
-            PayoutTree::Legacy(paths) => self.client.legacy_exit(self.all.first, &self.all.exits, index, paths, landing),
+            PayoutTree::Legacy { paths, .. } => self.client.legacy_exit(self.all.first, &self.all.exits, index, paths, landing),
         }
     }
 }
@@ -1796,6 +1829,19 @@ impl<R: L1Rpc> VaultClient<R> {
         Ok(self.settled_payout(seq, batch)?.map(|p| p.all))
     }
 
+    pub(crate) fn is_direct_vault(&self) -> bool {
+        self.clean.is_none()
+    }
+
+    fn batch_identity(&self, b: &L1Account) -> Option<[u8; vault::B_LEFT]> {
+        if b.owner != self.program_id || b.executable || b.lamports == 0 || b.data.len() != vault::BATCH_LEN
+            || !b.data.starts_with(vault::BATCH_SEED) || u64_at(&b.data, vault::B_LEFT).ok()? == 0
+        {
+            return None;
+        }
+        b.data[..vault::B_LEFT].try_into().ok()
+    }
+
     pub(crate) fn settled_payout(
         &self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>,
     ) -> Result<Option<PreparedPayout<'_, R>>, String> {
@@ -1811,7 +1857,7 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err(format!("batch {seq} is not settled"));
         }
         // No two have a batch in common, so it is the last of those at or before it, or none.
-        let Some((first, record)) = (from..=seq).rev().zip(read).find_map(|(n, a)| Some((n, a.map(|a| a.data).filter(|r| r.len() == vault::BATCH_LEN)?))) else { return Ok(None) };
+        let Some((first, record)) = (from..=seq).rev().zip(read).find_map(|(n, a)| Some((n, a.filter(|r| r.data.len() == vault::BATCH_LEN)?))) else { return Ok(None) };
         let mut all = Payout { first, outbox: first, last: first, exits: vec![], own: 0..0 };
         for n in first..next.min(first + vault::MOST_AT_ONCE as u64) {
             let (header, exits) = batch(n)?;
@@ -1819,10 +1865,12 @@ impl<R: L1Rpc> VaultClient<R> {
                 all.own = all.exits.len()..all.exits.len() + exits.len();
             }
             all.exits.extend(exits);
-            if header.digest(&HostKeccak256)[..] == record[vault::B_DIGEST..vault::B_EXITS] {
+            if header.digest(&HostKeccak256)[..] == record.data[vault::B_DIGEST..vault::B_EXITS] {
                 all.last = n;
                 if all.exits.len() > vault::MAX_EXITS { return Err("more exits than a settlement has".into()); }
-                return Ok((n >= seq).then_some(PreparedPayout { client: self, all, tree: PayoutTree::Legacy(LegacyPaths::new()) }));
+                let identity = self.batch_identity(&record).filter(|_| header.instance == self.vault_address && header.seq == n);
+                let tree = PayoutTree::Legacy { paths: LegacyPaths::new(), identity, next };
+                return Ok((n >= seq).then_some(PreparedPayout { client: self, all, tree }));
             }
         }
         Err(format!("L1 settled batch {first} with another one than these"))
@@ -1858,7 +1906,7 @@ impl<R: L1Rpc> VaultClient<R> {
         if exits.len() > vault::MAX_EXITS {
             return Err("more exits than a batch has".into());
         }
-        let paths = paths.get_or_init(|| exit_tree(&self.vault_address, first, exits).1);
+        let (_, paths) = paths.get_or_init(|| exit_tree(&self.vault_address, first, exits));
         let claim = claim_data_with_path(first, exit, index, &paths[index]);
         let Some((owner, data)) = landing else {
             // The batch's current record chooses the payee for a settler exit.

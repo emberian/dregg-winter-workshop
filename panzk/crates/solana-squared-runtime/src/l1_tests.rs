@@ -452,6 +452,64 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
     local.airdrop(&dust[3].recipient, least).unwrap();
     paid(&h, &dust);
     assert_eq!((l.balance(&dust[3].recipient).unwrap(), l.unclaimed(0, 16).unwrap().len()), (least + 1, 15));
+
+    // Both callers see 11 open. Bit 3 in the first byte is already set,
+    // but the same bit in the second byte is still clear.
+    let exits = |_| Ok((h, dust.clone()));
+    let first = local.settled_payout(0, exits).unwrap().unwrap();
+    let late = l.settled_payout(0, exits).unwrap().unwrap();
+    assert!(late.pay_lamports(11).unwrap_err().contains("InsufficientFundsForRent"));
+    local.airdrop(&dust[11].recipient, least).unwrap();
+    assert!(!late.claimed(11), "an unrelated credit does not discharge the exit");
+    assert!(first.pay_lamports(11).unwrap().is_some());
+    assert_eq!(late.pay_lamports(11), Ok(None), "the second caller observes the claim");
+    assert_eq!(l.balance(&dust[11].recipient).unwrap(), least + 1);
+    assert_eq!(l.unclaimed(0, 16).unwrap().len(), 14);
+
+    // A reader without finalized accounts keeps the original submission
+    // error, even with the bit set in its confirmed view.
+    let cut = n.cutting(&local, Loses::Both);
+    let uncertain = cut.settled_payout(0, exits).unwrap().unwrap();
+    assert_eq!(uncertain.pay_lamports(11), Err("no answer".into()));
+    assert_eq!(cut.rpc.seen.load(Ordering::Relaxed), 1);
+
+    // The same index in a different list or a different record proves nothing.
+    let mut wrong = dust.clone();
+    wrong[10].amount += 1;
+    let different = l.settled_payout(0, |_| Ok((h, wrong.clone()))).unwrap().unwrap();
+    assert!(at(STATE, 275).is(&different.pay_lamports(11).unwrap_err()));
+    let key = l.record(vault::BATCH_SEED, 0);
+    let record = l.account(&key).unwrap().unwrap();
+    for offset in [0, vault::B_DIGEST, vault::B_EXITS] {
+        let mut bad = record.data.clone();
+        bad[offset] ^= 1;
+        local.rpc.snapshot_data(key, bad);
+        assert!(!late.claimed(11), "changed record at {offset}");
+    }
+    local.rpc.put(key.as_array(), &A, record.data.clone()).unwrap();
+    assert!(!late.claimed(11));
+    local.rpc.put(key.as_array(), &record.owner, record.data[..vault::BATCH_LEN - 1].to_vec()).unwrap();
+    assert!(!late.claimed(11));
+    local.rpc.put(key.as_array(), &record.owner, record.data).unwrap();
+    let head = l.vault_data().unwrap();
+    let mut stale = head.clone();
+    stale[vault::V_SEQ..vault::V_SEQ + 8].copy_from_slice(&1u64.to_le_bytes());
+    local.rpc.snapshot_data(l.vault(), stale);
+    assert!(!late.claimed(11), "the bank predates preparation");
+    let mut fork = head.clone();
+    fork[vault::settled_at(0)] ^= 1;
+    local.rpc.snapshot_data(l.vault(), fork);
+    assert!(!late.claimed(11), "another settlement at the same position");
+    local.rpc.snapshot_data(l.vault(), head);
+    assert!(late.claimed(11));
+
+    // The last claim closes its record. Absence alone cannot turn an error into success.
+    let last = local.settled_payout(1, |_| Ok((h2, some.to_vec()))).unwrap().unwrap();
+    local.airdrop(&other, least).unwrap();
+    paid(&h2, &some);
+    assert_eq!(l.balance(&other).unwrap(), 2 * least - 1);
+    assert!(l.account(&l.record(vault::BATCH_SEED, 1)).unwrap().is_none());
+    assert_eq!(last.pay_lamports(1), Err("the batch is not settled, or all it pays is claimed".into()));
 }
 
 /// The operator says nothing for ten times as long as a batch is waited for: another prover settles its batch, and it has its stake. It takes it out, and
