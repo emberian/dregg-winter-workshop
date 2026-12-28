@@ -160,6 +160,15 @@ def executables(job):
     return [(os.path.normpath(Path(job["dir"]) / (d or ".")), e) for d, names in calls for e in names.split()]
 
 
+def batch_timeout(batch, maximum=45 * 60):
+    """Bound a project or one producer in the Linux integrator. GNU timeout owns the
+    process group so a stuck Lake or Cargo child cannot outlive its job."""
+    if not batch or sys.platform != "linux":
+        return []
+    seconds = min(maximum, max(1, int(os.getenv("EMIT_BATCH_SECONDS", maximum))))
+    return ["timeout", "-k", "10", str(seconds)]
+
+
 def build(jobs, old, logs, opts, broken):
     records, pending, checked = {}, {}, set()
     for j in jobs.values():
@@ -175,7 +184,7 @@ def build(jobs, old, logs, opts, broken):
     if not opts.no_build:
         for d, names in pending.items():
             try:
-                compile_exes(d, sorted(names), logs)
+                compile_exes(d, sorted(names), logs, opts.batch)
             except RuntimeError as e:
                 if not opts.batch:
                     raise
@@ -183,7 +192,7 @@ def build(jobs, old, logs, opts, broken):
                 # A failed project build may still have built other executables.
                 # Lake alone decides which ones are usable, never file existence.
                 for exe in sorted(names):
-                    if subprocess.run(["lake", "build", "--no-build", "-q", exe], cwd=d, env=lake_env(),
+                    if subprocess.run([*batch_timeout(opts.batch, 120), "lake", "build", "--no-build", "-q", exe], cwd=d, env=lake_env(),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
                         broken.add((d, exe))
             for exe in names:
@@ -202,13 +211,14 @@ def lake_env():
     return {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
 
 
-def compile_exes(d, names, logs):
+def compile_exes(d, names, logs, batch=False):
     log = logs / (d.replace("/", "_") + ".build")
     say(f"lake build {' '.join(names)} in {d}")
     with log.open("ab") as f:
-        rc = subprocess.call(["lake", "build", "--log-level=error", *names], cwd=d, env=lake_env(), stdout=f, stderr=subprocess.STDOUT)
+        rc = subprocess.call([*batch_timeout(batch), "lake", "build", "--log-level=error", *names], cwd=d, env=lake_env(), stdout=f, stderr=subprocess.STDOUT)
     if rc:
-        raise RuntimeError(f"lake build failed in {d} (log {log})\n{log.read_text(errors='replace')[-1500:]}")
+        reason = "timed out" if rc == 124 else "failed"
+        raise RuntimeError(f"lake build {reason} in {d} (log {log})\n{log.read_text(errors='replace')[-1500:]}")
 
 
 @functools.cache
@@ -642,7 +652,7 @@ def retire(job, before, files, opts, protected):
     return removed
 
 
-def execute(job, out, log, deps):
+def execute(job, out, log, deps, batch=False):
     # Staging per producer is important. Several directory outputs surround
     # other jobs' outputs. A shared scratch tree makes their contents depend
     # on the order in which parallel jobs finish.
@@ -665,7 +675,7 @@ def execute(job, out, log, deps):
     wrap = shlex.split(os.getenv("EMIT_WRAP", "").replace("{cap}", str(job["cap"])))
     with log.open("w") as f:
         print(f"+ {cmd}", file=f, flush=True)
-        rc = subprocess.call([*wrap, "bash", "-c", cmd], cwd=job["dir"], stdout=f, stderr=subprocess.STDOUT)
+        rc = subprocess.call([*batch_timeout(batch), *wrap, "bash", "-c", cmd], cwd=job["dir"], stdout=f, stderr=subprocess.STDOUT)
     if rc:
         raise RuntimeError(f"exit {rc} (log {log})\n{log.read_text(errors='replace')[-1200:]}")
     return inventory(job, out)
@@ -780,7 +790,7 @@ def emit(opts, stage):
                     for d, exe in executables(job):
                         ident = f"{d}:{exe}"
                         if ident not in checked:
-                            compile_exes(d, [exe], logs)
+                            compile_exes(d, [exe], logs, opts.batch)
                             current = lake_record(d, exe)
                             records[ident] = current
                             checked.add(ident)
@@ -796,7 +806,7 @@ def emit(opts, stage):
             # Two SBF variants copy a binary from the same deploy directory.
             # Keep build and copy in a single critical section.
             with sbf if "cargo-build-sbf" in job["command"] else contextlib.nullcontext():
-                files = execute(job, out, logs / (name.replace("/", "_") + ".log"), feeds)
+                files = execute(job, out, logs / (name.replace("/", "_") + ".log"), feeds, opts.batch)
             if k:
                 publish(k, out, files)
             verdict = "ok"

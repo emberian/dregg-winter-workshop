@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -363,6 +364,24 @@ mod tests {
         self.call("x/job")
         self.assertFalse((self.root / "reader/gen/old").exists())
         self.assertEqual((self.root / "reader/gen/foreign").read_text(), "unowned")
+
+    @unittest.skipUnless(sys.platform == "linux", "integrator host")
+    def test_stuck_project_and_producer_do_not_block_an_independent_output(self):
+        self.write("scripts/artifacts.tsv",
+                   "x/stuck\tlean\tlean\twriter\t@OUT@/reader/a\treader/a\t1\t-\n"
+                   "x/slow\tcmd\t.\tsleep 30 && echo late >\t@OUT@/reader/b\treader/b\t1\t-\n"
+                   "x/ok\tcmd\t.\techo good >\t@OUT@/reader/c\treader/c\t1\t-\n")
+        lake = self.write("bin/lake", "#!/bin/sh\ncase \"$*\" in *--no-build*) exit 1;; esac\nsleep 30\n")
+        lake.chmod(0o755)
+        self.env.update(EMIT_BATCH_SECONDS="1", PATH=str(lake.parent) + os.pathsep + self.env["PATH"])
+        start = time.monotonic()
+        output = self.call("--batch", rc=1)
+        self.assertLess(time.monotonic() - start, 25)
+        self.assertIn("lake build timed out", output)
+        report = json.loads((self.root / "target/emit-all/pass.json").read_bytes())[0]
+        self.assertEqual(report["failed"], ["x/slow", "x/stuck"])
+        self.assertEqual(report["completed"], ["x/ok"])
+        self.assertEqual((self.root / "reader/c").read_text(), "good\n")
 
     def test_integrator_releases_batch_before_a_slow_miss(self):
         import integrator as I
