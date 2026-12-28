@@ -14,7 +14,10 @@
 //! never has another: [`step::LEG_KEYS`] signatures, one for each count. What a tree signed is told ([`Turn::signed`], kept by `wallet.ts`),
 //! and a count that it signed something else for is refused.
 
-use dsig_solana_wire::ledger_run::{LIMIT, bytes, compress};
+use dsig_solana_wire::bridge_vault::escape_vk_hash_v3;
+use dsig_solana_wire::escape_item::{MAX_OPENING, port};
+use dsig_solana_wire::keccak::HostKeccak256;
+use dsig_solana_wire::ledger_run::{LAST_KEY, LIMIT, bytes};
 
 use crate::engine::step::{self, Root, Signature, chain, short, sig_ok};
 use crate::intent::{Effect, Level, Pins, danger, effect, info, pinned, warn};
@@ -25,7 +28,7 @@ use crate::update::Use;
 type H32 = Hex<32>;
 
 /// The name of the verifier of the port's proofs (`MachineDescriptor::digest` of `sem_vm/verifier/wallet-authority/verifier.desc`).
-pub const SHAPE: Root = [0xa7aa73df61c3efb0, 0x936085c7186f5330, 0x248468157e8081a4, 0x77c77debb3386a50];
+pub const SHAPE: Root = port::SHAPE;
 
 record! {
     /// What a wallet's key is made of, for good: its devices' trees, the one address on Solana that it pays, and its caps. A slot is the ledger's, one a batch.
@@ -120,21 +123,29 @@ fn hex(r: &Root) -> H32 {
 }
 
 impl Terms {
-    pub fn digest(&self) -> Root {
+    fn words(&self) -> [Root; 7] {
         let [a, b, c] = self.devices.map(|d| short(&d.0));
         let caps = [self.window.0, self.per_tx.0, self.hot.0, self.standard.0];
-        chain(&[short(&self.charter.0), a, b, c, short(&self.payee.0), caps, [self.freeze_for.0, self.drawdown.0, 0, 0]])
+        [short(&self.charter.0), a, b, c, short(&self.payee.0), caps, [self.freeze_for.0, self.drawdown.0, 0, 0]]
+    }
+
+    pub fn digest(&self) -> Root {
+        chain(&self.words())
     }
 
     /// `ProvenKey { shapes: [SHAPE], terms, asset: 0 }.bound_vk()`.
     pub fn key(&self) -> Root {
-        [chain(&[SHAPE]), self.digest()].into_iter().chain([[19, 0, 0, 0]; step::KEY_DEPTH]).fold([23, 0, 0, 0], |x, y| compress(&x, &y))
+        port::key(&self.words())
     }
 }
 
 impl Opening {
+    fn words(&self) -> [Root; 4] {
+        [short(&self.wallet.0), [self.slot.0, self.frozen_until.0, self.spent.0, 0], self.times.map(|n| n.0), self.amounts.map(|n| n.0)]
+    }
+
     pub fn commitment(&self) -> Root {
-        chain(&[short(&self.wallet.0), [self.slot.0, self.frozen_until.0, self.spent.0, 0], self.times.map(|n| n.0), self.amounts.map(|n| n.0)])
+        chain(&self.words())
     }
 }
 
@@ -275,5 +286,147 @@ impl Turn {
         signatures[r.place] = Some(Bytes(s.to_bytes()));
         let uses = vec![Use { account: self.device, nonce: self.nonce, digest: hex(&r.message) }];
         Ok(Signed { signatures, uses, account: hex(&r.account), commitment: hex(&r.after) })
+    }
+}
+
+record! {
+    /// Goes between devices. The ledger opening and the private state preimage
+    /// are different things. Only the former can be recovered from exit.ssq.
+    #[derive(Clone, Debug)]
+    pub struct Exit {
+        terms: Terms,
+        first: Opening,
+        number: Num,
+        state: Opening,
+        vault: H32,
+        root: H32,
+        inbox: Num,
+        opening: Bytes,
+        signatures: [Option<Bytes>; 3],
+    }
+}
+
+record! {
+    /// The extension supplies these fields beside the handoff, from its own
+    /// pinned RPC (finalized) and local tree journal.
+    #[derive(Clone, Debug)]
+    pub struct Approval {
+        exit: Exit,
+        device: H32,
+        tree: Num,
+        signed: Vec<(Num, H32)>,
+        vault_data: Bytes,
+        circuit: H32,
+    }
+}
+
+record! {
+    pub struct Checked {
+        account: H32,
+        commitment: H32,
+        lamports: Num,
+        nonce: Num,
+        message: H32,
+        payload: Bytes,
+    }
+}
+
+impl Exit {
+    fn open(&self) -> Result<port::Exit<'_>, String> {
+        if self.opening.0.len() + 11 * 32 > MAX_OPENING {
+            return Err("The frozen opening exceeds the receipt buffer.".into());
+        }
+        let e = port::Exit::open(&self.vault.0, &self.root.0, self.inbox.0, &self.opening.0,
+            self.terms.words(), self.state.words()).map_err(|why| format!("The frozen account does not open with these terms and state ({why:?})."))?;
+        if e.account != step::home_of(&e.vk, None, &self.first.commitment(), self.number.0) {
+            return Err("These terms and initial state name another wallet.".into());
+        }
+        for (device, sig) in e.devices.iter().zip(&self.signatures) {
+            if let Some(sig) = sig {
+                if !Signature::from_bytes(&sig.0).is_some_and(|s| sig_ok(device, LAST_KEY, &e.message, &s)) {
+                    return Err("A device signature is not for this frozen withdrawal.".into());
+                }
+            }
+        }
+        Ok(e)
+    }
+
+    /// Public check for the page, also before paying any temporary rent.
+    pub fn check(&self) -> Result<Checked, String> {
+        let e = self.open()?;
+        Ok(Checked { account: hex(&e.account), commitment: hex(&e.commitment), lamports: Num(e.lamports),
+            nonce: Num(e.nonce), message: hex(&e.message), payload: Bytes(e.payload()) })
+    }
+}
+
+impl Approval {
+    fn checked(&self, pins: &Pins) -> Result<(port::Exit<'_>, usize), String> {
+        let x = &self.exit;
+        let verifier = pinned(pins.escape, "escape verifier")?;
+        let bridge = pinned(pins.bridge, "bridge")?;
+        if pinned(pins.vault, "vault")? != x.vault || pins.direct == Some(true) || bridge == verifier {
+            return Err("This is not the pinned receipt vault.".into());
+        }
+        let (_, _, v) = crate::custody::VaultView::parse(pins, &self.vault_data.0)?;
+        // Clean.settle may still change the root after the wind deadline.
+        // The one reserved leaf must wait for the irreversible freeze.
+        if !v.frozen() || v.state_root() != x.root.0 || v.consumed_seq() != x.inbox.0 {
+            return Err("The pinned vault has not frozen at this root and inbox.".into());
+        }
+        if v.escape_vk_hash() != escape_vk_hash_v3(&HostKeccak256, &verifier.0, &self.circuit.0, &x.vault.0) {
+            return Err("The frozen vault does not accept this receipt verifier and circuit.".into());
+        }
+        let e = x.open()?;
+        // The reserve may be less than the recorded balance: one or two devices may have been paid from it since the freeze.
+        if e.payee == x.vault.0 || v.sol_reserve() == 0 {
+            return Err("The vault cannot make this payment.".into());
+        }
+        let place = x.terms.devices.iter().position(|k| *k == self.device).ok_or("This is not one of the three devices.")?;
+        if x.signatures[place].is_some() {
+            return Err("This device already signed the withdrawal.".into());
+        }
+        if self.signed.iter().any(|(n, m)| n.0 >= step::LEG_KEYS && (n.0 != LAST_KEY || *m != hex(&e.message))) {
+            return Err("This device has reserved its exit key for another withdrawal.".into());
+        }
+        Ok((e, place))
+    }
+
+    pub fn read(&self, pins: &Pins) -> Result<(Vec<Effect>, Root), String> {
+        let (e, place) = self.checked(pins)?;
+        let x = &self.exit;
+        Ok((vec![
+            effect(Level::Pay, "SOL balance at the freeze", sol(e.lamports)),
+            info("Already paid out", "What one or two devices took out after the freeze comes off this. The vault pays the rest."),
+            info("Fixed Solana payee", base58(&e.payee)),
+            info("Wallet", base58(&bytes(&e.account))),
+            info("Terms", base58(&bytes(&x.terms.digest()))),
+            info("Frozen vault", base58(&x.vault.0)),
+            info("Final root", base58(&x.root.0)),
+            info("Account state", base58(&bytes(&e.commitment))),
+            info("Account count", e.nonce.to_string()),
+            info("Device", format!("{} of 3 · {}", place + 1, base58(&self.device.0))),
+            warn("Compatibility", "An older receipt program cannot pay this wallet. The compatibility check relies on the pinned Solana RPC."),
+            danger("One withdrawal per device key", "All three devices must sign. This uses the last key permanently, including for any other wallet sharing it. The terms and state become public."),
+        ], e.message))
+    }
+
+    pub fn sign(&self, pins: &Pins, wallet: &crate::keys::Keys) -> Result<Signed, String> {
+        let (e, place) = self.checked(pins)?;
+        let digest = hex(&e.message);
+        if !self.signed.contains(&(Num(LAST_KEY), digest)) {
+            return Err("The device has not reserved its exit key.".into());
+        }
+        let keys = wallet.port(&self.exit.vault.0, self.tree.0);
+        if keys.vk() != e.devices[place] {
+            return Err("The device key is not of this wallet.".into());
+        }
+        let sig = keys.sign_last(&e.message);
+        if !sig_ok(&keys.vk(), LAST_KEY, &e.message, &sig) {
+            return Err("The withdrawal signature does not verify.".into());
+        }
+        let mut signatures = self.exit.signatures.clone();
+        signatures[place] = Some(Bytes(sig.to_bytes()));
+        let uses = vec![Use { account: self.device, nonce: Num(LAST_KEY), digest }];
+        Ok(Signed { signatures, uses, account: hex(&e.account), commitment: hex(&e.commitment) })
     }
 }

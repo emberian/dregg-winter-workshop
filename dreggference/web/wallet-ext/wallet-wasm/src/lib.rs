@@ -203,6 +203,7 @@ choice! {
         /// The key of the `tree`th tree of one-time keys that this wallet is a device with, of a wallet of three devices in that ledger ([`port`]).
         PortDevice { vault: Hex<32>, tree: json::Num },
         /// The key and the address of a wallet of three devices, of its terms and its first state. It takes no wallet.
+        CheckPortExit(Box<port::Exit>),
         PortAccount { terms: port::Terms, first: port::Opening, number: json::Num },
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
@@ -337,6 +338,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::HoldsOneTime { vault, key, nonce } => with_keys(|k| out(k.one_time_now(&vault.0, &engine::step::short(&key.0), nonce.0).is_some())),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
         Call::PortDevice { vault, tree } => with_keys(|k| out(Hex(update::key(&k.port(&vault.0, tree.0))))),
+        Call::CheckPortExit(exit) => out(exit.check()?),
         Call::PortAccount { terms, first, number } => out(port::account(&terms, &first, number.0)),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),

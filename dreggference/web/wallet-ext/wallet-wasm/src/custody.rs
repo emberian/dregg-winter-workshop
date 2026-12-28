@@ -46,11 +46,11 @@ fn pda(key: &Key, program: &Key, tag: &[u8], seed: &[u8]) -> Key {
 }
 
 /// Zero-copy validated view over a 424-byte `VaultV3` account using `dsig_solana_wire` offsets.
-struct VaultView<'a>(&'a [u8]);
+pub(crate) struct VaultView<'a>(&'a [u8]);
 
 impl<'a> VaultView<'a> {
     #[inline(never)]
-    fn parse(pins: &Pins, raw: &'a [u8]) -> Result<(Key, Key, Self), String> {
+    pub(crate) fn parse(pins: &Pins, raw: &'a [u8]) -> Result<(Key, Key, Self), String> {
         let program = pinned(pins.bridge, "bridge")?.0;
         let key = pinned(pins.vault, "vault")?.0;
         if raw.len() != v::VAULT_V3_LEN || &raw[..8] != v::VAULT_SEED || raw[v::V3_FROZEN] > 1 {
@@ -74,18 +74,18 @@ impl<'a> VaultView<'a> {
     fn epoch(&self) -> u64 { word(self.0, v::V3_EPOCH) }
     fn batch_seq(&self) -> u64 { word(self.0, v::V3_BATCH_SEQ) }
     fn inbox_seq(&self) -> u64 { word(self.0, v::V3_INBOX_SEQ) }
-    fn consumed_seq(&self) -> u64 { word(self.0, v::V3_CONSUMED_SEQ) }
+    pub(crate) fn consumed_seq(&self) -> u64 { word(self.0, v::V3_CONSUMED_SEQ) }
     fn last_settle_slot(&self) -> u64 { word(self.0, v::V3_LAST_SETTLE_SLOT) }
     fn wind_slots(&self) -> u64 { word(self.0, v::V3_WIND_SLOTS) }
-    fn sol_reserve(&self) -> u64 { word(self.0, v::V3_SOL_RESERVE) }
-    fn frozen(&self) -> bool { self.0[v::V3_FROZEN] == 1 }
+    pub(crate) fn sol_reserve(&self) -> u64 { word(self.0, v::V3_SOL_RESERVE) }
+    pub(crate) fn frozen(&self) -> bool { self.0[v::V3_FROZEN] == 1 }
     fn forced_fee(&self) -> u64 { word(self.0, v::V3_FORCED_FEE) & 0x00ff_ffff_ffff_ffff }
     /// The members read a sealed entry by its window of 64 slots where the vault asks for no other.
     fn seal_window_log2(&self) -> u8 { match self.0[v::V3_SEAL_WINDOW_LOG2] { 0 => 6, k => k } }
     fn decider_program(&self) -> Key { key32(self.0, v::V3_DECIDER_PROGRAM) }
-    fn escape_vk_hash(&self) -> Key { key32(self.0, v::V3_ESCAPE_VK_HASH) }
+    pub(crate) fn escape_vk_hash(&self) -> Key { key32(self.0, v::V3_ESCAPE_VK_HASH) }
     fn epoch_enc_key_hash(&self) -> Key { key32(self.0, v::V3_EPOCH_ENC_KEY_HASH) }
-    fn state_root(&self) -> Key { key32(self.0, v::V3_STATE_ROOT) }
+    pub(crate) fn state_root(&self) -> Key { key32(self.0, v::V3_STATE_ROOT) }
 }
 
 record! {

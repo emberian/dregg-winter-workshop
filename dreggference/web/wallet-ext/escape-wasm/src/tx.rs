@@ -21,6 +21,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::notes::{direct_key, note_key_at, note_key_of, pins_bytes};
 
+#[path = "port.rs"]
+pub mod port;
 #[path = "cross_token.rs"]
 pub mod cross_token;
 #[path = "direct_buffer.rs"]

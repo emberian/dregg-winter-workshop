@@ -104,6 +104,9 @@ enum Call {
     EstimateCost(tx::CostInput),
     /// Plan all `< 1,232`-byte unsigned legacy Solana transactions for one account or payment link.
     PlanAccount(Box<tx::PlanAccountInput>),
+    PlanPort(Box<tx::port::Input>),
+    FreezePort(tx::port::Freeze),
+    PortRecords(tx::port::Records),
     /// Derive the four PDAs for one proved private note before fetching live RPC state.
     NotePdas(Box<tx::NotePdasInput>),
     /// Plan the next `< 1,232`-byte unsigned legacy transaction(s) for one proved private note.
@@ -314,6 +317,9 @@ impl Desk {
             Call::ParseOpening(inp) => Ok((serde_json::to_value(zoda::parse_opening(&inp)?).map_err(|e| e.to_string())?, vec![])),
             Call::ReplayZoda(inp) => Ok((serde_json::to_value(zoda::replay_zoda(&inp, blob)?).map_err(|e| e.to_string())?, vec![])),
             Call::EstimateCost(inp) => Ok((serde_json::to_value(tx::estimate_cost(&inp)).map_err(|e| e.to_string())?, vec![])),
+            Call::PlanPort(inp) => Ok((serde_json::to_value(tx::port::plan(&inp, blob)?).map_err(|e| e.to_string())?, vec![])),
+            Call::PortRecords(inp) => Ok((serde_json::to_value(tx::port::records(&inp)?).map_err(|e| e.to_string())?, vec![])),
+            Call::FreezePort(inp) => Ok((serde_json::to_value(tx::port::freeze(&inp, blob)?).map_err(|e| e.to_string())?, vec![])),
             Call::PlanAccount(inp) => Ok((serde_json::to_value(tx::plan_account_txs(&inp)?).map_err(|e| e.to_string())?, vec![])),
             Call::NotePdas(inp) => Ok((serde_json::to_value(tx::note_pdas(&inp)?).map_err(|e| e.to_string())?, vec![])),
             Call::PlanNoteStep(inp) => Ok((serde_json::to_value(tx::plan_note_step(&inp)?).map_err(|e| e.to_string())?, vec![])),

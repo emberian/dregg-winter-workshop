@@ -259,6 +259,7 @@ impl Keys {
             Signs::Envelope(e, _) => Ok(e.seal(pins, &self.ticket_owner(&e.nonce.0), &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
             Signs::Port(t, _) => Ok(t.sign(pins, self)?.write()),
+            Signs::PortExit(t, _) => Ok(t.sign(pins, self)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));
                 Ok(answer([("name", Value::Text(name.name.clone()))]))

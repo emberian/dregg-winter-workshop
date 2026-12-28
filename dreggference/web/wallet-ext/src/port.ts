@@ -9,6 +9,7 @@
 //   sign, and the node that makes it learns the wallet's terms and its state.
 // * The account's state is not published, only its commitment. Each device keeps the state (`Kept.opening`) and holds it against the commitment under the committee's last header before
 //   it signs. A device that took no part in a turn gets the state from one that did (`walletText`).
+import type { Check, Exit } from "./frozen-port.ts";
 import type { Core } from "./core.ts";
 import { Node, U64, words } from "./node.ts";
 import type { Network, Store } from "./wallet.ts";
@@ -51,7 +52,7 @@ export type Wallet = { terms: Terms; first: Opening; number: string };
 /** A turn on its way round the devices. `signatures` are by the devices' places in the terms. */
 export type Turn = { before: Opening; nonce: string; slot: string; tier: Tier; debit: string; fee: string; salt: string; signatures: [string | null, string | null, string | null] };
 /** A wallet as this browser keeps it. `opening` is the last state that it held against the account; `next` the state after a turn that it signed, until the account shows which of the two it is. */
-export type Kept = Wallet & { address: string; key: string; name: string; opening: Opening; next?: { opening: Opening; nonce: string; slot: string } | undefined };
+export type Kept = Wallet & { address: string; key: string; name: string; opening: Opening; earlier?: Opening[]; next?: { opening: Opening; nonce: string; slot: string } | undefined };
 
 /** Who works a wallet of three devices: this wallet, or a page of ours that asks it. */
 export interface Device {
@@ -169,6 +170,19 @@ export function readTurnText(text: string): { wallet: Wallet; turn: Turn } {
   return { wallet: readWallet(v.wallet), turn: { before: readOpening(t.before), nonce: t.nonce, slot: t.slot, tier: t.tier, debit: t.debit, fee: t.fee, salt: t.salt, signatures } };
 }
 
+const EXIT = "solana2-exit-of-three:";
+export const exitText = (exit: Exit, payer: string) => pack(EXIT, { ...exit, payer });
+export function readExitText(text: string): { exit: Exit; payer: string } {
+  const { said: v, rest } = parse(text, EXIT, "a frozen withdrawal");
+  if (rest.length || !is32(v.payer) || !is32(v.vault) || !is32(v.root) || !isNum(v.inbox) ||
+      typeof v.opening !== "string" || !/^(?:[0-9a-f]{2}){1,10048}$/.test(v.opening) ||
+      !Array.isArray(v.signatures) || v.signatures.length !== 3 ||
+      !v.signatures.every(s => s === null || (typeof s === "string" && s.length === SIGNATURE * 2 && /^[0-9a-f]+$/.test(s))))
+    throw new Error("Incomplete frozen withdrawal.");
+  return { payer: v.payer, exit: { ...readWallet(v), state: readOpening(v.state), vault: v.vault, root: v.root,
+    inbox: v.inbox, opening: v.opening, signatures: v.signatures as Exit["signatures"] } };
+}
+
 /** The account under the committee's last header. */
 type Shown = { seq: string; lamports: string; nonce: string | null; commitment: string | null; under: string | null };
 /** How a wallet stands: what its account holds and has counted to under the committee's last header, the slot of the batch that is made now, whether the state that this browser keeps is the
@@ -200,9 +214,40 @@ export class Ports {
   }
 
   async kept(): Promise<Kept[]> { return (await this.by.lists().get("ports") ?? []) as Kept[]; }
-  async #keep(k: Kept): Promise<void> {
-    const write = this.#writes.then(async () => { const all = await this.kept(); await this.by.lists().set("ports", [k, ...all.filter(x => x.address !== k.address)]); });
-    this.#writes = write.catch(() => {});
+  /** Write `k`, and answer it as written: with the states that it displaced. */
+  async #keep(k: Kept, fresh = false): Promise<Kept> {
+    const save = async () => {
+      const store = this.by.lists(), all = await this.kept();
+      if (fresh) {
+        // A public key can also be used by someone else. Reject reuse we
+        // can see here, even after Forget. Existing accounts may still
+        // choose which one will spend the tree's single exit signature.
+        const used = new Set([...(await store.get("port-keys") ?? []) as string[], ...all.flatMap(w => w.terms.devices)]);
+        if (k.terms.devices.some(d => used.has(d)))
+          throw new Error("Make three new device keys. Two wallets sharing a key cannot both withdraw from a frozen vault.");
+        await store.set("port-keys", [...used, ...k.terms.devices]);
+      }
+      // A committee header may be many turns ahead of the last settlement.
+      // Keep displaced private states locally. walletText exports only the
+      // current opening. The frozen proof selects one by its commitment.
+      const prior = all.find(w => w.address === k.address);
+      if (prior) {
+        const history = new Map((prior.earlier ?? []).map(o => [JSON.stringify(o), o]));
+        for (const old of [prior.opening, prior.next?.opening]) if (old) history.set(JSON.stringify(old), old);
+        for (const current of [k.first, k.opening, k.next?.opening]) if (current) history.delete(JSON.stringify(current));
+        k = { ...k, earlier: [...history.values()] };
+      }
+      await store.set("ports", [k, ...all.filter(x => x.address !== k.address)]);
+      return k;
+    };
+    const write = this.#writes.then(async () => {
+      let kept = k;
+      const saved = async () => { kept = await save(); };
+      if (globalThis.navigator?.locks) await navigator.locks.request("solana2-ports", saved);
+      else await saved();
+      return kept;
+    });
+    this.#writes = write.then(() => {}, () => {});
     return write;
   }
   async #of(address: string): Promise<Kept> {
@@ -235,7 +280,7 @@ export class Ports {
     await this.#takes((await this.#sides()).node);
     const { key, address } = this.account(w), k: Kept = { ...w, address, key, name: name.trim().slice(0, 64), opening: FIRST };
     // Kept before it is sent: the terms are what the address is made of, and an answer may be lost.
-    await this.#keep(k);
+    await this.#keep(k, true);
     await this.make(address);
     return k;
   }
@@ -277,9 +322,9 @@ export class Ports {
     const { node } = await this.#sides(), [shown, next, devices] = await Promise.all([this.#shown(address, k.key), node.next(), this.by.portDevices()]);
     if (!shown) throw new Error("No account is at this wallet's address yet. A wallet that was just opened is there with its batch.");
     let current = this.#is(k, k.opening, shown);
-    if (!current && k.next && this.#is(k, k.next.opening, shown)) { k = { ...k, opening: k.next.opening, next: undefined }; await this.#keep(k); current = true; }
+    if (!current && k.next && this.#is(k, k.next.opening, shown)) { k = await this.#keep({ ...k, opening: k.next.opening, next: undefined }); current = true; }
     // The account has counted past a turn that was signed here, and is not in the state that it came to: another turn took its place.
-    else if (k.next && n(shown.nonce!) > n(k.next.nonce)) { k = { ...k, next: undefined }; await this.#keep(k); }
+    else if (k.next && n(shown.nonce!) > n(k.next.nonce)) { k = await this.#keep({ ...k, next: undefined }); }
     const behind = Number(n(next.seq) - 1n - n(shown.seq));
     const place = k.terms.devices.findIndex(d => devices.some(x => x.device === d)), signed = place < 0 ? null : devices.find(x => x.device === k.terms.devices[place])!.signed;
     const from = signed !== null && n(signed) + 1n > n(shown.nonce!) ? n(signed) + 1n : n(shown.nonce!);
@@ -363,6 +408,36 @@ export class Ports {
     const receipt = await node.portTurn({ account_hex: k.address, commitment_hex: commitment, nonce: words64(turn.nonce), debit: words64(turn.debit), fee: words64(turn.fee),
       payee_hex: n(turn.debit) === 0n ? null : t.payee, salt_hex: turn.salt, proof_hex: proved.proof_hex });
     return { done: true, seq: receipt.seq, paid: String(n(turn.debit) - n(turn.fee)) };
+  }
+
+  /** A handoff is self-contained. A cosigner need not have kept the wallet
+   * or its latest state, or have a node or a copy of the whole ledger. */
+  checkExit(exit: Exit): Check {
+    return this.by.core.call<Check>({ checkPortExit: exit });
+  }
+
+  /** A pending live turn may be the last one settled. Try both openings
+   * against the frozen record, then the initial state for an unused port. */
+  recoverExit(w: Wallet & Pick<Kept, "opening" | "next" | "earlier">, proof: Pick<Exit, "vault" | "root" | "inbox" | "opening">): Exit {
+    const { terms, first, number } = w;
+    for (const state of [w.next?.opening, w.opening, first, ...(w.earlier ?? [])]) {
+      if (!state) continue;
+      const exit: Exit = { terms, first, number, state, ...proof, signatures: [null, null, null] };
+      try { this.checkExit(exit); return exit; } catch { /* only an authenticated match will be used */ }
+    }
+    throw new Error("No saved state matches the funded frozen account. Try the wallet text from the last device to move it and the final exit.ssq.");
+  }
+
+  async signExit(exit: Exit, payer: string): Promise<Exit> {
+    const before = this.checkExit(exit), mine = await this.by.portDevices();
+    const at = exit.terms.devices.findIndex((d, i) => !exit.signatures[i] && mine.some(m => m.device === d));
+    if (at < 0) throw new Error("This wallet has no unsigned device key for this withdrawal.");
+    const answer = await this.by.approve({ portExit: { exit, payer, device: exit.terms.devices[at] } });
+    const signed = { ...exit, signatures: answer.signatures as Exit["signatures"] };
+    if (answer.account !== before.account || answer.commitment !== before.commitment || !signed.signatures[at]
+        || exit.signatures.some((s, i) => i !== at && signed.signatures[i] !== s)
+        || this.checkExit(signed).message !== before.message) throw new Error("The wallet returned a different withdrawal.");
+    return signed;
   }
 
   /** Send a turn that all its devices signed, from its text: for one that waited for its slot, or whose answer was lost. The node refuses what is not for the batch that it makes. */

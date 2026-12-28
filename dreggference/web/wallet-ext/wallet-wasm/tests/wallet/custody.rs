@@ -447,3 +447,88 @@ fn frozen_span_needs_the_certified_prefix_through_the_exact_freeze() {
         assert!(replay(&v, &broken).is_err());
     }
 }
+
+/// Exercise the signing API itself, independently of the page and extension.
+#[test]
+fn frozen_port_requires_the_final_root_and_reserved_device_digest() {
+    use dsig_solana_wire::ledger_run::{LAST_KEY, LEG_KEYS, ZERO as EMPTY, bytes as raw, chain_from};
+    use dsig_solana_wire::places::{among, digit, place};
+    use solana2_wallet::engine::step::{Signature as Consent, short, sig_ok};
+    use solana2_wallet::solana::base58;
+
+    let (key, mut v) = vault();
+    let pins = json!({"vault":hex(&key), "bridge":hex(&PROGRAM), "escape":hex(&v.decider_program)});
+    let devices = [1, 2, 3].map(|i| {
+        open(&mut [i; 32]);
+        ask(json!({"portDevice":{"vault":hex(&key),"tree":"8"}}), &[]).unwrap()
+    });
+    let terms = json!({"devices":devices,"charter":hex(&[4;32]),"payee":hex(&[5;32]),
+        "perTx":"1","window":"2","hot":"3","standard":"4","freezeFor":"5","drawdown":"6"});
+    let first = json!({"wallet":hex(&ZERO),"slot":"0","frozenUntil":"0","spent":"0",
+        "times":(["0";4]),"amounts":(["0";4])});
+    let mut state = first.clone();
+    state["spent"] = json!("6");
+    let account = |s: &Value| ask(json!({"portAccount":{"terms":terms,"first":s,"number":"3"}}), &[]).unwrap();
+    let made = account(&first);
+    let address = short(&bytes(&made["address"]));
+    let commitment = short(&bytes(&account(&state)["commitment"]));
+    let rec = [address, short(&bytes(&made["key"])), [5, LEG_KEYS, 0, 0], EMPTY, commitment, [1, 80, 0, 0]];
+    let at = digit(&place(&address), 0);
+    let (siblings, tree) = among(&[(at, chain_from(EMPTY, &rec))], at);
+    let accounts = chain_from(EMPTY, &[tree, EMPTY, [0, v.consumed_seq, 0, 0]]);
+    v.state_root = raw(&chain_from(EMPTY, &[accounts, EMPTY, [100, 7, 0, 0]]));
+    let mut opening = vec![0; 64];
+    opening.extend(raw(&[100, 0, 7, 0]));
+    for block in &rec { opening.extend(raw(block)); }
+    opening.extend(1u64.to_le_bytes());
+    for block in &siblings { opening.extend(raw(block)); }
+
+    let mut exit = json!({"terms":terms, "first":first,"state":state,"number":"3","opening":hex(&opening),
+        "vault":hex(&key),"root":hex(&v.state_root),"inbox":"2","signatures":[null,null,null]});
+    let check = |x: &Value| ask(json!({"checkPortExit":x}), &[]);
+    let m = check(&exit).unwrap()["message"].clone();
+    let read = |r: &Value| ask(json!({"review":{"pins":pins,"request":{"portExit":r}}}), &[]).unwrap();
+    let authorize = |r: &Value, shown: &Value| ask(json!({"authorize":{"request":{"portExit":r},
+        "pins":pins,"shown":shown,"random":hex(&ZERO)}}), &[]);
+    for (i, device) in devices.iter().enumerate() {
+        open(&mut [i as u8 + 1; 32]);
+        v.frozen = false;
+        let mut request = json!({"device":device,"exit":exit,"tree":"8","signed":[["1021",hex(&ZERO)]],
+            "vaultData":hex(&v.to_bytes()),"circuit":hex(&[99;32])});
+        assert!(read(&request)["refused"].as_str().unwrap().contains("not frozen"));
+        v.frozen = true;
+        request["vaultData"] = json!(hex(&v.to_bytes()));
+        let review = read(&request);
+        assert!(review["refused"].is_null(), "{review}");
+        let shown = &review["shown"];
+        assert_eq!(bytes(shown)[..32], bytes(&m));
+        for shown_key in [address, commitment, short(&v.state_root), short(&key), short(&[5;32])] {
+            assert!(review["effects"].to_string().contains(&base58(&raw(&shown_key))));
+        }
+        assert!(authorize(&request, shown).unwrap_err().contains("not reserved"));
+        request["signed"] = json!([[LAST_KEY.to_string(),hex(&ZERO)]]);
+        assert!(read(&request)["refused"].as_str().unwrap().contains("reserved"));
+        request["signed"] = json!([[LAST_KEY.to_string(),m]]);
+        let mut wrong = request.clone();
+        wrong["tree"] = json!("7");
+        assert!(authorize(&wrong, shown).unwrap_err().contains("device key"));
+        assert!(authorize(&request, &json!(hex(&[0;50]))).unwrap_err().contains("shown"));
+        let done = authorize(&request, shown).unwrap();
+        assert_eq!(done, authorize(&request, shown).unwrap());
+        assert_eq!(done["uses"], json!([{"account":device,"nonce":"1023","digest":m}]));
+        let sig = Consent::from_bytes(&bytes(&done["signatures"][i])).unwrap();
+        assert!(sig_ok(&short(&bytes(device)), LAST_KEY, &short(&bytes(&m)), &sig));
+        exit["signatures"] = done["signatures"].clone();
+        assert_eq!(check(&exit).unwrap()["message"], m);
+    }
+    let mut wrong = exit.clone();
+    wrong["signatures"][0] = exit["signatures"][1].clone();
+    assert!(check(&wrong).unwrap_err().contains("signature"));
+    for field in ["root", "vault", "opening"] {
+        let mut wrong = exit.clone();
+        let mut changed = bytes(&wrong[field]);
+        changed[0] ^= 1;
+        wrong[field] = json!(hex(&changed));
+        assert!(check(&wrong).is_err());
+    }
+}

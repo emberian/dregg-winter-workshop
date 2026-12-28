@@ -185,6 +185,18 @@ impl Message {
         self.instructions.iter().filter_map(exit).collect()
     }
 
+    fn freeze_pair(&self, pins: &Pins, me: &Address) -> bool {
+        use dsig_solana_wire::bridge_vault as v;
+        let (Some(bridge), Some(vault)) = (pins.bridge, pins.vault) else { return false };
+        let [put, take] = self.instructions.as_slice() else { return false };
+        let &[payer, at, record, system] = put.accounts.as_slice() else { return false };
+        self.signers == 1 && payer == 0 && self.keys.first() == Some(me) && self.keys.get(at) == Some(&vault.0)
+            && self.keys.get(record).is_some() && self.keys.get(system) == Some(&SYSTEM)
+            && self.keys.get(put.program) == Some(&bridge.0) && take.program == put.program
+            && put.data == v::encode_enqueue_v3_header(&SYSTEM, 0, me, me, v::INBOX_KIND_DEPOSIT, 0)
+            && take.accounts == [at, record, payer] && take.data == v::encode_reclaim_unconsumed_inbox_v3()
+    }
+
     /// Every instruction, in words. `Err` for one the wallet does not read.
     pub fn effects(&self, pins: &Pins, me: &Address) -> Result<Vec<Effect>, String> {
         let inside = pins.messages().is_some_and(|c| self.is_of(&c));
@@ -199,6 +211,9 @@ impl Message {
         }];
         out.push(info("Fee payer", named(self.key(0)?)));
         let (mut price, mut limit) = (0u64, 200_000 * self.instructions.len() as u64);
+        // The only zero deposit this wallet sends to latch the freeze is
+        // immediately reclaimed by the same payer in the same transaction.
+        let latch = !inside && pins.direct != Some(true) && pins.escape.is_some() && self.freeze_pair(pins, me);
         for (n, ix) in self.instructions.iter().enumerate() {
             let program = self.key(ix.program)?;
             let at = |i: usize| ix.accounts.get(i).ok_or("an instruction names too few accounts".to_string()).and_then(|k| self.key(*k));
@@ -267,6 +282,11 @@ impl Message {
                 }
                 (p, [d @ .., _]) if d == FETCH && !inside && pins.runs(&p) => {
                     out.push(info("Fetches an account that came home", format!("{} of program {}", named(at(0)?), named(&p))));
+                }
+                _ if latch && n < 2 => {
+                    if n == 0 {
+                        out.push(danger("Permanently freeze the vault", format!("{} can never settle another batch. Enqueue zero SOL and reclaim it immediately. You pay the transaction fee.", named(at(1)?))));
+                    }
                 }
                 (p, d) if !inside && pins.bridge.is_some_and(|b| b.0 == p) => {
                     let vault = |i: usize| match pins.vault {

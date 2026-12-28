@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
+import { type PortRequest, preparePortExit } from "./frozen-port.ts";
 import { readFlow, type SavedFlow, type Terms } from "./flow-receipt.ts";
 import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
 import { readFlowWindow, type FlowWindow } from "./flow-window.ts";
@@ -903,6 +904,25 @@ export class Wallet {
 
   async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }, reader?: Desk): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
+    if ("portExit" in request) {
+      if (Object.keys(request).length !== 1 || !navigator.locks) throw new Error("A port withdrawal requires exclusive access to its signing history.");
+      const input = request.portExit as PortRequest, account = this.account, net = await this.network();
+      const current = async () => {
+        const now = await this.network();
+        if (!account || this.account !== account || JSON.stringify(now) !== JSON.stringify(net))
+          throw new Error("The wallet or network changed. Review the withdrawal again.");
+      };
+      const prepare = (shown?: string) => preparePortExit(this.core, this.store, net, pins, input, current, shown);
+      const { review } = await prepare();
+      const shown = await this.ask<string>("intent", { origin, review, network: name });
+      if (!shown || shown !== review.shown) throw new Error(DECLINED);
+      return this.#write(() => alone(async () => {
+        await current();
+        const { portExit } = await prepare(shown);
+        await current();
+        return this.core.call<Record<string, unknown>>({ authorize: { request: { portExit }, pins, shown, random: random() } });
+      }));
+    }
     if (request.settleFlowOrder) {
       // Ask for the public list, never an individual escrow. The wallet verifies the
       // entire list against the account opening before computing either payout.

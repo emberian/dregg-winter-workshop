@@ -150,6 +150,7 @@ pub enum Signs {
     Claims(Box<claims::Plan>),
     /// A turn of a wallet of three devices, of which this wallet is one: its tree of one-time keys signs the turn's message.
     Port(Box<crate::port::Turn>, Digest),
+    PortExit(Box<crate::port::Approval>, Digest),
     /// Authorize withdrawing from a permanently frozen vault (accounts, un-opened payment links, private notes).
     FrozenExit(Box<FrozenExit>, Digest),
 }
@@ -167,7 +168,7 @@ impl Signs {
             Signs::FlowSelfSettle(p) => p.shown(),
             Signs::Consolidate(p) => p.shown(),
             Signs::Update(u) => u.shown(),
-            Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) | Signs::Port(_, shown) => *shown,
+            Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) | Signs::Port(_, shown) | Signs::PortExit(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
             Signs::Claims(p) => p.shown(),
             Signs::FrozenExit(_, shown) => *shown,
@@ -467,6 +468,7 @@ choice! {
         Piece(Box<Handing>),
         Present(Box<Present>),
         Port(Box<crate::port::Turn>),
+        PortExit(Box<crate::port::Approval>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
         /// Authorize withdrawing accounts, un-opened payment links, and private notes from a frozen vault.
@@ -1036,6 +1038,10 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Present(p) => {
             let mut showing = p.read(pins)?;
             Ok(Read { title: "Show something of a credential".into(), effects: std::mem::take(&mut showing.effects), signs: Signs::Present(Box::new(showing)) })
+        }
+        Request::PortExit(t) => {
+            let (effects, message) = t.read(pins)?;
+            Ok(Read { title: "Withdraw a three-device wallet from a frozen vault".into(), effects, signs: Signs::PortExit(t.clone(), wide(&message)) })
         }
         Request::Port(t) => {
             let (title, effects, message) = t.read(pins)?;

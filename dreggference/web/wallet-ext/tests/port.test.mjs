@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { FEE, FIRST, Missed, NEEDS, Ports, after, allowance, readTurnText, readWalletText, termsOf, turnText, walletText } from "../src/port.ts";
+import { portLeft } from "../src/frozen-port.ts";
 import { backupOf } from "../src/vault.ts";
 import { Wallet } from "../src/wallet.ts";
 
@@ -354,4 +355,37 @@ test("a device does not sign from the state before a batch that the committee ha
   setTimeout(() => { Object.assign(account, now); net.seq = "4"; }, 1_200);
   assert.deepEqual(await a.ports.begin(at, "hot", sol(0.002)), { done: true, seq: 4, paid: "2000000" });
   assert.deepEqual([a.asked[1].nonce, a.asked[1].before.spent], ["1", String(sol(0.001) + FEE)]);
+});
+
+test("recover the last settlement after later headers, without sending the history or recycling a device", async () => {
+  const { a, at, kept, net } = await three();
+  await a.ports.begin(at, "hot", sol(0.001));
+  const lastSettled = (await a.ports.standing(at)).kept.opening;
+  net.slot++;
+  await a.ports.begin(at, "freeze", 0n);
+  const current = (await a.ports.standing(at)).kept;
+  assert.notDeepEqual(current.opening, lastSettled);
+  assert.deepEqual(current.earlier, [lastSettled]);
+  assert.equal(readWalletText(walletText(current)).earlier, undefined);
+  const restarted = new Ports(a.by);
+  restarted.checkExit = x => {
+    if (commitment(x.state) !== commitment(lastSettled)) throw new Error("another state");
+  };
+  const x = restarted.recoverExit((await restarted.kept())[0], { vault: network.vault, root: h(32), inbox: "3", opening: "00" });
+  assert.deepEqual(x.state, lastSettled);
+  a.devices.get(kept.terms.devices[0]).set(1023n, "exit");
+  assert.equal((await restarted.standing(at)).left, "0");
+  await restarted.forget(at);
+  await assert.rejects(restarted.open(kept.terms, "Again"), /sharing a key/);
+});
+
+test("what three devices take out is what the turns of one or two left", () => {
+  const record = (tag, size, at, n) => { const d = new Uint8Array(size); d.set(new TextEncoder().encode(tag)); new DataView(d.buffer).setBigUint64(at, n, true); return d; };
+  const count = n => record("SSQECNT0", 16, 8, n), share = n => record("SSQETAKN", 48, 40, n);
+  assert.equal(portLeft("7", undefined, undefined), "7");
+  assert.equal(portLeft("7", undefined, count(3n)), "4");
+  assert.equal(portLeft("7", undefined, count(7n)), "0");
+  assert.equal(portLeft("7", share(4n), count(7n)), "4", "a receipt that was issued keeps its amount");
+  assert.throws(() => portLeft("7", undefined, count(8n)), /counts more/);
+  assert.throws(() => portLeft("7", count(1n), undefined), /something else/);
 });

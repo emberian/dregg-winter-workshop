@@ -595,7 +595,7 @@ export async function submitFrozenBundle(opts: {
 /** Reclaim rent from any open temporary receipt, proof-stage, consent, or buffer PDAs left by an interrupted run (W8, Z1). */
 export async function reclaimEscapeRent(opts: {
   network: Network;
-  session: ActiveEscapeSession;
+  session: Pick<ActiveEscapeSession, "payerHex" | "openBuffers" | "openAccountRuns" | "openNoteRuns" | "openConsentRuns" | "openStages">;
   signTx: TxSigner;
   keepStages?: boolean;
   onProgress?: (msg: string) => void;

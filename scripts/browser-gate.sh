@@ -97,6 +97,10 @@ case "$1" in
     echo 'frozen-escape pass 1' ;;
   scripts/name-editor-check.mjs)
     exec node --test --test-reporter=spec "$1" ;;
+  scripts/frozen-port.mjs)
+    # Isolated Chromium contexts use the staged modules. LiteSVM reads the
+    # receipt and vault images emitted for the same source snapshot.
+    PORT_REPO="$root" node "$1" ;;
   wallet-ext/passkey-check.mjs)
     node "$1" --wasm src/wasm
     echo 'passkey pass 1' ;;

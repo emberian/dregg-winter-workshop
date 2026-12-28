@@ -40,6 +40,7 @@ import {
   unbase58_32,
 } from "../escape";
 import { decimal, short, sol } from "../format";
+import { PortDoor } from "./port-door";
 import { objectHref } from "../objects";
 import type { Session } from "../session";
 import { checkExitReplay, exitCountProblem, exitFile } from "../lib/exit_file";
@@ -1034,6 +1035,7 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
         </Show>
       </Panel>
 
+      <Show when={!!net()?.escape?.circuit && !net()?.escape?.direct && !session.elsewhere() && session.devices()} keyed fallback={
       <Show when={session.wallets().length}>
         <div data-escape-devices="true">
           <Panel title="Wallets of three devices" note="This page cannot take these out.">
@@ -1043,6 +1045,12 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
           </Panel>
         </div>
       </Show>
+      }>{ports => <PortDoor ports={ports} network={net()!} wallets={session.wallets()} file={zodaBlob()} light={lightUrl()}
+          payer={payerHex()} sign={async wire => {
+            const outside = useOutsidePayer() && session.solana.outside();
+            const id = await clusterOf(net()!);
+            return outside ? outside.sign(wire) : session.signL1Transaction(wire, id);
+          }} />}</Show>
 
       <Show when={progress()}><p class="empty" role="status" data-escape-progress="true">{progress()}</p></Show>
 
