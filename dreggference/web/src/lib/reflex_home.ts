@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // panzk-ledger/solana_squared/agent/{digest,book}.rs and step/closing.rs
-import { compressStep, stepHomeOf } from "../../wallet-ext/src/polytope.ts";
+import { stepBoundKey, stepChain as chain, stepHomeOf, stepWord as block } from "../../wallet-ext/src/polytope.ts";
 import { Reader, hex, unhex } from "../../wallet-ext/src/wire.ts";
 
 const ZERO = new Uint8Array(32);
 const AGENT = 0x2f5447412f515353n; // "SSQ/AGT/" as a little-endian u64
-
-function block(a: bigint, b = 0n, c = 0n, d = 0n): Uint8Array {
-  const bytes = new Uint8Array(32);
-  const view = new DataView(bytes.buffer);
-  [a, b, c, d].forEach((word, i) => view.setBigUint64(8 * i, word, true));
-  return bytes;
-}
-
-function chain(...blocks: Uint8Array[]): Uint8Array {
-  return blocks.reduce<Uint8Array>(compressStep, ZERO);
-}
 
 // A wire vector has a u64 length. Check before allocating or converting to Number.
 function list(r: Reader, limit: number, read: () => Uint8Array): Uint8Array[] {
@@ -56,7 +45,7 @@ function actRoot(r: Reader): Uint8Array {
   return chain(block(kind, fixed, flag(r), r.u64()), low, high, words);
 }
 
-function initialCommitment(r: Reader): Uint8Array {
+function readMind(r: Reader) {
   if (r.u64() !== 0n) throw new Error("Expected a reflex mind.");
   const rules = list(r, 8, () => {
     const tagged = flag(r);
@@ -65,9 +54,16 @@ function initialCommitment(r: Reader): Uint8Array {
   });
   if (r.left) throw new Error("Trailing bytes in reflex mind.");
   const mind = chain(block(AGENT, 1n), ...rules);
-  // Agent::new starts with one zero firing count per rule. All other fields are empty.
-  const memory = chain(...rules.map(() => ZERO));
-  return chain(block(AGENT, 3n), ZERO, ZERO, ZERO, mind, memory, ZERO, ZERO, ZERO, ZERO, ZERO);
+  return { mind, ruleCount: rules.length };
+}
+
+/** Immutable inputs shared by address prediction and subsequent account openings. */
+export function reflexProgram(termsHex: string, mindHex: string, shapeHex: string) {
+  if (!/^[0-9a-f]{64}$/i.test(shapeHex)) throw new Error("Expected a 32-byte agent proof shape.");
+  if (termsHex.length > 2 * 1024 || mindHex.length > 2 * 4096) throw new Error("Oversized reflex encoding.");
+  const terms = termsRoot(new Reader(termsHex.toLowerCase()));
+  const vk = stepBoundKey(unhex(shapeHex.toLowerCase()), terms, 0n);
+  return { terms, vk, ...readMind(new Reader(mindHex.toLowerCase())) };
 }
 
 /** Initial address for agent_create, matching runtime agent::home with Some(shape).
@@ -75,14 +71,9 @@ function initialCommitment(r: Reader): Uint8Array {
  * The caller checks network pins, beacon freshness and admission before submission. */
 export function reflexHome(termsHex: string, mindHex: string, number: bigint, shapeHex: string): string {
   if (typeof number !== "bigint") throw new Error("Expected a bigint agent number.");
-  if (!/^[0-9a-f]{64}$/i.test(shapeHex)) throw new Error("Expected a 32-byte agent proof shape.");
-  if (termsHex.length > 2 * 1024 || mindHex.length > 2 * 4096) throw new Error("Oversized reflex encoding.");
-  const terms = termsRoot(new Reader(termsHex.toLowerCase()));
-  const commitment = initialCommitment(new Reader(mindHex.toLowerCase()));
-  // ProvenKey::bound_vk for a single shape and native asset, with ten provenTail blocks.
-  const names = chain(unhex(shapeHex.toLowerCase()));
-  let vk = compressStep(compressStep(block(23n), names), terms);
-  const tail = block(19n);
-  for (let i = 0; i < 10; i++) vk = compressStep(vk, tail);
+  const { vk, mind, ruleCount } = reflexProgram(termsHex, mindHex, shapeHex);
+  // Agent::new starts with one zero firing count per rule. All other fields are empty.
+  const memory = chain(...Array.from({ length: ruleCount }, () => ZERO));
+  const commitment = chain(block(AGENT, 3n), ZERO, ZERO, ZERO, mind, memory, ZERO, ZERO, ZERO, ZERO, ZERO);
   return hex(stepHomeOf(vk, commitment, number));
 }
