@@ -685,8 +685,8 @@ export class Solana {
     }
   }
   async balance(address: string): Promise<bigint> { return BigInt((await this.ask<{ value: number }>("getBalance", address, { commitment: "confirmed" })).value); }
-  async account(address: string): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | undefined> {
-    const { value: a } = await this.ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment: "confirmed" });
+  async account(address: string, commitment: "confirmed" | "finalized" = "confirmed"): Promise<{ owner: string; lamports: bigint; data: Uint8Array } | undefined> {
+    const { value: a } = await this.ask<{ value: Info }>("getAccountInfo", address, { encoding: "base64", commitment });
     return a ? { owner: a.owner, lamports: BigInt(a.lamports), data: un64(a.data[0]) } : undefined;
   }
   /** Those at `addresses`, a hundred at most, as they were in one slot. */

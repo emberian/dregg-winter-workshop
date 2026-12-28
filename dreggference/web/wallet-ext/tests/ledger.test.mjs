@@ -2241,3 +2241,140 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   // Refuse unproved autopoieticVenue address even though venueAddr has l1_proof.
   await assert.rejects(ledger.venueOrder("Unproved venue", otherVenue, "autopoieticVenue", { do: "tick" }), /Refusing to submit to autopoieticVenue/);
 });
+
+
+// These test doubles exercise only the journal. The Chromium tests use the real signer, verifier and Solana vault.
+function venueHistory(t, bid) {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const net = { batches: 3, bad: false, lost: false, skip: false, cash: 10_000n, nonce: 1n, final: false,
+    wrong: false, wrongNetwork: false, signs: 0, posts: 0, has: true, checked: [] };
+  const { ledger, store, wallet } = played(net), delegated = globalThis.fetch, read = wallet.core.call;
+  const market = "d1".repeat(32), venue = "d2".repeat(32), tx = "d3".repeat(32), digest = "d4".repeat(32);
+  const mode = "l1_proof";
+  const header = n => n.toString(16).padStart(64, "0");
+  const leg = (account, amount) => {
+    const w = Array(36).fill(word(0));
+    const body = Buffer.from(w.join(""), "hex");
+    Buffer.from(account, "hex").copy(body);
+    body.writeBigUInt64LE(net.nonce, 9 * 8);
+    body.writeBigInt64LE(amount, 28 * 8);
+    body.writeBigUInt64LE(bid && account === HERE ? 1n + (20n << 11n) : 0n, 31 * 8);
+    return item(8, body.toString("hex"));
+  };
+  wallet.network = async () => ({ ...network, proved: true, vault: net.wrongNetwork ? "aa".repeat(32) : network.vault });
+  wallet.approve = async ({ update }) => {
+    net.signs++;
+    return { auth: ["ab"], change: null, tx, until: String(update.until), uses: [{ nonce: "1", digest }] };
+  };
+  wallet.core.call = (r, blob) => {
+    if (r.verifyBatch) {
+      if (net.bad) throw new Error("unverified batch");
+      const seq = blob[0];
+      net.checked.push(seq);
+      return { seq: String(seq), digest: header(seq) };
+    }
+    if (r === "vault") return { settled: String(net.batches) };
+    if (r.settledDigest) return net.final ? (net.wrong && r.settledDigest.seq === "4" ? h(32) : header(Number(r.settledDigest.seq))) : null;
+    return read(r);
+  };
+  const ok = value => Response.json({ ok: value });
+  globalThis.fetch = async (url, init) => {
+    const { port, pathname } = new URL(url);
+    if (port === "1" && JSON.parse(init.body).method === "getAccountInfo") {
+      if (JSON.parse(init.body).params[1].commitment === "finalized") net.finalReads = (net.finalReads ?? 0) + 1;
+      return Response.json({ result: { value: { owner: address58(network.bridge), lamports: 1, data: ["AA==", "base64"] } } });
+    }
+    if (pathname === "/markets") return ok({
+      claims: [{ of: { address: market }, dealer: { address: venue, inventory: ["0","0"], proofMode: mode } }],
+      bearerPartitions: [{ proofMode: mode, hall: { address: venue, proofMode: mode, orders: [], closes: "100", maxOrders: 8, cleared: false } }],
+      venueProofs: [{ venue: bid ? "hall" : "scoringDealer", address: venue, proofMode: mode }],
+    });
+    if (pathname === "/markets/quote") {
+      const { order } = JSON.parse(init.body);
+      return ok({ holder: HERE, home: venue, tx, nonce: "1", until: String(order.until), message_hex: digest,
+        lamports: "-15000", amount: "0", rights: [], proofMode: mode });
+    }
+    if (pathname === "/market") {
+      net.posts++;
+      const [entry] = store.get("activity");
+      assert.equal(entry.venuePayment.tx, tx, "persist the locally signed digest before POST");
+      assert.equal(entry.venuePayment.nonce, "1");
+      net.batches = 6;
+      if (net.lost) throw new TypeError("response lost");
+      return ok({ dealer: venue, netLamportsIntoDealer: "10000", address: venue, proofMode: mode, seq: "5" });
+    }
+    if (pathname.startsWith("/light/batch/")) {
+      const seq = Number(pathname.split("/").pop()), match = net.has && (seq === 4 || (net.later && seq === 5));
+      const prefix = word(0).repeat(15) + word(net.skip ? 100 : 9) + word(0).repeat(4);
+      return ok({ seq: String(seq), handoffs_hex: "", header_hex: seq.toString(16).padStart(2, "0"),
+        cert_hex: "00".repeat(12), availability_hex: "00".repeat(55), exits: [],
+        data_hex: prefix + item(6, (match ? tx : h(32)) + word(0).repeat(8)) +
+          leg(venue, net.cash) + leg(HERE, -net.cash - 5000n) + item(10, word(5000) + word(0).repeat(3)) + item(3, "") });
+    }
+    return delegated(url, init);
+  };
+  const reopen = () => new Ledger(wallet, new Names(async () => { throw Error("no names"); }));
+  return { net, store, reopen, run: () => bid ? ledger.hallBid(venue, 2n, 1n, 10_000n) : ledger.dealerFill("Buy", venue, 1n, 4n, 10_000n) };
+}
+
+for (const bid of [false, true]) {
+  const name = bid ? "public bid" : "dealer fill";
+  test(name + " names the exact signed batch between unrelated ones, then matches its vault history", async t => {
+    const { run, net, reopen } = venueHistory(t, bid);
+    const first = await run();
+    assert.deepEqual([first.status, first.seq, first.moved], ["done", "4", "-15000"]);
+    assert.equal(first.venuePayment.settled, false);
+    net.final = true;
+    net.wrong = true;
+    const view = async () => (await reopen().overview()).activity[0];
+    const replaced = await view();
+    assert.deepEqual([replaced.status, replaced.seq, replaced.moved], ["unconfirmed", undefined, undefined]);
+    assert.equal((await view()).seq, undefined, "a different final digest cannot settle the cached certificate");
+    net.later = true;
+    const accepted = await view();
+    assert.deepEqual([accepted.seq, accepted.venuePayment.settled], ["5", true]);
+    assert.ok(net.finalReads > 0);
+    assert.deepEqual([net.posts, net.signs], [1, 1]);
+  });
+
+  test(name + " recovers a lost response after restart without signing or submitting again", async t => {
+    const { run, net, reopen, store } = venueHistory(t, bid);
+    net.lost = true;
+    await assert.rejects(run(), /unconfirmed/);
+    const pending = store.get("activity")[0];
+    assert.equal(pending.seq, undefined);
+    assert.ok(kept([...Array(31).fill({}), pending]).includes(pending));
+    net.final = true;
+    const view = async () => (await reopen().overview()).activity[0];
+    net.wrongNetwork = true;
+    assert.equal((await view()).seq, undefined);
+    net.wrongNetwork = false;
+    net.bad = true;
+    assert.equal((await view()).seq, undefined);
+    net.bad = false;
+    net.nonce = 2n;
+    assert.equal((await view()).seq, undefined);
+    net.nonce = 1n;
+    net.cash = 9999n;
+    assert.equal((await view()).seq, undefined);
+    net.cash = 10_000n;
+    const recovered = await view();
+    assert.deepEqual([recovered.status, recovered.seq, recovered.moved, recovered.venuePayment.settled], ["done", "4", "-15000", true]);
+    assert.deepEqual([net.posts, net.signs], [1, 1]);
+  });
+}
+
+test("an acknowledged but absent bid waits for verified expiry instead of taking the latest batch", async t => {
+  const { run, net, reopen } = venueHistory(t, true);
+  net.has = false;
+  net.skip = true;
+  const filed = await run();
+  assert.deepEqual([filed.status, filed.seq], ["unconfirmed", undefined]);
+  const view = async () => (await reopen().overview()).activity[0];
+  assert.equal((await view()).status, "unconfirmed");
+  net.final = true;
+  const closed = await view();
+  assert.deepEqual([closed.status, closed.seq, closed.venuePayment], ["failed", undefined, undefined]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});

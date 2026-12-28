@@ -18,11 +18,12 @@ import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { type CallAccount, callMessage, programPrice } from "./programs.ts";
+import { steps } from "../../src/batch.ts";
 import { evidence, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
-type Checked = { seq: string; postState: string; signers: number; soundnessBits: number };
+type Checked = { digest: string; seq: string; postState: string; signers: number; soundnessBits: number };
 /** An account under a header of the committee's. */
 type Shown = { seq: string; lamports: string; asset: string; tokens: string; nonce: string | null; commitment: string | null; mine: boolean; under: string | null; plain: boolean; held: { owner: string; data: string; number: string | null } | null };
 
@@ -100,12 +101,21 @@ const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
 type TokenExit = { mint: string; amount: string; decimals: number };
 type LinkTokens = [asset: string, amount: string];
+// A local record, never the signature or a request to send again. The nonce and the
+// exact cash legs distinguish the signed payment even if a digest is presented twice.
+type VenuePayment = {
+  vault: string; chain: string; anchor: string; bridge: string; account: string; venue: string;
+  tx: string; nonce: string; until: string; from: string; cost: string; fee: string; detail: string;
+  header?: string; settled?: boolean;
+};
+type BeforeOrder = (account: string, tx: string, nonce: string, until: string) => Promise<void>;
 export type Entry = {
+  venuePayment?: VenuePayment | undefined;
   id: string; at: number; title: string; status: "working" | "done" | "failed" | "unconfirmed"; detail: string;
   /** The batch that has it. */
-  seq?: string;
+  seq?: string | undefined;
   /** Lamports that came into the wallet's account by it, or went out: decimal, with a sign. */
-  moved?: string;
+  moved?: string | undefined;
   /** What Solana ran for it. */
   signature?: string;
   /** A forced L1 entry, before the ledger executes it. */
@@ -290,7 +300,7 @@ const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
  *  nobody opened, deposits in the hall, an offer that a batch may still fill, and lamports locked for a payment on another chain. */
 export const kept = (l: Entry[]): Entry[] =>
-  l.filter((e, i) => i < 30 || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
+  l.filter((e, i) => i < 30 || (e.venuePayment && !e.venuePayment.settled) || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
 
 /** Lamports in the account of a link by what `payment` finds there: `null` where no batch ever paid them. Only the seed gets them back, so while nobody can say, they are there. */
 export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: string) => Promise<string | null>): Promise<bigint | null> {
@@ -488,7 +498,7 @@ export class Ledger {
   }
 
   async overview(options?: { checkLinks?: LinkCheck }): Promise<Overview> {
-    const { n, node, solana, address } = await this.#pinned();
+    const { n, node, solana, address, here } = await this.#pinned();
     // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
     const l1Promise = Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === CLEAN_VAULT_BYTES }))),
       wait(2_500).then(() => ({ error: "Solana has not answered yet." }))]);
@@ -529,6 +539,37 @@ export class Ledger {
     }
     const linksPromise = this.#links(activity, options?.checkLinks ?? SHOWN_LINKS);
     const l1 = await l1Promise;
+    // A relayed snapshot and a confirmed balance are not finalized history.
+    // Never make a separate RPC request around a private transport.
+    let raw: Uint8Array | undefined;
+    if (activity.some(a => a.venuePayment && !a.venuePayment.settled) && !n.onionGateway && !n.relays && !n.syncMirrors?.length &&
+        !("error" in l1) && !l1.clean && !(await behindRelays(node.url))) {
+      const final = await failing(new Solana(n.rpc).account(base58(n.vault), "finalized"));
+      if (final && !("error" in final) && final.owner === base58(n.bridge)) raw = final.data;
+    }
+    for (const a of activity) {
+      const p = a.venuePayment;
+      if (!p || p.settled || a.status === "working" || a.status === "failed" || p.account !== here ||
+        p.chain !== n.chain || p.vault !== n.vault || p.bridge !== n.bridge || p.anchor !== n.anchor) continue;
+      const next = await failing((async (): Promise<Partial<Entry> | undefined> => {
+        if (p.header && a.seq) {
+          const observed = raw && this.wallet.core.call<string | null>({ settledDigest: { seq: a.seq } }, raw);
+          if (!observed) return;
+          if (observed === p.header) return { venuePayment: { ...p, settled: true } };
+          // Another certified branch settled here. Look for this same order
+          // again from its last finalized cursor, without signing or sending.
+          const { header, ...pending } = p;
+          return { status: "unconfirmed", seq: undefined, moved: undefined, venuePayment: pending,
+            detail: "A different batch settled here. Checking the later batches for this order." };
+        }
+        if (batch && !("error" in batch)) return this.#readPayment(node, n, here, p, BigInt(batch.seq) + 1n, raw);
+        return;
+      })());
+      if (next && !("error" in next)) {
+        await this.#note(a.id, next, p.header);
+        Object.assign(a, next);
+      }
+    }
     const exitsPromise = Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
       const claimed = a.exit!.claimed || (settled && await failing(l1.clean
@@ -612,9 +653,13 @@ export class Ledger {
     return l.map(e => e.status === "working" && !this.#working.has(e.id) ? { ...e, status: "unconfirmed", detail: "The page closed before the result arrived. Check the account before trying again." } : e);
   }
 
-  #note(id: string, change: Partial<Entry>): Promise<void> {
+  #note(id: string, change: Partial<Entry>, observedHeader?: string): Promise<void> {
     const write = async () => {
       const l = await this.activity(), at = l.findIndex(e => e.id === id);
+      // A delayed read or failed POST in another tab cannot downgrade an exact receipt.
+      const saved = l[at]?.venuePayment;
+      if (saved?.settled || (saved?.header && saved.header !== observedHeader)) return;
+      if (saved && change.venuePayment && (saved.tx !== change.venuePayment.tx || (!change.venuePayment.header && BigInt(saved.from) > BigInt(change.venuePayment.from)))) return;
       if (at < 0) l.unshift({ id, at: Date.now(), title: "", status: "working", detail: "", ...change }); else l[at] = { ...l[at]!, ...change };
       await this.#lists.set("activity", kept(l));
     };
@@ -638,7 +683,8 @@ export class Ledger {
       await this.#note(id, { status: "done", ...await run(id) });
       done = (await this.activity()).find(e => e.id === id)!;
     } catch (e) {
-      await this.#note(id, { status: unconfirmed(e) ? "unconfirmed" : "failed", detail: said(e) }).catch(() => {});
+      await this.#note(id, unconfirmed(e) ? { status: "unconfirmed", detail: said(e) } :
+        { status: "failed", detail: said(e), venuePayment: undefined }).catch(() => {});
       throw e;
     } finally { this.#working.delete(id); if (!this.#working.size) this.#held = undefined; }
     return done;
@@ -1342,12 +1388,14 @@ export class Ledger {
   // --- Under one-time keys ---
 
   /** The first batch from `from` to before `end` that has one of the transactions `txs`, by what the committee signed. */
-  async #having(node: Node, n: Network, txs: ReadonlySet<string>, from: bigint, end: bigint): Promise<bigint | undefined> {
+  async #having(node: Node, n: Network, txs: ReadonlySet<string>, from: bigint, end: bigint,
+    inspect?: (head: Checked, tape: string, found: boolean) => boolean | void): Promise<bigint | undefined> {
     for (let seq = from; seq < end; seq++) {
       const b = await node.batch(seq), { package: light, data } = evidence(b);
-      const { seq: is } = this.wallet.core.call<{ seq: string }>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
-      if (is !== String(seq)) throw new Error("The node shows another batch.");
-      if (transactions(b.data_hex).some(t => txs.has(t))) return seq;
+      const head = this.wallet.core.call<Checked>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
+      if (head.seq !== String(seq)) throw new Error("The node shows another batch.");
+      const found = transactions(b.data_hex).some(t => txs.has(t));
+      if (inspect?.(head, b.data_hex, found) !== false && found) return seq;
     }
     return undefined;
   }
@@ -1857,8 +1905,9 @@ export class Ledger {
     const next = await failing(node.next()), due = "slot" in next && BigInt(next.slot) - 1n > BigInt(slot) ? BigInt(next.slot) - 1n : BigInt(slot) + 1n;
     for (const end = Date.now() + 60_000; ; await wait(300)) {
       const s = await node.state();
-      this.#checked(n, s);
-      if (BigInt(s.slot) >= due || Date.now() > end) return { seq: String(BigInt(s.batches) - 1n) };
+      const head = this.#checked(n, s);
+      if (head && BigInt(s.slot) >= due) return { seq: head.seq };
+      if (Date.now() > end) throw new Unconfirmed("No signed batch has confirmed this operation yet.");
     }
   }
 
@@ -1912,7 +1961,7 @@ export class Ledger {
     n: Network,
     what: Record<string, unknown>,
     action: Record<string, unknown>,
-    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean } = {},
+    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean; beforeOrder?: BeforeOrder } = {},
   ): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -1982,6 +2031,11 @@ export class Ledger {
       };
       for (let sends = 1; ; sends++) {
         const slot = await this.#due(node);
+        if (sends === 1 && opts.beforeOrder) {
+          const leg = signed.uses?.at(-1);
+          if (!leg || !signed.auth[0] || !/^[0-9a-f]{64}$/.test(signed.tx)) throw new Error("The wallet did not sign this order.");
+          await opts.beforeOrder(here, signed.tx, leg.nonce, signed.until);
+        }
         try { return await node.market<T>(act); } catch (e) {
           if (e instanceof Unanswered) throw new Unconfirmed(`This order may still fill in any batch up to slot ${signed.until} — wait until after slot ${signed.until} before placing another order.`);
           if (full(e) && sends < 4) { await this.#after(node, slot); continue; }
@@ -2039,9 +2093,67 @@ export class Ledger {
     });
   }
 
+  async #readPayment(node: Node, n: Network, account: string, p: VenuePayment, end: bigint, vault?: Uint8Array): Promise<Partial<Entry> | undefined> {
+    if (n.vault !== p.vault || n.bridge !== p.bridge || n.anchor !== p.anchor || n.chain !== p.chain || account !== p.account) return;
+    let from = BigInt(p.from), result: Partial<Entry> | undefined, allFinal = true;
+    const stop = end < from + 32n ? end : from + 32n;
+    await this.#having(node, n, new Set([p.tx]), from, stop, (head, data, found) => {
+      if (result) return;
+      if (!/^[0-9a-f]{64}$/.test(head.digest)) throw new Error("No verified batch digest.");
+      const observed = vault && this.wallet.core.call<string | null>({ settledDigest: { seq: head.seq } }, vault);
+      if (observed && observed !== head.digest) {
+        allFinal = false;
+        return false;
+      }
+      const settled = observed === head.digest;
+      if (found) {
+        const t = steps(data, key => this.wallet.core.call<string>({ accountAt: { key } })).find(t => t.digest === p.tx)!;
+        const leg = (key: string) => t.items.find(x => x.is === "leg" && x.account === key);
+        const mine = leg(account), book = leg(p.venue), fee = t.items.find(x => x.is === "fee");
+        const cost = BigInt(p.cost), paid = -cost - BigInt(p.fee);
+        if (mine?.is !== "leg" || book?.is !== "leg" || mine.nonce !== BigInt(p.nonce) || mine.lamports !== paid ||
+          book.lamports !== cost || mine.asset !== "0" || mine.amount !== 0n || book.asset !== "0" || book.amount !== 0n ||
+          fee?.lamports !== BigInt(p.fee)) throw new Error("The batch does not show the signed venue payment.");
+        result = { status: "done", seq: head.seq, moved: String(paid), detail: p.detail, venuePayment: { ...p, header: head.digest, settled } };
+      } else if (allFinal && settled) {
+        from = BigInt(head.seq) + 1n;
+        // The 16th word is the ledger slot before the batch (Batch::new).
+        const startSlot = new DataView(unhex(data.slice(15 * 16, 16 * 16)).buffer).getBigUint64(0, true);
+        if (startSlot > BigInt(p.until)) result = { status: "failed", detail: "The order expired without entering a settled batch.", venuePayment: undefined };
+      } else allFinal = false;
+    });
+    return result ?? (from > BigInt(p.from) ? { venuePayment: { ...p, from: String(from) } } : undefined);
+  }
+
+  async #postPayment(id: string, node: Node, n: Network, venue: string, cost: bigint, detail: string,
+    send: (before: BeforeOrder) => Promise<void>): Promise<Partial<Entry>> {
+    const prior = this.#checked(n, await node.state());
+    if (!prior) throw new Error("Wait for a signed batch before placing an order.");
+    let payment: VenuePayment | undefined;
+    await send(async (account, tx, nonce, until) => {
+      const current = await this.wallet.network();
+      if (!sameDeployment(n, current) || n.bridge !== current?.bridge || n.chain !== current?.chain || account !== await this.here())
+        throw new Error("The wallet or network changed during the order.");
+      const p = { vault: n.vault, bridge: n.bridge, anchor: n.anchor, chain: n.chain, account, venue, tx,
+        nonce, until, cost: String(cost), fee: String(FEE), from: String(BigInt(prior.seq) + 1n), detail };
+      await this.#note(id, { venuePayment: p });
+      payment = p;
+    });
+    if (!payment) throw new Unconfirmed("The wallet has no signed order record.");
+    const p = payment as VenuePayment;
+    try {
+      const head = this.#checked(n, await node.state());
+      const found = head && await this.#readPayment(node, n, p.account, p, BigInt(head.seq) + 1n);
+      if (found?.seq) return found;
+    } catch {
+      // The POST was acknowledged. A lost or inconsistent read cannot justify sending it again.
+    }
+    return { status: "unconfirmed", detail: "Waiting for the signed transaction. Check Activity before placing another order." };
+  }
+
   /** The public hall is a separate account from both its issuer and the private note market. */
   hallBid(hall: string, mask: bigint, lots: bigint, limit: bigint): Promise<Entry> {
-    return this.#do("Bid in a partition hall", async () => {
+    return this.#do("Bid in a partition hall", async id => {
       const { node, n } = await this.#pinned(), m = await this.#markets(node);
       const listing = m.bearerPartitions?.find(p => p.hall?.address === hall), h = listing?.hall;
       if (!h || !n.oneTime || !n.proved || listing?.proofMode !== "l1_proof" || h.proofMode !== "l1_proof" ||
@@ -2054,18 +2166,18 @@ export class Ledger {
         BigInt((await this.#mine()).lamports) < deposit + FEE) throw new Error("Check the bid and available SOL.");
       const rows = h.orders.map(o => [...words(o.owner).map(w => String(w.n)), o.sell ? "1" : "0",
         String(o.mask), o.lots, o.limit, o.cash, ...o.units, "0"]);
-      const reply = await this.#signedVenue<{ address: string; proofMode: string }>(node, n, { hallBid: { hall, mask, lots, limit, rows } },
-        { address: hall, number: new U64(BigInt(rows.length)), action: { do: "bid", mask: new U64(mask), lots: new U64(lots), limit: new U64(limit) } },
-        { lamports: deposit, bid: true });
-      if (reply.address !== hall || reply.proofMode !== "l1_proof") throw new Unconfirmed("Check your bid before submitting another.");
-      const { seq } = await this.#at(node, n, before.slot);
-      return { seq, moved: String(-deposit - FEE), detail: "The public hall holds the deposit until clearing or expiry." };
+      return this.#postPayment(id, node, n, hall, deposit, "The public hall holds " + String(lots) + " lots at up to " + String(limit) + " lamports per lot until clearing or expiry.", async beforeOrder => {
+        const reply = await this.#signedVenue<{ address: string; proofMode: string }>(node, n, { hallBid: { hall, mask, lots, limit, rows } },
+          { address: hall, number: new U64(BigInt(rows.length)), action: { do: "bid", mask: new U64(mask), lots: new U64(lots), limit: new U64(limit) } },
+          { lamports: deposit, bid: true, beforeOrder });
+        if (reply?.address !== hall || reply?.proofMode !== "l1_proof") throw new Unconfirmed("Check your bid before submitting another.");
+      });
     });
   }
 
   /** A one-time order changes one kind of a bound dealer's bearer balances. */
   dealerFill(name: string, issuer: string, kind: bigint, delta: bigint, cost: bigint): Promise<Entry> {
-    return this.#do(name, async () => {
+    return this.#do(name, async id => {
       const { node, n } = await this.#pinned(), m = await this.#markets(node);
       const market = m.claims.find(c => c.dealer?.address === issuer), d = market?.dealer;
       if (!market || !d || !n.oneTime || d.proofMode !== "l1_proof") throw new Error("No proof-settled dealer here.");
@@ -2074,12 +2186,13 @@ export class Ledger {
       if (!amount || net <= 0n || kind < 0n || kind >= BigInt(d.inventory.length)) throw new Error("Invalid dealer quote.");
       if (BigInt((await this.#mine()).lamports) < cost + FEE) throw new Error("Not enough SOL for this purchase and fee.");
       const number = crypto.getRandomValues(new BigUint64Array(1))[0]!;
-      const before = await node.state();
-      await this.#signedVenue(node, n, { dealer: { issuer, number, kind, buy, units: amount } }, {
-        act: "dealer_fill", market: words(market.of.address), number: new U64(number), kind: new U64(kind), units: new U64(delta), cost: new U64(cost),
-      }, { lamports: net });
-      const { seq } = await this.#at(node, n, before.slot);
-      return { seq, moved: String(-cost - FEE), detail: `${amount} bearer units ${buy ? "received" : "returned"}.` };
+      const detail = String(amount) + " bearer units of leg " + String(kind + 1n) + (buy ? " received." : " returned.");
+      return this.#postPayment(id, node, n, issuer, cost, detail, async beforeOrder => {
+        const reply = await this.#signedVenue<{ dealer: string; netLamportsIntoDealer: string }>(node, n, { dealer: { issuer, number, kind, buy, units: amount } }, {
+          act: "dealer_fill", market: words(market.of.address), number: new U64(number), kind: new U64(kind), units: new U64(delta), cost: new U64(cost),
+        }, { lamports: net, beforeOrder });
+        if (reply?.dealer !== issuer || reply.netLamportsIntoDealer !== String(cost)) throw new Unconfirmed("Check the dealer trade in Activity.");
+      });
     });
   }
 

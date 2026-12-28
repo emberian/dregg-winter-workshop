@@ -18,7 +18,7 @@ export function Toasts(p: { chain: Chain; session: Session }) {
   const drop = (id: string) => setGone(s => new Set(s).add(id));
   const all = createMemo(() => session.view()?.activity ?? []);
   const stage = (e: Entry) => e.status === "failed" ? 0 : e.status !== "done" || e.seq === undefined ? 1
-    : chain.settles(Number(e.seq)).done ? 3 : 2;
+    : (e.venuePayment ? e.venuePayment.settled : chain.settles(Number(e.seq)).done) ? 3 : 2;
   const over = (e: Entry) => (stage(e) === 3 || (e.status === "done" && e.seq === undefined && (!e.offer || e.offer.gone))) && (!e.exit || e.exit.claimed);
   // The list is a new one at each look. By name, a toast stays the same element.
   const ids = createMemo(() => all().filter((e, _, list) => e.at >= began - 2_000 && !gone().has(e.id) && !(e.status === "failed" && list.some(n => n.title === e.title && n.at > e.at && n.status === "done"))).slice(0, MOST).map(e => e.id), [], { equals: (a, b) => a.join() === b.join() });
@@ -31,6 +31,7 @@ export function Toasts(p: { chain: Chain; session: Session }) {
       if (entry.status === "unconfirmed") return "Unconfirmed. " + detail;
       if (entry.status === "working") return clock() - entry.at > 12_000 ? "Still sending. Leave this page open." : "Signing and sending";
       if (entry.seq === undefined) return detail || (entry.offer && !entry.offer.gone ? "Waiting for a clearing batch." : "Done");
+      if (step() === 2 && entry.venuePayment) return "In the batch. Waiting for its proof on Solana.";
       if (step() === 2) return `In the batch. ${solana()} settles it in ${about(chain.settles(Number(entry.seq)).seconds)}`;
       if (entry.exit && !entry.exit.claimed) return "Settled. The payout is on its way";
       return onDevnet(chain) ? "Settled on Solana" : "Settled";

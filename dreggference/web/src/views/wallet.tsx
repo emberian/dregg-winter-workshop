@@ -654,6 +654,7 @@ function Activity(p: { chain: Chain; session: Session }) {
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
     if (e.exit?.claimed) return "Arrived on Solana";
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";
+    if (e.venuePayment) return e.venuePayment.settled ? "Settled on Solana" : "In the batch. Waiting for the proof on Solana";
     const at = p.chain.settles(Number(e.seq));
     return at.done ? "Settled on Solana" : `Done here. Solana settles it in ${about(at.seconds)}`;
   };
