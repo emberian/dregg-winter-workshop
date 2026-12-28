@@ -16,6 +16,8 @@ use dsig_solana_wire::{bridge_vault::VERIFIED_RECEIPT_V3_MIN_LEN, field::Ext3, s
 use panzk_zkvm::solana_squared::{
     blind_seq::Weights,
     flow_handover::ceremony::{self, Public},
+    flow_admit::FlowAdmissionProof,
+    flow_curve::{FlowOrderCiphertext, FlowSide},
     flow_share_proof::FlowShareKeys,
     round_layer::{Binding, RoundBook, RoundKeys, RoundSeeds, RoundSetup, open_round_layers},
     slot_encrypt::{GgmTicketMaster, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup, TicketLease,
@@ -202,6 +204,69 @@ impl Plan {
     }
 }
 
+struct OfferProof(FlowOrderCiphertext, FlowAdmissionProof);
+
+fn admitted_offer(env: &Env, seq: u64, side: FlowSide, limit_tick: u8, tag: u8) -> OfferProof {
+    use panzk_zkvm::solana_squared::{flow_curve::FlowOrderSpec, flow_keeper::FlowPayee};
+    let pool = env.pool.as_ref().unwrap();
+    let key = env.custody_flow_at(seq).unwrap();
+    let collateral_per_lot = pool.ladder.collateral(side, limit_tick).unwrap();
+    let cap = KeeperFillCap {
+        venue_id: amm::flow_venue(&pool.shielded),
+        spec: FlowOrderSpec { side, lot_qty: 55, limit_tick },
+        collateral_per_lot, amount: 55 * collateral_per_lot, owner: [tag; 32], salt: [tag; 24],
+        to: FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [tag + 1; 24] },
+    };
+    let (order, proof) = crate::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
+    OfferProof(FlowOrderCiphertext::from_bytes(&order).unwrap(),
+        FlowAdmissionProof::from_bytes(&hex::decode(proof).unwrap()).unwrap())
+}
+
+/// Exercise the installed Flow table separately from the small rotation
+/// circuit. One resting bid was encrypted with the predecessor. The offer
+/// is new, after restart. Each owner uses only its own current material.
+fn cross_after_restart(env: &Env, seats: &mut [Env], seq: u64, previous: &EpochKeys, bid: OfferProof) {
+    use panzk_zkvm::solana_squared::{
+        flow_curve::{reconstruct_excess_demand, sum_flow_batch},
+        shielded_note::scope,
+        flow_share_proof::verify_flow_share,
+    };
+    let key = env.custody_flow_at(seq).unwrap();
+    let checks = env.pool.as_ref().unwrap().flow_checks.as_ref().unwrap();
+    assert_eq!(seq, checks.first);
+    assert!(env.custody_flow_at(seq - 1).is_err());
+    let pool = env.pool.as_ref().unwrap();
+    let terms = AdmitStatement {
+        venue: amm::flow_venue(&pool.shielded), money: amm::note_asset(NATIVE),
+        goods: amm::note_asset(pool.shielded.asset), ladder: pool.ladder, most: FLOW_ADMIT_MAX_LOTS,
+    };
+    let ask = admitted_offer(env, seq, FlowSide::Sell, 50, 80 + seq as u8);
+    let mut admitted = amm::AdmittedFlow::new(terms, key);
+    for OfferProof(order, proof) in [&bid, &ask] {
+        admitted.push(order.escrow_note_cm, order, FlowOrderCrowd::TradeNow, proof, env.profile()).unwrap();
+    }
+    let sum = sum_flow_batch(&[bid.0, ask.0]);
+    let mut rows = vec![];
+    for i in SIGNERS {
+        let member = &mut seats[i];
+        assert_eq!(member.custody_flow_at(seq).unwrap(), key);
+        let local = member.custody_local(seq).unwrap();
+        assert_eq!(local.member, i as u32);
+        for secret in &local.flow {
+            let prover = secret.share_prover(seq, checks.slots).unwrap();
+            let row = secret.partial_decrypt_in_slot(&prover, &sum, seq).unwrap();
+            let proof = secret.prove_share(&prover, &sum, &row).unwrap();
+            assert!(verify_flow_share(checks, &sum, &row, &proof));
+            assert!(!verify_flow_share(&previous.checks, &sum, &row, &proof));
+            rows.push(row);
+        }
+    }
+    assert!(reconstruct_excess_demand(key, &sum, seq, &rows[..2]).is_err());
+    assert!(reconstruct_excess_demand(&previous.flow, &sum, seq, &rows).is_err());
+    let opened = admitted.open(scope(&env.inst, &pool.notes), seq, &rows).unwrap();
+    assert_eq!((opened.seq(), opened.clearing_tick(), opened.matched_lots()), (seq, 50, 55));
+}
+
 fn create(tag: u8) -> (Root, Vec<u8>) {
     let owner = SigningKey::from_bytes(&[tag; 32]).verifying_key().to_bytes();
     let vk = vk_of(&VkDesc::Signer(owner));
@@ -382,6 +447,8 @@ fn run_network() {
     let mut seats: Vec<_> = (0..4).map(node).collect();
     let mut t = Two { state: DeskState::genesis(&sequencer, &m).unwrap(), sequencer, member: node(4), seats: vec![], records: vec![] };
     plans[0].install(&l, &mut t, &mut seats, &first);
+    let mut missing = node(40);
+    missing.start_custody(&l, plans[0].epoch(&missing, &t.state, &first), vec![]).unwrap();
     let mut behind = node(5);
     behind.start_custody(&l, plans[0].epoch(&behind, &t.state, &first), vec![]).unwrap();
     let mut starts = 6;
@@ -392,6 +459,7 @@ fn run_network() {
         let h = l.head().unwrap();
         let e = m.shares().epoch_of(seq) as usize;
         let closing = seq + 1 == m.shares().start(e as u64 + 1);
+        let bid = closing.then(|| admitted_offer(&t.member, seq, FlowSide::Buy, 60, seq as u8));
         let leased = closing || seq == m.shares().start(2) + 1;
         let funding = seq == m.shares().start(e as u64);
         eprintln!("custody epoch {e}, batch {seq}, consumed {} of {}", h.consumed, h.total);
@@ -415,6 +483,14 @@ fn run_network() {
         }
         if closing {
             plans[e+1].install(&l, &mut t, &mut seats, &first);
+            // The successor exists on every machine, but L1 still names
+            // the original key. It is too early even after observing L1.
+            t.member.observe_custody(&l).unwrap();
+            assert_eq!(t.member.custody_flow_at(seq).unwrap(), &plans[e].keys.flow);
+            assert!(t.member.custody_flow_at(seq + 1).is_err());
+            let mut early = node(50 + e as u8);
+            let pending = plans[e+1].epoch(&early, &t.state, &first);
+            assert!(early.start_custody(&l, pending, vec![]).is_err());
             let mut epoch = plans[e+1].epoch(&behind, &t.state, &first);
             if e == 0 {
                 epoch = epoch.with_local(away.locals.remove(0)).unwrap();
@@ -509,6 +585,31 @@ fn run_network() {
         if closing {
             assert_eq!(after.total, after.consumed+1);
             plans[e].erased(false);
+            if e == 0 {
+                // This follower lacked the newly finalized preimage.
+                // Keep the old table, refuse fresh locks under either.
+                assert!(missing.observe_custody(&l).is_err());
+                assert_eq!(missing.custody_epoch().unwrap().number(), 0);
+                assert!(missing.custody_flow_at(seq).is_err());
+                assert!(missing.custody_flow_at(seq + 1).is_err());
+                let next = plans[1].epoch(&missing, &batch.after, &first);
+                missing.stage_custody(next).unwrap();
+                assert!(missing.custody_flow_at(seq + 1).is_err());
+                missing.observe_custody(&l).unwrap();
+                assert_eq!(missing.custody_flow_at(seq + 1).unwrap(), &plans[1].keys.flow);
+            }
+            let mut restarted = node(60 + e as u8);
+            let current = plans[e+1].epoch(&restarted, &batch.after, &first);
+            restarted.start_custody(&l, current, vec![]).unwrap();
+            let next = batch.after.seq;
+            assert_eq!(next, seq + 1);
+            cross_after_restart(&restarted, &mut seats, next, &plans[e].keys, bid.unwrap());
+            // Substituting even a well-shaped set of roots for the right
+            // number fails at the input check, before reading any orders.
+            let p = PublicPart { flow_items: vec![0,1], ..PublicPart::default() };
+            restarted.check_custody_inputs(next, &p).unwrap();
+            restarted.pool.as_mut().unwrap().flow_checks.as_mut().unwrap().keys.swap(0, 1);
+            assert!(restarted.check_custody_inputs(next, &p).is_err());
         }
         if closing || funding && e > 0 {
             // One that starts again does so in the epoch that L1 is in, and reads what the one before left in the inbox.

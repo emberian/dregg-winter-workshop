@@ -84,6 +84,41 @@ pub(crate) fn checked_seating(key: &FlowEpochKey, members: usize, stakes: &[u64]
     Ok(seating)
 }
 
+pub(crate) struct CheckedDeal {
+    pub seating: crate::slots::Seating,
+    pub epoch_ref: [u8; 32],
+}
+
+/// Check a candidate against the caller's logical schedule and voting
+/// table. This does not authorize installation. The caller must also match
+/// the vault, epoch, ordered identities and authenticated key commitment.
+pub(crate) fn checked_deal(
+    schedule: crate::terms::Shares, epoch: u64, members: usize, stakes: &[u64], passive: u64,
+    key: &FlowEpochKey, checks: &panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys,
+) -> Result<CheckedDeal, String> {
+    let (first, count) = if epoch == 0 {
+        (0, schedule.first)
+    } else {
+        let first = (epoch - 1).checked_mul(schedule.each).and_then(|n| n.checked_add(schedule.first))
+            .ok_or("Flow epoch start overflow")?;
+        (first, schedule.each)
+    };
+    if schedule.first == 0 || count == 0 || first.checked_add(count).is_none()
+        || checks.first != first || u64::from(checks.slots) != count
+        || checks.slots > panzk_zkvm::solana_squared::flow_share_proof::MOST_SLOTS
+        || checks.keys.len() != key.num_seats() || checks.keys.contains(&[0; 32])
+    {
+        return Err("Flow checks must cover every seat and exactly the logical batch interval".into());
+    }
+    key.check_shape().map_err(crate::book::why)?;
+    let seating = checked_seating(key, members, stakes, passive)?;
+    let epoch_ref = checks.epoch_ref(epoch, key);
+    if epoch_ref == [0; 32] {
+        return Err("empty Flow epoch reference".into());
+    }
+    Ok(CheckedDeal { seating, epoch_ref })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::l1::clean::stake_epoch::seating_for;

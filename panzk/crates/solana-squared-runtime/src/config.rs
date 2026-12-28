@@ -464,6 +464,12 @@ impl ProgramEntry {
     }
 }
 
+pub(crate) struct GenesisFlow {
+    pub key: panzk_zkvm::solana_squared::flow_curve::FlowEpochKey,
+    pub checks: Option<panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys>,
+    pub seating: crate::slots::Seating,
+}
+
 impl NetworkManifest {
     /// The programs of a network whose batches L1 settles by a proof: custody, the stake and the calls out are a program each there. The client and the nodes go by this one answer, so that what a
     /// watchtower finds is what the client can show the stake's program.
@@ -834,6 +840,24 @@ impl NetworkManifest {
             .collect()
     }
 
+    /// A ceremony output for a later interval is never a genesis deal,
+    /// even on a producer network whose voting epoch has no scheduled end.
+    pub(crate) fn genesis_flow(&self, pool: &GenesisPoolConfig) -> Result<Option<GenesisFlow>, String> {
+        let checks = pool.flow_share_keys()?;
+        let Some(key) = pool.flow_key()? else { return Ok(None) };
+        let members = self.members.len();
+        let stakes = self.stakes();
+        let seating = match &checks {
+            Some(c) => crate::flow_member::checked_deal(self.vault_shares(), 0, members, &stakes, 0, &key, c)?.seating,
+            None if key.opens_any_batch() => crate::flow_member::checked_seating(&key, members, &stakes, 0)?,
+            None => return Err("a finite Flow deal needs its committed proof window".into()),
+        };
+        if seating.seats.iter().any(|&n| n != 1) && (checks.is_none() || pool.zero_leak_clearing) {
+            return Err("weighted Flow requires sum clearing and committed share checks".into());
+        }
+        Ok(Some(GenesisFlow { key, checks, seating }))
+    }
+
     /// What a wallet pins (`dreggference/web/wallet-ext/src/wallet.ts` `readNetwork`): `rpc` is L1's, and `sequencer` the node that serves wallets.
     pub fn cipherclerk_network_json(&self) -> Result<serde_json::Value, String> {
         self.step_chain()?;
@@ -849,10 +873,12 @@ impl NetworkManifest {
         let flow = self.genesis_pool.as_ref()
             .and_then(|g| g.flow_epoch_key_hex.as_ref().map(|key| (g, key)))
             .map(|(g, key)| -> Result<_, String> {
-                let flow = g.flow_key()?.ok_or("missing Flow key")?;
-                crate::flow_member::checked_seating(&flow, self.members.len(), &self.stakes(), 0)?;
+                let GenesisFlow { checks, .. } = self.genesis_flow(g)?.ok_or("missing Flow key")?;
+                let proof_window = checks.map(|k| serde_json::json!({
+                    "first": k.first.to_string(), "endExclusive": (k.first + u64::from(k.slots)).to_string(),
+                }));
                 let l = panzk_zkvm::solana_squared::flow_keeper::FlowLadder::around(g.pool_lamports, g.pool_tokens);
-                Ok(serde_json::json!({ "epochKey": key.to_ascii_lowercase(), "base": l.base.to_string(), "step": l.step.to_string(), "size": l.size.to_string(), "keeper": "sequencer" }))
+                Ok(serde_json::json!({ "epochKey": key.to_ascii_lowercase(), "proofWindow": proof_window, "base": l.base.to_string(), "step": l.step.to_string(), "size": l.size.to_string(), "keeper": "sequencer" }))
             }).transpose()?;
         let tibe_master_pk = self.tibe_master_pk.as_ref().map(|t| -> Result<serde_json::Value, String> {
             let mpk = t.master_pk()?;

@@ -48,6 +48,36 @@ pub(super) fn window(batches: u64) -> Result<u32, String> {
         .ok_or_else(|| "invalid Flow proof window".to_string())
 }
 
+/// Size of the largest FLOWDL01 before allocating the per-slot pads.
+/// Plan::frame_limit is a receive limit clamped at MAX_FRAME. It cannot
+/// distinguish a deal that fits from one that would be truncated. The
+/// small PRSS format has no per-slot wire growth.
+fn deal_window(seating: &Seating, batches: u64, reshare: bool) -> Result<u32, String> {
+    use panzk_zkvm::solana_squared::{flow_curve::{FLOW_DEGREE, FLOW_RANK}, flow_handover::FLOW_VSS_ROWS};
+
+    let slots = window(batches)?;
+    let n = seating.seats.iter().map(|&s| u64::from(s)).sum::<u64>();
+    let t = u64::from(seating.threshold);
+    if n > MAX_SEATS as u64 || !(1..=n).contains(&t) {
+        return Err("invalid Flow deal size".into());
+    }
+    if n > 10 {
+        let (d, rank, rows) = (FLOW_DEGREE as u64, FLOW_RANK as u64, FLOW_VSS_ROWS as u64);
+        let poly = 16 * d;
+        // Degree zero is implicit on reshare. Each higher coefficient
+        // includes its commitment, challenge and two response arrays.
+        let zero = if reshare { 0 } else { 32 + rank*poly + 64*8 + poly + 32 + (rank+rows)*d*8 };
+        let higher = (t-1) * ((rows+rank)*poly + 32 + rows*d*8);
+        let sealed = n * (1088 + (rows+rank)*poly + 16);
+        let pads = (t-1)*32 + (n-t+1)*(u64::from(slots)+2)*poly;
+        let bytes = 42 + zero + higher + sealed + pads + 64;
+        if bytes > MAX_FRAME as u64 {
+            return Err(format!("Flow deal of {n} seats and {slots} slots needs {bytes} bytes, exceeding the {MAX_FRAME}-byte frame limit"));
+        }
+    }
+    Ok(slots)
+}
+
 fn store(keys: &Path, owner: usize, seating: &Seating, shares: &[FlowSeatSecret]) -> Result<PathBuf, String> {
     if shares.is_empty() || !shares.iter().map(|s| u32::from(s.seat)).eq(seating.of(owner as u32)) {
         return Err(format!("incomplete Flow bundle for member {owner}"));
@@ -129,13 +159,13 @@ pub(super) fn local_with_seating(
     if seating.seats.len() != members.len() || seating.seats.contains(&0) {
         return Err("each Flow member must own at least one seat".into());
     }
+    let slots = deal_window(seating, batches, false)?;
     let ops = members.iter().enumerate().map(|(i, (key, _))| {
         Ok(Operator::new(key.clone(), fresh(&format!("flow operator {i}"))?))
     }).collect::<Result<Vec<_>, String>>()?;
     let roster = members.iter().zip(&ops).map(|((key, _), op)| {
         Member::verify(key.verifying_key().to_bytes(), &op.registration()).map_err(fault)
     }).collect::<Result<Vec<_>, _>>()?;
-    let slots = window(batches)?;
     let plan = Plan::new_seated(
         instance,
         fresh("flow attempt")?,
@@ -673,6 +703,7 @@ impl Action {
                     }
                     None => (0, manifest.first_epoch_seqs.unwrap_or(manifest.max_seqs_per_epoch)),
                 };
+                let slots = deal_window(&seating, batches, parent.is_some())?;
                 let role = if let Some(path) = old_share {
                     Role::Old(old_deals(&path, parent.as_ref().ok_or("missing previous epoch")?, &quorum)?)
                 } else {
@@ -684,7 +715,7 @@ impl Action {
                 };
                 let session = Session {
                     instance, ids, attempt: *blake3::hash(attempt.as_bytes()).as_bytes(),
-                    first, slots: window(batches)?, seating,
+                    first, slots, seating,
                     previous: parent.as_ref().map(|p| (p, quorum)),
                 };
                 if let Some((public, owner, shares)) = session.join(relay, role)? {
@@ -1073,6 +1104,17 @@ mod tests {
         flow_keeper::{FlowPayee, flow_terms},
         flow_share_proof::verify_flow_share,
     };
+
+    #[test]
+    fn flow_recovery_window_fits_operator_frames() {
+        let weighted = seating_for(5, &[30, 25, 20, 15, 10]).unwrap();
+        assert_eq!(weighted.seats.iter().sum::<u32>(), 11);
+        for reshare in [false, true] {
+            assert_eq!(deal_window(&weighted, 256, reshare), Ok(256));
+            assert!(deal_window(&weighted, 8192, reshare).unwrap_err().contains("frame limit"));
+            assert_eq!(deal_window(&seating_for(4, &[]).unwrap(), 8192, reshare), Ok(8192));
+        }
+    }
 
     fn deferred(dir: PathBuf, producers: Vec<u64>) -> GeneratedCluster {
         let options = KeygenOptions {

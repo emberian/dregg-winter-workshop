@@ -115,19 +115,10 @@ impl PoolEnv {
                 shielded = candidate;
             }
         }
-        let flow_key = g.flow_key()?;
-        let flow_checks = g.flow_share_keys()?;
-        if flow_key.as_ref().is_some_and(|k| !k.opens_any_batch()) && flow_checks.is_none() {
-            return Err("a finite Flow deal needs its committed proof window".into());
-        }
-        let flow_seating = flow_key.as_ref().map(|key| {
-            crate::flow_member::checked_seating(key, m.members.len(), &m.stakes(), 0)
-        }).transpose()?;
-        if flow_seating.as_ref().is_some_and(|s| s.seats.iter().any(|&w| w > 1))
-            && (g.zero_leak_clearing || flow_checks.is_none())
-        {
-            return Err("weighted Flow requires sum clearing and committed share checks".into());
-        }
+        let (flow_key, flow_checks, flow_seating) = match m.genesis_flow(g)? {
+            Some(flow) => (Some(flow.key), flow.checks, Some(flow.seating)),
+            None => (None, None, None),
+        };
         Ok(Some(PoolEnv {
             amm: PoolKey { terms, asset: g.usd_asset },
             shielded,

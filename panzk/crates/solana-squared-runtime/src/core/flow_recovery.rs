@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Reattach to an outstanding sum or repeat the earlier RPC reply. Nothing
+//! here can add an order, sign a lock, authorize a deal or prove settlement.
+use super::*;
+
+type Hash = [u8; 32];
+
+// One clearing, including at most MOST_ORDERS small JSON replies. Never
+// journal a capability or a second copy of a ciphertext or admission proof.
+const MAX_REPLIES: usize = 64 << 10;
+const TAG: &[u8; 8] = b"FLOWRPC1";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Answer {
+    escrow: Hash,
+    request: Hash,
+    item: usize,
+    result: Result<Value, String>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Replies {
+    seq: u64,
+    answers: Vec<Answer>,
+}
+
+fn request(vault: &Hash, action: &MempoolAction) -> Option<Hash> {
+    // The keeper cap is local to the producer. Match every public field,
+    // including the spend, expiry, crowd rule, ciphertext and payout.
+    let mut public;
+    let action = if matches!(
+        action,
+        MempoolAction::FlowCurveOrder {
+            keeper_cap_hex: Some(_),
+            ..
+        }
+    ) {
+        public = action.clone();
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut public {
+            *keeper_cap_hex = None;
+        }
+        &public
+    } else {
+        action
+    };
+    let mut h = blake3::Hasher::new_derive_key("solana-squared.flow-rpc/v1");
+    h.update(vault);
+    serde_json::to_writer(&mut h, action).ok()?;
+    Some(*h.finalize().as_bytes())
+}
+
+impl Replies {
+    pub(super) fn of(
+        vault: &Hash,
+        seq: u64,
+        p: &PublicPart,
+        results: &[Result<Value, String>],
+    ) -> Self {
+        let answers = p
+            .flow_items
+            .iter()
+            .filter_map(|&item| {
+                let item = item as usize;
+                let a = &p.items.get(item)?.action;
+                Some(Answer {
+                    escrow: intent_of(a)?,
+                    request: request(vault, a)?,
+                    item,
+                    result: results.get(item)?.clone(),
+                })
+            })
+            .collect();
+        Self { seq, answers }
+    }
+
+    pub(super) fn any(&self) -> bool {
+        !self.answers.is_empty()
+    }
+
+    // This is an optional suffix of LedgerStep / LedgerBase.beside. Old
+    // logs have no suffix. A reply must never crowd out the actual step.
+    pub(super) fn append_to(&self, record: &mut WalRecord) -> usize {
+        let room = if self.any() {
+            crate::durable::MAX_PAYLOAD.saturating_sub(record.to_bytes().len())
+        } else {
+            0
+        };
+        let (WalRecord::LedgerBase { beside, .. } | WalRecord::LedgerStep { beside, .. }) = record
+        else {
+            unreachable!()
+        };
+        let prefix = beside.len();
+        self.append(beside, room);
+        prefix
+    }
+
+    fn append(&self, bytes: &mut Vec<u8>, room: usize) {
+        if !self.any() {
+            return;
+        }
+        let Ok(encoded) = serde_json::to_vec(self) else {
+            return;
+        };
+        if encoded.len() <= MAX_REPLIES && TAG.len() + 4 + encoded.len() <= room {
+            bytes.extend_from_slice(TAG);
+            bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+            bytes.extend(encoded);
+        }
+    }
+
+    pub(super) fn read(r: &mut BinReader<'_>) -> Option<Self> {
+        if r.is_empty() {
+            return Some(Self::default());
+        }
+        if r.fixed::<8>()? != *TAG {
+            return None;
+        }
+        let replies: Self = serde_json::from_slice(r.slice(MAX_REPLIES)?).ok()?;
+        (replies.any() && replies.answers.len() <= MOST_ORDERS && r.is_empty()).then_some(replies)
+    }
+
+    fn matching(&self, escrow: Hash, digest: Hash) -> Option<&Answer> {
+        self.answers
+            .iter()
+            .find(|r| r.escrow == escrow && r.request == digest)
+    }
+}
+
+impl Sequencer {
+    // Invoked both on ingress and after a queued request crossed a lock.
+    // A lock may still be in flight or under reconstruction from the WAL.
+    // In that case leave the client queued until we have the actual result.
+    pub(super) fn retry_flow(
+        &mut self,
+        vault: &Hash,
+        req_id: u64,
+        action: &MempoolAction,
+    ) -> Option<Effects> {
+        let escrow = intent_of(action).filter(|n| self.summed.contains(n))?;
+        let digest = request(vault, action)?;
+        if let Some(q) = self
+            .behind
+            .values_mut()
+            .find(|q| q.summed.contains(&escrow))
+        {
+            let Some(answer) = q.replies.matching(escrow, digest) else {
+                return Some(vec![reply(req_id, Err(SHUT.into()))]);
+            };
+            if q.cert.is_none() {
+                if q.retries.len() >= MOST_WAITING {
+                    return Some(vec![reply(
+                        req_id,
+                        Err("the desk is full: try again".into()),
+                    )]);
+                }
+                q.retries.push((req_id, answer.item));
+                return Some(vec![]);
+            }
+            return Some(vec![reply(req_id, answer.result.clone())]);
+        }
+        if self.previous_sum.seq < self.head.seq {
+            let answer = self.previous_sum.matching(escrow, digest)?;
+            return Some(vec![reply(req_id, answer.result.clone())]);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::ShieldedRecordWire;
+
+    #[test]
+    fn flow_recovery_only_repeats_the_original_public_request() {
+        let vault = [5; 32];
+        let escrow = [0x43; 32];
+        let mut a = MempoolAction::FlowCurveOrder {
+            venue_id_hex: String::new(),
+            until: 12,
+            spend_wire_hex: "00".repeat(96) + &hex::encode(escrow),
+            flow_ciphertext_wire_hex: "dead".into(),
+            flow_admit_hex: Some("beef".into()),
+            payout: ShieldedRecordWire {
+                commitment_hex: String::new(),
+                leaf_index: 0,
+                ciphertext_hex: String::new(),
+                body_hex: String::new(),
+                sealed_hex: None,
+            },
+            change: None,
+            keeper_cap_hex: None,
+            crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow,
+        };
+        let p = PublicPart {
+            items: vec![a.clone().into()],
+            flow_items: vec![0],
+            ..PublicPart::default()
+        };
+        let result = Ok(json!({"pendingSelfSettle": true, "clearing_tick": 42}));
+        let replies = Replies::of(&vault, 7, &p, std::slice::from_ref(&result));
+        let mut by = beside(&None, None).unwrap();
+        assert!(!read_beside(&by).unwrap().1.any());
+        replies.append(&mut by, 5);
+        assert!(!read_beside(&by).unwrap().1.any());
+        replies.append(&mut by, MAX_REPLIES);
+        assert!(read_beside(&by[..by.len() - 1]).is_none());
+        let (_, saved) = read_beside(&by).unwrap();
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut a {
+            *keeper_cap_hex = Some("local only".into());
+        }
+        assert_eq!(
+            saved
+                .matching(escrow, request(&vault, &a).unwrap())
+                .unwrap()
+                .result,
+            result
+        );
+        assert!(
+            saved
+                .matching(escrow, request(&[4; 32], &a).unwrap())
+                .is_none()
+        );
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut a {
+            *until += 1;
+        }
+        assert!(
+            saved
+                .matching(escrow, request(&vault, &a).unwrap())
+                .is_none()
+        );
+    }
+}

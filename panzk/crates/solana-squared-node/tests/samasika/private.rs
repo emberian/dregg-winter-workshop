@@ -863,3 +863,65 @@ fn a_batch_in_flight_from_before_its_chain_began_holds_up_nobody() {
     s.weather.clears();
     s.until("it has the state", 90_000, |s| s.nodes[&p(4)].as_ref().unwrap().head().unwrap().seq + 3 > s.settled());
 }
+
+/// The last covered sum and its successor are consecutive logical headers.
+/// A client that missed the answer gets that same result on both sides
+/// of a producer restart. The next order has a genuinely unspent note.
+#[test]
+fn weighted_flow_retry_at_the_end_of_the_proof_window() {
+    use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow;
+    const END: u64 = 8;
+    let mut s = Sim::staked(&PUBLIC, END, None, 16);
+    let p = PeerId::Producer(0);
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller, mut other) = (Trader::new(1), Trader::new(2), Trader::new(3));
+    for id in [&mut buyer, &mut seller, &mut other].map(|t| {
+        s.act(p, MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) })
+    }) {
+        s.told(id).unwrap();
+    }
+    s.look_for(&mut [&mut buyer, &mut seller, &mut other], [2, 2, 2]);
+    let (buy, _, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &buyer.largest(NATIVE), SOL, 62, 1_000, TradeNow);
+    let first = s.act(p, buy);
+    assert_eq!(s.told(first).unwrap()["waits"], true);
+    s.until("the resting bid", 60_000, Sim::agree);
+    // Empty sums consume proof numbers too. Bring all producers to the
+    // last one before allowing the crossing offer onto the network.
+    while s.producer(0).head().unwrap().seq < END - 1 {
+        let before = s.producer(0).head().unwrap().seq;
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 240_000, |s| s.producer(0).head().unwrap().seq > before && s.agree());
+    }
+    assert_eq!(s.producer(0).head().unwrap().seq, END - 1);
+    let at = s.producer(0).status();
+    assert_eq!(at["flow_window"]["end_exclusive"], END.to_string());
+    assert_eq!(at["flow_window"]["covered"], true);
+    let (sell, _, _) = seller.offer_of_with(s.producer(0), FlowSide::Sell, &seller.largest(usd(s.producer(0))), 100_000_000, 32, 1_000, TradeNow);
+    let (fresh, _, _) = other.offer_of_with(s.producer(0), FlowSide::Buy, &other.largest(NATIVE), SOL, 62, 1_000, TradeNow);
+    let id = s.act(p, sell.clone());
+    let lost = s.told(id).unwrap();
+    assert!(lost["clearing_tick"].is_number(), "{lost:?}");
+    s.replies.remove(&id);
+    let head = s.producer(0).head().unwrap();
+    assert_eq!(head.seq, END);
+    assert!(head.cleared.as_ref().is_some_and(|c| c.seq == END - 1 && c.filled == 2));
+    let spent = head.spent.len();
+    let retry = s.act(p, sell.clone());
+    assert_eq!(s.told(retry).unwrap(), lost);
+    s.until("producer recorded the settled step", 240_000, |s| {
+        s.settled() >= END && s.producer(0).status()["unsettled"] == 0
+    });
+    s.nodes.insert(p, None);
+    s.up(p);
+    let retry = s.act(p, sell.clone());
+    assert_eq!(s.told(retry).unwrap(), lost);
+    let mut altered = sell;
+    if let MempoolAction::FlowCurveOrder { until, .. } = &mut altered { *until += 1; }
+    let id = s.act(p, altered);
+    assert!(s.told(id).is_err());
+    let id = s.act(p, fresh);
+    let refused = s.told(id).unwrap_err();
+    assert!(refused.contains("no private order"), "{refused}");
+    assert_eq!(s.producer(0).status()["flow_window"]["covered"], false);
+    assert_eq!(s.producer(0).head().unwrap().spent.len(), spent);
+}

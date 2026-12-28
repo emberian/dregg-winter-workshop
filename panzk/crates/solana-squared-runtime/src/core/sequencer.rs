@@ -44,6 +44,9 @@ use super::producers::{Draws, Making, proposed_by};
 use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
 
+#[path = "flow_recovery.rs"]
+mod flow_recovery;
+use flow_recovery::Replies;
 #[path = "idle.rs"]
 mod idle;
 #[path = "settlers.rs"]
@@ -860,6 +863,8 @@ struct Sequenced {
     how: Arc<Sequencing>,
     /// Escrows of the original sum, even when the replay script has only receipts for its orders.
     summed: Vec<[u8; 32]>,
+    replies: Replies,
+    retries: Vec<(u64, usize)>,
     var: u64,
     waiting: Vec<Waiting>,
     job: ProverJob,
@@ -923,7 +928,8 @@ impl Sequenced {
     /// Who waits for it is told what it did for them.
     fn tell_all(&mut self) -> Effects {
         let results = &self.a.results;
-        std::mem::take(&mut self.waiting).into_iter().filter_map(|w| tell(w.req_id, w.item.map_or(Ok(Value::Null), |i| results[i].clone()))).collect()
+        self.waiting.drain(..).filter_map(|w| tell(w.req_id, w.item.map_or(Ok(Value::Null), |i| results[i].clone())))
+            .chain(self.retries.drain(..).map(|(id, i)| reply(id, results[i].clone()))).collect()
     }
 }
 
@@ -1072,6 +1078,8 @@ pub(super) struct Sequencer {
     taken: BTreeMap<[u8; 32], MempoolAction>,
     /// The orders that were in the sum of a locked batch, by their escrow notes, and the tickets of such a batch's envelopes: none of them is opened again. The log has both.
     summed: BTreeSet<[u8; 32]>,
+    /// Earlier RPC replies from the most recent sum in our settled log.
+    previous_sum: Replies,
     opened_tickets: BTreeSet<Ticket>,
     /// The tickets that it gives, the members' keys of those asked for, and who asked when.
     stock: Stock,
@@ -1145,7 +1153,7 @@ fn beside(last: &Option<(BlindBatch, BlindCert)>, view: Option<&View>) -> Result
 /// The batch before with its lock, and the header, certificate and opening for wallets.
 type Beside = (Option<(BlindBatch, BlindCert)>, Option<(super::Header, Certificate, Availability)>);
 
-fn read_beside(b: &[u8]) -> Option<Beside> {
+fn read_beside(b: &[u8]) -> Option<(Beside, Replies)> {
     const MOST: usize = 64 << 20;
     let mut r = BinReader::new(b);
     let last = r.opt(|r| Some((wire::decode_blind_batch(r.slice(MOST)?)?, wire::decode_blind_cert(r.slice(MOST)?)?)))?;
@@ -1153,17 +1161,19 @@ fn read_beside(b: &[u8]) -> Option<Beside> {
         let h = super::Header::from_bytes(&r.fixed()?);
         Some((h, wire::read_op_cert(r)?, wire::decode_availability(r.slice(MOST)?)?))
     })?;
-    r.is_empty().then_some((last, light))
+    Some(((last, light), Replies::read(&mut r)?))
 }
 
 /// The state that the log goes on from, and what is beside it.
-fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside), String> {
-    let (mut state, mut by) = (c.genesis.as_ref().clone(), None);
+fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside, Replies), String> {
+    let mut state = c.genesis.as_ref().clone();
+    let (mut by, mut previous_sum) = (Beside::default(), Replies::default());
     if let Some((seq, whole, b)) = &replay.base {
         let states = c.states.as_mut().ok_or("no states")?;
         states.pinned = Some(*seq);
         let bytes = states.get(*seq, whole).ok_or_else(|| format!("the state before batch {seq}, which the log goes on from, is not on the disk as it was"))?;
-        (state, by) = (DeskState::from_bytes(&c.env, &bytes)?, Some(b));
+        state = DeskState::from_bytes(&c.env, &bytes)?;
+        (by, previous_sum) = read_beside(b).ok_or("the base of the log does not read")?;
     }
     for (seq, s) in replay.steps.range(state.seq..) {
         if *seq != state.seq {
@@ -1171,10 +1181,13 @@ fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside),
         }
         let script = Script::from_bytes(&s.script).ok_or("a script in the log that does not read")?;
         state = again(&mut c.env, &state, &script, &super::Header::from_bytes(&s.header))?;
-        by = Some(&s.beside);
+        let (beside, replies) = read_beside(&s.beside).ok_or("the log does not read")?;
+        by = beside;
+        if replies.any() {
+            previous_sum = replies;
+        }
     }
-    let by = by.map(|b| read_beside(b).ok_or("the log does not read")).transpose()?;
-    Ok((state, by.unwrap_or_default()))
+    Ok((state, by, previous_sum))
 }
 
 fn reply(req_id: u64, r: Result<Value, String>) -> NodeEffect {
@@ -1231,7 +1244,7 @@ impl Sequencer {
             let house = load_ed25519_signing_key(dir.join("house.key")).ok();
             c.env.house = house.filter(|k| c.env.markets.as_ref().is_some_and(|m| m.house == k.verifying_key().to_bytes()));
         }
-        let (head, (last, light)) = restored(c, &replay)?;
+        let (head, (last, light), previous_sum) = restored(c, &replay)?;
         if let Some((header, cert, availability)) = light.filter(|l| l.0.post_state == head.ledger.commitment()) {
             c.show(View { header, cert, availability, state: Arc::new(head.clone()) });
         }
@@ -1355,6 +1368,7 @@ impl Sequencer {
             stock: Stock::after(c.tickets.as_deref(), place, &replay.ggm_used),
             opened_tickets: replay.ggm_ticket_releases.values().flat_map(|r| r.1.iter().copied()).collect(),
             summed: replay.flow_opened,
+            previous_sum,
             columns: BTreeMap::new(),
             unsure: BTreeMap::new(),
             signs: vec![],
@@ -1469,6 +1483,7 @@ impl Sequencer {
                 "opened": self.opens.0, "last_ms": self.opens.1,
                 "opening": self.flight.as_ref().filter(|f| f.p.lock.is_some()).and_then(|f| f.sealed.as_ref()).map(|s| json!({ "orders": s.of.orders.len(), "envelopes": s.of.envelopes.len(), "shares": s.share_count(), "keys": s.given.len(), "lacks": self.shut(c) })),
             }),
+            "flow_window": c.flow_window(next),
             "next_seq": next, "next_slot": self.head.ledger.slot + 1 + (next - self.head.seq), "reservation_seq": next + 1,
             "tickets": self.last.as_ref().filter(|_| self.flight.is_none()).map(|l| l.0.next.iter().map(|r| hex::encode(r.payer)).collect::<Vec<_>>()),
             "settlements_signed": self.behind.iter().filter(|(_, q)| q.settles.is_some()).map(|(seq, q)| json!({ "seq": seq, "members": q.words.len(), "enough": self.approval(c, *seq).is_some() })).collect::<Vec<_>>(),
@@ -1566,6 +1581,9 @@ impl Sequencer {
     // --- Taking requests ---
 
     pub(super) fn submit(&mut self, c: &mut Common, req_id: u64, mut a: MempoolAction) -> Result<Effects, String> {
+        if let Some(out) = self.retry_flow(&c.env.instance, req_id, &a) {
+            return Ok(out);
+        }
         if self.queue.len() + self.checking.len() >= MOST_WAITING {
             return Ok(vec![reply(req_id, Err("the desk is full: try again".into()))]);
         }
@@ -1619,6 +1637,11 @@ impl Sequencer {
         let mut held = VecDeque::new();
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
         while let Some(Waits { req_id, action: a, rounds, signed, tried }) = self.queue.pop_front() {
+            if let Some(id) = req_id && let Some(done) = self.retry_flow(&c.env.instance, id, &a) {
+                self.unsure.remove(&id);
+                out.extend(done);
+                continue;
+            }
             if let Some(p) = &signed {
                 // It is signed for one batch. Another producer signs again for the next, and this node may hear of that before it has opened the one between.
                 if req_id.is_none() && !(self.head.seq..=self.head.seq + MOST_UNSETTLED as u64).contains(&p.seq) {
@@ -1944,18 +1967,10 @@ impl Sequencer {
                 return Err(crate::book::ASKS_A_KEEPER.into());
             }
         }
-        if let Some(n) = intent_of(&action).filter(|n| self.summed.contains(n)) {
-            // Whoever lost the answer sends the order again, and the batch that opened it may still be on its way to L1: it hears what that batch did for it, with those who wait there.
-            if let Some(q) = self.behind.values_mut().find(|q| q.summed.contains(&n))
-                && let Some(item) = PublicPart::from_bytes(q.how.public_hex.as_slice())?.items.iter().position(|i| intent_of(&i.action) == Some(n))
-            {
-                q.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk: 0, promised: false, desk: true, signed: None });
-                return Ok(());
-            }
+        // Exact client retries have already joined the original batch.
+        if intent_of(&action).is_some_and(|n| self.summed.contains(&n)) {
             return Err(SHUT.into());
         }
-        // An already opened order follows its own settlement, even if
-        // the proof window has since closed to new submissions.
         if matches!(action, MempoolAction::FlowCurveOrder { .. }) {
             c.flow_at(self.head.seq, false)?;
         }
@@ -4266,6 +4281,7 @@ impl Sequencer {
         let public = f.public;
         let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes().into() } else { f.p.public };
         let sums = public.summed();
+        let replies = Replies::of(&c.env.instance, seq, &public, &a.results);
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
             std::mem::take(&mut self.window).into_iter().chain(public.items.into_iter().map(|i| i.action)),
@@ -4377,6 +4393,8 @@ impl Sequencer {
             release,
             how: Arc::new(how),
             summed: sums,
+            replies,
+            retries: vec![],
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
             job,
@@ -5218,15 +5236,20 @@ impl Sequencer {
             let last = if self.turn.is_some() { None } else { Some(q.how.locked()?) };
             let (by, var) = (beside(&last, light)?, q.var);
             wal.append(&WalRecord::SequencerSettled { seq, post_state: q.a.header.post_state, released_var: var }).map_err(|e| e.to_string())?;
-            let step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by };
+            let mut step = WalRecord::LedgerStep { seq, header_bytes: q.a.header.to_bytes(), script: q.a.script.to_bytes(), beside: by };
+            let prefix = q.replies.append_to(&mut step);
             wal.append(&step).map_err(|e| e.to_string())?;
-            let WalRecord::LedgerStep { beside: by, .. } = step else { unreachable!() };
+            let WalRecord::LedgerStep { beside: mut by, .. } = step else { unreachable!() };
+            by.truncate(prefix);
             let (_, mut q) = self.behind.pop_first().expect("the first");
             #[cfg(feature = "last-proof")]
             if let Some(s) = q.settles.filter(|_| q.a.header.inbox > q.a.inbox) {
                 self.custody_prefix = (s.statement.consumed_to, s.statement.consumed_inbox_chain);
             }
             out.extend(Self::let_go(c, seq, &mut q)?);
+            if q.replies.any() {
+                self.previous_sum = q.replies;
+            }
             let whole = q.after.whole.map(|_| q.a.after);
             self.published.drop_batches((seq + 1).saturating_sub(KEPT as u64));
             self.moved_ms = c.now_ms;
@@ -5248,7 +5271,9 @@ impl Sequencer {
         states.put(from, &bytes)?;
         // Until the log has begun again it goes on from the one before, which stays as long.
         let whole = Parts::of(&bytes).whole();
-        let mut kept = vec![WalRecord::LedgerBase { seq: from, whole, beside }];
+        let mut base = WalRecord::LedgerBase { seq: from, whole, beside };
+        self.previous_sum.append_to(&mut base);
+        let mut kept = vec![base];
         // What is of an epoch that no batch after `state` is of nobody asks for again.
         if let Some(first) = c.tickets.as_ref().and_then(|t| t.first_from(c.env.shares.epoch_of(from))) {
             self.stock.forget(first);

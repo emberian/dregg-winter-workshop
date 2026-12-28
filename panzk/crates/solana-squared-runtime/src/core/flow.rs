@@ -43,9 +43,24 @@ impl Common {
     /// The live voting table may change while these same members remain.
     pub(super) fn flow_at(&self, seq: u64, allow_before: bool) -> Result<Deal<'_>, String> {
         let deal = Deal::of(self.env.pool.as_ref().ok_or("no Flow pool")?)?;
-        if self.roster != self.env.members || self.com.roster.members_root != self.env.roster.members_root
-            || deal.seating.seats.len() != self.roster.len()
-        {
+        if !crate::inputs::opens_sums_at(&self.env, seq) {
+            return Err(crate::inputs::NO_PAD.into());
+        }
+        // A certified predecessor can still need its original opening.
+        // A fresh lock can only use the committee of the live head.
+        let epoch = self.env.shares.epoch_of(seq);
+        let live = epoch == self.com.roster.epoch;
+        let com = self.committee_of(epoch).ok_or("missing committee for this Flow batch")?;
+        let right_owners = match self.env.custody_epoch() {
+            Some(active) => {
+                self.env.custody_flow_at(seq)?;
+                self.roster == active.keys().members
+            }
+            // The independent path has one manifest holding and uses
+            // active sealers. Never map a prior seal onto a new identity.
+            None => self.roster == self.env.members && com.roster.members_root == self.env.roster.members_root,
+        };
+        if (!live && !allow_before) || !right_owners || deal.seating.seats.len() != self.roster.len() {
             return Err("Flow keys belong to another committee".into());
         }
         if self.chain.is_some() {
@@ -53,13 +68,26 @@ impl Common {
             if !compatible(deal.seating, &w, allow_before) {
                 return Err("Flow seats do not match the voting quorums of this batch".into());
             }
-        } else if self.seats.1.stakes_of(&self.env, self.com.roster.epoch).1 != 0 {
+        } else if self.seats.1.stakes_of(&self.env, epoch).1 != 0 {
             return Err("Flow keys do not cover passive stake after handover".into());
         }
-        if !crate::inputs::opens_sums_at(&self.env, seq) {
-            return Err(crate::inputs::NO_PAD.into());
-        }
         Ok(deal)
+    }
+
+    /// Report the logical proposal number. A proof window is finite even
+    /// when the legacy single-seat key also supports unproved shares.
+    pub(super) fn flow_window(&self, seq: u64) -> Option<serde_json::Value> {
+        let pool = self.env.pool.as_ref()?;
+        pool.flow_key.as_ref()?;
+        let interval = pool.flow_checks.as_ref();
+        let refused = self.flow_at(seq, false).err();
+        Some(serde_json::json!({
+            "first": interval.map(|k| k.first.to_string()),
+            "end_exclusive": interval.and_then(|k| k.first.checked_add(k.slots.into())).map(|n| n.to_string()),
+            "next_seq": seq.to_string(),
+            "covered": interval.is_some_and(|k| k.covers(seq)),
+            "refused": refused,
+        }))
     }
 }
 
@@ -239,6 +267,35 @@ impl Holding {
 mod tests {
     use super::*;
     use panzk_zkvm::solana_squared::blind_seq::Weights;
+
+    #[test]
+    fn flow_recovery_refuses_shifted_genesis_or_another_owner() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        let tmp = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 256,
+            max_seqs: 2, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
+            ..KeygenOptions::new(tmp.path().join("weighted"))
+        }).unwrap();
+        let mut m = made.manifest;
+        let pool = PoolEnv::of(&m).unwrap().unwrap();
+        let deal = Deal::of(&pool).unwrap();
+        assert!(deal.range(0).unwrap().len() > 1);
+        assert!(deal.proofs(1).unwrap().is_some());
+        assert!(deal.proofs(2).is_err());
+        let path = made.keys_dir.join("committee-0.flow.key");
+        read_flow(&path, 0, &deal).unwrap();
+        assert!(read_flow(&path, 1, &deal).is_err());
+        let advertised = m.as_named().unwrap();
+        assert_eq!(advertised["flow"]["proofWindow"]["endExclusive"], "2");
+        let mut shifted = pool.flow_checks.unwrap();
+        shifted.first = 2;
+        m.genesis_pool.as_mut().unwrap().flow_share_keys_hex = Some(hex::encode(shifted.to_bytes()));
+        assert!(PoolEnv::of(&m).is_err());
+        assert!(m.as_named().is_err());
+        m.genesis_pool.as_mut().unwrap().flow_share_keys_hex = None;
+        assert!(PoolEnv::of(&m).is_err());
+    }
 
     #[test]
     fn conviction_after_a_lock_preserves_only_the_certified_view() {

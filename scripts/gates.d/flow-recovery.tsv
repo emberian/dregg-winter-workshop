@@ -1,0 +1,2 @@
+flow-recovery	solana-squared-runtime	lib	-	core::sequencer::flow_recovery::tests:: core::flow::tests::flow_recovery_refuses_shifted_genesis_or_another_owner cli::flow_ceremony::tests::flow_recovery_window_fits_operator_frames	light	RUST_MIN_STACK=16777216	--test-threads=1
+flow-recovery	solana-squared-node	test:samasika_consensus	-	private::weighted_flow_retry_at_the_end_of_the_proof_window	light	GATE_GB=16 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture --test-threads=1
