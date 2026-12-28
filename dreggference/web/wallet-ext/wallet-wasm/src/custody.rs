@@ -3,7 +3,7 @@
 //! compile the transaction from the same accounts and the wallet's own pins.
 extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
-use dsig_solana_wire::{bridge_vault as v, keccak::HostKeccak256 as H, semvm::last_proof::CHECKED};
+use dsig_solana_wire::{bridge_vault as v, keccak::{HostKeccak256 as H, Keccak256Oracle as _}, semvm::last_proof::CHECKED};
 use zeroize::Zeroize as _;
 use crate::engine::slot_encrypt::{
     L1WindowEpoch, L1WindowKeys, SingleUseTicketColumn, l1_entry_header, l1_window_of_slot,
@@ -18,7 +18,6 @@ use crate::solana::{ASSOCIATED, SYSTEM, TOKEN, TOKEN_2022, base58, sol, units};
 type Key = [u8; 32];
 type H32 = Hex<32>;
 
-const NO_WINDOW: &str = "vault requires clock-window tickets (seal_window_log2 in 1..=8)";
 const FEE_LABEL: &str = "Forced entry fee";
 
 #[inline(never)]
@@ -81,7 +80,8 @@ impl<'a> VaultView<'a> {
     fn sol_reserve(&self) -> u64 { word(self.0, v::V3_SOL_RESERVE) }
     fn frozen(&self) -> bool { self.0[v::V3_FROZEN] == 1 }
     fn forced_fee(&self) -> u64 { word(self.0, v::V3_FORCED_FEE) & 0x00ff_ffff_ffff_ffff }
-    fn seal_window_log2(&self) -> u8 { self.0[v::V3_SEAL_WINDOW_LOG2] }
+    /// The members read a sealed entry by its window of 64 slots where the vault asks for no other.
+    fn seal_window_log2(&self) -> u8 { match self.0[v::V3_SEAL_WINDOW_LOG2] { 0 => 6, k => k } }
     fn decider_program(&self) -> Key { key32(self.0, v::V3_DECIDER_PROGRAM) }
     fn escape_vk_hash(&self) -> Key { key32(self.0, v::V3_ESCAPE_VK_HASH) }
     fn epoch_enc_key_hash(&self) -> Key { key32(self.0, v::V3_EPOCH_ENC_KEY_HASH) }
@@ -124,10 +124,9 @@ pub fn seal(
     payer: Key,
     plaintext: &[u8],
     random: &Key,
-) -> Result<Bytes, String> {
+) -> Result<Vec<Bytes>, String> {
     let (_, address, a) = VaultView::parse(pins, raw)?;
     let k = a.seal_window_log2();
-    if k == 0 { return Err(NO_WINDOW.into()); }
     if *random == [0; 32] { return Err("missing randomness".into()); }
     let invalid = "invalid window epoch key";
     if a.frozen() || key.len() < 74 || !key.starts_with(b"SSQWKEY1") || word(key, 8) != a.epoch() {
@@ -163,8 +162,11 @@ pub fn seal(
     }
     let overhead = l1_window_payload_overhead(n as usize, threshold as usize);
     let max_plain = v::MAX_INBOX_V3_PAYLOAD.saturating_sub(overhead);
-    if plaintext.is_empty() || plaintext.len() > max_plain {
-        return Err(format!("an inbox message must hold 1 to {max_plain} bytes"));
+    // What one entry does not hold goes in several of the same window, each a piece with the digest of the whole (the runtime's `forced_windows::messages`).
+    let most = max_plain.checked_sub(42).ok_or(invalid)?;
+    let all = if plaintext.len() <= max_plain { 1 } else { plaintext.len().div_ceil(most) };
+    if plaintext.is_empty() || all > MOST_PIECES {
+        return Err(format!("an inbox message must hold 1 to {} bytes", most * MOST_PIECES));
     }
     let window = l1_window_of_slot(slot, k);
     let (slab_id, ticket_j) = l1_window_slab_ticket(window, tickets_log2).ok_or("window out of range")?;
@@ -183,19 +185,28 @@ pub fn seal(
     }
     let ticket = w_epoch.ticket(window, &cols).map_err(|_| "invalid window ticket columns")?;
     let header = l1_entry_header(&SYSTEM, 0, &payer, &payer, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
-    let (payload, mut tape) = seal_l1_window_ticket(&ticket, &address, &header, plaintext, random)
-        .map_err(|_| invalid)?;
-    tape.zeroize();
-    if payload.len() > v::MAX_INBOX_V3_PAYLOAD {
-        return Err("sealed window ticket exceeds max L1 inbox payload".into());
-    }
-    Ok(Bytes(payload))
+    let of = H.keccak256_slices(&[b"SSQPIECE", plaintext]);
+    (0..all).map(|i| {
+        let piece = if all == 1 { plaintext.to_vec() } else {
+            let bytes = &plaintext[i * most..plaintext.len().min((i + 1) * most)];
+            [&b"SSQPIECE"[..], &of, &[i as u8, all as u8], bytes].concat()
+        };
+        // Each is sealed with randomness of its own.
+        let random = H.keccak256_slices(&[b"SSQ piece", random, &[i as u8]]);
+        let (payload, mut tape) = seal_l1_window_ticket(&ticket, &address, &header, &piece, &random).map_err(|_| invalid)?;
+        tape.zeroize();
+        Ok(Bytes(payload))
+    }).collect()
 }
+
+/// The entries that one message may take.
+const MOST_PIECES: usize = 8;
 
 choice! {
     #[derive(Clone, Debug)]
     pub enum Operation {
-        Force { envelope: Bytes, slot: Num },
+        /// `seq`: its number in the queue, where others of the same message go before it.
+        Force { envelope: Bytes, slot: Num, seq: Option<Num> },
         Deposit { to: H32, amount: Num, mint: H32, decimals: u8 },
         Claim { batch: Num, index: Num, outbox: Bytes, mint: H32, recipient: H32, amount: Num, decimals: u8, siblings: [H32; 11] },
         Close { seq: Num, record: Bytes },
@@ -250,13 +261,16 @@ impl Custody {
         let mut effects = vec![info("Solana vault", base58(&key))];
         let (accounts, data): (Vec<v::V3AccountMeta>, Vec<u8>) = match &self.operation {
             Force { .. } | Deposit { .. } => {
-                let inbox_seq = a.inbox_seq();
+                let inbox_seq = match &self.operation {
+                    Force { seq: Some(n), .. } if n.0 >= a.inbox_seq() && n.0 - a.inbox_seq() < MOST_PIECES as u64 => n.0,
+                    Force { seq: Some(_), .. } => return Err("not a next number of the inbox".into()),
+                    _ => a.inbox_seq(),
+                };
                 if a.frozen() || inbox_seq == u64::MAX { return Err("the inbox is closed".into()); }
                 let inbox = pda(&key, &program, v::INBOX_V3_SEED, &inbox_seq.to_le_bytes());
                 let (mint, amount, decimals, to, kind, payload) = match &self.operation {
-                    Force { envelope, slot } => {
+                    Force { envelope, slot, .. } => {
                         let k = a.seal_window_log2();
-                        if k == 0 { return Err(NO_WINDOW.into()); }
                         let min_len = l1_window_payload_overhead(4, 2) + 1;
                         if envelope.0.len() < min_len || envelope.0.len() > v::MAX_INBOX_V3_PAYLOAD {
                             return Err("invalid window envelope".into());

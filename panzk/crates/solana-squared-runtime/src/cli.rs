@@ -247,9 +247,6 @@ pub enum Commands {
         /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
         #[arg(long, default_value_t = 0)]
         forced_fee: u64,
-        /// Optional clock-window exponent (`1..=8`): the vault takes a sealed entry only in the window of `2^n` slots that it names. `0` asks for none.
-        #[arg(long, default_value_t = 0)]
-        seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
@@ -649,9 +646,6 @@ pub enum LocalnetAction {
         /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
         #[arg(long, default_value_t = 0)]
         forced_fee: u64,
-        /// Optional clock-window exponent (`1..=8`): the vault takes a sealed entry only in the window of `2^n` slots that it names. `0` asks for none.
-        #[arg(long, default_value_t = 0)]
-        seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
         #[arg(long)]
         solana_anchors_url: Option<String>,
@@ -674,7 +668,7 @@ impl LocalnetAction {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, demo,
             bridged_mints, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
-            forced_fee, seal_window_log2,
+            forced_fee,
             no_agent,
         } = self
         else {
@@ -715,7 +709,6 @@ impl LocalnetAction {
             demo_cohort,
             relayer,
             forced_fee,
-            seal_window_log2,
             ..named
         })
     }
@@ -901,7 +894,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -912,6 +905,18 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             // A vault beside a verifier is opened for two circuits and keeps them, so it is made where that of its batches is named. The other is of `escape_item.so` where none is named.
             // A network that names none has the vault that checks each proof itself.
             let (custody, execution) = custody_from_env(execution)?;
+            // The windows that sealed entries are of are L1's: a Solana that is there says which one it is in. One that is not begins with this network.
+            let l1_slot = match &l1_rpc_url {
+                Some(url) => match crate::l1::HttpRpc::new(url.as_str()).slot() {
+                    Ok(slot) => slot,
+                    Err(e) if crate::l1::is_local(url) => {
+                        eprintln!("no Solana answers at {url} ({e}): its slots are taken to begin with this network");
+                        crate::l1::first_slot()
+                    }
+                    Err(e) => return Err(format!("the slot of the Solana at {url}, which the first epoch's keys of sealed entries begin with: {e}")),
+                },
+                None => crate::l1::first_slot(),
+            };
             let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,
@@ -953,7 +958,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 bearer_feeds,
                 relayer,
                 forced_fee,
-                seal_window_log2,
+                l1_slot,
                 ..KeygenOptions::new(out_dir)
             }, false, defer_flow)?;
             println!("vault     {}", made.manifest.vault_address_hex);
@@ -1370,8 +1375,8 @@ pub struct KeygenOptions {
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
     /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record (`0..=2^32`).
     pub forced_fee: u64,
-    /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = window tickets).
-    pub seal_window_log2: u8,
+    /// L1's slot now. The members' keys of the windows that sealed entries are sealed to begin with its window. An L1 in memory, that begins with the network, has a first slot of its own.
+    pub l1_slot: u64,
     /// Enable `(t, N)` zero-depth-leak clamped price-only dark clearing on the flow pool.
     pub zero_leak_clearing: bool,
     /// Single-use dealer-split preprocessing slots stocked per threshold roster when `zero_leak_clearing == true`.
@@ -1437,7 +1442,7 @@ impl KeygenOptions {
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
-            seal_window_log2: 0,
+            l1_slot: crate::l1::first_slot(),
             zero_leak_clearing: false,
             zero_leak_slots: 4,
         }
@@ -1960,6 +1965,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         slot_keys,
         tibe_master_pk,
         ticket_slab,
+        forced_windows: None,
         round_keys_hex,
         two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,
@@ -2140,6 +2146,18 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             manifest.contract_ratchet_hex = Some(crate::book::ProvenContractEnv::encode_statement(&pc.statement));
         }
     }
+    // The members' keys that sealed entries of L1's queue are sealed to in the first epoch. The vault is opened with their hash, and hands over to the next epoch's with each committee.
+    let mut epoch_key_hash = [0; 32];
+    if o.custody && crate::tickets::takes(&roster, &stakes) {
+        let first_slab = crate::forced_windows::slab_at(o.l1_slot).ok_or("no window of L1's slot")?;
+        let root = |i: u32| {
+            let secret = secret(&format!("committee-{i}.master.key.windows"))?;
+            Ok::<_, String>(hex::encode(crate::forced_windows::tree(&roster, i, &secret, first_slab)?.root()))
+        };
+        manifest.forced_windows = Some(crate::forced_windows::FirstWindows { first_slab, roots_hex: (0..n).map(root).collect::<Result<_, _>>()? });
+        let keys = manifest.forced_windows.as_ref().expect("set above").keys(&roster, &stakes)?;
+        epoch_key_hash = panzk_zkvm::solana_squared::slot_encrypt::l1_window_key_hash(&keys);
+    }
     if o.custody {
         // The verifier names a compiled circuit. Its name is distinct from the
         // step ledger key, even when that circuit verifies the step ledger.
@@ -2185,11 +2203,11 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 }).collect::<Result<Vec<_>, String>>()?,
             },
             escape_circuit,
-            // No keys that forced entries are sealed to: the nodes open none yet, and one that waited for that would hold up the queue. What looks sealed is void.
-            epoch_key_hash: [0; 32],
+            epoch_key_hash,
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
             forced_fee: o.forced_fee,
-            seal_window_log2: o.seal_window_log2,
+            // The program asks nothing of a sealed entry's first bytes. The members open one by the window that it was posted in, of 64 slots.
+            seal_window_log2: 0,
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
             allow_forced_public_tx: false,
@@ -2533,7 +2551,6 @@ pub struct LocalnetOptions {
     /// Optional `[relayer]` config for the light-client node.
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
     pub forced_fee: u64,
-    pub seal_window_log2: u8,
     /// Lamports of the agent that the network begins with, as [`KeygenOptions`] has it.
     pub agent_lamports: u64,
 }
@@ -2577,7 +2594,6 @@ impl LocalnetOptions {
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
-            seal_window_log2: 0,
         }
     }
 }
@@ -2888,7 +2904,6 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             chains: o.chains.clone(),
             relayer: o.relayer.clone(),
             forced_fee: o.forced_fee,
-            seal_window_log2: o.seal_window_log2,
             ..made
         })?;
     }

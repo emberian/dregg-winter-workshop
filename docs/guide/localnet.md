@@ -77,7 +77,7 @@ That starts thirteen processes:
 | `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
 | `--bearer-feeds <file>` | none | Partitions whose value two of three named reporters sign. The file is a JSON list, each entry with `source` (which market of claims, from 0), `time` (the slot of publication), `reporters` (three account addresses in hex) and, if the book stays open longer, `closes`. Only where L1 checks proofs |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
-| `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and an exponent `n` (`1..=8`) with which the vault takes a sealed entry only in the window of `2^n` slots that it names |
+| `--forced-fee` | `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
@@ -248,7 +248,7 @@ A Rust client can build a payload with `VaultClient::prove_decider_settlement` o
 
 ### Deploying the network programs
 
-No forced entry can be sealed yet: the vault names no key for one, and what looks sealed is void. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
+The vault is opened with the hash of the members' keys that [sealed entries](solana-programs.md#sealed-entries-of-the-queue) are sealed to, and `keygen` makes those. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
 
 For a persistent validator, deploy all five before bootstrap. In the shell of [the network that stays](#a-network-that-stays), whose validator, variables and function it uses, and with that one's nodes stopped (`localnet down --dir mine`):
 

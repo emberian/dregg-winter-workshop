@@ -137,6 +137,7 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
     p.escape_circuit = [0x63; 32];
     p.epoch_key_hash = epoch_key(0);
     let initial_key = p.epoch_key_hash;
+    m.forced_windows = None;
     assert_ne!(initial_key, rotation.epoch_key_hash);
 
     // The committee of epoch 0 is held as the head of the stake pool's SSQROSTR chain. Genesis pins that

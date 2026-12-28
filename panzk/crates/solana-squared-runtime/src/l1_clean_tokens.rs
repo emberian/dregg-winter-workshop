@@ -162,7 +162,6 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             pool: false,
             custody: true,
             forced_fee: FEE,
-            seal_window_log2: K6,
             execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
             max_rounds: 1,
             max_seqs: 4,
@@ -186,6 +185,8 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         {
             let p = made.manifest.custody.as_mut().unwrap();
             (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], w_epoch.key_hash());
+            p.seal_window_log2 = K6;
+            made.manifest.forced_windows = None;
         }
         let m = &made.manifest;
         let p = m.custody.clone().unwrap();
@@ -318,7 +319,6 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             agent_lamports: 0,
             custody: true,
             forced_fee: FEE,
-            seal_window_log2: K,
             execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
             max_rounds: 1,
             max_seqs: 4,
@@ -395,6 +395,8 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         {
             let p = made.manifest.custody.as_mut().unwrap();
             (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], l1_window_key_hash(&wkeys));
+            p.seal_window_log2 = K;
+            made.manifest.forced_windows = None;
         }
         let m = &made.manifest;
         let p = m.custody.clone().unwrap();
@@ -516,7 +518,6 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             pool: false,
             custody: true,
             forced_fee: FEE,
-            seal_window_log2: 0,
             execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
             max_rounds: 1,
             max_seqs: 4,

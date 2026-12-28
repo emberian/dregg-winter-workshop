@@ -67,7 +67,7 @@ impl Common {
         self.windows.working.insert(job.at);
         NodeEffect::MakeKeys(Box::new(KeyJob {
             roster: self.com.roster, index: job.at.1, secret: Default::default(), numbers: 0..0,
-            rounds: 0, bits: 0, seals: false, slab: None, window: Some(job),
+            rounds: 0, bits: 0, seals: false, slab: None, window: Some(job), forced: None,
         }))
     }
 

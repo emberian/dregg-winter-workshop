@@ -278,6 +278,7 @@ fn is_bulk(m: &WireMsg) -> bool {
             | ChainBlocks { .. } | FetchChain { .. } | BatchBody { .. } | FetchBody { .. } | FetchWhole { .. } | StatePart { .. } | FetchStatePart { .. }
             | Statements { .. } | FetchStatements { .. } | Handoffs { .. } | FetchHandoffs { .. } | AdmissionReply { .. } | FetchAdmission { .. }
             | ProverJobAssigned { .. } | SubmitProverOutput { .. } | PollProverJob { .. } | FetchTicketColumn { .. } | TicketColumn { .. }
+            | FetchWindowColumns { .. } | WindowColumns { .. } | FetchSealedEntry { .. } | SealedEntry { .. }
     )
 }
 
@@ -406,7 +407,7 @@ impl Effects {
                 }
                 NodeEffect::LookAtL1 => self.look.store(true, Ordering::Relaxed),
                 NodeEffect::MakeKeys(job) => {
-                    let _ = self.keys[usize::from(job.slab.is_some())].send(job);
+                    let _ = self.keys[usize::from(job.slab.is_some() || job.forced.is_some())].send(job);
                 }
                 NodeEffect::Sitting(s) => self.sit(s),
                 NodeEffect::Check { id, jobs } => {
@@ -2119,6 +2120,11 @@ impl Server {
                 // As the members' tickets' keys, these are checked by whoever seals to them.
                 "/slot-keys" if self.gateway() => self.sequencer_says("/slot-keys").await,
                 "/slot-keys" => self.asked(RpcRequest::GetSlotColumns).await,
+                "/forced-windows" => match query(q, "window").ok().map(|_| query_num(q, "window")).transpose() {
+                    Ok(window) if self.gateway() => self.sequencer_says(&window.map_or("/forced-windows".into(), |w: u64| format!("/forced-windows?window={w}"))).await,
+                    Ok(window) => self.asked(RpcRequest::GetWindowColumns { window }).await,
+                    Err(e) => bad(e),
+                },
                 // The same: each member's key is checked against the root that the wallet pinned.
                 "/ggm/ticket" => match query(q, "owner").map(str::to_string) {
                     // The key is its sender's for this ticket alone, and the members' word of it is checked by whoever seals.

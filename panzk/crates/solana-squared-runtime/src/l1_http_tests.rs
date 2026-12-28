@@ -37,7 +37,6 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
         // The finalized bank below serves VaultV3. Its custody committee needs a
         // batch for the next keys and another for the handover.
         custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
-        seal_window_log2: 6,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap().manifest;
@@ -68,7 +67,7 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
     vault_data[40..72].copy_from_slice(&m.namespace().unwrap());
     vault_data[232..264].copy_from_slice(&w_epoch.key_hash());
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes());
-    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
     let bank = account(&vault_data);
     let mut untimed_data = vault_data;
     untimed_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
@@ -160,7 +159,6 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions {
         custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
-        seal_window_log2: 6,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap().manifest;
@@ -213,7 +211,7 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes()); // inbox_seq = 1
     vault_data[320..352].copy_from_slice(&chain0);              // inbox_chain = chain0
     vault_data[352..360].copy_from_slice(&1u64.to_le_bytes()); // consumed_seq = 1 (PDA 0 closed!)
-    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
     let bank = json!({
         "owner": base_client.program().to_string(), "lamports": 1, "executable": false,
         "data": [BASE64.encode(vault_data), "base64"]
@@ -353,7 +351,6 @@ fn window_descriptor_sealing_rejects_unfinalized_fork_key() {
     let dir = tempfile::tempdir().unwrap();
     let mut made = generate_cluster_configs(&KeygenOptions {
         custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
-        seal_window_log2: 8,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
@@ -375,7 +372,9 @@ fn window_descriptor_sealing_rejects_unfinalized_fork_key() {
     let hash_b = l1_window_key_hash(&keys_b);
     assert_ne!(hash_a, hash_b);
     // Manifest pins Fork B (finalized); unfinalized confirmed head advertises Fork A.
+    made.manifest.forced_windows = None;
     made.manifest.custody.as_mut().unwrap().epoch_key_hash = hash_b;
+    made.manifest.custody.as_mut().unwrap().seal_window_log2 = 8;
     let m = &made.manifest;
     let payer = Arc::new(Keypair::new_from_array([0x44; 32]));
     let client = VaultClient::new(rpc, m, Some(payer), None).unwrap();

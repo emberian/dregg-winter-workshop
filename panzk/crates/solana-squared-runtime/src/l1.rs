@@ -108,6 +108,14 @@ pub struct L1VaultSnapshot {
     /// So many slots after that anybody may settle a batch that takes an entry in. Zero: the vault is not the one beside a verifier, and has no such window.
     #[serde(default)]
     pub force_slots: u64,
+    /// The slot of L1's finalized clock and how many entries the vault's queue has there, where a sealed entry waits in it: what is over by that clock is over, and an entry has its place for good.
+    #[serde(default)]
+    pub final_slot: u64,
+    #[serde(default)]
+    pub final_total: u64,
+    /// The epoch of a vault beside a verifier, also where its committee is the producers and `roster` stays the first.
+    #[serde(default)]
+    pub vault_epoch: u64,
     pub frozen: bool,
     pub reclaimed: u64,
     pub escaped: u64,
@@ -1013,6 +1021,8 @@ pub struct VaultClient<R> {
     keys: Mutex<BTreeMap<(Address, [u8; 32]), Pubkey>>,
     /// Durable archive of epoch key descriptors and consumed inbox records (authenticated against finalized L1 before use).
     pub(crate) inbox_archive: Arc<clean::FinalizedInboxArchive>,
+    /// The last slot in which it asks for the finalized clock when it looks at the vault: sealed entries may wait for that. Zero before it looked.
+    looks_for_sealed: AtomicU64,
     /// The slab verifier's program, where L1 is shown the proofs about private notes.
     verifier: Option<Address>,
     /// The accounts in which this payer has such proofs checked, or had, each with its program; `None` before L1 was asked for those of an earlier process ([`Self::begins_with`]).
@@ -1072,6 +1082,7 @@ impl<R: L1Rpc> VaultClient<R> {
             proven_by: manifest.execution.keys()?.concat(),
             keys: Mutex::new(BTreeMap::new()),
             inbox_archive: Arc::new(clean::FinalizedInboxArchive::default()),
+            looks_for_sealed: AtomicU64::new(0),
             programs: manifest
                 .solana_chain()?
                 .map(|c| panzk_zkvm::solana_squared::step::l1_claims::programs(&c))
@@ -2312,6 +2323,9 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             last_inbox_progress_slot: word(vault::V_SETTLED)?,
             last_ref: 0,
             force_slots: 0,
+            final_slot: 0,
+            final_total: 0,
+            vault_epoch: 0,
             frozen,
             reclaimed: word(vault::V_RECLAIMED)?,
             escaped: word(vault::V_ESCAPED)?,
@@ -2731,6 +2745,11 @@ pub struct HttpRpc {
 }
 
 impl HttpRpc {
+    /// L1's slot now.
+    pub fn slot(&self) -> Result<u64, String> {
+        self.call("getSlot", json!([{ "commitment": "confirmed" }]))?.as_u64().ok_or_else(|| "getSlot: not a number".into())
+    }
+
     fn transaction(&self, signature: &Value) -> Result<(VersionedTransaction, bool), String> {
         let config = json!({ "encoding": "base64", "commitment": "confirmed", "maxSupportedTransactionVersion": 1 });
         let t = self.call("getTransaction", json!([signature, config]))?;
@@ -3162,6 +3181,13 @@ impl VaultClient<HttpRpc> {
 #[cfg(feature = "litesvm-backend")]
 #[path = "l1_litesvm.rs"]
 mod litesvm_backend;
+#[cfg(feature = "litesvm-backend")]
+pub use litesvm_backend::first_slot;
+/// The slot that a Solana begins in which begins with the network.
+#[cfg(not(feature = "litesvm-backend"))]
+pub fn first_slot() -> u64 {
+    0
+}
 #[cfg(feature = "litesvm-backend")]
 pub use litesvm_backend::{InMemoryLiteSvmL1, LiteSvmRpc, LiteSvmRpcServer, RpcServerHandle};
 

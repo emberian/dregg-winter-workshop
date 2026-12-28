@@ -276,15 +276,13 @@ pub struct Seated {
     pub first: Quorum,
     /// Which batches each epoch of the vault has.
     pub shares: Shares,
-    /// What the vault has of the key that envelopes of an epoch are sealed to. The vault takes one with every successor.
-    pub epoch_key_hash: [u8; 32],
 }
 
 impl Seated {
     /// `None` where the vault goes by another committee: a roster's root, or a stake pool's.
     pub fn of(m: &NetworkManifest) -> Result<Option<Self>, String> {
-        let (Some(p), Some(first)) = (&m.custody, m.step_quorum()?) else { return Ok(None) };
-        Ok((m.roster_or_qax_root()? == first.root()).then(|| Seated { first, shares: m.vault_shares(), epoch_key_hash: p.epoch_key_hash }))
+        let (Some(_), Some(first)) = (&m.custody, m.step_quorum()?) else { return Ok(None) };
+        Ok((m.roster_or_qax_root()? == first.root()).then(|| Seated { first, shares: m.vault_shares() }))
     }
 
     pub fn closes(&self, seq: u64) -> bool {

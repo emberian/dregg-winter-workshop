@@ -959,6 +959,10 @@ pub(super) struct Sequencer {
     resume: BTreeMap<u64, Proposal>,
     recorded: BTreeMap<u64, RecordedPreconf>,
     draft: Option<Draft>,
+    /// For the batch of this number, and so many sealed entries that can be opened, how many of them it has room for.
+    opens_most: Option<(u64, usize, usize)>,
+    /// The sealed entries that the draft opens, with what opens them.
+    windows: Vec<crate::forced_windows::WindowOpening>,
     since: Option<u64>,
     waiting: Vec<Waiting>,
     /// The intents of the head's window that this node has, in its order, and the pool's reserves at which none of them is filled.
@@ -1278,6 +1282,8 @@ impl Sequencer {
             resume,
             recorded: replay.sequencer_preconfs,
             draft: None,
+            opens_most: None,
+            windows: vec![],
             since: None,
             waiting: vec![],
             window,
@@ -1607,6 +1613,9 @@ impl Sequencer {
         }
         self.begin(c)?;
         self.full = false;
+        if self.is_bare() {
+            return Ok(out);
+        }
         let mut held = VecDeque::new();
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
         while let Some(Waits { req_id, action: a, rounds, signed, tried }) = self.queue.pop_front() {
@@ -1695,28 +1704,71 @@ impl Sequencer {
         let first = self.head.ledger.inbox;
         // An entry with which this batch cannot be made is tried again with the next.
         let bad = self.held_back.as_ref().filter(|u| u.seq == self.head.seq).and_then(|u| u.entry);
+        // What earlier batches took in sealed, and the members have opened since, runs before all else.
+        c.env.knows_windows(&self.head.seats, self.head.seq);
+        let (ready, opens) = c.opens_now(&self.head);
+        let known = |most: &Option<(u64, usize, usize)>| most.filter(|t| (t.0, t.1) == (self.head.seq, ready)).map_or(opens, |t| t.2.min(opens));
+        let mut most = known(&self.opens_most);
+        // What waits in the draft is offered again after what is opened now.
+        if self.draft.as_ref().is_some_and(|d| d.opens() < most) && self.blind.is_empty() && self.waiting.iter().all(|w| w.item.is_some()) {
+            for w in std::mem::take(&mut self.waiting) {
+                self.unpromise(&w);
+                if w.own.is_none() {
+                    self.queue.push_back(Waits::again(w));
+                }
+            }
+            self.offered.1.clear();
+            self.draft = None;
+        }
         let queue = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|d| d.index >= first && bad.is_none_or(|n| d.index < n)).take(MOST_DEPOSITS);
         let mut entries: Vec<Entry> = queue.enumerate().take_while(|(i, d)| d.index == first + *i as u64).map(|(_, d)| d.to_entry()).collect::<Result<_, _>>()?;
         if let Some((_, n)) = self.takes_in.filter(|t| t.0 == self.head.seq) {
             entries.truncate(n);
         }
         let idle = self.waiting.is_empty() && self.blind.is_empty();
-        if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len()) {
+        if self.draft.as_ref().is_some_and(|d| !idle || d.deposits() >= entries.len() && d.opens() >= most) {
             return Ok(());
         }
+        if most > 0 {
+            let head = &self.head;
+            let tries = |c: &mut Common, entries: &[Entry], n: usize| {
+                let o = c.env.opened_by(&head.sealed, &c.openings(head, n))?;
+                Draft::begin(&mut c.env, head, entries, &o).map(drop)
+            };
+            // Opened entries have the room before L1's queue, until that has waited for a quarter of its lease. No more are opened than there is room for: how many that is, is found by halves, and kept while
+            // no other can be opened.
+            let pressed = c.l1.as_ref().is_some_and(|l| l.waited(first, c.l1_slot).is_some_and(|w| w >= (c.env.lease() / 4) as i64));
+            if pressed && let Err(e) = tries(c, &entries, 0) {
+                let (n, _) = first_bad(entries.len(), e, |n| tries(c, &entries[..n], 0))?;
+                entries.truncate(n);
+            }
+            let beside = if pressed { &entries[..] } else { &[] };
+            if let Err(e) = tries(c, beside, most) {
+                if !e.starts_with(NO_ROOM) {
+                    return Err(e);
+                }
+                most = first_bad(most, e, |n| tries(c, beside, n))?.0;
+                if !checked::pending() {
+                    self.opens_most = Some((self.head.seq, ready, most));
+                }
+            }
+        }
+        let windows = c.openings(&self.head, most);
+        let opened = c.env.opened_by(&self.head.sealed, &windows)?;
         loop {
-            match Draft::new(&mut c.env, &self.head, &entries) {
+            match Draft::begin(&mut c.env, &self.head, &entries, &opened) {
                 Ok(d) => {
                     self.draft = Some(d);
+                    self.windows = windows;
                     let pool = self.head.pool.map(|p| [p.lamports, p.tokens]);
-                    if self.window.is_empty() || self.tried == pool {
+                    if self.window.is_empty() || self.tried == pool || self.is_bare() {
                         return Ok(());
                     }
                     // The price is another than when these intents were offered last. A batch is made for them alone if it reaches one.
                     self.put_window(c, |_| true)?;
                     if !self.draft.as_ref().is_some_and(|d| d.clears(&c.env)) {
                         self.waiting.retain(|w| w.req_id.is_some());
-                        self.draft = Some(Draft::new(&mut c.env, &self.head, &entries)?);
+                        self.draft = Some(Draft::begin(&mut c.env, &self.head, &entries, &opened)?);
                         self.tried = pool;
                     }
                     return Ok(());
@@ -1725,7 +1777,7 @@ impl Sequencer {
                 // Fewer fit a batch than wait, for as long as the queue is long. Each try runs the whole batch, and this is asked at every message: so how many fit is found by halves, once a batch. Whoever
                 // makes the queue long has this node work no more for it than that.
                 Err(e) => {
-                    let (n, _) = first_bad(entries.len(), e, |n| Draft::new(&mut c.env, &self.head, &entries[..n]).map(drop))?;
+                    let (n, _) = first_bad(entries.len(), e, |n| Draft::begin(&mut c.env, &self.head, &entries[..n], &opened).map(drop))?;
                     entries.truncate(n);
                     // What waits for a proof to be checked may fit when it has been.
                     if !checked::pending() {
@@ -2209,11 +2261,20 @@ impl Sequencer {
         Ok(())
     }
 
+    /// Whether the next batch has L1's entries alone, taken in and opened. One with anything else in it got no votes twice while entries of L1's queue wait to be opened: so some member can open one that this
+    /// node cannot, and somebody may see to it that this is so each time. A batch of L1's entries alone is one that the members take all the same.
+    fn is_bare(&self) -> bool {
+        self.replacement.is_some_and(|r| r.0 == self.head.seq && u64::from(r.1) >= super::forced::BARE_FROM) && !self.head.sealed.is_empty()
+    }
+
     /// Offer the draft all that the members listed for its number and that it has not, once.
     fn take_listed(&mut self, c: &mut Common) -> Result<Effects, String> {
         let seq = self.head.seq;
         if self.offered.0 != seq {
             self.offered = (seq, BTreeSet::new());
+        }
+        if self.is_bare() {
+            return Ok(vec![]);
         }
         let missing = self.lists.missing(seq, self.draft.as_ref().ok_or("no draft")?.items());
         let mut new: Vec<_> = missing.into_iter().filter(|m| self.offered.1.insert(m.0)).collect();
@@ -2794,10 +2855,10 @@ impl Sequencer {
     /// Whether to close the draft now: a while after the first request, and when the holders of tickets have used them or had a round's
     /// time to; and one with nothing to do settles an empty batch
     /// when L1 has waited for half of the time after which the vault may be wound out. A batch is the block of a slot, so there is one a slot.
-    fn due(&mut self, c: &Common) -> bool {
+    fn due(&mut self, c: &mut Common) -> bool {
         let Some(d) = &self.draft else { return false };
         let waits_draw = self.head.agents.values().any(|a| a.agent.awaits().is_some_and(|w| w > self.head.ledger.slot));
-        let some = !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c) || self.slot_plan(c).is_some() || waits_draw;
+        let some = self.is_bare() || !d.is_empty() || !self.reservations.is_empty() || !self.blind.is_empty() || c.gifts_for(&self.head).next().is_some() || self.restocks(c) || self.slot_plan(c).is_some() || waits_draw;
         let quiet = c.l1.as_ref().is_some_and(|l| {
             let half = l.freezes_after().map(|at| l.last_settled_slot + (at - l.last_settled_slot) / 2);
             half.is_some_and(|at| c.l1_slot >= at) && self.behind.is_empty() && l.seq == self.head.seq
@@ -2805,7 +2866,7 @@ impl Sequencer {
         let holders = self.last.as_ref().map_or(0, |l| l.0.next.len());
         let pays = self.pays_its_way(c);
         let late = self.behind.len() >= MOST_UNSETTLED || !c.numbered(self.head.seq) || self.lacks_heirs(c);
-        if late || !(some || quiet) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
+        if late || !(some || quiet) || c.waits_for_keys(&self.head) || Self::slot(c).is_none_or(|now| now <= self.head.tip.slot) {
             return false;
         }
         let age = c.now_ms - *self.since.get_or_insert(c.now_ms);
@@ -2893,17 +2954,20 @@ impl Sequencer {
     /// The draft as the public part of the next batch, in the slot that `by` won where there are many producers, with its first `items` actions and its first `entries` of L1's queue.
     fn public(&self, c: &Common, by: Option<u64>, items: usize, entries: usize) -> Result<PublicPart, String> {
         let items = self.draft.as_ref().ok_or("no draft")?.items()[..items].to_vec();
-        let deposits = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(entries);
+        let deposits: Vec<_> = c.l1.iter().flat_map(|l| &l.pending_deposits).filter(|x| x.index >= self.head.ledger.inbox).take(entries).map(|d| Ok((d.since, d.to_entry()?))).collect::<Result<_, String>>()?;
         let (tickets_without, silent_words) = self.says_silent(c).unzip();
         Ok(PublicPart {
             slot: by.or_else(|| Self::slot(c)).ok_or("the ledger has not begun")?,
             inbox: self.head.ledger.inbox,
-            deposits: deposits.map(|x| Ok(x.to_entry()?.to_bytes().into())).collect::<Result<_, String>>()?,
+            sealed_slots: deposits.iter().filter(|d| d.1.is_sealed()).map(|d| d.0).collect(),
+            windows: self.windows.clone(),
+            deposits: deposits.iter().map(|d| d.1.to_bytes().into()).collect(),
             tables: c.env.tables_in(&items),
             items,
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
             keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| wire::encode_registration(r).into()).collect(),
             seats: c.gifts_for(&self.head).map(|g| g.to_bytes().into()).collect(),
+            window_roots: c.told_windows.values().filter(|k| self.head.seats.takes_window(&c.env, self.head.seq, k)).map(|k| k.to_bytes().into()).collect(),
             step_keys: c.told_steps.values().filter(|k| self.head.seats.takes_step(&c.env, self.head.seq, k)).map(|k| k.to_bytes().into()).collect(),
             rotation: self.head.seats.rotation(&c.env, self.head.seq)?,
             slot_window: self.slot_plan(c),
@@ -3076,8 +3140,11 @@ impl Sequencer {
             return Ok(out);
         }
         let over = f.p.lock.is_none() && c.now_ms >= f.round_ms + c.round_ms && f.p.round + 1 < c.manifest.max_rounds;
-        if over && f.tally.polkas.is_empty() && f.p.polka.is_none() && self.lists.counts().contains_key(&self.head.seq) {
-            if self.lists.check(&mut c.env, Some(&self.head), self.head.seq, &f.public).is_err() {
+        if over && f.tally.polkas.is_empty() && f.p.polka.is_none() {
+            // The members refuse a batch that leaves out a list of theirs, or an entry that they could open. What this node learned since it made the batch goes into another.
+            let lacks_list = self.lists.counts().contains_key(&self.head.seq) && self.lists.check(&mut c.env, Some(&self.head), self.head.seq, &f.public).is_err();
+            // While entries wait to be opened a member may refuse it for one that this node cannot open, and has said so with what opens it ([`super::Common::leaves_none_out`]).
+            if lacks_list || !self.head.sealed.is_empty() {
                 let f = self.flight.take().expect("an unsealed proposal");
                 self.replacement = Some((self.head.seq, f.p.round + 1));
                 self.offered.1.clear();
@@ -3353,7 +3420,8 @@ impl Sequencer {
                 out.extend(self.take_listed(c)?);
             }
             let pending = self.checking.values().filter_map(|w| listed(&w.action).ok()).any(|e| self.offered.1.contains(&e.digest));
-            if !pending && self.has_some(c) {
+            // While a window's keys are on their way a batch without its entries gets no votes, and this slot has a block with nothing in it.
+            if !pending && self.has_some(c) && !c.waits_for_keys(&self.head) {
                 match self.inputs(c, Some(slot)) {
                     Ok(public) => p = self.close(c, Some(slot), view, public, out)?,
                     // The slot is made use of all the same.
@@ -3377,6 +3445,7 @@ impl Sequencer {
             || !self.reservations.is_empty() || c.gifts_for(&self.head).next().is_some()
             || c.told.keys().any(|&(e, i)| !self.head.seats.has(e, i))
             || c.told_steps.values().any(|k| self.head.seats.takes_step(&c.env, self.head.seq, k))
+            || c.told_windows.values().any(|k| self.head.seats.takes_window(&c.env, self.head.seq, k))
             || c.slabs_for(&self.head).next().is_some() || self.slot_plan(c).is_some()
             || self.head.agents.values().any(|a| a.agent.awaits().is_some_and(|w| w > self.head.ledger.slot))
     }
@@ -4278,7 +4347,7 @@ impl Sequencer {
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
             beside_hex: hex::encode(&a.data[a.tape.published().len()..]),
             claim_proofs_wire_hex: proofs,
-            deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
+            deposits_wire: a.deposits.iter().map(|d| (hex::encode(crate::book::as_taken(d).to_bytes()), d.amount)).collect(),
             exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),
         };
         let pre_state = self.head.ledger.commitment();

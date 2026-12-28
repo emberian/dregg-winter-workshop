@@ -2384,7 +2384,34 @@ pub enum WireMsg {
     MemberKeys {
         registration_hex: String,
     },
-    /// A member's word of its keys of a slab of tickets: [`crate::tickets::SlabKeys`].
+    /// A member's word of its keys of the next epoch's forced windows: [`crate::forced_windows::WindowRoot`].
+    WindowRoot {
+        word_hex: String,
+    },
+    /// The windows of L1's clock, each with the seats whose columns of it whoever asks does not have, of the keys of the vault's epoch `epoch` ([`crate::forced_windows::Columns`]).
+    FetchWindowColumns {
+        epoch: u64,
+        lacks: Vec<(u64, Vec<u32>)>,
+    },
+    /// A member's key of a window of L1's clock (`tickets::encode_releases`): the window is over, and the ledger has taken in every sealed entry of it. Its log has it first.
+    WindowKey {
+        epoch: u64,
+        window: u64,
+        key_hex: String,
+    },
+    /// The bytes of the sealed entry `index` of L1's queue, for whoever has the state that names it and not the queue any more; and those bytes. The state has their digest.
+    FetchSealedEntry {
+        index: u64,
+    },
+    SealedEntry {
+        index: u64,
+        payload_hex: String,
+    },
+    /// Members' columns of windows, each with its window (`tickets::write_column`). Whoever has them hands them on: they are checked against the members' roots.
+    WindowColumns {
+        epoch: u64,
+        columns: Vec<(u64, String)>,
+    },
     StepKey {
         /// A member's word of its one-time key for the vault's next epoch ([`crate::quorum_seat::NextKey`]).
         word_hex: String,
@@ -2395,6 +2422,7 @@ pub enum WireMsg {
         attempt_hex: String,
         post_wire_hex: String,
     },
+    /// A member's word of its keys of a slab of tickets: [`crate::tickets::SlabKeys`].
     SlabKeys {
         registration_hex: String,
     },
@@ -3119,6 +3147,9 @@ pub enum RpcRequest {
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.
     GetSlotColumns,
+    /// `GET /forced-windows?window=<n>`: the keys of the vault's epoch that a sealed entry of L1's queue is sealed to, and the members' columns of that window as this node has them; the window of now
+    /// without a number. Any member answers, so whoever the sequencer refuses asks another. The vault has the keys' hash, and the columns are checked against them.
+    GetWindowColumns { window: Option<u64> },
     /// A read-only quote. For a sealed order bytes is its ciphertext length.
     FeeQuote { bytes: u64, trace_bits: u64, tip: u64, risk: Option<u64>, sealed: bool },
     /// `GET /ggm/ticket?owner=<key>`: a ticket that nobody else is given, with the members' keys of it and their word that it is the key `owner_hex`'s, which whoever asks made for this

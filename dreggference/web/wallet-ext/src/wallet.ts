@@ -14,7 +14,7 @@ import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
 import { decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
-import { type AdvertisedRelays, type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
+import { type AdvertisedRelays, type L1ProofsStatus, FORCED_FOR, SIGNED_FOR, Node, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
 import { base58, concat, encode, framed, hex, unhex } from "./wire.ts";
 
@@ -54,8 +54,8 @@ export type Network = {
   tickets: string | null;
   /** Compact `pqtr-c1` Lattice TIBE master public key (`SSQTIBE1`, 0 `.reg` files, 0 `GetSlotColumns` / ticket round-trips). */
   tibeMasterPk?: TibeMasterPk;
-  /** Full SSQWKEY1 window-ticket public key (`L1WindowKeys`), available even if the node is offline. Its digest must match the vault at submission. */
-  l1EpochKey?: string;
+  /** The members' nodes. Whoever the sequencer refuses asks them what a sealed entry of Solana's queue is sealed to. */
+  members?: string[];
   /** Whether L1 settles batches by checking proofs (as opposed to committee signatures). */
   proved?: boolean;
   /** L1 proof room metadata, when reported by the node (`/network` or `/status`). */
@@ -66,7 +66,7 @@ export type Network = {
   /** Pinned frozen-vault escape programs and note-escape metadata. */
   escape?: { direct?: boolean; named?: string; authority?: string; verifier: string; circuit?: string; exitVerifier?: string; exitTier?: number; notesAccount?: string; poolAsset?: string; notesKeyShown?: string; sealer?: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "relays" | "onionGateway" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs" | "bridgedMints" | "escape">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "relays" | "onionGateway" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "members" | "proved" | "l1Proofs" | "bridgedMints" | "escape">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -125,9 +125,11 @@ export function readNetwork(v: unknown): Network {
       throw new Error("Private discovery requires distinct local gateways.");
     }
   }
-  const l1EpochKey = n.l1EpochKey;
-  if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length < 404 || l1EpochKey.length > 131220 ||
-      !/^535351574b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 window epoch key.");
+  let members: string[] | undefined;
+  if (n.members != null) {
+    if (!Array.isArray(n.members) || n.members.length > 2048) throw new Error("Invalid members' nodes.");
+    members = [...new Set(n.members.map(v => baseUrl(v, "member's address")))];
+  }
   const proved = settlementMethod(n) === "proof" ? true : undefined;
   if (!proved && [n.proved, n.l1Proved, n.settledBy, n.settled_by].some(v => v !== undefined))
     throw new Error("This wallet requires consistent proof settlement.");
@@ -188,7 +190,7 @@ export function readNetwork(v: unknown): Network {
       };
     }
   }
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), ...(bridgedMints.length ? { bridgedMints } : {}), ...(escape ? { escape } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(members?.length ? { members } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), ...(bridgedMints.length ? { bridgedMints } : {}), ...(escape ? { escape } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
@@ -897,7 +899,9 @@ export class Wallet {
       // A capped approval binds its last slot. Honor an earlier caller
       // deadline and never move it while the approval dialog is open.
       update.maxFee ??= update.fee;
-      const last = BigInt(await this.#slot()) + SIGNED_FOR;
+      // What goes through Solana's queue takes longer than the way through a node. No other page has a signature that lives so long.
+      const now = BigInt(await this.#slot()), asked = BigInt(String(update.until ?? 0));
+      const last = now + (origin === OWN || this.own ? asked > now + FORCED_FOR ? FORCED_FOR : asked > now + SIGNED_FOR ? asked - now : SIGNED_FOR : SIGNED_FOR);
       const requested = BigInt(String(update.until ?? 0));
       update.until = String(requested === 0n || last < requested ? last : requested);
     }

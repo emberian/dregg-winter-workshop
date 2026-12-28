@@ -476,7 +476,6 @@ fn exercise_decider(scenario: Scenario) {
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
         custody: true,
-        seal_window_log2: L1_WINDOW_LOG2_DEFAULT,
         execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
         max_rounds: 1,
         max_seqs: 2,
@@ -500,7 +499,9 @@ fn exercise_decider(scenario: Scenario) {
     let w_epoch = L1WindowEpoch::new(wkeys).unwrap();
     let batch = circuit(3, SOL + CALL);
     let escape = circuit(0, ESCAPE);
+    m.forced_windows = None;
     let p = m.custody.as_mut().unwrap();
+    p.seal_window_log2 = L1_WINDOW_LOG2_DEFAULT;
     p.epoch_key_hash = w_epoch.key_hash();
     p.batch_circuit = batch.key_id(sha256);
     p.escape_circuit = escape.key_id(sha256);
@@ -721,7 +722,7 @@ fn archived_claim_after_two_batches_and_an_intervening_claim() {
     let circuit = circuit(2, 0);
     let pin = circuit.key_id(sha256);
     let p = m.custody.as_mut().unwrap();
-    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = (pin, [0xe3; 32], [0x5e; 32]);
+    (p.batch_circuit, p.escape_circuit) = (pin, [0xe3; 32]);
     let verifier = vault_program::decider_of(None).unwrap().expect("emit solift/decider");
     let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let checkpoint = l.head().unwrap();

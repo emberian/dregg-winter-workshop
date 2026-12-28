@@ -17,6 +17,7 @@ use crate::anchor::{AnchorRoster, QAX_ANCHOR_KIND, SealWire, WitnessSeal};
 use dsig_agg::qax::{Kinds, Params};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
 use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
@@ -254,6 +255,8 @@ impl ConsumedInboxRecord {
     }
 }
 
+/// So many slots after a sealed entry was seen in the queue its members may still have to open it: some hours.
+const SEALED_WAITS: u64 = 40_000;
 /// Maximum epoch key descriptors retained in a serialized `DeskState` checkpoint (active + recent epochs).
 pub(crate) const MAX_PERSISTED_EPOCH_KEYS: usize = 8;
 /// Maximum consumed inbox records retained in a serialized `DeskState` checkpoint (bounded checkpoint growth).
@@ -838,11 +841,14 @@ pub struct Head {
 }
 
 impl Head {
-    /// The ticket opener historically uses 64 slots when the vault enforces no prefix.
-    /// This fallback belongs only to window tickets. Epoch envelopes have no window.
+    /// The slots of a window of sealed entries, as a power of two: 64 where the vault names no size, as no vault that `keygen` makes does.
+    pub fn window_log2(&self) -> u8 {
+        if self.seal_window_log2 == 0 { panzk_zkvm::solana_squared::slot_encrypt::L1_WINDOW_LOG2_DEFAULT } else { self.seal_window_log2 }
+    }
+
     pub(crate) fn closed_ticket_window(&self, posted_slot: u64) -> Result<u64, String> {
-        use panzk_zkvm::solana_squared::slot_encrypt::{L1_WINDOW_LOG2_DEFAULT, l1_window_of_slot};
-        let k = if self.seal_window_log2 == 0 { L1_WINDOW_LOG2_DEFAULT } else { self.seal_window_log2 };
+        use panzk_zkvm::solana_squared::slot_encrypt::l1_window_of_slot;
+        let k = self.window_log2();
         let window = l1_window_of_slot(posted_slot, k);
         if window >= l1_window_of_slot(self.slot, k) {
             return Err("window is still open".into());
@@ -1366,13 +1372,10 @@ impl<R: L1Rpc> VaultClient<R> {
         if h.frozen {
             return Err("vault is frozen".into());
         }
-        if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(&h.seal_window_log2) {
-            return Err("vault has seal_window_log2 == 0; window tickets require seal_window_log2 in 1..=8".into());
-        }
         if keys.epoch != h.epoch || l1_window_key_hash(keys) != h.epoch_key_hash {
             return Err("window keys do not match vault epoch or epoch_enc_key_hash".into());
         }
-        let window = l1_window_of_slot(h.slot, h.seal_window_log2);
+        let window = l1_window_of_slot(h.slot, h.window_log2());
         if !keys.covers(window) {
             return Err(format!("window {window} is outside the epoch's window key range"));
         }
@@ -1395,7 +1398,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 Ok(_) => return Ok((seq, window, payload)),
                 Err(Unlanded::Refused(e)) => {
                     let next_h = self.head()?;
-                    if next_h.total <= seq || l1_window_of_slot(next_h.slot, next_h.seal_window_log2) != window || next_h.epoch != h.epoch {
+                    if next_h.total <= seq || l1_window_of_slot(next_h.slot, next_h.window_log2()) != window || next_h.epoch != h.epoch {
                         return Err(e);
                     }
                     seq = next_h.total;
@@ -2112,6 +2115,16 @@ impl<R: L1Rpc> VaultClient<R> {
                     handoff.members_root = h.committee;
                 }
             }
+            // A key of a window goes out only by a finalized clock. This is one question more, so it is asked while an entry may wait for that: some hours after the last one was seen, or since the start.
+            let looks = &self.looks_for_sealed;
+            if looks.load(Ordering::Relaxed) == 0 || pending_deposits.iter().any(|d| d.kind == vault::KIND_SEAL) {
+                looks.store(h.slot.saturating_add(SEALED_WAITS), Ordering::Relaxed);
+            }
+            let (final_slot, final_total) = if h.slot <= looks.load(Ordering::Relaxed) {
+                self.finalized_custody(None).map_or((0, 0), |(f, _)| (f.slot, f.total))
+            } else {
+                (0, 0)
+            };
             // v3 keeps no header history, epoch tables or separate certified tip.
             return Ok(L1VaultSnapshot {
                 slot: h.slot,
@@ -2151,6 +2164,9 @@ impl<R: L1Rpc> VaultClient<R> {
                 last_inbox_progress_slot: h.last_inbox_progress_slot,
                 last_ref: h.last_ref,
                 force_slots: h.force,
+                final_slot,
+                final_total,
+                vault_epoch: h.epoch,
                 frozen: h.frozen,
                 reclaimed: 0,
                 escaped: 0,

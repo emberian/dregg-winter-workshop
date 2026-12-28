@@ -6,8 +6,8 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { keccak_256, shake256 } from "@noble/hashes/sha3.js";
 import { Core } from "../src/core.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, locateTokenExit, nativeExitProof, valueExitProof, submitOrEnqueue } from "../src/custody.ts";
-import { Node, Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, inParts, locateTokenExit, nativeExitProof, valueExitProof, windowAfter } from "../src/custody.ts";
+import { Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
 import { base58, hex, unhex } from "../src/wire.ts";
 import { readNetwork } from "../src/wallet.ts";
 
@@ -24,9 +24,9 @@ function pda(...seeds) {
   }
 }
 const [vault, bump] = pda(Buffer.from("SSQVAULT"), key(1), key(2));
-const sealWindowLog2 = 6;
 const windowNum = 100n;
-const slotNum = Number(windowNum << BigInt(sealWindowLog2)) + 7;
+// The owner has a hundred slots to approve in before the window begins.
+const first = Number(windowNum) * 64, before = first - 100;
 const slabId = (0x80000000 | Number(windowNum)) >>> 0;
 const uBytes = bytes(3200);
 const roots = [0, 1, 2, 3].map(member =>
@@ -35,39 +35,45 @@ const roots = [0, 1, 2, 3].map(member =>
 const pk = Buffer.concat([Buffer.from("SSQWKEY1"), le(7), le(3), le(4), Buffer.of(0, 0), le(windowNum), key(4), ...roots]);
 const columns = [0, 1, 2, 3].map(member => ({ member, key: hex(uBytes), path: "" }));
 const n = readNetwork({ name: "Test", rpc: "https://rpc.example", sequencer: "https://desk.example", vault: hex(vault),
-  bridge: hex(program), instance: hex(key(2)), chain: hex(bytes(50, 3)), anchor: hex(bytes(156, 4)), l1EpochKey: hex(pk) });
+  bridge: hex(program), instance: hex(key(2)), chain: hex(bytes(50, 3)), anchor: hex(bytes(156, 4)), members: [0, 1, 2, 3].map(i => `https://m${i}.example`) });
 const seq = 2n ** 55n + 1n;
 const order = { kind: "fission_order", owner_key: words(hex(key(255))), signer_pubkey_hex: hex(key(5)), sell: false,
   amount: new U64(2n ** 57n + 5n), least: new U64(1), fee: new U64(5000), until: new U64(39), signature_hex: hex(bytes(64, 6)) };
 function state() {
   const b = bytes(CLEAN_VAULT_BYTES);
   b.write("SSQVAULT"); b.set(key(1), 8); b.set(key(2), 40); b[408] = bump;
-  b.set(hash(pk), 232); b.set(le(7), 296); b.set(le(seq), 312); b[423] = sealWindowLog2;
+  b.set(hash(pk), 232); b.set(le(7), 296); b.set(le(seq), 312);
   return b;
 }
 
-test("an unpromised sequencing receipt is still a receipt, and unsupported actions never pay rent", async () => {
-  const receipt = { promised: false, seq: 3 };
-  assert.equal(await submitOrEnqueue({}, n, { submit: async () => receipt }, order, columns), receipt);
-  const down = { submit: async () => { throw new Unanswered("offline"); } };
-  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, kind: "compact_dark_order" }, columns), /compact/);
-  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, kind: "flow_curve_order" }, columns), /FlowCurve/);
-  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, extra: "a".repeat(1665) }, columns), /1664/);
-  await assert.rejects(submitOrEnqueue({}, { ...n, l1EpochKey: undefined }, down, order, columns), /offline/);
-  await assert.rejects(submitOrEnqueue({}, n, down, order), /offline/);
-  for (const why of ["declined", "The node: invalid action", "The node: an order past its last slot"]) {
-    await assert.rejects(submitOrEnqueue({}, n, { submit: async () => { throw new Error(why); } }, order, columns), { message: why });
+test("an action's long hex goes as bytes, and every other character as it is", () => {
+  const json = JSON.stringify({ a: "ab".repeat(24), b: "ab".repeat(23), c: [1, 2], d: "é" + "0f".repeat(2_220) });
+  const raw = Buffer.from(inParts(json));
+  assert.equal(raw.subarray(0, 8).toString(), "SSQPARTS");
+  assert.ok(raw.length < 2_400);
+  let out = Buffer.alloc(0);
+  for (let i = 8; i < raw.length;) {
+    const kind = raw[i], end = i + 3 + raw.readUInt16LE(i + 1), part = raw.subarray(i + 3, end);
+    out = Buffer.concat([out, kind ? Buffer.from(part.toString("hex")) : part]);
+    i = end;
   }
+  assert.equal(out.toString(), json);
 });
 
 function rpc(t, data, behavior) {
   const sent = [], original = globalThis.fetch;
+  sent.slot = before;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (url, { body }) => {
-    if (url === n.sequencer + "/submit") {
-      assert.equal(body, actionJson(order));
-      if (behavior === "refuse") return Response.json({ error: "no room left" }, { status: 403 });
-      throw new TypeError("offline");
+    if (url.endsWith("/forced-windows?window=" + windowNum)) {
+      const at = n.members.findIndex(m => url.startsWith(m + "/"));
+      assert.ok(at >= 0, "the sequencer's word is not asked for");
+      // One accepts and never answers.
+      if (at === 1) return new Promise(() => {});
+      // The first leaves a member out, and the last shows other keys than the vault has.
+      const shown = columns.filter(c => at || c.member !== 2), other = Buffer.from(pk);
+      other[42] ^= 1;
+      return Response.json({ ok: { epoch: "7", slot: String(sent.slot), window: String(windowNum), key: hex(at === 3 ? other : pk), columns: shown } });
     }
     assert.equal(url, n.rpc);
     const { method, params } = JSON.parse(body);
@@ -76,11 +82,13 @@ function rpc(t, data, behavior) {
       assert.equal(params[0], base58(n.vault));
       return ok({ value: { owner: base58(n.bridge), lamports: 1, data: [data.toString("base64"), "base64"] } });
     }
-    if (method === "getSlot") return ok(slotNum);
+    if (method === "getSlot") return ok(sent.slot);
     if (method === "getLatestBlockhash") return ok({ value: { blockhash: base58(hex(key(9))) } });
     if (method === "sendTransaction") {
       sent.push(Buffer.from(params[0], "base64"));
-      data.set(le(seq + 1n), 312);
+      data.set(le(data.readBigUInt64LE(312) + 1n), 312);
+      assert.ok(sent.slot >= first && sent.slot < first + 64, "it is sent in its window and not before");
+      if (behavior !== "long" || sent.length === 2) sent.slot = before;
       if (behavior === "race" && sent.length === 1) return Response.json({ error: { code: -32002, message: "simulation failed" } });
       return ok("signature");
     }
@@ -105,8 +113,9 @@ for (const error of [new Unanswered("lost"), new Error("Solana: refused")]) test
 });
 
 // Set WALLET_WASM to the release image for the browser ABI and Ed25519 checks.
-for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on " + behavior, { skip: !process.env.WALLET_WASM }, async t => {
+for (const behavior of ["short", "long", "race", "late"]) test("a sealed message of the queue: " + behavior, { skip: !process.env.WALLET_WASM }, async t => {
   const data = state(), sent = rpc(t, data, behavior);
+  let late = 0;
   const core = await Core.load(await readFile(process.env.WALLET_WASM));
   core.open(key(5));
   const pins = { bridge: n.bridge, vault: n.vault }, account = core.call("account");
@@ -114,13 +123,16 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
     const review = core.call({ review: { request, pins } });
     assert.equal(review.refused, null);
     assert.equal(review.blockhash, hex(key(9)));
+    // Once the owner takes longer than the window lasts, and is asked again for a later one.
+    sent.slot = behavior === "late" && !late++ ? first + 60 : first + 1;
     return core.call({ authorize: { request, pins, shown: review.shown, random: key(5) } });
   } };
-  const result = await submitOrEnqueue(wallet, n, new Node(n.sequencer), order, columns);
-  const at = behavior === "race" ? seq + 1n : seq;
+  const message = behavior === "long" ? bytes(3_000, 7) : Buffer.from(actionJson(order));
+  const result = await new CleanVault(wallet, n).force(message);
+  const at = behavior === "race" || behavior === "long" ? seq + 1n : seq, sends = at === seq ? 1 : 2;
   const [inbox] = pda(Buffer.from("SSQINBOX"), vault, le(at));
   assert.deepEqual(result, { signature: "signature", inboxSeq: String(at), inbox: hex(inbox) });
-  assert.equal(sent.length, behavior === "race" ? 2 : 1);
+  assert.equal(sent.length, sends);
   const b = sent.at(-1), end = b.length - 64;
   assert.ok(ed25519.verify(b.subarray(end), b.subarray(0, end), unhex(account.publicKey)));
   assert.deepEqual([...b.subarray(0, 8)], [129, 1, 0, 2, 12, 0, 0, 0]);
@@ -131,17 +143,31 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
   assert.equal(b[218], 2);
   assert.equal(b.readUInt32LE(218 + 105), 3);
   const env = b.subarray(218 + 113, end);
-  assert.equal(env.length, 1920 + Buffer.byteLength(actionJson(order)));
+  // Of a long one the last entry has what the first, which is full, does not hold.
+  assert.equal(env.length, behavior === "long" ? 1920 + 42 + 3_000 - 1_622 : 1920 + message.length);
   assert.equal(env.readBigUInt64LE(0), windowNum);
   assert.equal(env.readBigUInt64LE(8), 7n);
   assert.equal(env.includes(Buffer.from("fission_order")), false);
-  if (behavior === "race") assert.deepEqual(sent[0].subarray(331, -64), env);
-  data[423] = 0;
-  await assert.rejects(new CleanVault(wallet, n).force(key(17), columns), /window/);
-  data[423] = sealWindowLog2;
+  // Two entries of one action are sealed apart.
+  if (sends === 2) assert.notDeepEqual(sent[0].subarray(331, -64), env);
   data[232] ^= 1;
-  await assert.rejects(new CleanVault(wallet, n).force(key(17), columns), /epoch key/);
-  assert.equal(sent.length, behavior === "race" ? 2 : 1);
+  await assert.rejects(new CleanVault(wallet, n).force(key(17)), /No member shows/);
+  data.fill(0, 232, 264);
+  await assert.rejects(new CleanVault(wallet, n).force(key(17)), /names no keys/);
+  assert.equal(sent.length, sends);
+});
+
+test("a window begins while a transaction of now lives, and outlasts it", () => {
+  let waits = 0;
+  for (let slot = 6400n; slot < 6464n; slot++) {
+    const at = windowAfter(slot);
+    if (at === undefined) { waits++; continue; }
+    assert.equal(at % 64n, 0n);
+    assert.ok(at >= slot + 86n && at + 12n <= slot + 150n && slot + 150n <= at + 64n);
+    const four = windowAfter(slot, 4);
+    assert.ok(four === undefined || four === at && at + 36n <= slot + 150n);
+  }
+  assert.equal(waits, 11);
 });
 
 test("each bridged mint names exactly one non-native ledger asset", () => {

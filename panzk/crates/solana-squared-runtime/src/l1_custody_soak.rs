@@ -250,7 +250,6 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
         drawn: Some([0x37; 32]), pool: false, custody: true, producers: vec![7, 6, 5, 4, 3], seats: 25,
-        seal_window_log2: L1_WINDOW_LOG2_DEFAULT,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         max_rounds: 1, max_seqs: 2, ticket_bits: 0, tickets: 0, relays: Some(0),
         ..KeygenOptions::new(dir.path().join("net"))
@@ -286,6 +285,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     p.escape_verifier = Some(ESCAPE);
     p.escape_circuit = pins.circuit_id();
     p.epoch_key_hash = w_epoch.key_hash();
+    p.seal_window_log2 = L1_WINDOW_LOG2_DEFAULT;
+    manifest.forced_windows = None;
     let m = &manifest;
     let vault = m.vault_address().unwrap();
     let mint = m.dregg_mint().unwrap();

@@ -7,9 +7,9 @@
 import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tabRecipient } from "./payword.ts";
 import { actionReadiness, canOpenBook, publicHallReady, registrationReadiness, sameDeployment, snapshotMethod, venueMode } from "./readiness.ts";
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, type VenueStatus, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, FORCED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, type VenueStatus, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, inParts, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { interchain, type Prove } from "./prover.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -1337,7 +1337,8 @@ export class Ledger {
   async #leaves(id: string, node: Node, n: Network, to: string, lamports: bigint, act: () => Promise<bigint | Enqueued>, ofNote = false, token?: TokenExit): Promise<Partial<Entry>> {
     const from = BigInt((await node.state()).batches);
     await this.#note(id, { leaving: { ...(token && { token }), to, lamports: String(lamports), from: String(from), until: String(from + LOOKS), ofNote } });
-    const seq = await act();
+    // What was refused is not leaving. Left here it would be taken for the next one of the same amount to the same address.
+    const seq = await act().catch(async e => { if (!unconfirmed(e) && !(e instanceof Unanswered)) await this.#note(id, { leaving: undefined }); throw e; });
     if (typeof seq !== "bigint") return queued(seq);
     const s = await node.state();
     this.#checked(n, s);
@@ -1507,14 +1508,14 @@ export class Ledger {
    *  It is signed once, with one one-time key, and good in every batch up to its last slot: until then it is sent again as it is, whether the door was busy or a batch went without it. It is signed
    *  anew when that slot is over, or when the account went on by something else, which makes the signature void: then with a one-time key that signed nothing. The ledger takes any later than the last
    *  it saw, and those between are void. The salt is of the payment and of the account as it was at the start, so all the tries are one transaction, and it is done once. */
-  async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }, bound?: { salt: string; at(slot: string): ReturnType<typeof prepare> }): Promise<bigint> {
+  async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }, bound?: { salt: string; at(slot: string): ReturnType<typeof prepare> }, force?: (message: Uint8Array) => Promise<unknown>): Promise<bigint> {
     const { node, n } = await this.#pinned();
     const salt = bound?.salt ?? hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
     let choice = 0, now = at;
     type Payment = { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } };
     const place = what.deploy?.at as string | undefined;
     if (what.deploy) { const { at: _, ...rest } = what.deploy; what = { deploy: rest }; }
-    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, maxFee: fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
+    const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, maxFee: fee, what, until: force ? BigInt((await node.next()).slot) + FORCED_FOR : 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
     let signed = await sign();
     // The wallet made the address of the program itself.
     if (place !== undefined && signed.to !== place) throw new Error("The node told another address for the program than it has. Nothing was sent.");
@@ -1545,7 +1546,7 @@ export class Ledger {
       lamports: new U64(lamports), asset: new U64(pair?.[0] ?? 0n), token_amount: new U64(pair?.[1] ?? 0n), fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null };
     };
     /** What was signed so far, and the first batch that was not looked through for it. */
-    const txs = new Set([signed.tx]);
+    const txs = new Set([signed.tx]), started = Date.now();
     let from = BigInt((await node.next()).seq);
     const look = async () => {
       const s = await node.state(), end = BigInt(s.batches);
@@ -1566,6 +1567,25 @@ export class Ledger {
     };
     /** The link's account went on. That may be by a copy of ours that was taken a moment ago: the batches are looked through once more before somebody else is said to have it. */
     const lost = async () => { const at = await look(); if (at !== undefined) return at; throw new Error(LOST); };
+    // Through Solana's queue no node is asked for a place. A batch takes it in, and a later one opens it and runs it.
+    if (force) {
+      const open = new Error("Solana took it, and no batch has it yet.");
+      // Where nobody says whether the last entry landed, the batches do.
+      await force(inParts(actionJson(changed(signed.change, action(signed))))).catch(e => { if (!(e instanceof Unanswered)) throw e; });
+      for (;;) {
+        const at = await look().catch(e => { if (e instanceof Unanswered) return undefined; throw new Unconfirmed(said(e)); });
+        if (at !== undefined) return at;
+        const next = await node.next().catch(() => undefined);
+        if (next && BigInt(next.slot) > BigInt(signed.until)) {
+          await this.#until(node, n, BigInt(next.seq) - 1n);
+          const last = await look();
+          if (last !== undefined) return last;
+          throw new Error("No batch ran this before its last slot, so nothing was done. What the entries lent on Solana comes back to your address there.");
+        }
+        if (!next && Date.now() > started + 1_800_000) throw new Unconfirmed(said(open));
+        await wait(2_000);
+      }
+    }
     // `asked`: a node may have it, though it did not say so, or a batch went without it. While its slots last a copy may still be taken, so whoever gives up then does not say that nothing was done.
     for (let tries = 1, again = 0, passed = 0, over = false, asked = false; ; tries++) {
       let slot: string | undefined;
@@ -2886,14 +2906,28 @@ export class Ledger {
         fee: new U64(fee), signature_hex: s.signatures[0] }), () => "The lamports are in your account, and the claims in notes that only this wallet reads.", !!pays);
   }
 
-  /** Lamports of the public account to an address on L1, the wallet's own unless there is another. */
-  withdraw(lamports: bigint, address?: string): Promise<Entry> {
-    return this.#do("Sent to Solana", async id => {
+  /** Lamports of the public account to an address on L1, the wallet's own unless there is another. `through`: by Solana's queue, sealed, where the network's operators do not take it. Then `by`, or the
+   * wallet's own address there, pays for the entries and lends their rent, and `told` hears how far it is. */
+  withdraw(lamports: bigint, address?: string, through?: { by?: Payer; told?: (step: string) => void }): Promise<Entry> {
+    return this.#do(through ? "Withdrawn through Solana’s queue" : "Sent to Solana", async id => {
       const { node, n, solana, me } = await this.#pinned(), to = address?.trim() ? address32(address) : me;
       await this.#opens(solana, lamports, to);
       const a = await this.#mine();
-      return this.#leaves(id, node, n, to, lamports, () => this.#update(a, lamports, FEE, { leave: { to } }));
+      const force = through && (async (message: Uint8Array) => {
+        const at = await new CleanVault(this.wallet, n).force(message, through.by, through.told);
+        await this.#note(id, { signature: at.signature });
+        through.told?.("Posted on Solana. Waiting for its window to end");
+      });
+      return this.#leaves(id, node, n, to, lamports, () => this.#update(a, lamports, FEE, { leave: { to } }, undefined, undefined, undefined, undefined, force));
     });
+  }
+
+  /** Whether an action can go through Solana's queue: the network's vault takes entries, and names the members' keys that they are sealed to. */
+  async forces(): Promise<boolean> {
+    const { n, solana } = await this.#sides();
+    if (!n.members?.length || (await this.#settled(n, solana)).data.length !== CLEAN_VAULT_BYTES) return false;
+    const head = await new CleanVault(this.wallet, n).head();
+    return !head.frozen && !/^0*$/.test(head.epochEncKeyHash);
   }
 
   // --- Names ---

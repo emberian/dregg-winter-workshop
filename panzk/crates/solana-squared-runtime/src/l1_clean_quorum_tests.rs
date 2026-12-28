@@ -37,6 +37,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let files: Vec<_> = made.committee.iter().map(|c| RoleConfig::load(c).unwrap().step_key_file.unwrap()).collect();
     // The vault takes the key of envelopes with every successor, and this one again.
     m.custody.as_mut().unwrap().epoch_key_hash = [0x5e; 32];
+    m.forced_windows = None;
     let mut env = Env::new(m, None, &made.keys_dir).unwrap();
     let inst: Root = env.inst;
     // Every use of the seats is one more start of all of them.

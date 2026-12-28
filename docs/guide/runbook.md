@@ -84,7 +84,7 @@ SOLANA_SQUARED_L1_RPC_URL=<other endpoint> solana-squared vault --manifest netwo
 
 3. Set `SOLANA_SQUARED_L1_RPC_URL` in the nodes' environment file and restart one node after another, each after the last is ready.
 
-**What is read how.** Nodes read the vault and its queue as *confirmed*, so an answer can still be rolled back with its fork. A node keeps the newest it saw, and a settlement made on a fork that is gone is refused by the vault and made again. A key for a clock window of forced entries sealed on Solana is a different matter: once a seat releases and punctures that window's key, it cannot take the release back. So `finalized_window_record` and `release_window` read *finalized* accounts alone, and release only after the window is closed on a finalized clock. An endpoint that answers *finalized* with newer slots breaks that rule. Use one that you trust to say which is which.
+**What is read how.** Nodes read the vault and its queue as *confirmed*, so an answer can still be rolled back with its fork. A node keeps the newest it saw, and a settlement made on a fork that is gone is refused by the vault and made again. A key for a clock window of forced entries sealed on Solana is a different matter: a member that gave its key of a window cannot take it back. So while a sealed entry waits, nodes read the clock and the length of the queue as *finalized* too, and a member gives its key only when the window is over by that clock. An endpoint that answers *finalized* with newer slots breaks that rule. Use one that you trust to say which is which.
 
 ## Batches do not settle
 

@@ -580,6 +580,9 @@ function AddTo(p: { chain: Chain; session: Session }) {
   </>;
 }
 
+/** What the entries of a withdrawal through Solana's queue lend: rent for some 14,000 bytes, by the rate of a local chain, which is the highest. */
+const FORCED_LENDS = 100_000_000n;
+
 function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
   const { session, chain } = p, rent = solanaRent(chain), [amount, setAmount] = createSignal(""), [typed, setTyped] = createSignal(false);
   const who = addressed(session, "solana"), own = () => session.solana.outside()?.address ?? "";
@@ -596,13 +599,32 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
     setAmount("");
     return "Withdrawal submitted. Follow it under In progress.";
   });
-  return <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); if (p.gate.ready()) void go.start(); else if (!p.gate.busy()) p.gate.go(); }}>
+  // The same withdrawal without the operators: sealed, through the vault's queue on Solana.
+  const [forces] = createResource(() => session.me() && chain.network()?.vault, () => session.forces().catch(() => false));
+  const [step, setStep] = createSignal(""), onSolana = () => { const s = good(session.view()?.solana); return s && BigInt(s.balance); };
+  const force = doing(async () => {
+    const n = amountOf(session, amount()), target = to().trim() ? typed() ? await who.solanaAddress() : own() : "";
+    if (!target) throw new Error(who.named() ? "Look the name up first." : "Enter the Solana address to pay.");
+    const least = rent()?.least;
+    if (least !== undefined && n < least) throw new Error(`Withdraw ${sol(least)} or more. Solana does not open an address with less.`);
+    if (address32(target) === await session.accountKey()) throw new Error("That is your Solana² account. Enter the recipient’s Solana address.");
+    try { await session.act(x => x.withdraw(n, target, { told: setStep })); } finally { setStep(""); }
+    setAmount("");
+    return "The network ran your withdrawal. Follow it under In progress.";
+  });
+  return <form class="form" onInput={() => { go.clear(); force.clear(); }} onSubmit={e => { e.preventDefault(); if (p.gate.ready()) void go.start(); else if (!p.gate.busy()) p.gate.go(); }}>
       <Amount name="You withdraw" value={amount()} set={setAmount} most={spendable(session)} />
       <To session={session} of={{ ...who, text: () => typed() ? who.text() : own(), write: v => { setTyped(true); who.write(v); } }} name="Solana address" placeholder={(onDevnet(chain) ? "Devnet address" : "Solana address") + (chain.runs().names ? " or @name" : "")} />
       <Show when={session.me() && !session.solana.outside() && session.solana.found().length}><PickWallet session={session} quiet name={w => `Use my ${w} address`} /></Show>
       <Lines of={[["Withdrawal fee", sol(FEE)], p.gate.settles() !== undefined && ["Recent settlement median", p.gate.settles()]]} />
       <p class="fine">The recipient can claim the SOL once the batch settles. Solana shows the address and amount.</p>
-      <Do gate={p.gate} pays><Go of={go} name="Withdraw" busy="Sending…" /></Do>
+      <Do gate={p.gate} pays><Go of={go} name="Withdraw" busy="Sending…" />
+        <Show when={forces()}><details class="chapter" id="force"><summary>The operators ignore you?</summary>
+          <p class="fine">Send this withdrawal through the vault’s queue on Solana. It is sealed: nobody reads it before its place in the queue is fixed, and the network has to take it in. It takes some minutes.</p>
+          <p class="fine">This wallet’s own address on Solana posts it, in about four entries. It lends some {sol(FORCED_LENDS)} for them, which comes back, and has {onSolana() === undefined ? "an unknown balance" : sol(onSolana()!)}.</p>
+          <Go of={force} name="Send it through Solana" busy={step() || "Signing the withdrawal…"} quiet disabled={(onSolana() ?? 0n) < FORCED_LENDS} />
+          <Show when={force.state().is === "busy" && !step()}><p class="fine" role="status">The members open it when its window on Solana is over, and the network runs it.</p></Show>
+        </details></Show></Do>
     </form>;
 }
 

@@ -5,7 +5,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
-import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, actionJson, type Receipt } from "./node.ts";
+import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed } from "./node.ts";
 import { evidence } from "./tape.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
@@ -59,7 +59,7 @@ export function registrationUpload(op: string): Upload {
 /** Single-signer Solana v1 ENQUEUE. Same header and account order as
  * bridge_vault::encode_enqueue_v3_header and enqueue_sol_v3_accounts.
  * Only an explicit external payer signs these raw directory packets. */
-function uploadTransaction(keys: string[], blockhash: string, payload: Uint8Array) {
+export function uploadTransaction(keys: string[], blockhash: string, payload: Uint8Array) {
   if (keys.length !== 5 || new Set(keys).size !== 5 ||
       [...keys, blockhash].some(k => !/^[0-9a-f]{64}$/.test(k))) throw new Error("Invalid inbox account.");
   const data = new Uint8Array(113 + payload.length);
@@ -225,6 +225,28 @@ export async function locateTokenExit(vault: string, head: VaultHead, seq: bigin
   return exact;
 }
 
+/** Slots of a window of sealed entries, and how many blocks a blockhash lives. */
+const WINDOW = 64n, LIVES = 150n;
+/** The slots that `n` transactions need to land one after the other. */
+const lands = (n: number) => BigInt(Math.min(4 + 8 * n, 52));
+class Late extends Error {}
+
+/** The first slot of the window to seal `n` entries to at `slot`: with a blockhash from before, transactions still live when that begins, and are dead before it is over. `undefined`: ask again some slots later. */
+export function windowAfter(slot: bigint, n = 1): bigint | undefined {
+  const first = (slot + LIVES - 1n) / WINDOW * WINDOW;
+  return first + lands(n) <= slot + LIVES ? first : undefined;
+}
+
+/** An action's JSON as a message of the queue: its signatures and roots as bytes, which is half of their length in hex (the runtime's `forced_windows::text_of`). */
+export function inParts(json: string): Uint8Array {
+  const out: Uint8Array[] = [text("SSQPARTS")];
+  const part = (kind: number, bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i += 65_535) { const b = bytes.subarray(i, i + 65_535); out.push(Uint8Array.of(kind, b.length & 255, b.length >> 8), b); } };
+  for (const run of json.split(/((?:[0-9a-f]{2}){24,})/)) if (run) /^(?:[0-9a-f]{2}){24,}$/.test(run) ? part(1, unhex(run)) : part(0, text(run));
+  return concat(out);
+}
+
+const hashOf = (key: unknown) => typeof key === "string" && /^535351574b455931(?:[0-9a-f]{2})+$/.test(key) ? hex(keccak_256(unhex(key))) : undefined;
+
 /** A client for one pinned vault. The program checks the accounts again on execution. */
 export class CleanVault {
   readonly #wallet: Reader;
@@ -280,19 +302,33 @@ export class CleanVault {
     return { decimals: a.data[44]!, token2022: a.owner === TOKEN_2022 };
   }
 
-  async #send(s: Snapshot, operation: object, token2022 = false, tokenAccount?: string, by?: Payer): Promise<string> {
-    const blockhash = address32(await this.#rpc.blockhash()), w = this.#wallet, n = await w.network();
+  /** The transactions of `operations`, signed. A payer who can sign them all at once is asked once. */
+  async #sign(s: Snapshot, operations: object[], blockhash: string, token2022 = false, tokenAccount?: string, by?: Payer, told: (i: number) => void = () => {}): Promise<Uint8Array[]> {
+    const w = this.#wallet, n = await w.network();
     if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc) throw new Error("The pinned vault changed.");
-    const custody = encode({ vault: s.data, operation, blockhash, token2022, tokenAccount });
     const me = by?.publicKey ?? w.account?.publicKey;
     if (!me) throw new Error("The wallet is locked.");
-    const transaction = w.core.call<string>({ vaultTransaction: { pins: this.#pins, custody, me } });
-    const signed = by ? await by.sign(transaction) : (await w.approve({ custody })).signedTransaction;
-    if (typeof signed !== "string") throw new Error("The wallet did not sign.");
-    const at = transaction.startsWith("81") ? transaction.length - 128 : 2;
-    if (signed.length !== transaction.length || signed.slice(0, at) !== transaction.slice(0, at) ||
-        signed.slice(at + 128) !== transaction.slice(at + 128)) throw new Error("The signed transaction changed.");
-    return this.#rpc.send(unhex(signed));
+    const made = operations.map(operation => {
+      const custody = encode({ vault: s.data, operation, blockhash, token2022, tokenAccount });
+      return { custody, transaction: w.core.call<string>({ vaultTransaction: { pins: this.#pins, custody, me } }) };
+    });
+    const together = operations.length > 1 && by?.signAll ? await by.signAll(made.map(m => m.transaction)) : undefined;
+    const out: Uint8Array[] = [];
+    for (const [i, { custody, transaction }] of made.entries()) {
+      told(i);
+      const signed = together ? together[i] : by ? await by.sign(transaction) : (await w.approve({ custody })).signedTransaction;
+      if (typeof signed !== "string") throw new Error("The wallet did not sign.");
+      const at = transaction.startsWith("81") ? transaction.length - 128 : 2;
+      if (signed.length !== transaction.length || signed.slice(0, at) !== transaction.slice(0, at) ||
+          signed.slice(at + 128) !== transaction.slice(at + 128)) throw new Error("The signed transaction changed.");
+      out.push(unhex(signed));
+    }
+    return out;
+  }
+
+  async #send(s: Snapshot, operation: object, token2022 = false, tokenAccount?: string, by?: Payer): Promise<string> {
+    const [signed] = await this.#sign(s, [operation], address32(await this.#rpc.blockhash()), token2022, tokenAccount, by);
+    return this.#rpc.send(signed!);
   }
 
   async #enqueue(start: Snapshot, operation: object, token2022 = false, source?: string, by?: Payer): Promise<Enqueued> {
@@ -464,25 +500,71 @@ export class CleanVault {
     return last!;
   }
 
-  /** Already signed MempoolAction JSON or a serialized SealedPayload, sealed to the current clock window (`slot >> sealWindowLog2`). */
-  async force(plaintext: Uint8Array, columns: readonly WindowColumn[], key = this.#network.l1EpochKey, slot?: bigint): Promise<Enqueued> {
-    if (!key) throw new Error("This network has no L1 window epoch key.");
-    if (!columns.length) throw new Error("Window ticket columns are required to seal a forced L1 entry.");
-    if (!plaintext.length || plaintext.length > 1664) throw new Error("A forced action must fit in 1664 bytes.");
-    const me = this.#wallet.account?.publicKey;
+  /** The keys of `window`, and the columns that the entry is sealed to: each that so many members show that one of them is honest, for an honest member has it with all the others. The sequencer's word
+   * does not count, and nobody is waited for longer than some seconds. Everything is checked against the vault's hash of the keys when it is sealed. */
+  async #sealedTo(window: bigint, keyHash: string): Promise<{ key: string; columns: WindowColumn[] }> {
+    const members = this.#network.members ?? [];
+    const ask = (u: string) => Promise.race([new Node(u).forcedWindow(window), new Promise<undefined>(r => setTimeout(r, 4_000))]).catch(() => undefined);
+    const all = (await Promise.all(members.map(ask))).flatMap(w => w?.window === String(window) && Array.isArray(w.columns) && hashOf(w.key) === keyHash ? [w] : []);
+    if (!all[0]) throw new Error("No member shows the keys that this vault's entries are sealed to.");
+    const key = unhex(all[0].key), word = (at: number) => Number(new DataView(key.buffer, key.byteOffset).getBigUint64(at, true));
+    const threshold = word(16), least = word(24) - threshold + 1;
+    if (all.length < least) throw new Error(`Only ${all.length} of the members answered, and ${least} have to. Try again in a moment.`);
+    const seen = new Map<string, { column: WindowColumn; by: Set<number> }>();
+    all.forEach((w, i) => { for (const { member, key, path } of w.columns) {
+      const id = member + ":" + key + ":" + path;
+      if (!seen.has(id)) seen.set(id, { column: { member, key, path }, by: new Set() });
+      seen.get(id)!.by.add(i);
+    } });
+    const columns = [...seen.values()].filter(c => c.by.size >= least).map(c => c.column).sort((a, b) => a.member - b.member);
+    if (columns.length < threshold) throw new Error("Too few members have shown their keys of the coming minute. Try again in a moment.");
+    return { key: all[0].key, columns };
+  }
+
+  async #now(): Promise<bigint> { return BigInt(await this.#rpc.ask<number>("getSlot", { commitment: "confirmed" })); }
+
+  /** Post a message to Solana's queue, sealed: an action's JSON ([`inParts`]), or a serialized SealedPayload. One that an entry does not hold goes in several of the same window, and the ledger reads it
+   * when it has them all. The window is one that begins when the owner has had time to approve, and the transactions die with it. If the owner takes longer, or somebody else took a place in the queue
+   * between them, all is sealed again for a later window. `told` hears what it waits for. The answer is of the last entry. */
+  async force(message: Uint8Array, by?: Payer, told: (step: string) => void = () => {}): Promise<Enqueued> {
+    if (!message.length) throw new Error("An empty message.");
+    const me = by?.publicKey ?? this.#wallet.account?.publicKey, pause = (ms: number) => new Promise(r => setTimeout(r, ms));
     if (!me) throw new Error("The wallet is locked.");
-    const message = plaintext.slice();
-    const s = await this.#read();
-    const currentSlot = slot ?? BigInt(await this.#rpc.ask<number>("getSlot", { commitment: "confirmed" }));
-    const random = crypto.getRandomValues(new Uint8Array(32));
-    let envelope: string;
-    try {
-      envelope = this.#wallet.core.call<string>(
-        { sealL1: { pins: this.#pins, key, slot: currentSlot, columns, plaintext: message, random, me } },
-        s.data,
-      );
-    } finally { random.fill(0); message.fill(0); }
-    return this.#enqueue(s, { force: { envelope, slot: currentSlot } });
+    for (let tries = 1; ; tries++) {
+      const s = await this.#read(), from = BigInt(s.head.inboxSeq);
+      if (/^0*$/.test(s.head.epochEncKeyHash)) throw new Error("This vault names no keys that an entry could be sealed to.");
+      let blockhash = "", first: bigint | undefined;
+      for (;;) {
+        blockhash = address32(await this.#rpc.blockhash());
+        first = windowAfter(await this.#now(), Math.ceil(message.length / 1_600));
+        if (first !== undefined) break;
+        await pause(1_000);
+      }
+      const { key, columns } = await this.#sealedTo(first / WINDOW, s.head.epochEncKeyHash);
+      const random = crypto.getRandomValues(new Uint8Array(32));
+      let envelopes: string[];
+      try { envelopes = this.#wallet.core.call<string[]>({ sealL1: { pins: this.#pins, key, slot: first, columns, plaintext: message, random, me } }, s.data); } finally { random.fill(0); }
+      const last = first + WINDOW - 4n;
+      try {
+        const signed = await this.#sign(s, envelopes.map((envelope, i) => ({ force: { envelope, slot: first, seq: from + BigInt(i) } })), blockhash, false, undefined, by,
+          i => told(`Approve entry ${i + 1} of ${envelopes.length}`));
+        told("Waiting for the window that it is sealed to");
+        for (let now = await this.#now(); now < first; now = await this.#now()) await pause(400);
+        let signature = "";
+        for (const [i, t] of signed.entries()) {
+          if (await this.#now() >= last) throw new Late("The approval took longer than the message's window.");
+          told(`Posting entry ${i + 1} of ${signed.length} on Solana`);
+          signature = await this.#rpc.send(t);
+        }
+        // All of it is there. Nothing is asked any more that could make this look refused.
+        const seq = from + BigInt(signed.length - 1), { inbox } = this.#wallet.core.call<VaultHead>({ vaultV3: { pins: this.#pins, seq } }, s.data);
+        return { inboxSeq: String(seq), inbox, signature };
+      } catch (e) {
+        // A part of a message is no message, so all of it is sealed anew, and what was posted of it holds nothing.
+        const moved = !(e instanceof Unanswered) && e instanceof Error && /^Solana(:| refused)/.test(e.message) && BigInt((await this.#read()).head.inboxSeq) > from;
+        if (tries === 3 || !(e instanceof Late) && !moved) throw e;
+      }
+    }
   }
 
   /** Read the actual token payout. An exit index is local to its header until
@@ -549,29 +631,5 @@ export class CleanVault {
     const { token2022, decimals } = await this.#asset(hex(data.subarray(232, 264)));
     if (data[296] !== decimals) throw new Error("Wrong receipt mint decimals.");
     return this.#send(s, { escape: { receipt, owner, data: data.subarray(0, 448), slot: await this.#slot(s) } }, token2022, destination);
-  }
-}
-
-/** Try the signed packet once. A sequencing receipt without a preconfirmation
- * still counts. A queued L1 entry has no batch number or fill yet. */
-export async function submitOrEnqueue(
-  wallet: Reader,
-  n: Network,
-  node: Node,
-  action: Record<string, unknown>,
-  columns?: readonly WindowColumn[],
-  slot?: bigint,
-): Promise<Receipt | Enqueued> {
-  const body = actionJson(action);
-  try {
-    const receipt = await node.submit(action);
-    if (!receipt || receipt.seq === undefined) throw new Unanswered("The node gave no receipt.");
-    return receipt;
-  } catch (e) {
-    if (!n.l1EpochKey || !columns?.length || (!(e instanceof Unanswered) && !(e instanceof Error && e.message.startsWith("The node:")))) throw e;
-    if (!(e instanceof Unanswered) && /^The node: (invalid (action|signature)|an order past its last slot|more than the account has|the owner's signature of an order)\b/i.test(e.message)) throw e;
-    if (action.kind === "compact_dark_order") throw new Error("A compact order must go directly to its batch.");
-    if (action.kind === "flow_curve_order") throw new Error("The ledger cannot clear a FlowCurve order inside a window ticket envelope.");
-    return new CleanVault(wallet, n).force(new TextEncoder().encode(body), columns, n.l1EpochKey, slot);
   }
 }

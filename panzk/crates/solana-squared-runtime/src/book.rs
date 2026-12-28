@@ -115,7 +115,9 @@ use crate::names::{self, Names, is_names};
 use oblivious_naming::forced::is_forced;
 use panzk_zkvm::solana_squared::collection::Book as Studio;
 use crate::markets::{self, MarketAct, Markets, MarketsEnv, NotePays};
+use crate::forced_windows::{self, Pending, WindowOpening, WindowRoot};
 use crate::quorum_seat::{NextKey, Quorum, Seated};
+use panzk_zkvm::solana_squared::slot_encrypt::{L1WindowEpoch, L1WindowKeys, l1_window_key_hash};
 use crate::seats::{Gift, Holder, MOST_ENDPOINT};
 use crate::tickets::{self, Later, SlabKeys};
 use crate::slots::slot_fees;
@@ -173,6 +175,14 @@ mod pool_env;
 pub use pool_env::{PoolEnv, ProvedPoolEnv};
 
 /// What a node knows of the instance beside its state.
+/// What a batch opens of sealed entries: the messages that they hold, in the queue's order, the pieces of others that are not there whole yet, and the entries that are done with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Opened {
+    pub messages: Vec<Vec<u8>>,
+    pub pieces: BTreeMap<u64, Vec<u8>>,
+    pub gone: BTreeSet<u64>,
+}
+
 pub struct Env {
     naming_authority: [u8; 32],
     directory_pins: names::v2::ManifestPins,
@@ -184,9 +194,13 @@ pub struct Env {
     pub instance: [u8; 32],
     /// Checked outcomes from this vault's finalized inbox reader, until settlement.
     epoch_openings: BTreeMap<(u64, Hash), Option<Vec<u8>>>,
-    /// The hash of the window keys that the manifest gives its vault, and the vault's window size. A node without a custody epoch hands this same hash to every
-    /// successor ([`Seats::rotation`]), so it is the vault's. `None`: the vault names no keys, and nobody can seal an entry for it.
-    sealed_to: Option<(Hash, u8)>,
+    /// The keys of the windows that entries of L1's queue are sealed to: the first epoch's, and those of the last epochs that this node knows ([`Self::knows_windows`]).
+    first_windows: Option<L1WindowKeys>,
+    pub(crate) windows: forced_windows::Epochs,
+    /// What the entries hold that this node has opened with the windows' keys, by the digest of all that it follows from: a batch is made, voted on and signed with the same.
+    unsealed: RefCell<BTreeMap<Hash, Option<Vec<u8>>>>,
+    /// The slots that L1's queue lets an entry wait.
+    lease: u64,
     pub(crate) custody: Option<crate::handover::custody::Custody>,
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
@@ -297,6 +311,99 @@ impl Env {
         Ok(())
     }
 
+    /// L1's slot at the ledger's slot `slot`. A vault beside a verifier has L1's slots for the ledger's clock, from slot 0 on.
+    pub(crate) fn l1_slot(&self, slot: u64) -> u64 {
+        slot.saturating_mul(self.slot_ms / 400)
+    }
+
+    /// The slots that L1's queue lets an entry wait.
+    pub(crate) fn lease(&self) -> u64 {
+        self.lease
+    }
+
+    /// Have the keys of the windows whose entries batch `seq` takes in or opens, by the seats of the state before it.
+    pub(crate) fn knows_windows(&mut self, seats: &Seats, seq: u64) {
+        let Some(s) = &self.seated else { return };
+        // The next epoch's stand before the batch that closes this one. Two blocks of which none is locked may say two things of them.
+        let known: BTreeSet<u64> = seats.windows_over.keys().copied().chain([s.shares.epoch_of(seq), s.shares.epoch_of(seq + 1)]).collect();
+        self.windows.retain(|e, _| known.contains(e));
+        for e in known {
+            let keys = seats.window_keys(self, e);
+            if self.windows.get(&e).is_none_or(|had| had.as_ref().map(|h| h.keys()) != keys.as_ref()) {
+                self.windows.insert(e, keys.and_then(|k| L1WindowEpoch::new(k).ok()).map(Arc::new));
+            }
+        }
+    }
+
+    /// The sealed entries that `p` takes in, by their numbers, each as the state has it until it is opened; `None` for one that is void whatever anybody gives. `taken`: L1's slot of the batch.
+    pub(crate) fn sealed_of(&self, p: &PublicPart, taken: u64) -> Result<Vec<(u64, Option<Pending>)>, String> {
+        let entries: Vec<_> = (p.inbox..).zip(p.entries()?).filter(|e| e.1.is_sealed()).collect();
+        if entries.len() != p.sealed_slots.len() {
+            return Err("a batch that does not say of each sealed entry when it was posted".into());
+        }
+        let known = self.seated.is_some();
+        Ok(entries.iter().zip(&p.sealed_slots).map(|((n, e), slot)| (*n, forced_windows::window_of(&self.windows, *slot, &e.brings).filter(|_| known).map(|at| Pending::of(at, e, taken)))).collect())
+    }
+
+    /// What `payload`, the bytes of the sealed entry `of`, holds by the keys `by` of its window.
+    pub(crate) fn unseal(&self, of: &Pending, payload: &[u8], by: &tickets::Opening) -> Result<Option<Vec<u8>>, String> {
+        let keys = self.windows.get(&of.at.0).and_then(|k| k.as_ref()).ok_or("nobody has the keys of an entry's epoch")?;
+        let mut h = blake3::Hasher::new();
+        h.update(&keys.key_hash()).update(&of.at.1.to_le_bytes()).update(&of.amount.to_le_bytes()).update(&of.back).update(&of.to).update(&of.payload).update(blake3::hash(payload).as_bytes()).update(&by.to_bytes());
+        let id = h.finalize().into();
+        if let Some(was) = self.unsealed.borrow().get(&id) {
+            return Ok(was.clone());
+        }
+        let holds = of.open(keys, &self.instance, payload, &by.columns, &by.releases)?;
+        let mut all = self.unsealed.borrow_mut();
+        // A hundred batches' worth, or a few megabytes.
+        if all.len() >= 1_024 {
+            all.clear();
+        }
+        all.insert(id, holds.clone());
+        Ok(holds)
+    }
+
+    /// What a batch with `windows` opens of the entries `pending`. Everybody who has the state before the batch finds the same.
+    pub(crate) fn opened_by(&self, pending: &BTreeMap<u64, Pending>, windows: &[WindowOpening]) -> Result<Opened, String> {
+        let mut out = Opened::default();
+        if !windows.is_sorted_by(|a, b| (a.epoch, a.window) < (b.epoch, b.window)) {
+            return Err("windows out of their order, or one twice".into());
+        }
+        let mut messages = BTreeMap::new();
+        for w in windows {
+            let by = tickets::Opening::from_bytes(w.by_hex.strict().ok_or("the keys of a window in another spelling")?).ok_or("not the keys of a window")?;
+            if w.entries.is_empty() || !w.entries.is_sorted_by(|a, b| a.0 < b.0) {
+                return Err("a window that a batch opens nothing of, or entries out of their order".into());
+            }
+            let at = (w.epoch, w.window);
+            let mut pieces: BTreeMap<u64, Vec<u8>> = pending.iter().filter(|p| p.1.at == at).filter_map(|(n, p)| Some((*n, p.piece.clone()?))).collect();
+            for (n, payload) in &w.entries {
+                let of = pending.get(n).filter(|p| p.at == at && p.piece.is_none()).ok_or_else(|| format!("entry {n} is none of window {} that waits to be opened", w.window))?;
+                let holds = self.unseal(of, payload.strict().ok_or("an entry in another spelling")?, &by).map_err(|e| format!("entry {n}: {e}"))?;
+                match holds.and_then(forced_windows::read) {
+                    Some(forced_windows::Holds::Piece(p)) => {
+                        out.pieces.insert(*n, p.clone());
+                        pieces.insert(*n, p);
+                    }
+                    held => {
+                        out.gone.insert(*n);
+                        if let Some(forced_windows::Holds::Message(m)) = held {
+                            messages.insert(*n, m);
+                        }
+                    }
+                }
+            }
+            for (n, (of, whole)) in forced_windows::messages(pieces.iter().map(|(n, p)| (*n, &p[..]))) {
+                out.gone.extend(of);
+                messages.insert(n, whole);
+            }
+        }
+        out.pieces.retain(|n, _| !out.gone.contains(n));
+        out.messages = messages.into_values().map(forced_windows::text_of).collect();
+        Ok(out)
+    }
+
     /// Only the finalized consumed prefix can be discarded. Its certified
     /// scripts carry outcomes, so catch-up requires no retired key.
     pub fn forget_settled_openings(&mut self, consumed_seq: u64) {
@@ -386,7 +493,10 @@ impl Env {
             of,
             instance: m.vault_address()?,
             epoch_openings: BTreeMap::new(),
-            sealed_to: m.custody.as_ref().filter(|p| p.epoch_key_hash != [0; 32]).map(|p| (p.epoch_key_hash, p.seal_window_log2)),
+            first_windows: m.first_windows()?,
+            windows: BTreeMap::new(),
+            unsealed: RefCell::default(),
+            lease: m.lease_slots,
             custody: None,
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
@@ -1065,6 +1175,8 @@ pub struct DeskState {
     pub seats: Seats,
     /// Self-verifying epoch/window encryption key descriptors committed in certified batches and `After` checkpoints.
     pub epoch_keys: BTreeMap<u64, crate::l1::clean::EpochKeyDescriptor>,
+    /// The sealed entries of L1's queue that the ledger has taken in and nobody has opened yet, by their numbers.
+    pub sealed: BTreeMap<u64, Pending>,
     /// Consumed L1 inbox records persisted in certified batches and `After` checkpoints for replay across `close_consumed`.
     pub consumed_inbox: BTreeMap<u64, crate::l1::clean::ConsumedInboxRecord>,
 }
@@ -1094,6 +1206,10 @@ pub struct Seats {
     used: BTreeMap<u32, BTreeSet<u32>>,
     /// The members' one-time keys for the settlements of a custody vault ([`NextKey`]), by the vault's epoch and the member's place. Those of the first epoch are in the manifest.
     steps: BTreeMap<(u64, u32), [u8; 32]>,
+    /// The members' keys of the windows that forced entries are sealed to, by the vault's epoch ([`crate::forced_windows`]).
+    windows: BTreeMap<(u64, u32), forced_windows::Roots>,
+    /// The epochs that are over of which sealed entries may still come or be opened, each with L1's slot of its last batch.
+    windows_over: BTreeMap<u64, u64>,
     /// Optional explicit fault bound per epoch when committee size or fault tolerance changes (`N_e -> N_{e+1}`).
     fault_bounds: BTreeMap<u64, u32>,
     /// Optional per-epoch `(active_seat_stakes, passive_keyless_stake)`: passive keyless stake has `0` active voting weight while still counting in the total-stake supermajority gate.
@@ -1121,12 +1237,14 @@ const GRACE: u64 = 4;
 impl Seats {
     /// Exact equality with `Arc::ptr_eq` short-circuits on shared persistent maps.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
-        let Self { keys, held, slabs, slot_windows, made, given, without, used, steps, fault_bounds, stakes } = self;
+        let Self { keys, held, slabs, slot_windows, made, given, without, used, steps, windows, windows_over, fault_bounds, stakes } = self;
         made == &other.made
             && given == &other.given
             && without == &other.without
             && used == &other.used
             && steps == &other.steps
+            && windows == &other.windows
+            && windows_over == &other.windows_over
             && fault_bounds == &other.fault_bounds
             && (Arc::ptr_eq(keys, &other.keys) || keys == &other.keys)
             && (Arc::ptr_eq(held, &other.held) || held == &other.held)
@@ -1454,7 +1572,8 @@ impl Seats {
         // Seats fix the committee. A network that stages window keys also fixes their hash before the input lock.
         // After finality, replay of the closing batch sees that same successor as the active epoch.
         let epoch_key_hash = match env.custody_epoch() {
-            None => s.epoch_key_hash,
+            // Without keys nobody can seal an entry, and what looks like one is void.
+            None => self.window_keys(env, next).map_or([0; 32], |k| l1_window_key_hash(&k)),
             Some(active) if active.number() == next => active.rotation().epoch_key_hash,
             Some(_) => env.custody_key_hash(seq).ok_or("no staged custody successor for this boundary")?,
         };
@@ -1485,6 +1604,64 @@ impl Seats {
         let kept = s.shares.epoch_of(seq + 1).saturating_sub(1);
         let last: BTreeMap<u32, u64> = self.steps.keys().filter(|k| k.0 <= kept).map(|k| (k.1, k.0)).collect();
         self.steps.retain(|k, _| last.get(&k.1).is_none_or(|e| k.0 >= *e));
+    }
+
+    // --- The keys of the windows that forced entries are sealed to ---
+
+    /// The ranges that the state fixed for the windows' keys of the vault's epoch `epoch`, each by its first slab with who has said its root of them; none before the first batch of the epoch before.
+    pub fn windows_of(&self, epoch: u64) -> impl DoubleEndedIterator<Item = (u32, &forced_windows::Roots)> + '_ {
+        self.windows.range((epoch, 0)..=(epoch, u32::MAX)).map(|(at, of)| (at.1, of))
+    }
+
+    /// The keys of the windows of `epoch`: of the latest range that as many members have registered as open an entry. They stand from the last batch of the epoch before on.
+    pub fn window_keys(&self, env: &Env, epoch: u64) -> Option<L1WindowKeys> {
+        if epoch == 0 {
+            return env.first_windows.clone();
+        }
+        let (roster, stakes) = (self.roster(env, epoch), self.stakes_of(env, epoch).0);
+        self.windows_of(epoch).rev().find_map(|(first, of)| forced_windows::keys(&roster, &stakes, first, of))
+    }
+
+    /// Whether an entry that is sealed to the keys of `epoch` may still come, or wait to be opened, when the ledger is in the epoch `now`. A member keeps its secret of the epoch for as long.
+    pub fn keeps_windows(&self, epoch: u64, now: u64) -> bool {
+        epoch >= now || self.windows_over.contains_key(&epoch)
+    }
+
+    /// Whether the batch `seq` takes the word `k`: of the next epoch and the last windows that the state fixed for it, from who has the seat, once. The last batch of an epoch takes none: what it
+    /// hands over to is said by the state before it.
+    pub fn takes_window(&self, env: &Env, seq: u64, k: &WindowRoot) -> bool {
+        let Some(s) = env.seated.as_ref().filter(|s| !s.closes(seq)) else { return false };
+        k.epoch == s.shares.epoch_of(seq) + 1
+            && self.windows_of(k.epoch).next_back().is_some_and(|(first, of)| first == k.first_slab && !of.contains_key(&k.member))
+            && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&self.roster(env, k.epoch), holder))
+    }
+
+    /// Take what batch `seq` of the ledger's slot `slot` brings, and have the windows of the next epoch fixed. A vault beside a verifier has L1's slots for the ledger's clock, from slot 0 on.
+    ///
+    /// `shut`: the epochs of the entries that nobody has opened after it. L1 lets an entry wait for no longer than the lease, and the vault goes over to the next epoch no later than that after an epoch's
+    /// last batch: so when two leases are over no entry of that epoch comes any more.
+    pub(crate) fn take_windows(&mut self, env: &Env, seq: u64, slot: u64, words: &[HexBytes], shut: &BTreeSet<u64>) {
+        let Some(s) = &env.seated else { return };
+        for k in words.iter().take(MAX_MEMBERS).filter_map(|w| WindowRoot::from_bytes(w.strict()?)) {
+            if self.takes_window(env, seq, &k) {
+                self.windows.entry((k.epoch, k.first_slab)).or_default().insert(k.member, k.root);
+            }
+        }
+        // By the state after a batch the next one is made, so the windows are those of the epoch after that one's. They begin in the slab of now. Where that is over and the epoch is not, a later range
+        // comes beside the first, which stays until enough members have registered that one.
+        let (now, l1_slot) = (s.shares.epoch_of(seq + 1), env.l1_slot(slot));
+        let next = now + 1;
+        if s.closes(seq) {
+            self.windows_over.insert(now - 1, l1_slot);
+        }
+        // The vault may be a hand-over behind, so the last epoch's stay as long as this one lasts in any case.
+        self.windows_over.retain(|e, last| shut.contains(e) || now <= e + 1 || l1_slot <= last.saturating_add(2 * env.lease).saturating_add(forced_windows::OPEN_SLOTS));
+        let last = self.windows_of(next).next_back().map(|w| w.0);
+        if let Some(slab) = forced_windows::slab_at(l1_slot).filter(|slab| last.is_none_or(|l| l < *slab)) {
+            self.windows.insert((next, slab), BTreeMap::new());
+        }
+        let over = &self.windows_over;
+        self.windows.retain(|e, _| e.0 >= now || over.contains_key(&e.0));
     }
 
     // --- The slabs of tickets that are used once ---
@@ -1908,7 +2085,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), programs: Deployments::default(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), programs: Deployments::default(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), sealed: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2078,7 +2255,7 @@ impl DeskState {
             children, below, contracts, kernel_contracts, proven_contracts,
             cells,
             window, opened_notes, cleared,
-            markets, seats, epoch_keys, consumed_inbox,
+            markets, seats, epoch_keys, sealed, consumed_inbox,
         } = self;
         if seq != &other.seq { return Err("seq"); }
         if inbox_chain != &other.inbox_chain { return Err("inbox_chain"); }
@@ -2152,6 +2329,7 @@ impl DeskState {
         if markets != &other.markets { return Err("markets"); }
         if !seats.same_as(&other.seats) { return Err("seats"); }
         if epoch_keys != &other.epoch_keys { return Err("epoch_keys"); }
+        if sealed != &other.sealed { return Err("sealed"); }
         if consumed_inbox != &other.consumed_inbox { return Err("consumed_inbox"); }
         Ok(())
     }
@@ -2334,6 +2512,30 @@ impl DeskState {
                 w.bytes(&serde_json::to_vec(rec).expect("consumed inbox record is JSON"));
             }
         }
+        if !self.seats.windows.is_empty() || !self.seats.windows_over.is_empty() || !self.sealed.is_empty() {
+            w.u32(u32::MAX - 3);
+            w.u32(self.seats.windows.len() as u32);
+            for ((epoch, first_slab), of) in &self.seats.windows {
+                w.u64(*epoch);
+                w.u32(*first_slab);
+                w.u32(of.len() as u32);
+                for (member, root) in of {
+                    w.u32(*member);
+                    w.fixed(root);
+                }
+            }
+            w.u32(self.seats.windows_over.len() as u32);
+            for (epoch, last) in &self.seats.windows_over {
+                w.u64(*epoch);
+                w.u64(*last);
+            }
+            w.u32(self.sealed.len() as u32);
+            for (n, p) in &self.sealed {
+                [*n, p.at.0, p.at.1, p.amount, p.taken].iter().for_each(|x| w.u64(*x));
+                [&p.back, &p.to, &p.payload].iter().for_each(|x| w.fixed(*x));
+                w.bytes(p.piece.as_deref().unwrap_or_default());
+            }
+        }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -2459,7 +2661,7 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
-            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, used, steps, fault_bounds, stakes };
+            let mut seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, used, steps, windows: BTreeMap::new(), windows_over: BTreeMap::new(), fault_bounds, stakes };
             let (epoch_keys, consumed_inbox) = if r.0.starts_with(&(u32::MAX - 2).to_le_bytes()) {
                 r.u32()?;
                 let n_keys = r.u32()? as usize;
@@ -2486,6 +2688,22 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
+            let mut sealed = BTreeMap::new();
+            if r.0.starts_with(&(u32::MAX - 3).to_le_bytes()) {
+                r.u32()?;
+                let roots = |r: &mut BinReader<'_>| {
+                    let (epoch, first_slab, n) = (r.u64()?, r.u32()?, r.u32()?);
+                    let of = (0..n.min(MAX_MEMBERS as u32 + 1)).map(|_| Some((r.u32()?, r.fixed()?))).collect::<Option<_>>()?;
+                    Some(((epoch, first_slab), of))
+                };
+                seats.windows = (0..r.u32()?).map(|_| roots(&mut r)).collect::<Option<_>>()?;
+                seats.windows_over = (0..r.u32()?).map(|_| Some((r.u64()?, r.u64()?))).collect::<Option<_>>()?;
+                let pending = |r: &mut BinReader<'_>| {
+                    let (n, at, amount, taken) = (r.u64()?, (r.u64()?, r.u64()?), r.u64()?, r.u64()?);
+                    Some((n, Pending { at, amount, back: r.fixed()?, to: r.fixed()?, payload: r.fixed()?, taken, piece: Some(r.slice(MOST)?.to_vec()).filter(|p| !p.is_empty()) }))
+                };
+                sealed = (0..r.u32()?).map(|_| pending(&mut r)).collect::<Option<BTreeMap<_, _>>>()?;
+            }
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?, &env.bound_names)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -2502,10 +2720,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, trades, seats, (epoch_keys, sealed), consumed_inbox, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, programs, children, below, contracts, kernel_contracts, proven_contracts, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), programs, cells, (window, cleared), seats, (epoch_keys, sealed), consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, programs, children, below, contracts, kernel_contracts, proven_contracts, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, sealed, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -2544,7 +2762,18 @@ pub struct Entry {
     pub brings: Vec<u8>,
 }
 
+/// The entry `d` of L1's queue as a batch has it: one that brings a message is lamports for whoever posted it, also where it is none, and only the state knows of the message ([`Work::take_in`]). The batch's
+/// proof is of this.
+pub(crate) fn as_taken(d: &Deposit) -> Deposit {
+    if d.kind == KIND_SEAL { Deposit::value_back(d.amount, d.to, d.back) } else { d.clone() }
+}
+
 impl Entry {
+    /// Whether it may be sealed to the members' keys of a window. An upload of the directory comes under the same kind and is open.
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.of.kind == KIND_SEAL && !is_forced(&self.brings)
+    }
+
     fn epoch_digest(&self) -> Option<Hash> {
         if self.of.kind != KIND_SEAL { return None; }
         let digest = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &self.brings]);
@@ -2983,6 +3212,8 @@ pub struct Draft {
     dealers: Vec<(Option<usize>, Box<MarketAct>)>,
     /// Whether the batch goes on without anybody's action: it resolved a batch of the hall, or an order there waits.
     goes_on: bool,
+    /// How many sealed entries of L1's queue it opens ([`Self::begin`]).
+    opened: usize,
     /// Accounts whose nonce something that runs later has signed: nothing else may move them.
     held: BTreeSet<Root>,
     /// Why this node cannot say what an action does that was opened. It makes no batch then: it would be another than the others make.
@@ -5224,6 +5455,7 @@ impl Draft {
             ladders: vec![],
             dealers: vec![],
             goes_on,
+            opened: 0,
             held: BTreeSet::new(),
             unjudged: None,
             items: vec![],
@@ -5232,8 +5464,48 @@ impl Draft {
         })
     }
 
+    /// The same, with what the batch opens of sealed entries, `opened`: their messages run in their order, before anything of the maker's choice. What the ledger refuses of them does nothing. A batch opens
+    /// no more than it has room for (`Err`, which begins with [`NO_ROOM`]): its maker leaves the last ones shut, or takes in fewer of L1's entries. A message that has no room where there is nothing beside it
+    /// fits no batch, and does nothing either.
+    pub(crate) fn begin(env: &mut Env, state: &DeskState, entries: &[Entry], opened: &Opened) -> Result<Self, String> {
+        let mut d = Self::new(env, state, entries)?;
+        d.opened = opened.gone.len() + opened.pieces.len();
+        for n in &opened.gone {
+            d.w.state.sealed.remove(n);
+        }
+        for (n, p) in &opened.pieces {
+            if let Some(of) = d.w.state.sealed.get_mut(n) {
+                of.piece = Some(p.clone());
+            }
+        }
+        let mut alone = entries.is_empty();
+        for holds in &opened.messages {
+            // What is no message says so in its own words, and is not looked at further.
+            if SealedPayload::from_bytes(holds).is_err() {
+                // Not every node can say at once what a treasury's payment does, and what an entry holds nobody may leave out.
+                match serde_json::from_slice::<MempoolAction>(holds) {
+                    Ok(a) if !matches!(a.does(), MempoolAction::TreasuryPay { .. }) => {}
+                    _ => continue,
+                }
+            }
+            let r = d.run_opened_ggm_bytes(env, holds, None);
+            d.unjudged = None;
+            match r {
+                Ok(()) => alone = false,
+                Err(e) if e.starts_with(NO_ROOM) && !alone => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(d)
+    }
+
+    /// How many sealed entries it opens.
+    pub(crate) fn opens(&self) -> usize {
+        self.opened
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.results.is_empty() && self.deposits.is_empty() && !self.goes_on
+        self.results.is_empty() && self.deposits.is_empty() && self.opened == 0 && !self.goes_on
     }
 
     pub fn deposits(&self) -> usize {
@@ -6707,6 +6979,14 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
+    let l1_slot = env.l1_slot(h.tip.slot);
+    // The run has read the same entries of the same public part, so this reads.
+    let taken = env.sealed_of(public, l1_slot).unwrap_or_default();
+    let took = pre.ledger.inbox..state.ledger.inbox;
+    state.sealed.extend(taken.into_iter().filter(|(n, _)| took.contains(n)).filter_map(|(n, p)| Some((n, p?))));
+    state.sealed.retain(|_, p| l1_slot <= p.until(env.lease()));
+    let shut = state.sealed.values().map(|p| p.at.0).collect();
+    state.seats.take_windows(env, pre.seq, h.tip.slot, &public.window_roots, &shut);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without.map(|w| (w, &public.silent_words[..])), &public.open_tickets);
     state.seats.take_window(public.slot_window.as_ref());
     if let Some(desc) = &public.epoch_key_descriptor
@@ -6908,51 +7188,6 @@ impl Run {
     }
 }
 
-/// L1 stores window || epoch || ticket ciphertext, without the off-chain GGMSEAL1 wrapper.
-/// Only a structurally possible ticket can require a quorum. Authentication of its body
-/// and the posted slot still belongs to the finalized opener.
-///
-/// A descriptor is somebody's word, in the public part and in the state that kept it from one. It counts only where it is of the keys and the window size
-/// that the vault has ([`Env::sealed_to`]): otherwise whoever proposes a batch could void a ticket by naming other keys.
-fn possible_window_payload(payload: &[u8], env: &Env, pre: &DeskState, public: &PublicPart) -> bool {
-    use panzk_zkvm::solana_squared::slot_encrypt::{
-        GGM_AEAD_TAG_BYTES, GGM_SHARED_C1_BYTES, GgmWrapProfile, L1_WINDOW_PREFIX_BYTES,
-        NO_TICKET_KEYS, l1_window_payload_overhead, l1_window_slab_ticket,
-    };
-    // No bytes hash to zero, so a vault without keys has no ticket.
-    let Some((key_hash, window_log2)) = env.sealed_to else { return false };
-    if !(l1_window_payload_overhead(4, 2)..=dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD).contains(&payload.len()) {
-        return false;
-    }
-    let Some((prefix, ciphertext)) = payload.split_first_chunk::<L1_WINDOW_PREFIX_BYTES>() else { return false };
-    let window = u64::from_le_bytes(prefix[..8].try_into().unwrap());
-    let epoch = u64::from_le_bytes(prefix[8..].try_into().unwrap());
-    let wraps = &ciphertext[GGM_SHARED_C1_BYTES..ciphertext.len() - GGM_AEAD_TAG_BYTES];
-    let descriptor = pre.epoch_keys.get(&epoch).into_iter().chain(&public.epoch_key_descriptor)
-        .find(|d| d.verify_against(&env.instance, epoch, &key_hash, window_log2).is_ok());
-    if let Some(keys) = descriptor.and_then(|d| d.as_window_keys().ok()) {
-        let t = keys.threshold as usize;
-        let n = keys.roots.len();
-        if !keys.covers(window) || l1_window_slab_ticket(window, keys.tickets_log2).is_none()
-            || payload.len() < l1_window_payload_overhead(n, t)
-        {
-            return false;
-        }
-        let profile = GgmWrapProfile::for_threshold(t);
-        let mut count = 0;
-        for i in profile.named_seats(&wraps[..n * profile.wrap_bytes()]) {
-            if keys.roots[i] == NO_TICKET_KEYS { return false; }
-            count += 1;
-        }
-        return count >= t;
-    }
-    // No descriptor yet. Rule out only windows outside even the largest slab and
-    // headers that cannot fit a quorum under either legal wrap profile. The end
-    // of the table (and thus the start of the body) depends on the committee.
-    l1_window_slab_ticket(window, 16).is_some()
-        && [2, 16].into_iter().any(|t| GgmWrapProfile::for_threshold(t).named_seats(wraps).nth(t - 1).is_some())
-}
-
 fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>, receipts: &Idle) -> Result<Run, String> {
     public.check_rotation(env, pre.seq)?;
     if env.seated.is_some() && public.rotation != pre.seats.rotation(env, pre.seq)? {
@@ -6966,7 +7201,17 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     // Deterministic total `TurnSys` batch execution order:
     // (1) L1 inbox entries in the order they were posted.
     let next = public.entries().ok().filter(|_| public.inbox == pre.ledger.inbox).unwrap_or_default();
-    let mut d = Draft::new(env, pre, &next).or_else(|_| Draft::new(env, pre, &[]))?;
+    // And before them all what is opened of those that earlier batches took in.
+    if env.custody.is_none() {
+        env.knows_windows(&pre.seats, pre.seq);
+        env.sealed_of(public, 0)?;
+    }
+    let opened = env.opened_by(&pre.sealed, &public.windows)?;
+    // A batch that opens something is made as it is or not at all: whoever makes it again from its script does not know why what was refused was.
+    let mut d = match Draft::begin(env, pre, &next, &opened) {
+        Err(_) if public.windows.is_empty() => Draft::begin(env, pre, &[], &opened)?,
+        d => d?,
+    };
     d.prove_shared = prove;
 
     // (2) Public actions, preserving exact 1-to-1 `results` indices without carrier lag
@@ -7009,9 +7254,8 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
                 return Err("an opening of an entry that is not sealed".into());
             }
             there
-        } else if is_forced(&entry.brings)
-            || env.custody.is_none() && !possible_window_payload(&entry.brings, env, pre, public)
-        {
+        // Those that the state keeps shut are no business of this batch's script: a later batch brings what opens them.
+        } else if is_forced(&entry.brings) || env.custody.is_none() {
             None
         } else {
             env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()

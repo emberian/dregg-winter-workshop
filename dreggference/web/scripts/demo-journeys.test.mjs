@@ -6,7 +6,7 @@
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
 // The row "tree" gives its receipt to the program at CHECK_NAME_RECEIPT (`cargo build -p oblivious-naming --bin check-name-receipt`), if it is set.
-// The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, forced, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
@@ -28,10 +28,12 @@ import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkCl
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
-const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
+const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("forced") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
 // Run spl_crossing alone with the custody verifier. The normal venues vault has no SPL reserve.
 const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
+// The same for forced: the queue of a vault beside a verifier takes sealed entries.
+const forced = only?.length === 1 && only[0] === "forced" && !env.DEMO_NODE && !env.DEMO_SITE, custody = !!spl || forced;
 const batch = { timeout: T };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
@@ -51,16 +53,16 @@ before(async () => {
     const bin = env.SOLANA_SQUARED_BIN, program = env.SOLANA_SQUARED_SBF_SO;
     assert.ok(bin && program, "Name a network that runs (DEMO_SITE, DEMO_NODE), or the node and the vault program to start one (SOLANA_SQUARED_BIN, SOLANA_SQUARED_SBF_SO).");
     const dir = mkdtempSync(join(tmpdir(), "demo-journeys-"));
-    const feeds = !spl && env.DEMO_BEARER_FEEDS;
-    let base = spl || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
-    if (spl || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
+    const feeds = !custody && env.DEMO_BEARER_FEEDS;
+    let base = custody || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
+    if (custody || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
     while (!(await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean)) base = 23_000 + ((base - 23_000 + 96) % 28_000);
     let faucet;
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
-    const mode = spl ? ["--bridge-mint", spl.address + ":6", "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
+    const mode = custody ? [...(spl ? ["--bridge-mint", spl.address + ":6"] : []), "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
     if (feeds) mode.push("--bearer-feeds", resolve(feeds), "--no-agent", "--relays", "0", "--max-seqs", "64");
-    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
+    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", ...(forced ? [] : ["--demo"]), ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
     // Keep the public opening grant separate from the credential issuer's daily claim when present.
@@ -79,12 +81,12 @@ before(async () => {
     if (proxy) NODE = SITE + "/node";
   }
   // An unfunded custody network can wait for its first payment before making any batch.
-  if (!spl) NODE = await readyNode(SITE, NODE, T);
+  if (!custody) NODE = await readyNode(SITE, NODE, T);
   net = await ask("/network");
-  if (spl) {
+  if (custody) {
     assert.ok(env.SOLANA_SQUARED_BATCH_CIRCUIT);
     proofNetwork(net, await ask("/manifest"), await ask("/status"), env.SOLANA_SQUARED_BATCH_CIRCUIT);
-    assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
+    if (spl) assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
   }
   browser = await chromium.launch();
 });
@@ -151,7 +153,7 @@ async function visitor(t, who, all, { key } = {}) {
     await b.click();
     const text = await until(`${who}: ${button}`, async () => {
       const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
-      if (["done", "failed"].includes(now.is)) return now.text || now.is;
+      if (["done", "failed", "unconfirmed"].includes(now.is)) return now.text || now.is;
       if (!now.here) throw new Error(`${who}: ${button}: the page dropped the form before it said what came of it`);
     });
     assert.match(text, says, `${who}: ${button}`);
@@ -197,7 +199,7 @@ async function visitor(t, who, all, { key } = {}) {
     assert.ok(initial > 0n, "the public faucet offers SOL");
     await until(who + " receives " + sol(initial), async () => {
         if (await holds(initial)) return true;
-        if (spl && Date.now() - began > 120_000 && !reopened && BigInt((await ask("/status")).vault?.inbox ?? 0) > 0n) {
+        if (custody && Date.now() - began > 120_000 && !reopened && BigInt((await ask("/status")).vault?.inbox ?? 0) > 0n) {
           // A cold prover may keep the first payment pending for several minutes.
           // The recovery path must also show the grant after a reload.
           reopened = true;
@@ -740,6 +742,54 @@ row("spl_crossing: Solana SPL deposit, token link between two accounts and proof
   const { pathHex, ...claim } = receipt;
   t.diagnostic(JSON.stringify({ ...claim, ...evidence, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
   await a.end(); await b.end();
+});
+
+row("forced: a withdrawal that the operators refuse, sealed and posted on Solana, with a stranger's junk beside it", async (t, visitor) => {
+  if (!forced) return t.skip("run DEMO_ONLY=forced on a fresh localnet with its custody verifier");
+  const { post } = await import("./queue-junk.mjs"), say = (...what) => console.log(new Date().toISOString(), ...what);
+  const v = await visitor("ignored"), { page } = v, stranger = solanaKey(), payee = solanaKey().address;
+  const initial = await v.account();
+  say("account open with", sol(initial));
+  const { solana } = await v.addresses();
+  await airdrop(solana, 1_000_000_000);
+  await airdrop(stranger.address, 1_000_000_000);
+  // From here on the operators refuse whatever this visitor sends them.
+  const turned = [];
+  await page.route(NODE + "/submit*", r => { turned.push(r.request().postData()?.slice(0, 80)); return r.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ error: "the operators take nothing of yours" }) }); });
+  const amount = 5_000_000n, left = initial - amount - 5_000n;
+  await v.go("you/pay");
+  await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
+  await page.getByLabel("Amount").first().fill(sol(amount).replace(" SOL", ""));
+  await page.getByLabel("Solana address").first().fill(payee);
+  await v.said(page.locator("main form"), "Withdraw", /the operators take nothing of yours/);
+  assert.ok(turned.length, "the page asked the operators first");
+  say("the operators refused it");
+  const junk = async what => say("junk", what, await post(net, stranger, Buffer.alloc(2_000, 0xff), what));
+  await junk("before");
+  await page.locator("#force summary").click();
+  await until("the page sees the wallet's SOL on Solana", () => page.getByRole("button", { name: "Send it through Solana", exact: true }).isEnabled());
+  const asked = turned.length, before = BigInt((await ask("/state")).batches);
+  const outcome = v.said(page.locator("#force"), "Send it through Solana", /The network ran your withdrawal/);
+  outcome.catch(() => undefined);
+  await until("the stranger posts when the message is on its way", async () => /Posted on Solana/.test(await page.locator("#force").innerText()));
+  await junk("after");
+  await outcome;
+  say("it ran:", await page.locator("#force").innerText());
+  assert.equal(turned.length, asked, "nothing of it went to the operators");
+  // The page's word against the node's: the batch that has it, the balance after it, and what Solana pays.
+  await v.go("you");
+  await until("the balance is what is left", () => v.holds(left));
+  const at = await until("the batch that pays it", async () => {
+    for (let seq = before, end = BigInt((await ask("/state")).batches); seq < end; seq++) if ((await ask("/light/batch/" + seq)).exits.some(x => base58(x.recipient_hex) === payee && x.lamports === String(amount))) return seq;
+  }, 60_000);
+  say("in batch", at, "balance", sol(left));
+  await waitForSettlement(NODE, at + 1n, T);
+  await until("Solana paid the address", async () => await lamportsOnSolana(payee) === Number(amount));
+  say("Solana paid", payee, sol(amount));
+  const q = await ask("/status");
+  t.diagnostic(JSON.stringify({ batch: String(at), settled: q.l1_seq, sealed: q.sealed_entries, time: new Date().toISOString() }));
+  v.refused.length = 0;
+  await v.end();
 });
 
 row("crossing: SOL of the wallet's own address on Solana moved in, and moved back out", async (t, visitor) => {

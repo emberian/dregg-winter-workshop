@@ -129,11 +129,18 @@ fn seal_once_then_sign_the_v1_prefix_at_the_actual_position() {
     assert_eq!(overhead, 1920);
     let max_plain = v::MAX_INBOX_V3_PAYLOAD - overhead;
     assert_eq!(max_plain, 1664);
-    assert!(seal(&a, slot, max_plain + 1).is_err());
-    assert!(seal(&v::VaultV3 { seal_window_log2: 0, ..a }, slot, max_plain).is_err());
-    let sealed = seal(&a, slot, max_plain).unwrap();
+    // What one entry does not hold goes in several of the window, each with the digest of the whole, which piece it is and of how many.
+    let most = max_plain - 42;
+    assert!(seal(&a, slot, 0).is_err() && seal(&a, slot, 8 * most + 1).is_err());
+    let long = seal(&a, slot, max_plain + 1).unwrap();
+    assert_eq!(long.as_array().unwrap().iter().map(|e| bytes(e).len()).collect::<Vec<_>>(), [v::MAX_INBOX_V3_PAYLOAD, overhead + 42 + 43]);
+    let one = seal(&a, slot, max_plain).unwrap();
+    assert_eq!(one.as_array().unwrap().len(), 1);
+    let sealed = one[0].clone();
+    // A vault that names no size, as `keygen` makes it, has windows of 64 slots.
+    assert_eq!(seal(&v::VaultV3 { seal_window_log2: 0, ..a }, slot, max_plain).unwrap(), one);
     a.inbox_seq += 1;
-    assert_eq!(seal(&a, slot, max_plain).unwrap(), sealed);
+    assert_eq!(seal(&a, slot, max_plain).unwrap(), one);
     let payload = bytes(&sealed);
     assert_eq!(payload.len(), v::MAX_INBOX_V3_PAYLOAD);
     assert_eq!(&payload[..8], &window.to_le_bytes());
@@ -149,18 +156,28 @@ fn seal_once_then_sign_the_v1_prefix_at_the_actual_position() {
         GgmTicketVerdict::Valid { plaintext, .. } => assert_eq!(plaintext, vec![42; max_plain]),
         GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
     }
+    let mut whole = vec![];
+    for (i, e) in long.as_array().unwrap().iter().enumerate() {
+        let GgmTicketVerdict::Valid { plaintext, .. } = open_l1_window_ticket(&ticket, &address, &header, &bytes(e)).unwrap() else { panic!("a piece opens") };
+        assert_eq!(plaintext[..42], [&b"SSQPIECE"[..], &dsig_solana_wire::keccak::Keccak256Oracle::keccak256_slices(&dsig_solana_wire::keccak::HostKeccak256, &[b"SSQPIECE", &vec![42; max_plain + 1]]), &[i as u8, 2]].concat());
+        whole.extend_from_slice(&plaintext[42..]);
+    }
+    assert_eq!(whole, vec![42; max_plain + 1]);
     let wrong_header = l1_entry_header(&ZERO, 0, &PAYER, &me, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
     assert_eq!(open_l1_window_ticket(&ticket, &address, &wrong_header, &payload).unwrap(), GgmTicketVerdict::Void);
 
     let force = json!({"force": {"envelope": sealed, "slot": slot.to_string()}});
-    // Who forces an entry sees its fee and window; untimed K=0 vaults and wrong-window slots are refused.
+    // Who forces an entry sees its fee and window; wrong-window slots are refused.
     let review_of = |a: &v::VaultV3, op: Value| ask(json!({"review": {"pins": pins(), "request": {"custody": request(a, op)}}}), &[]);
     let paid = v::VaultV3 { forced_fee: 700_000, ..a };
     assert!(review_of(&paid, force.clone()).unwrap().to_string().contains("Forced entry fee"));
     assert!(!review_of(&a, force.clone()).unwrap().to_string().contains("Forced entry fee"));
-    assert!(review_of(&v::VaultV3 { seal_window_log2: 0, ..a }, force.clone()).unwrap()["refused"].as_str().unwrap().contains("window"));
+    assert!(review_of(&v::VaultV3 { seal_window_log2: 0, ..a }, force.clone()).unwrap()["refused"].is_null());
     let wrong_slot_force = json!({"force": {"envelope": sealed, "slot": (slot + (1u64 << a.seal_window_log2)).to_string()}});
     assert!(review_of(&a, wrong_slot_force).unwrap()["refused"].as_str().unwrap().contains("window"));
+    // The second of a message has the next number of the queue, and none has one that is taken or far off.
+    let numbered = |k: u64| review_of(&a, json!({"force": {"envelope": sealed, "slot": slot.to_string(), "seq": a.inbox_seq.wrapping_add(k).to_string()}})).unwrap()["refused"].is_null();
+    assert!(numbered(0) && numbered(7) && !numbered(8) && !numbered(u64::MAX));
     let r = json!({"custody": request(&a, force.clone())});
     let review = ask(json!({"review": {"pins": pins(), "request": r}}), &[]).unwrap();
     assert_eq!(review["blockhash"], hex(&[77; 32]));

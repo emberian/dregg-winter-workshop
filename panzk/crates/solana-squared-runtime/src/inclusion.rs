@@ -200,6 +200,9 @@ impl Lists {
             return Err("inputs that begin elsewhere in L1's queue".into());
         }
         let entries = p.entries()?;
+        // What the batch opens of sealed entries runs first, and an action that it displaced is not owed.
+        env.knows_windows(&pre.seats, pre.seq);
+        let opened = env.opened_by(&pre.sealed, &p.windows)?;
         let rank = |e: &TxEntry| (Reverse(e.fee_rate), e.digest);
         // Whoever makes an action picks its digest. Between two that members were given, the lower one is nobody's choice against the other.
         // The sequencer adds what it likes, as often as it takes to come out lower, so what no list names needs a higher rate.
@@ -209,7 +212,7 @@ impl Lists {
         for (_, action) in demands {
             let item = PublicItem::from(action);
             // Neither earlier demands nor any proposed item may consume this trial's room or nonce.
-            if Draft::new(env, pre, &entries)?.offer(env, item.clone()).is_ok() {
+            if Draft::begin(env, pre, &entries, &opened)?.offer(env, item.clone()).is_ok() {
                 owed.push(item);
             }
         }
@@ -217,7 +220,7 @@ impl Lists {
         if owed.is_empty() {
             return Ok(());
         }
-        let mut batch = Draft::new(env, pre, &entries)?;
+        let mut batch = Draft::begin(env, pre, &entries, &opened)?;
         let mut runs = Vec::new();
         let mut conflicts = BTreeMap::<_, Vec<_>>::new();
         for item in &p.items {
@@ -242,7 +245,7 @@ impl Lists {
             for key in crate::book::touches(env, &item.action) {
                 for (other, candidate) in conflicts.get(&key).into_iter().flatten() {
                     if outranks(other, &e) && tried.insert(other.digest) {
-                        let mut pair = Draft::new(env, pre, &entries)?;
+                        let mut pair = Draft::begin(env, pre, &entries, &opened)?;
                         if pair.offer(env, (*candidate).clone()).is_ok() && pair.offer(env, item.clone()).is_err() {
                             excluded = true;
                             break;

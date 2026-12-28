@@ -103,7 +103,7 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     .unwrap();
     let m = &mut made.manifest;
     let p = m.custody.as_mut().unwrap();
-    (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = (key.name, [0xE3; 32], [0x5E; 32]);
+    (p.batch_circuit, p.escape_circuit) = (key.name, [0xE3; 32]);
     let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let (v, payer) = (l.vault_address, l.payer().unwrap().pubkey().to_bytes());
 

@@ -35,7 +35,11 @@ struct Bus {
     custody: Vec<ProverJob>,
     submissions: Vec<crate::l1::L1Action>,
     lost_reply: Option<WireMsg>,
+    /// What of a message its receiver gets: nothing, or something else than was sent.
+    drops: Option<Tamper>,
 }
+
+type Tamper = Box<dyn FnMut(PeerId, PeerId, WireMsg) -> Option<WireMsg>>;
 
 impl Bus {
     fn up(&mut self, p: PeerId) {
@@ -64,6 +68,7 @@ impl Bus {
         if let WireMsg::SpanSigned { member, last, level, signature_hex } = &msg {
             self.spans.push(((*member, *last, *level), signature_hex.clone()));
         }
+        let Some(msg) = (match &mut self.drops { Some(f) => f(from, to, msg), None => Some(msg) }) else { return };
         self.queue.push_back((to, NodeIn::Net { from, msg }));
     }
 
@@ -181,14 +186,14 @@ fn the_network_goes_on_under_the_next_keys() {
         Quorum::each(keys, 3).unwrap().root()
     };
     let p = made.manifest.custody.as_mut().unwrap();
-    p.epoch_key_hash = [0x5e; 32];
-    let rotation = Rotation { committee: next, epoch_key_hash: p.epoch_key_hash };
+    // An epoch of two batches has none that could bring the members' next windows' keys, so the vault is handed over without any.
+    let rotation = Rotation { committee: next, epoch_key_hash: [0; 32] };
     let circuit = handover_circuit(rotation.commitment());
     (p.batch_circuit, p.escape_circuit) = (circuit.key_id(|b| Sha256::digest(b).into()), [0x63; 32]);
     let verifier = crate::vault_program::decider_of(None).unwrap().expect("emit solift/decider");
     let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let first = l1.head().unwrap().committee;
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None };
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     for seq in 0..3 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
@@ -241,7 +246,7 @@ fn the_seats_sign_what_a_batch_settles_as() {
     let members = made.committee.len() as u32;
     let quorum = made.manifest.handoff().unwrap().quorum;
     assert_eq!((members, quorum), (4, 3));
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None };
     // One member is away, so the word of each of the others is needed.
     (0..quorum).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
 
@@ -281,7 +286,7 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
     let p = made.manifest.custody.as_mut().unwrap();
     (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
     let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(crate::vault_program::LEAN)).unwrap();
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None };
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     for seq in 0..2 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000 + seq, None, &[], None).unwrap();
@@ -321,6 +326,9 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
     assert_eq!(after.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
     assert!(after.iter().all(|(i, s)| words[i] == *s));
 }
+
+#[path = "forced_tests.rs"]
+mod forced_tests;
 
 #[cfg(feature = "last-proof")]
 mod custody {

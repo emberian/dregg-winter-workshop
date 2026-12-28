@@ -2540,163 +2540,91 @@ fn orders_that_meet_nobody_have_all_of_it_back_and_an_escrow_waits_once() {
     }
 }
 
+/// The ledger takes a sealed entry in shut, and a later batch brings the members' keys and runs what it holds. Everybody finds that of the batch and of the state before it, also who makes the state again. Of a
+/// batch that opens what the state has not, or with other bytes or keys, nobody makes anything.
 #[test]
-fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
-    use panzk_zkvm::solana_squared::slot_encrypt::{
-        GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, L1WindowEpoch, L1WindowKeys,
-        L1WindowSeatTree, Setup, l1_entry_header, l1_window_slab_ticket, open_l1_window_ticket,
-        seal_l1_window_ticket,
-    };
+fn a_batch_opens_a_sealed_entry_that_an_earlier_one_took_in() {
+    use crate::forced_windows::{OPEN_SLOTS, Own, WindowOpening, first_secret, over, tree};
+    use panzk_zkvm::solana_squared::slot_encrypt::{l1_entry_header, seal_l1_window_ticket};
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-    let member = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
-    let sequencer = Env::new(&made.manifest, None, &dir.path().join("2")).unwrap();
-    let genesis = DeskState::genesis(&member, &made.manifest).unwrap();
-    let mut t = Two::new(sequencer, member, genesis);
-    let signer = SigningKey::from_bytes(&[0x31; 32]);
-    let owner = signer.verifying_key().to_bytes();
+    let made = generate_cluster_configs(&KeygenOptions {
+        pool: false, custody: true, max_seqs: 64, max_rounds: 1, ticket_bits: 0, relays: Some(0), l1_slot: 0,
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    let mut env = Env::new(m, None, &made.keys_dir).unwrap();
+    let genesis = DeskState::genesis(&env, m).unwrap();
+    env.knows_windows(&genesis.seats, 0);
+    let keys = env.windows[&0].clone().expect("keygen makes the first epoch's keys");
+    let window = 5;
+    let own: Vec<_> = (0..4u32).map(|i| {
+        let secret = crate::config::load_secret_32(first_secret(&made.keys_dir.join(format!("committee-{i}.master.key")))).unwrap();
+        let tree = tree(&env.roster, i, &secret, 0).unwrap();
+        Own::new(env.roster, i, secret.into(), tree.into()).unwrap()
+    }).collect();
+    let columns: Vec<_> = own.iter().map(|o| o.column(window).unwrap()).collect();
+    let owner = SigningKey::from_bytes(&[0xee; 32]).verifying_key().to_bytes();
     let vk = vk_of(&VkDesc::Signer(owner));
-    let key = home_of(&vk, None, &PLAIN, 0);
-    let create = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner)) };
-    t.batch(&[(address_of(&key), 20 * SOL)], vec![create], &[]);
-    let Two { mut member, state, .. } = t;
-    let slot = state.ledger.slot + 1;
-    let salt = [7, 8, 9, 10];
-    let recipient = [0x77; 32];
-    let amount = 2 * SOL;
-    let fee = 500u64;
-    let exit = Crossing::value(key_of(&recipient), amount);
-    let tx = tx_of(&salt, &[exit], [key].into_iter());
-    let leg = Claim::Leg {
-        tx, key, commitment: PLAIN, moves: Moves::lamports(-((amount + fee) as i64)),
-        before: PLAIN, vk, nonce: 0, slot,
-    };
-    let sig = signer.sign(&wide(&leg.digest(&member.inst).unwrap())).to_bytes();
-    // Omit null Option fields so the signed exit is small beside the vault's 3,584 bytes.
-    let message = serde_json::to_vec(&json!({
-        "kind": "transfer_or_exit",
-        "salt": salt,
-        "from": key,
-        "from_new_commitment": PLAIN,
-        "exit_recipient_hex": hex::encode(recipient),
-        "lamports": amount,
-        "asset": NATIVE,
-        "token_amount": 0,
-        "fee": fee,
-        "auth_hex": hex::encode(sig),
-        "signer_pubkey_hex": hex::encode(owner),
-    })).unwrap();
-    let first = state.ledger.inbox;
-    let seed = [9u8; 32];
-    let setup = Setup::new_single_use(seed, 4).unwrap();
-    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
-    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 2, 0, 1).unwrap()).collect();
-    let wkeys = L1WindowKeys {
-        seed, epoch: 1, threshold: 3, tickets_log2: 2, slabs_log2: 1, first_slab: 0,
-        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
-    };
-    let w_epoch = L1WindowEpoch::new(wkeys).unwrap();
-    let window = 0u64;
-    let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], window).unwrap()).collect();
-    let seal_ticket = w_epoch.ticket(window, &cols).unwrap();
-    let vault = member.instance;
+    let account = home_of(&vk, None, &PLAIN, 0);
+    let what = serde_json::to_vec(&MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(owner)) }).unwrap();
     let header = l1_entry_header(&[0; 32], 0, &[8; 32], &[8; 32], 3, 0);
-    let (payload, _) = seal_l1_window_ticket(&seal_ticket, &vault, &header, &message, &[77; 32]).unwrap();
     let entry = |brings: Vec<u8>| {
         let hash = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]);
-        let of = Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what: dsig_solana_wire::claim_run::dg(&hash) };
-        Entry { of, brings }
+        Entry { of: Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what: dsig_solana_wire::claim_run::dg(&hash) }, brings }
     };
-    let good = entry(payload);
-    // A valid prefix and length with an impossible seat table is already void.
-    // Keep the encrypted body intact in the descriptor case: body bytes are not seats.
-    use panzk_zkvm::solana_squared::slot_encrypt::{GGM_SHARED_C1_BYTES, L1_WINDOW_PREFIX_BYTES};
-    let start = L1_WINDOW_PREFIX_BYTES + GGM_SHARED_C1_BYTES;
-    let end = L1_WINDOW_PREFIX_BYTES + SingleUseTicketEnvelope::header_bytes_for(4, 3);
-    let desc = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 6, w_epoch.keys()).unwrap();
-    let mut empty_table = good.brings.clone();
-    empty_table[start..end].fill(0);
-    let mut no_wraps = good.brings.clone();
-    no_wraps[start..].fill(0);
-    let mut impossible_window = good.brings.clone();
-    impossible_window[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-    // The vault's keys are the manifest's, and this one names none: no bytes are a ticket for it. A stranger's that look like one are void, and what comes after them is taken in.
-    let of = |deposits: Vec<Entry>, epoch_key_descriptor| PublicPart {
-        slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000], epoch_key_descriptor,
-        deposits: deposits.iter().map(|e| e.to_bytes().into()).collect(), ..PublicPart::default()
+    let good = entry(seal_l1_window_ticket(&keys.ticket(window, &columns).unwrap(), &env.instance, &header, &what, &[77; 32]).unwrap().0);
+    let mut junk = good.brings.clone();
+    *junk.last_mut().unwrap() ^= 1;
+    let junk = entry(junk);
+    let slot = over(window) - 1;
+    let takes = |pre: &DeskState, slots: Vec<u64>| PublicPart {
+        slot: pre.tip.slot + 1, inbox: 0, prices: [1, 1, 1000], deposits: [&good, &junk].map(|e| e.to_bytes().into()).into(), sealed_slots: slots, ..PublicPart::default()
     };
-    let after = Entry { of: Deposit { asset: NATIVE, amount: 5, to: wide(&key), kind: VALUE, back: [8; 32], what: [0; 4] }, brings: vec![] };
-    let a = assemble(&mut member, &state, &of(vec![good.clone(), after], None), &[], false).expect("a stranger's payload stops nothing");
-    assert_eq!((a.after.ledger.inbox, a.script.epoch_openings), (first + 2, vec![None]));
+    let error = |r: Result<Assembled, String>| r.err().unwrap();
+    assert!(error(assemble(&mut env, &genesis, &takes(&genesis, vec![slot]), &[], false)).contains("when it was posted"));
+    // In the next slot another window has begun: both are void at once.
+    let void = assemble(&mut env, &genesis, &takes(&genesis, vec![slot + 1; 2]), &[], false).unwrap();
+    assert!(void.after.ledger.inbox == 2 && void.after.sealed.is_empty());
+    let a = assemble(&mut env, &genesis, &takes(&genesis, vec![slot; 2]), &[], false).unwrap();
+    let state = a.after;
+    assert_eq!((state.ledger.inbox, state.sealed.keys().copied().collect::<Vec<_>>()), (2, vec![0, 1]));
+    assert!(state.ledger.get(&account).is_none());
+    assert!(DeskState::from_bytes(&env, &state.to_bytes()).unwrap().sealed == state.sealed);
 
-    member.sealed_to = Some((w_epoch.key_hash(), 6));
-    // Other keys of the same vault and epoch, which do not cover the window: whoever proposes them voids nothing by it, now or by the state that kept them.
-    let others = L1WindowKeys { first_slab: 5, ..w_epoch.keys().clone() };
-    let forged = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 6, &others).unwrap();
-    let sized = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 7, w_epoch.keys()).unwrap();
-    let mut kept = state.clone();
-    kept.epoch_keys.insert(1, forged.clone());
-    for (pre, bytes, said) in [(&state, &good.brings, Some(forged)), (&kept, &good.brings, None), (&state, &empty_table, Some(sized))] {
-        let e = assemble(&mut member, pre, &of(vec![entry(bytes.clone())], said), &[], false).err().expect("no word of a proposer voids a ticket");
-        assert!(e.contains("waiting for a finalized inbox opening"), "{e}");
-    }
-    // The vault's own keys count beside them.
-    let a = assemble(&mut member, &kept, &of(vec![entry(empty_table.clone())], Some(desc.clone())), &[], false).unwrap();
-    assert_eq!(a.script.epoch_openings, [None]);
-    for (bytes, descriptor) in [(empty_table, Some(desc)), (no_wraps, None), (impossible_window, None)] {
-        assert_eq!(bytes.len(), good.brings.len());
-        assert!(!is_forced(&bytes));
-        let void = PublicPart {
-            slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
-            deposits: vec![entry(bytes).to_bytes().into()], epoch_key_descriptor: descriptor,
-            ..PublicPart::default()
-        };
-        assert!(possible_window_payload(&good.brings, &member, &state, &void));
-        let a = assemble(&mut member, &state, &void, &[], false).expect("definite void before any release");
-        assert_eq!(a.after.ledger.inbox, first + 1);
-        assert_eq!(a.script.epoch_openings, [None]);
-        a.tape.run().unwrap();
-        assert_eq!(again(&mut member, &state, &a.script, &a.header).unwrap().made, a.after.made);
-    }
-    let bad = entry(vec![2; 16]);
-    let public = PublicPart { slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
-        deposits: vec![bad.to_bytes().into(), good.to_bytes().into()], ..PublicPart::default() };
-    assert!(public.envelopes().unwrap().is_empty());
-    let seq = first + 1;
-    assert!(assemble(&mut member, &state, &public, &[], false).is_err());
-    let (slab_id, ticket_j) = l1_window_slab_ticket(window, 2).unwrap();
-    let releases: Vec<_> = masters.iter_mut().map(|m| m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).collect();
-    let mut open_ticket = w_epoch.ticket(window, &cols).unwrap();
-    for r in &releases[..2] { open_ticket.admit_release(r).unwrap(); }
-    assert_eq!(open_l1_window_ticket(&open_ticket, &vault, &header, &good.brings), Err(GgmEnvelopeError::TooFewReleases { got: 2, need: 3 }));
-    open_ticket.admit_release(&releases[2]).unwrap();
-    let wrong_header = l1_entry_header(&[0; 32], 0, &[9; 32], &[8; 32], 3, 0);
-    assert_eq!(open_l1_window_ticket(&open_ticket, &vault, &wrong_header, &good.brings).unwrap(), GgmTicketVerdict::Void);
-    let opened = match open_l1_window_ticket(&open_ticket, &vault, &header, &good.brings).unwrap() {
-        GgmTicketVerdict::Valid { plaintext, .. } => plaintext,
-        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+    let by = |n: usize| tickets::Opening { columns: columns.clone(), releases: own[..n].iter().map(|o| o.release(window).unwrap()).collect() }.to_bytes();
+    let opens = |pre: &DeskState, by: Vec<u8>, entries: Vec<(u64, &[u8])>| PublicPart {
+        slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, prices: [1, 1, 1000],
+        windows: vec![WindowOpening { epoch: 0, window, by_hex: by.into(), entries: entries.into_iter().map(|(n, b)| (n, b.to_vec().into())).collect() }],
+        ..PublicPart::default()
     };
-    assert_eq!(opened, message);
-    member.record_window(seq, &good, Some(opened)).unwrap();
-    let a = assemble(&mut member, &state, &public, &[], false).unwrap();
-    assert_eq!(a.after.ledger.inbox, first + 2);
-    assert_eq!(a.script.epoch_openings, [None, Some(message)]);
-    assert_eq!(a.exits, [Exit::pay(recipient, amount)]);
-    let after_owner = a.after.ledger.get(&key).unwrap().as_vk().unwrap();
-    assert_eq!(after_owner.nonce, 1);
-    assert_eq!(net(&after_owner.port, NATIVE), i128::from(20 * SOL - amount - fee));
-    assert_eq!(a.after.ledger.fees, state.ledger.fees + fee);
-    a.tape.run().unwrap();
-    member.forget_settled_openings(first + 2);
-    drop(masters);
-    let mut script = Script::from_bytes(&a.script.to_bytes()).unwrap();
-    assert_eq!(again(&mut member, &state, &script, &a.header).unwrap().made, a.after.made);
-    let mut changed = script.clone();
-    changed.epoch_openings[1] = None;
-    assert_ne!(changed.follows(&state.made, &a.header, None), a.after.made);
-    assert!(again(&mut member, &state, &changed, &a.header).is_err());
-    script.epoch_openings.pop();
-    assert!(again(&mut member, &state, &script, &a.header).is_err());
+    let b = assemble(&mut env, &state, &opens(&state, by(3), vec![(0, &good.brings)]), &[], false).unwrap();
+    assert!(b.after.ledger.get(&account).is_some());
+    assert_eq!(b.after.sealed.keys().copied().collect::<Vec<_>>(), [1]);
+    // Another node, by the script alone.
+    let mut reads = Env::new(m, None, &dir.path().join("reads")).unwrap();
+    assert_eq!(again(&mut reads, &state, &b.script, &b.header).unwrap().made, b.after.made);
+    for (pre, by, entries, why) in [
+        (&state, by(2), vec![(0, &good.brings[..])], "TooFewReleases"),
+        (&state, by(3), vec![(0, &junk.brings[..])], "other bytes"),
+        (&state, by(3), vec![(0, &good.brings[..]), (0, &good.brings[..])], "out of their order"),
+        (&state, by(3), vec![], "opens nothing of"),
+        (&b.after, by(3), vec![(0, &good.brings[..])], "waits to be opened"),
+        (&genesis, by(3), vec![(0, &good.brings[..])], "waits to be opened"),
+    ] {
+        let e = error(assemble(&mut env, pre, &opens(pre, by, entries), &[], false));
+        assert!(e.contains(why), "{e}, and not {why}");
+    }
+    // What the keys show to hold nothing goes at once, and nothing runs.
+    let none = assemble(&mut env, &state, &opens(&state, by(3), vec![(1, &junk.brings)]), &[], false).unwrap();
+    assert!(none.after.sealed.keys().eq([&0]) && none.after.ledger.get(&account).is_none());
+    // What nobody opened is void when its time is over, and not before.
+    let last = b.after.sealed[&1].until(m.lease_slots);
+    assert_eq!(last, over(window) + m.lease_slots + OPEN_SLOTS);
+    for (slot, left) in [(last / m.slot_len, 1), (last / m.slot_len + 1, 0)] {
+        let p = PublicPart { slot, inbox: 2, prices: [1, 1, 1000], ..PublicPart::default() };
+        assert_eq!(assemble(&mut env, &b.after, &p, &[], false).unwrap().after.sealed.len(), left);
+    }
 }
 
 #[test]
@@ -4464,6 +4392,72 @@ fn same_size_fault_bound_change_preserves_the_new_quorum() {
     let q = state.seats.quorum(&env, 2).unwrap();
     assert_eq!((q.members.len(), q.threshold), (5, 5));
     assert_eq!(state.seats.rotation(&env, 5).unwrap().unwrap().committee, q.root());
+}
+
+/// The state fixes which windows the next epoch's keys are of, takes each member's word of them once, and has the keys when as many members said theirs as open an entry.
+#[test]
+fn the_members_register_the_next_epochs_windows() {
+    use crate::forced_windows::{WindowRoot, slab_at};
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        pool: false, custody: true, max_seqs: 4, max_rounds: 1, ticket_bits: 0, relays: Some(0),
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    let env = Env::new(m, None, &made.keys_dir).unwrap();
+    let keys: Vec<_> = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let mut state = DeskState::genesis(&env, m).unwrap();
+    // A slot in the middle of the hundredth slab, which the first batch is of.
+    let slot = ((100u64 << 15) + 9) * 64 / m.slot_len;
+    let word = |state: &DeskState, i: usize, epoch: u64, first: u32| WindowRoot::sign(&keys[i], &state.seats.roster(&env, epoch), i as u32, first, [i as u8 + 1; 32]);
+    let hexed = |k: &WindowRoot| HexBytes::from(k.to_bytes());
+    let none = BTreeSet::new();
+    assert!(!state.seats.takes_window(&env, 0, &word(&state, 0, 1, 100)), "nobody knows the windows yet");
+    state.seats.take_windows(&env, 0, slot, &[], &none);
+    let ranges = |state: &DeskState, e: u64| state.seats.windows_of(e).map(|(first, of)| (first, of.clone())).collect::<Vec<_>>();
+    assert_eq!((slab_at(slot * m.slot_len), ranges(&state, 1)), (Some(100), vec![(100, BTreeMap::new())]));
+
+    // One of other windows, one of another epoch, one that another member signed, and one that is said twice.
+    let mut forged = word(&state, 2, 1, 100);
+    forged.signature = word(&state, 1, 1, 100).signature;
+    let mut again = word(&state, 0, 1, 100);
+    again.root = [9; 32];
+    let again = WindowRoot::sign(&keys[0], &state.seats.roster(&env, 1), 0, 100, again.root);
+    let said = [word(&state, 1, 1, 101), word(&state, 1, 2, 100), forged, word(&state, 0, 1, 100), again, word(&state, 1, 1, 100)];
+    // A later slot of the same slab moves no windows.
+    state.seats.take_windows(&env, 1, slot + 64, &said.each_ref().map(hexed), &none);
+    assert_eq!(ranges(&state, 1), [(100, BTreeMap::from([(0, [1; 32]), (1, [2; 32])]))]);
+    assert!(state.seats.window_keys(&env, 1).is_none(), "two of four open nothing");
+    // The first slab is over before the epoch is: a later range comes beside it, which no member has registered. The first counts until enough have.
+    let later = slot + (1 << 15) * 64 / m.slot_len;
+    state.seats.take_windows(&env, 2, later, &[hexed(&word(&state, 3, 1, 100))], &none);
+    assert_eq!(ranges(&state, 1).iter().map(|r| (r.0, r.1.len())).collect::<Vec<_>>(), [(100, 3), (101, 0)]);
+    let made = state.seats.window_keys(&env, 1).unwrap();
+    assert_eq!((made.epoch, made.threshold, made.first_slab, made.roots.clone()), (1, 3, 100, vec![[1; 32], [2; 32], [0; 32], [4; 32]]));
+
+    // The closing batch takes none, and fixes the windows of the epoch after the one that begins.
+    let late = word(&state, 2, 1, 101);
+    assert!(state.seats.takes_window(&env, 2, &late) && !state.seats.takes_window(&env, 3, &late));
+    state.seats.take_windows(&env, 3, later, &[hexed(&late)], &none);
+    assert_eq!((state.seats.window_keys(&env, 1), ranges(&state, 2)), (Some(made), vec![(101, BTreeMap::new())]));
+    let read = DeskState::from_bytes(&env, &state.to_bytes()).unwrap();
+    assert!(read.seats == state.seats && read.seats.same_as(&state.seats));
+    assert!(state.seats.takes_window(&env, 4, &word(&state, 2, 2, 101)));
+    // What an epoch's entries are opened by stays until none can come any more, and for as long as one of them waits.
+    for seq in 4..8 {
+        state.seats.take_windows(&env, seq, later, &[], &none);
+    }
+    assert!(state.seats.keeps_windows(0, 2) && state.seats.keeps_windows(1, 2) && !ranges(&state, 1).is_empty());
+    let end = later + (2 * m.lease_slots + crate::forced_windows::OPEN_SLOTS) / m.slot_len;
+    state.seats.take_windows(&env, 8, end, &[], &none);
+    assert!(state.seats.keeps_windows(1, 2));
+    state.seats.take_windows(&env, 9, end + 1, &[], &BTreeSet::from([1]));
+    assert!(!state.seats.keeps_windows(0, 2) && state.seats.keeps_windows(1, 2) && !ranges(&state, 1).is_empty());
+    state.seats.take_windows(&env, 10, end + 1, &[], &none);
+    assert!(state.seats.keeps_windows(1, 2), "the vault may still be in it");
+    state.seats.take_windows(&env, 11, end + 1, &[], &none);
+    assert!(!state.seats.keeps_windows(1, 3) && ranges(&state, 1).is_empty() && !ranges(&state, 3).is_empty());
 }
 
 /// Independent review Finding #2: a resized, partially key-ready equal-weight committee

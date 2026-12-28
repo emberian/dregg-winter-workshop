@@ -125,7 +125,6 @@ fn watchtower_slashes_batch_equivocation_on_stake_so() {
     let programs = made.manifest.custody.as_mut().unwrap();
     programs.batch_circuit = [0x61; 32];
     programs.escape_circuit = [0x62; 32];
-    programs.epoch_key_hash = [0x63; 32];
     let stake = Pubkey::new_from_array(programs.stake);
     let m = &made.manifest;
     let (vault, mint, unit) = (m.vault_address().unwrap(), m.dregg_mint().unwrap(), m.min_bond);

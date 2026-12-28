@@ -64,6 +64,7 @@ pub mod exit_file;
 pub mod explorer;
 pub mod faucet;
 pub mod follow;
+pub mod forced_windows;
 pub mod front;
 pub mod handover;
 pub mod health;

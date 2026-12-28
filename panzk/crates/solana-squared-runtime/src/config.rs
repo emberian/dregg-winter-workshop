@@ -372,6 +372,9 @@ pub struct NetworkManifest {
     /// The members' keys of the tickets that are used once. `None`: this network takes no envelopes under them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_slab: Option<crate::tickets::SlabConfig>,
+    /// The members' keys of the windows of L1's clock that sealed entries of its queue are sealed to in the first epoch, where the vault takes such entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_windows: Option<crate::forced_windows::FirstWindows>,
     /// The members' signed roots of their round seeds for the first epoch ([`crate::core::rounds`]). `None`: a precommit carries no layer, and a lock is opened by what the members answer to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_keys_hex: Option<String>,
@@ -677,6 +680,17 @@ impl NetworkManifest {
         Ok(h)
     }
 
+    /// The first epoch's keys of the windows that sealed entries of L1's queue are sealed to, whose hash the vault was opened with.
+    pub fn first_windows(&self) -> Result<Option<panzk_zkvm::solana_squared::slot_encrypt::L1WindowKeys>, String> {
+        let Some(w) = &self.forced_windows else { return Ok(None) };
+        let keys = w.keys(&self.handoff()?, &self.stakes())?;
+        let hash = panzk_zkvm::solana_squared::slot_encrypt::l1_window_key_hash(&keys);
+        if self.custody.as_ref().is_none_or(|p| p.epoch_key_hash != hash) {
+            return Err("forced_windows: not the keys that the vault was opened with".into());
+        }
+        Ok(Some(keys))
+    }
+
     /// Which batches each epoch has. With many producers the vault has no committee that hands over, and all are of the first.
     pub fn shares(&self) -> Shares {
         match &self.producers {
@@ -899,6 +913,8 @@ impl NetworkManifest {
             "solana": self.solana_chain()?.map(|c| hex::encode(c.digest())),
             "programs": self.programs.iter().map(|p| p.address_hex.trim().to_ascii_lowercase()).collect::<Vec<_>>(),
             "anchor": hex::encode(handoff.to_bytes()),
+            // Whom somebody asks that the sequencer refuses.
+            "members": self.members.iter().map(|m| &m.endpoint).collect::<Vec<_>>(),
             // Whom orders are sealed to. Null: orders are not sealed here, or not by a wallet.
             "sealers": self.slot_keys.as_ref().map(|k| k.sealers()).transpose()?.map(|s| hex::encode(s.digest())),
             // Compact lattice TIBE master key (0 `.reg` files, unbounded batches, 0 `GetSlotColumns` round-trip).

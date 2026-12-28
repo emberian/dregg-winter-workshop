@@ -169,7 +169,9 @@ On a vault beside a verifier, the browser can recover the account, bridged balan
 
 What you need for an exit is your account's record and its path under the last settled root. The light client has both at `GET /light/account/<hex>`, and any member or light client that kept the batches can give them. Solana does not have them: it has the root alone, and every batch changes the path. If nobody but the operator kept the data, nobody leaves without the operator. Run a [light client](operating.md) if that matters to you.
 
-**While batches settle nobody can force a withdrawal of an account under a key.** The queue on Solana takes in deposits, and messages for the ledger's Solana programs, which a vault that settles by proof has none of. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
+**On a vault beside a verifier you can withdraw without the operators' leave.** The queue on Solana takes a [sealed message](solana-programs.md#sealed-entries-of-the-queue) with your signed withdrawal, and the vault settles no batch that leaves an entry of the queue behind for longer than its lease. In the wallet it is under **Withdraw**, *The operators ignore you?* Nobody reads the message before its place in the queue is fixed. A quorum of the members has to open it: members who are dishonest or gone in such a number can keep it shut, and then the way out is that of a vault that has stopped.
+
+On a vault that checks proofs itself nobody can force a withdrawal of an account under a key while batches settle. Its queue takes in deposits. A sequencer that leaves a withdrawal out for ever, and settles a batch now and then, keeps that money there.
 
 The lamports of a public pool have no holder that the vault knows, and stay in it. `keygen --no-pool` makes a network without both; a vault where Solana runs each batch itself never has them.
 

@@ -27,7 +27,7 @@ use dsig_solana_wire::finality::quorum as stake_quorum;
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::blind_seq::Member;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, roster_root, signed_by};
-use panzk_zkvm::solana_squared::slot_encrypt::TicketSlabTree;
+use panzk_zkvm::solana_squared::slot_encrypt::{L1WindowSeatTree, TicketSlabTree};
 
 use crate::anchor::{QAxEpochConfig, SeatQAxSigner};
 use crate::config::load_secret_32;
@@ -331,6 +331,8 @@ pub struct KeyJob {
     /// Its keys of this slab of tickets instead, from the secret that is there: seconds of work.
     pub slab: Option<SlabJob>,
     pub(crate) window: Option<crate::slots::windows::Job>,
+    /// Its keys of the epoch's forced windows instead, from this slab of them on, and of the secret of theirs that it makes first: seconds of work.
+    pub forced: Option<u32>,
 }
 
 /// The keys that a [`KeyJob`] made. Whoever takes them first has them.
@@ -342,6 +344,8 @@ pub struct MadeKeys {
     of_slab: bool,
     pub slab: Option<Arc<TicketSlabTree>>,
     pub(crate) window: Option<((u32, u32), Arc<Mutex<Option<Result<crate::slots::windows::Checked, String>>>>)>,
+    /// The first slab of those windows, and the hashes over its keys of them.
+    pub forced: Option<(u32, Arc<L1WindowSeatTree>)>,
 }
 
 impl fmt::Debug for MadeKeys {
@@ -379,19 +383,24 @@ impl KeyJob {
     pub fn run(&self) -> Result<MadeKeys, String> {
         if let Some(job) = &self.window {
             let result = Arc::new(Mutex::new(Some(job.run())));
-            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: false, slab: None, window: Some((job.at, result)) });
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: false, slab: None, window: Some((job.at, result)), forced: None });
         }
         if let Some(s) = &self.slab {
             // An epoch that was over before this began has no secret, and nobody waits for its keys.
             let tree = if self.secret.exists() { Some(Arc::new(s.run(&self.roster, self.index, &load_secret_32(&self.secret)?)?)) } else { None };
-            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: true, slab: tree, window: None });
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: true, slab: tree, window: None, forced: None });
         }
+        // Of the windows the job names their own secret: a member that starts again makes the same keys.
         if !self.secret.exists() {
             keep_secret(&self.secret, &crate::cli::fresh_secret()?).map_err(|e| format!("{}: {e}", self.secret.display()))?;
         }
         let secret = load_secret_32(&self.secret)?;
+        if let Some(first_slab) = self.forced {
+            let tree = Arc::new(crate::forced_windows::tree(&self.roster, self.index, &secret, first_slab)?);
+            return Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::default(), of_slab: false, slab: None, window: None, forced: Some((first_slab, tree)) });
+        }
         let m = member_keys(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits, self.seals).map_err(|e| format!("the keys of epoch {}: {e}", self.roster.epoch))?;
-        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None, window: None })
+        Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None, window: None, forced: None })
     }
 }
 

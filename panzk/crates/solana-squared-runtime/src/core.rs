@@ -35,6 +35,7 @@ mod joint;
 pub(crate) mod rounds;
 mod finals;
 mod flow;
+mod forced;
 mod observer;
 pub(crate) mod plan;
 mod producers;
@@ -103,6 +104,7 @@ use crate::inputs::{Shows, check_columns, sealed_part};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::prover_market::Event;
+use crate::forced_windows::WindowRoot;
 use crate::quorum_seat::NextKey;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
@@ -672,6 +674,7 @@ struct Needs {
     inbox: u64,
     entries: Vec<crate::book::Entry>,
     tables: BTreeMap<u64, panzk_zkvm::solana_squared::certified::Weights>,
+    sealed: Vec<u64>,
 }
 
 /// A batch of megabytes, with a proof for each order in it, is read once if it is good. If it is not, this node may lack something yet: it is read again when what it goes by is another
@@ -715,6 +718,15 @@ struct Common {
     told_slabs: BTreeMap<(u32, u32), SlabKeys>,
     /// The same of their one-time keys for the vault's next epoch, by epoch and place.
     told_steps: BTreeMap<(u64, u32), NextKey>,
+    /// And of their keys of its forced windows.
+    told_windows: BTreeMap<(u64, u32), WindowRoot>,
+    /// The members' columns of the windows that sealed entries are of ([`forced`]), when this node last asked for some, from which window on, and how often it did.
+    columns: crate::forced_windows::Columns,
+    columns_ms: u64,
+    columns_from: u64,
+    asks: u32,
+    /// Their keys of windows that are over, and the bytes of the entries that those open.
+    opens: forced::Opens,
     /// Bounded deduplicated Flow public-board posts received over node gossip (`WireMsg::FlowBoardPost`), keyed by attempt digest.
     flow_board_posts: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
     sitting: Sitting,
@@ -1013,6 +1025,7 @@ impl Common {
 
     /// Go by the slabs of tickets that the state has of every member, beside the manifest's.
     fn knows_slabs(&mut self) {
+        self.env.knows_windows(&self.seats.1, self.seats.0);
         let Some(t) = &self.tickets else { return };
         // The state takes no slab of other tickets than the network's, and drops no seat that a slab cannot do without, so nobody's word makes this fail.
         if let Ok(Some(t)) = t.knowing(self.seats.1.later(&self.env, &t.slab), self.seats.1.without_of(crate::tickets::SLAB)) {
@@ -1040,6 +1053,18 @@ impl Common {
         }
         let now = self.env.seated.as_ref().map_or(0, |s| s.shares.epoch_of(self.seats.0));
         self.told_steps.retain(|at, _| at.0 > now);
+        Ok(())
+    }
+
+    /// Hear a member's word of its keys of the next epoch's forced windows. One that the next batch would not take is dropped: its member says it again.
+    fn hear_window(&mut self, word: &str) -> Result<(), String> {
+        let k = WindowRoot::from_bytes(&unhex("the keys of forced windows", word)?).ok_or("not a member's keys of forced windows")?;
+        self.knows_newest();
+        if self.told_windows.get(&(k.epoch, k.member)) != Some(&k) && self.seats.1.takes_window(&self.env, self.seats.0, &k) {
+            self.told_windows.insert((k.epoch, k.member), k);
+        }
+        let now = self.env.seated.as_ref().map_or(0, |s| s.shares.epoch_of(self.seats.0));
+        self.told_windows.retain(|at, _| at.0 > now);
         Ok(())
     }
 
@@ -1545,6 +1570,7 @@ impl Common {
     fn runs(&mut self, b: &Block) -> Result<Option<Vec<crate::book::Admission>>, String> {
         let Some(pre) = self.state_before(b.seq) else { return Ok(None) };
         let public = self.bodies.as_ref().and_then(|all| all.get(&b.batch)).map(|x| PublicPart::from_bytes(&x.public)).ok_or("its batch is not here")??;
+        self.leaves_none_out(&pre, &public)?;
         committee::check_unopened(&mut self.env, &pre, &public).map(Some)
     }
 
@@ -1600,7 +1626,7 @@ impl Common {
     /// Whether L1 has what the batch of number `seq` takes from there, as this node sees it.
     fn on_l1(&self, seq: u64, n: &Needs) -> Result<(), String> {
         self.has_these(&n.tables)?;
-        self.queued_there(seq, n.inbox, &n.entries)
+        self.queued_there(seq, n.inbox, &n.entries, &n.sealed)
     }
 
     /// The same but for what L1 says, which the batch needs.
@@ -1620,7 +1646,7 @@ impl Common {
         for e in &of.envelopes {
             self.check_envelope_openable(b.seq, e, allow_before)?;
         }
-        Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()? })
+        Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()?, sealed: said.sealed_slots })
     }
 
     /// Whose word a proof of batch `seq` carries to the vault. `None`: no committee's in this network.
@@ -1692,18 +1718,22 @@ impl Common {
     /// What a batch takes from L1's queue is there, as this node sees L1 itself: a message of the queue has no signatures here. L1 settles no
     /// batch of another queue, but whoever goes by the committee's word does not wait for L1. The sequencer asks again when a member was behind.
     fn queued(&self, seq: u64, inbox: u64, public: &PublicPart) -> Result<(), String> {
-        self.queued_there(seq, inbox, &public.entries()?)
+        self.queued_there(seq, inbox, &public.entries()?, &public.sealed_slots)
     }
 
-    fn queued_there(&self, seq: u64, inbox: u64, entries: &[crate::book::Entry]) -> Result<(), String> {
+    fn queued_there(&self, seq: u64, inbox: u64, entries: &[crate::book::Entry], sealed: &[u64]) -> Result<(), String> {
         let l1 = self.l1.as_ref().ok_or("this node has not seen L1 yet")?;
         if l1.seq > seq {
             return Ok(());
         }
+        let mut sealed = sealed.iter();
         for (index, e) in (inbox..).zip(entries) {
-            let there = l1.pending_deposits.iter().find(|d| d.index == index).map(|d| d.to_entry()).transpose()?;
-            if there.as_ref() != Some(e) {
+            let d = l1.pending_deposits.iter().find(|d| d.index == index);
+            if d.map(|d| d.to_entry()).transpose()?.as_ref() != Some(e) {
                 return Err(format!("entry {index} is not in L1's queue as this node sees it"));
+            }
+            if e.is_sealed() && sealed.next().copied() != d.map(|d| d.since) {
+                return Err(format!("entry {index} of L1's queue was posted in another slot than the batch says"));
             }
         }
         Ok(())
@@ -2489,6 +2519,12 @@ impl NodeCore {
             gifts: BTreeMap::new(),
             told_slabs: BTreeMap::new(),
             told_steps: BTreeMap::new(),
+            told_windows: BTreeMap::new(),
+            columns: Default::default(),
+            columns_ms: 0,
+            columns_from: 0,
+            asks: 0,
+            opens: forced::Opens::open(&cfg.wal_dir.join("sealed-entries"))?,
             flow_board_posts: BTreeMap::new(),
             sitting: Sitting { at: vec![], keys: { let mut k: Vec<_> = (0..).zip(roster.iter().copied()).collect(); k.sort_unstable(); k } },
             dir: cfg.wal_dir.clone(),
@@ -2550,6 +2586,7 @@ impl NodeCore {
                 f.sign_with(key()?, &file.with_added_extension("signed"))?;
             }
         }
+        common.env.knows_windows(&common.seats.1, common.seats.0);
         common.sees_tables();
         common.restore();
         let (peer_id, of) = match cfg.role {
@@ -2685,6 +2722,9 @@ impl NodeCore {
                     }
                 });
                 out.extend(c.sits());
+                if matches!(self.of, Role::Sequencer(_) | Role::Committee(_)) {
+                    out.extend(c.see_to_sealed()?.into_iter().filter(|e| !matches!(e, NodeEffect::Send { to, .. } if *to == self.peer_id)));
+                }
                 out.extend(c.give_secrets());
                 out.extend(c.keep_windows().unwrap_or_else(|e| vec![alert("slot_windows", e)]));
                 Ok(out)
@@ -2771,6 +2811,12 @@ impl NodeCore {
             NodeIn::Net { msg: WireMsg::MemberKeys { registration_hex }, .. } => c.hear_keys(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::SlabKeys { registration_hex }, .. } => c.hear_slab(&registration_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::StepKey { word_hex }, .. } => c.hear_step(&word_hex).map(|()| vec![]),
+            NodeIn::Net { msg: WireMsg::WindowRoot { word_hex }, .. } => c.hear_window(&word_hex).map(|()| vec![]),
+            NodeIn::Net { from, msg: WireMsg::FetchWindowColumns { epoch, lacks } } => Ok(c.show_columns(from, epoch, &lacks)),
+            NodeIn::Net { msg: WireMsg::WindowColumns { epoch, columns }, .. } => c.hear_columns(epoch, columns).map(|()| vec![]),
+            NodeIn::Net { from, msg: WireMsg::WindowKey { epoch, window, key_hex } } => c.hear_window_key(from, (epoch, window), &key_hex).map(|()| vec![]),
+            NodeIn::Net { from, msg: WireMsg::FetchSealedEntry { index } } => Ok(c.show_sealed(from, index)),
+            NodeIn::Net { msg: WireMsg::SealedEntry { index, payload_hex }, .. } => c.hear_sealed(index, &payload_hex).map(|()| vec![]),
             NodeIn::Net { msg: WireMsg::FlowBoardPost { attempt_hex, post_wire_hex }, .. } => {
                 c.hear_flow_board(&attempt_hex, &post_wire_hex).map(|()| vec![])
             }
@@ -3044,6 +3090,7 @@ impl NodeCore {
                 Role::Sequencer(s) => s.fee_quote(c, bytes, trace_bits, tip, risk, sealed),
                 _ => Err("ask a producer for its prices".into()),
             },
+            RpcRequest::GetWindowColumns { window } => c.window_columns(window),
             RpcRequest::GetSlotColumns => match &self.of {
                 Role::Sequencer(s) => s.slot_columns(c),
                 _ => Err("the sequencer knows the next batch".into()),
@@ -3082,6 +3129,8 @@ impl NodeCore {
             "certified_unsettled": c.views.last_key_value().zip(c.l1.as_ref()).map(|(v, l)| (*v.0 + 1).saturating_sub(l.seq)),
             // What the crossings of private orders have put into the shielded account beyond its notes, and draw on.
             "flow_reserve": c.state().notes.as_ref().map(|n| n.reserve()).map(|[lamports, tokens]| json!({ "lamports": lamports.to_string(), "tokens": tokens.to_string() })),
+            // The sealed entries of L1's queue that nobody has opened yet, and how long the vault's keys for them last.
+            "sealed_entries": c.sealed_status(),
             "l1_seq": c.l1.as_ref().map(|l| l.seq), "l1_slot": c.l1_slot, "wal_records": self.wal.next_seq(), "wal_bytes": self.wal.bytes(), "disk_error": self.disk_trouble(), "disk_refuses": self.disk_trouble().is_some(),
             "chain": c.chain.as_ref().map(|k| {
                 let (s, slot) = (k.tip().summary, k.slot(c.l1_slot));

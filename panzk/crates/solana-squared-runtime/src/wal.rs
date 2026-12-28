@@ -164,6 +164,13 @@ pub enum WalRecord {
         tickets: Vec<(u32, u32)>,
         tickets_wire: Vec<u8>,
     },
+    /// Committee member's key of a window of L1's clock ([`crate::forced_windows`]), durably appended BEFORE it leaves the node. It is of the window and of no batch: entries of one window may be in
+    /// two batches, and both are opened with it.
+    WindowRelease {
+        epoch: u64,
+        window: u64,
+        key_wire: Vec<u8>,
+    },
     /// Tickets whose keys were given out, in runs of a slab from a first place to a last: in a log that was written anew, for all releases before it, those below the floor too. The
     /// keys are made from the member's secret again when it starts, and these are taken out of them.
     GgmTicketsUsed {
@@ -438,6 +445,12 @@ impl WalRecord {
                 put_bytes(&mut out, &tickets.iter().flat_map(|(slab, j)| [slab.to_le_bytes(), j.to_le_bytes()]).flatten().collect::<Vec<u8>>());
                 put_bytes(&mut out, tickets_wire);
             }
+            WalRecord::WindowRelease { epoch, window, key_wire } => {
+                out.push(26);
+                put_u64(&mut out, *epoch);
+                put_u64(&mut out, *window);
+                put_bytes(&mut out, key_wire);
+            }
             WalRecord::GgmTicketsUsed { runs } => {
                 out.push(14);
                 put_bytes(&mut out, &runs.iter().flat_map(|r| [r.0.to_le_bytes(), r.1.to_le_bytes(), r.2.to_le_bytes()]).flatten().collect::<Vec<u8>>());
@@ -571,6 +584,7 @@ impl WalRecord {
                 orders: take_hashes(&mut b)?,
                 share_wire: take_vec(&mut b)?,
             },
+            26 => WalRecord::WindowRelease { epoch: take_u64(&mut b)?, window: take_u64(&mut b)?, key_wire: take_vec(&mut b)? },
             13 => WalRecord::GgmTicketRelease {
                 log_seq: take_u64(&mut b)?,
                 batch_digest: take::<32>(&mut b)?,
@@ -717,6 +731,8 @@ pub struct ReplayState {
     /// Durable `SignsOnce` `FlowBatchShare` partial decryptions by `(log_seq, venue_id)`: `(batch_digest, share_wire)`.
     pub flow_share_releases: BTreeMap<(u64, [u8; 32]), ([u8; 32], Vec<u8>)>,
     /// Durable `SignsOnce` single-use GGM ticket releases by `log_seq`: `(batch_digest, tickets, tickets_wire)`.
+    /// This member's keys of windows of L1's clock, by epoch and window.
+    pub window_releases: BTreeMap<(u64, u64), Vec<u8>>,
     pub ggm_ticket_releases: BTreeMap<u64, ([u8; 32], Vec<(u32, u32)>, Vec<u8>)>,
     /// Every ticket whose keys were given out, by slab and place. A floor takes none of them away.
     pub ggm_used: BTreeSet<(u32, u32)>,
@@ -853,6 +869,9 @@ impl ReplayState {
                 if *log_seq >= self.committee_floor.0 {
                     self.ggm_ticket_releases.insert(*log_seq, (*batch_digest, tickets.clone(), tickets_wire.clone()));
                 }
+            }
+            WalRecord::WindowRelease { epoch, window, key_wire } => {
+                self.window_releases.entry((*epoch, *window)).or_insert_with(|| key_wire.clone());
             }
             WalRecord::GgmTicketsUsed { runs } => self.ggm_used.extend(runs.iter().flat_map(|&(slab, first, last)| (first..=last).map(move |j| (slab, j)))),
             WalRecord::FlowOrdersOpened { orders } => self.flow_opened.extend(orders),
@@ -1225,6 +1244,18 @@ impl Wal {
         self.append(&rec).map_err(|e| e.to_string())?;
         replay.apply(&rec);
         Ok(share_wire)
+    }
+
+    /// This member's key of `window` of `epoch`: the log's, or the one that `make` makes, which is in the log when this returns. Whoever asks again has the same, also after a restart between the two
+    /// (Lean `ForcedWindowLife.a_restart_between_the_log_and_the_word`).
+    pub fn record_window_release(&mut self, replay: &mut ReplayState, (epoch, window): (u64, u64), make: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+        if let Some(was) = replay.window_releases.get(&(epoch, window)) {
+            return Ok(was.clone());
+        }
+        let r = WalRecord::WindowRelease { epoch, window, key_wire: make()? };
+        self.append(&r).map_err(|e| e.to_string())?;
+        replay.apply(&r);
+        Ok(replay.window_releases[&(epoch, window)].clone())
     }
 
     /// `SignsOnce` WAL-before-release guard for single-use GGM ticket keys of unified-log `log_seq`.

@@ -77,12 +77,12 @@ fn cluster(dir: &Path, epoch_key_hash: [u8; 32], seal_window_log2: u8, circuit: 
         pool: false,
         producers: PLACES.to_vec(),
         custody: true,
-        seal_window_log2,
         execution: L1ExecutionKind::in_room("open"),
         ..KeygenOptions::new(dir.join("net"))
     })
     .unwrap();
     let m = &mut made.manifest;
+    m.forced_windows = None;
     m.lease_slots = 5;
     m.wind_slots = 120;
     m.unbond_slots = 3;
@@ -91,6 +91,7 @@ fn cluster(dir: &Path, epoch_key_hash: [u8; 32], seal_window_log2: u8, circuit: 
     p.escape_circuit = [0xE3; 32];
     p.force_window = 20;
     p.epoch_key_hash = epoch_key_hash;
+    p.seal_window_log2 = seal_window_log2;
     made
 }
 

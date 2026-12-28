@@ -39,6 +39,7 @@ use crate::inclusion::{Given, Heard, Lists};
 use crate::inputs::{Inputs, check_opened_part, sealed_part};
 use crate::l1_shown::Shown;
 use crate::quorum_seat::{self, Part, SeatKeys};
+use crate::forced_windows;
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tibe::{self, SignedEcho, SignedOmega, SignedZeta, TibeKeys, TibeMemberSecret};
@@ -151,6 +152,12 @@ pub(super) struct Seat {
     parts: BTreeMap<u64, Part>,
     /// When it last said its next one.
     step_ms: u64,
+    /// Its keys of the windows of L1's clock that sealed entries are of, by the epoch and the first slab of the range; the range whose are being made beside this; when it last looked at them; and
+    /// the first epoch whose secret of them may still be on its disk.
+    windows: BTreeMap<(u64, u32), forced_windows::Own>,
+    making_windows: Option<(u64, u32)>,
+    windows_ms: u64,
+    windows_forgot: u64,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
     clock: super::wish::Clock,
     calls: Vec<Call>,
@@ -278,7 +285,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, clock: Default::default(), calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, windows: BTreeMap::new(), making_windows: None, windows_ms: 0, windows_forgot: 0, clock: Default::default(), calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -389,7 +396,7 @@ impl Seat {
     fn job(&self, c: &Common, epoch: u64) -> KeyJob {
         let numbers = if c.terms.is_none() { 0..c.manifest.max_seqs_per_epoch } else { c.env.shares.numbers(epoch) };
         let roster = c.seats.1.roster(&c.env, epoch);
-        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, seals: c.terms.is_some(), slab: None, window: None }
+        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, seals: c.terms.is_some(), slab: None, window: None, forced: None }
     }
 
     /// Whether it has its seat in `epoch`, as far as it knows who has them.
@@ -419,6 +426,16 @@ impl Seat {
             // They are said at once.
             (self.making_slab, self.slabs_ms) = (false, 0);
             self.tickets.iter_mut().zip(&keys.slab).for_each(|(k, t)| k.put((**t).clone()));
+            return Ok(());
+        }
+        if let Some((first_slab, tree)) = &keys.forced {
+            (self.making_windows, self.windows_ms) = (None, 0);
+            let secret = self.windows_secret(c, keys.epoch);
+            // An epoch that was over before they were made has none any more.
+            if secret.exists() {
+                let own = forced_windows::Own::new(c.seats.1.roster(&c.env, keys.epoch), self.index, zeroize::Zeroizing::new(load_secret_32(&secret)?), tree.clone())?;
+                self.windows.insert((keys.epoch, *first_slab), own);
+            }
             return Ok(());
         }
         self.making = self.making.filter(|e| *e != keys.epoch);
@@ -497,6 +514,79 @@ impl Seat {
         let word = quorum_seat::NextKey::sign(&self.key, &c.env.instance, now + 1, self.index, &keys.vk(now + 1));
         let m = WireMsg::StepKey { word_hex: hex::encode(word.to_bytes()) };
         vec![if c.chain.is_some() { super::to_all(super::BroadcastTarget::AllProducers, m) } else { send(PeerId::Sequencer, m) }]
+    }
+
+    /// Where its secret of the windows of `epoch` is: the first epoch's beside its other keys, where the network was made.
+    fn windows_secret(&self, c: &Common, epoch: u64) -> PathBuf {
+        if epoch == 0 { forced_windows::first_secret(&self.first_secret) } else { forced_windows::secret_file(&c.dir, epoch) }
+    }
+
+    /// Have its keys of the windows that sealed entries are of: of every epoch of which entries may still be opened, and of the next one once the state says which windows those are. Say its
+    /// root of these until a batch has brought it, and make its columns of the windows that come. An epoch's secret goes when no entry of it can come any more or waits.
+    fn say_windows(&mut self, c: &mut Common) -> Result<Effects, String> {
+        if c.env.seated.is_none() || c.now_ms < self.windows_ms + 2 * c.retry_ms() {
+            return Ok(vec![]);
+        }
+        self.windows_ms = c.now_ms;
+        c.knows_newest();
+        let now = c.env.seated.as_ref().map_or(0, |s| s.shares.epoch_of(c.newest().seq));
+        let next = now + 1;
+        let state = c.newest_snapshot().clone();
+        // The vault may name an epoch's keys for longer than the ledger is in it.
+        let vault = c.l1.as_ref().map_or(0, |l| l.vault_epoch);
+        let keeps = |epoch: u64| epoch >= vault || state.seats.keeps_windows(epoch, now);
+        self.windows.retain(|at, _| keeps(at.0));
+        for epoch in (self.windows_forgot..now).filter(|e| !keeps(*e)) {
+            forget(&self.windows_secret(c, epoch)).map_err(|e| format!("the secret of the windows of epoch {epoch}: {e}"))?;
+        }
+        // What the log has of those opens nothing any more.
+        self.said.window_releases.retain(|at, _| keeps(at.0));
+        while self.windows_forgot < now && !keeps(self.windows_forgot) {
+            self.windows_forgot += 1;
+        }
+        let (me, key) = (self.index, self.key.verifying_key().to_bytes());
+        let seats = &c.newest().seats;
+        // The ranges of which others go by its keys, and the last one of the next epoch, of which it says them.
+        let mut wants: Vec<(u64, u32)> = c.env.windows.iter().filter(|w| *w.0 <= now)
+            .filter_map(|(e, k)| k.as_ref().map(|k| k.keys()).filter(|k| k.seats().any(|i| i == me as usize)).map(|k| (*e, k.first_slab))).collect();
+        let sits = seats.members(&c.env, next).get(me as usize) == Some(&key);
+        let last = seats.windows_of(next).next_back().map(|w| w.0).filter(|_| sits);
+        wants.extend(seats.windows_of(next).filter(|(first, of)| Some(*first) == last || of.contains_key(&me)).map(|(first, _)| (next, first)));
+        let mut out = vec![];
+        // Of an epoch that has begun it has the secret or no part.
+        let lacks = wants.iter().find(|at| !self.windows.contains_key(at) && (at.0 == next || self.windows_secret(c, at.0).exists()));
+        if let Some(&(epoch, first_slab)) = lacks.filter(|_| self.making_windows.is_none()) {
+            self.making_windows = Some((epoch, first_slab));
+            let job = KeyJob { roster: c.newest().seats.roster(&c.env, epoch), secret: self.windows_secret(c, epoch), forced: Some(first_slab), ..self.job(c, epoch) };
+            out.push(NodeEffect::MakeKeys(Box::new(job)));
+        }
+        if let Some((first, own)) = last.and_then(|first| Some((first, self.windows.get(&(next, first))?)))
+            && c.newest().seats.windows_of(next).next_back().is_some_and(|w| !w.1.contains_key(&me))
+        {
+            let word = forced_windows::WindowRoot::sign(&self.key, &c.newest().seats.roster(&c.env, next), me, first, own.root());
+            let m = WireMsg::WindowRoot { word_hex: hex::encode(word.to_bytes()) };
+            out.push(if c.chain.is_some() { super::to_all(super::BroadcastTarget::AllProducers, m) } else { send(PeerId::Sequencer, m) });
+        }
+        // Some at a time: the others ask for them.
+        const A_TIME: usize = 32;
+        let from = forced_windows::window_at(c.l1_slot);
+        let mut made = 0;
+        let shut: BTreeSet<(u64, u64)> = state.sealed.values().filter(|p| p.piece.is_none()).map(|p| p.at).collect();
+        for (epoch, keys) in c.env.windows.iter().filter(|w| *w.0 >= vault || shut.iter().any(|at| at.0 == *w.0)).filter_map(|(e, k)| Some((*e, k.as_ref()?))) {
+            let Some(own) = self.windows.get(&(epoch, keys.keys().first_slab)).filter(|_| c.l1_slot != 0 && keys.keys().seats().any(|i| i == me as usize)) else { continue };
+            // Those of entries that wait first: after everybody started again nobody else has them.
+            let waits = shut.iter().filter(|at| at.0 == epoch).map(|at| at.1);
+            for window in waits.chain(from..=from + forced_windows::AHEAD).filter(|w| keys.keys().covers(*w)) {
+                if made == A_TIME {
+                    break;
+                }
+                if !c.columns.has((epoch, window), me) {
+                    c.columns.put(keys, (epoch, window), &own.column(window)?);
+                    made += 1;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Have the secrets that its keys of tickets are made of: this epoch's, and the next one's once that is made.
@@ -611,6 +701,10 @@ impl Seat {
         for epoch in self.forgot..=now.epoch + 1 {
             handover::forget_generation(&self.secret_of(c, epoch)).map_err(|e| format!("the secret of epoch {epoch}: {e}"))?;
         }
+        self.windows.clear();
+        for epoch in self.windows_forgot..=now.epoch + 1 {
+            forget(&self.windows_secret(c, epoch)).map_err(|e| format!("the secret of the windows of epoch {epoch}: {e}"))?;
+        }
         if let Some(f) = &self.flow_file {
             forget(f).map_err(|e| format!("the share of the flow key: {e}"))?;
         }
@@ -626,6 +720,10 @@ impl Seat {
     }
 
     pub(super) fn window_signer(&self) -> &SigningKey { &self.key }
+
+    /// Its keys of windows that its log has.
+    #[cfg(test)]
+    pub(super) fn window_releases(&self) -> BTreeMap<(u64, u64), Vec<u8>> { self.said.window_releases.clone() }
 
     fn keep_windows(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(first) = c.slots.clone().filter(|_| self.members.contains_key(&c.com.roster.epoch)) else { return Ok(vec![]) };
@@ -684,6 +782,8 @@ impl Seat {
         out.extend(self.lacks_rounds.take().map(|e| super::alert("round_keys", format!("this member's precommits open nothing by themselves: {e}"))));
         out.extend(self.keep_terms(c)?);
         out.extend(self.say_step(c));
+        out.extend(self.say_windows(c).unwrap_or_else(|e| vec![super::alert("window_keys", e)]));
+        out.extend(self.give_windows(c, wal).unwrap_or_else(|e| vec![super::alert("window_keys", e)]));
         out.extend(self.keep_windows(c).unwrap_or_else(|e| vec![super::alert("slot_keys", e)]));
         // What is wrong with its tickets keeps it from no vote.
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
@@ -1209,7 +1309,7 @@ impl Seat {
         // The presence of arbitrary certificate bytes is not an exemption.
         // prevote verifies a prior quorum for this exact root on a reproposal.
         if batch.lane.round == lane.round {
-            let refused = self.check_lists(c, lane.seq, public)?;
+            let refused = self.check_lists(c, lane.seq, u64::from(lane.round), public)?;
             if !refused.is_empty() { return Ok(refused); }
         }
         let member = own(&mut self.members, c.com.roster.epoch)?;
@@ -1226,11 +1326,15 @@ impl Seat {
 
     /// A fresh ballot binds the list for its number. A prior quorum's
     /// value must remain available even if another list has arrived.
-    fn check_lists(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes) -> Result<Effects, String> {
+    fn check_lists(&mut self, c: &mut Common, seq: u64, round: u64, public: &PayloadBytes) -> Result<Effects, String> {
         if !self.lists.counts().contains_key(&seq) { return Ok(vec![]); }
         c.knows_newest();
         let p = self.public_part(public)?;
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|s| s.seq == seq)).cloned();
+        // One of L1's entries alone, after others got no votes: what is listed comes with the next ([`super::forced::BARE_FROM`]).
+        if round >= super::forced::BARE_FROM && p.items.is_empty() && !p.sealed() && pre.as_ref().is_some_and(|s| !s.sealed.is_empty()) {
+            return Ok(vec![]);
+        }
         if let Err(e) = self.lists.check(&mut c.env, pre.as_deref(), seq, &p) {
             let mut out = vec![super::alert("batch_not_voted", format!("inclusion list for {seq}: {e}"))];
             out.extend(self.lists.resend(seq).into_iter().map(|m| Self::to_makers(c, m)));
@@ -1295,6 +1399,9 @@ impl Seat {
         // A block that is on this member's chain was run before it came there ([`Common::runs`]), or a quorum has prevoted it.
         let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).filter(|_| c.chain.is_none()).cloned();
         if let Some(pre) = pre.as_deref() {
+            if !allow_before {
+                c.leaves_none_out(pre, &p)?;
+            }
             let lacks = check_unopened(&mut c.env, pre, &p)?;
             return Ok(if lacks.is_empty() { VoteCheck::Ready } else { VoteCheck::Missing(lacks) });
         }
@@ -1825,6 +1932,9 @@ impl Seat {
                 share_wire: share_wire.clone(),
             });
         }
+        for (&(epoch, window), key_wire) in &s.window_releases {
+            all.push(WalRecord::WindowRelease { epoch, window, key_wire: key_wire.clone() });
+        }
         if !s.ggm_used.is_empty() {
             all.push(WalRecord::GgmTicketsUsed { runs: crate::wal::runs_of(&s.ggm_used) });
         }
@@ -1881,6 +1991,33 @@ impl Seat {
             }
             _ => None,
         })
+    }
+
+    /// Give its key of every window that is due and of which an entry waits to be opened. The log has each before it leaves, and has it again after a restart, so the others get the same whenever they get
+    /// it. A member that has no keys of the epoch gives none.
+    fn give_windows(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
+        let shut: BTreeSet<_> = c.newest().sealed.values().filter(|p| p.piece.is_none()).map(|p| p.at).collect();
+        let mut out = vec![];
+        for at in shut {
+            let was = self.said.window_releases.get(&at).cloned();
+            let new = was.is_none();
+            let wire = if let Some(was) = was {
+                was
+            } else {
+                let own = c.env.windows.get(&at.0).and_then(|k| k.as_ref()).and_then(|k| self.windows.get(&(at.0, k.keys().first_slab)));
+                let Some(own) = own.filter(|_| c.is_due(at)) else { continue };
+                wal.record_window_release(&mut self.said, at, || own.release(at.1).map(|k| tickets::encode_releases(&[k])))?
+            };
+            for k in tickets::decode_releases(&wire).ok_or("a window's key in the log that does not read")? {
+                c.has_window_key(at, k);
+            }
+            if new {
+                out.extend(c.tell_keys_of(at));
+            }
+        }
+        out.extend(c.tell_owed());
+        out.extend(c.tell_window_keys());
+        Ok(out)
     }
 
     /// Forward the checked signatures even on a vault that cannot slash

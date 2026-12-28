@@ -109,20 +109,21 @@ in lower-case hex, amounts and sequence numbers are bigint.
   `vault.escapeFrozen(receipt, destination?)` pays the item in an already verified decider receipt.
   Both operations freeze the vault if still live.
 
-For automatic fallback, include `l1EpochKey` in the network settings before the sequencer
-goes offline. This is the hex of the full `SSQWKEY1` preimage used by `l1_window_key_hash`:
-the eight-byte tag `"SSQWKEY1"`, epoch, threshold, seat count (little-endian u64), `tickets_log2`
-and `slabs_log2` (1 byte each), `first_slab` (little-endian u64), 32-byte committee seed, and
-one 32-byte window-tree root per seat. Refresh it after key rotation. The wallet requires a timed
-vault (`seal_window_log2` in `1..=8`), checks the epoch and key hash against Solana, authenticates
-the window's seat columns against the committed roots, and seals with `seal_l1_window_ticket`
-bound to `window = slot >> seal_window_log2`, the epoch, the vault, and the 112-byte entry header.
+A message can go to the vault's inbox when the sequencer refuses it. It is sealed, so nobody reads it before its
+place in the inbox is fixed. The wallet asks the members' nodes (`members` in the network, from `/network`) for
+the keys of the vault's epoch and the members' columns of the window (`GET /forced-windows?window=N`), and checks
+both against the hash that Solana has. It seals to a window of 64 slots that begins 86 to 138 slots ahead, asks for
+the approval, and sends when the window begins. The transaction's blockhash is dead before the window is over. An
+owner who takes longer is asked again for a later window.
 
-If submission fails, a public pool order or signed ledger message that fits within the vault's
-window-ticket payload budget (up to 1,664 bytes for a 4-seat committee, `3,584 - overhead`)
-can go to the inbox with a separate approval for rent and fees. The L1 payer is public.
-`vault.force(bytes, columns, key?, slot?)` accepts a signed action in the node's JSON format or a
+A member's column counts when so many members show it that one of them is honest. The sequencer is not asked.
+
+An entry holds 1,664 bytes with four members, and a one-time signature alone has 4,440. So a longer message goes in up to
+eight entries of one window, and the ledger runs it when it has them all. The wallet's withdrawal takes four. Each needs
+an approval for its rent, which comes back, and its fee. The address that pays on Solana is public.
+`vault.force(message)` accepts a signed action (`inParts(json)` in the node's JSON format) or a
 serialized `SealedPayload`. The V1 transaction needs a cluster that accepts large packets.
+`ledger.withdraw(lamports, address, {})` signs a withdrawal and sends it this way.
 Keep the returned `inboxSeq`, `inbox` and `signature` until the ledger processes the entry.
 A confirmed enqueue alone says nothing about the action's execution.
 

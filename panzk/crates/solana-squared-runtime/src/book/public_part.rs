@@ -40,6 +40,16 @@ pub struct PublicPart {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(deserialize_with = "crate::wire::legacy_words")]
     pub step_keys: Vec<HexBytes>,
+    /// Members' words of their keys of the next epoch's forced windows ([`WindowRoot`](crate::forced_windows::WindowRoot) in hex).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub window_roots: Vec<HexBytes>,
+    /// L1's slot that each sealed entry of its queue which the batch takes in was posted in, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_slots: Vec<u64>,
+    /// The windows whose sealed entries the batch opens, of those that the state before it has, in the windows' order. What they hold runs first in the batch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<crate::forced_windows::WindowOpening>,
     /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets_given: Option<(u32, u32)>,
@@ -119,6 +129,12 @@ pub(crate) struct PublicView<'a, Items> {
     slot_window: &'a Option<crate::slots::windows::Plan>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     step_keys: &'a Vec<HexBytes>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    window_roots: &'a Vec<HexBytes>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sealed_slots: &'a Vec<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    windows: &'a Vec<crate::forced_windows::WindowOpening>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tickets_given: Option<(u32, u32)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +172,7 @@ impl<Items: Serialize> PublicView<'_, Items> {
         cap = cap.saturating_add(hex_slice(self.seats));
         cap = cap.saturating_add(hex_slice(self.slabs));
         cap = cap.saturating_add(hex_slice(self.step_keys));
+        cap = cap.saturating_add(hex_slice(self.window_roots));
         cap = cap.saturating_add(self.tables.iter().fold(0usize, |acc, (_, b)| acc.saturating_add(b.hex_len().saturating_add(24))));
         cap = cap.saturating_add(hex_slice(self.flow_shares_hex));
         if let Some(c) = self.flow_clearing_hex {
@@ -165,6 +182,8 @@ impl<Items: Serialize> PublicView<'_, Items> {
             cap = cap.saturating_add(p.hex_len().saturating_add(32));
         }
         cap = cap.saturating_add(hex_slice(self.opened_ggm_hex));
+        cap = cap.saturating_add(self.sealed_slots.len().saturating_mul(24));
+        cap = cap.saturating_add(self.windows.iter().map(|w| w.by_hex.hex_len() + 128 + w.entries.iter().map(|e| e.1.hex_len() + 32).sum::<usize>()).sum());
         cap = cap.saturating_add(hex_slice(self.flow_board));
         cap = cap.saturating_add(self.silent_words.iter().fold(0usize, |acc, (_, s)| acc.saturating_add(s.hex_len().saturating_add(16))));
         if self.epoch_key_descriptor.is_some() {
@@ -280,11 +299,11 @@ impl PublicPart {
 
     pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
         let Self {
-            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
+            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, slot_window, step_keys, window_roots, sealed_slots, windows, tickets_given, tickets_without, silent_words, tables, flow_items, open_tickets,
             flow_shares_hex, flow_clearing_hex, flow_paid_hex, opened_ggm_hex, flow_board, epoch_key_descriptor, consumed_inbox,
         } = self;
         PublicView {
-            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
+            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys, window_roots, sealed_slots, windows,
             tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_ref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex, flow_board,
             epoch_key_descriptor: epoch_key_descriptor.as_ref(), consumed_inbox,
         }

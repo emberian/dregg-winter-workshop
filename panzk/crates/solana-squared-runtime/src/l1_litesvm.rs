@@ -830,4 +830,9 @@ async fn respond(rpc: Arc<LiteSvmRpc>, request: Request<Incoming>) -> Result<Res
         },
         _ => text(StatusCode::METHOD_NOT_ALLOWED, "POST a JSON-RPC request"),
     })
+}/// The slot that a Solana in memory begins in, which is not zero.
+pub fn first_slot() -> u64 {
+    litesvm::LiteSVM::new().get_sysvar::<solana_clock::Clock>().slot
 }
+
+

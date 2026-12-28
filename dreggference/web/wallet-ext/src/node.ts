@@ -9,6 +9,8 @@ import { encode, hex } from "./wire.ts";
 /** For how many slots after the next one a one-time key signs. A batch is a slot. Whichever batch up to the last of them takes the action, one key signed it once: so what waited at the
  *  door, or missed its batch, is sent again as it is (`GOOD_FOR` in the node's journey.rs). */
 export const SIGNED_FOR = 64n;
+/** The same of what goes through Solana's queue: a window that comes, one that ends, Solana's finality, and the members' keys. */
+export const FORCED_FOR = 2_000n;
 /** How long a node may take: an action is answered when its batch is certified. */
 const LOOK = 20_000, ACT = 300_000;
 
@@ -460,6 +462,7 @@ export class Changed extends Error {}
 
 export type MarketStanding = { address: string; account: NodeAccount | null; notes: Record<string, unknown> };
 
+export type ForcedWindow = { epoch: string; slot: string; window: string; key: string; columns: { member: number; key: string; path: string }[] };
 /** A Solana program that somebody deployed on the ledger. `lacks`: the syscalls of Solana that it has in it and the ledger does not answer. */
 export type Deployment = { address_hex: string; name_hex: string; bytes: number; version: number; lacks: string[]; lamports: string };
 /** `calls`: whether the proof of a batch takes calls. */
@@ -507,6 +510,8 @@ export class Node {
   syncBucketsTable(epoch: string): Promise<Uint8Array> { return this.octets("/sync/buckets/table/" + encodeURIComponent(epoch)); }
   syncBucketsVpir(epoch: string, query: Uint8Array): Promise<Uint8Array> { return this.octets("/sync/buckets/vpir/" + encodeURIComponent(epoch), query); }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
+  /** What an entry of Solana's queue that is posted in `window` is sealed to. Any member has it, and the vault has the key's hash. */
+  forcedWindow(window: bigint): Promise<ForcedWindow> { return this.#ask("/forced-windows?window=" + window); }
   status(): Promise<NodeStatus> { return this.#ask("/status"); }
   /** Light-client verified account opening (served by both full nodes and `solana-squared follow --serve`). */
   lightAccount(addressHex: string): Promise<NodeAccount> { return this.#ask("/light/account/" + encodeURIComponent(addressHex)); }

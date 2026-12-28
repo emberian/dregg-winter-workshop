@@ -150,7 +150,6 @@ mod tests {
         let programs = m.custody.as_mut().unwrap();
         programs.batch_circuit = [0x61; 32];
         programs.escape_circuit = [0x62; 32];
-        programs.epoch_key_hash = [0x63; 32];
         let key = |name: &str| load_solana_keypair(made.keys_dir.join(name)).unwrap();
         let verifier = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so")).unwrap();
         let l1 = InMemoryLiteSvmL1::open_with_verifier(

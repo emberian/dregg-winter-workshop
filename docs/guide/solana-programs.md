@@ -133,6 +133,25 @@ cargo test --locked -p solana-squared-node --features last-proof \
 
 **A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind, and no command opens one: it is a library (`solana_squared::mempool`) and its tests.
 
+### Sealed entries of the queue
+
+On `vault_node.so` an entry of kind 3 is sealed: nobody reads it before its place in the queue is fixed. It holds an action as it goes to `/submit`, up to 1,664 bytes of it where four members open it.
+
+* **The payload** is `window` (8 bytes), the vault's epoch (8 bytes) and the envelope. The window is that of the slot in which the entry lands, `slot / 64`. Solana does not check it. An entry that names another window holds nothing.
+* **The keys** are the members', one a window. The vault holds their hash for its epoch and takes the next epoch's with each hand-over. `GET /forced-windows?window=<n>` at any member's node shows the keys and the members' columns of a window ([the interface](http-api.md)).
+* **Seal to every member whose column enough members show.** With four members that is two of them, so that one is honest and has handed it on. An entry that leaves out a member that answers waits for one that may not.
+* **A longer message** goes in up to eight entries of one window. Each holds `SSQPIECE`, the Keccak-256 of `SSQPIECE` and the message (32 bytes), which piece it is and of how many (a byte each), and its bytes. The ledger reads the message when it has all of them. A one-time signature alone has 4,440 bytes. A message that begins with `SSQPARTS` is in parts, each a kind (`0` text, `1` bytes that the text has in hex), a length (two bytes) and its bytes.
+* **What happens to it.** The next batch takes the entry in, still shut, and nothing behind it waits. When its window is over on Solana's finalized clock, and the ledger has every sealed entry of it, each member gives its key of the window. The next batch brings the keys and begins with what they open. Members vote for no batch that has anybody's action in it and leaves those entries shut, so whoever makes batches cannot read one and get before it. Only an entry that a batch has no room for, behind older ones, can be read by the members before the batch that runs it.
+* **What does nothing.** Bytes that hold nothing are dropped with the keys. An action that the ledger refuses does nothing. A batch opens the oldest entries first, and leaves shut what it has no room for: the next one opens that. An action that fits no batch does nothing. A treasury's payment does not go this way. An entry that nobody can open is void ten minutes after the queue's lease. The rent of the record goes back as for every other entry.
+
+A member that has been away for longer than three and a half hours has shown nobody its columns of now, and entries are sealed to the others. In an epoch in which fewer members registered their keys than open an entry, the vault holds zero for the hash and nobody can seal one. The keys of an epoch are for some ten to nineteen days: `windows_left` in `/status` (`sealed_entries`) says for how many windows of 64 slots they still are, and an epoch that lasts longer takes no sealed entry until the next.
+
+An action that fails still shows what it held: the keys of a window open all of it at once. Its place in the queue is fixed by then.
+
+An entry that is sealed to a member that is silent, and leaves out one that answers, can be opened by nobody. The network waits five seconds for the member that is silent, once, and for nobody that did not answer in the pause before.
+
+The older vault program takes no sealed entry.
+
 ## Be called from the ledger
 
 An exit can be a call. `INVOKE` makes it once, signed by the address `[SSQCALLR, vault, account]` for the account below that asked. Check that signer: only that account can have used it. A call that your program refuses has not happened and waits.

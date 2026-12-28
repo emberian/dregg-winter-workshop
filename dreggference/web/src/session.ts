@@ -417,6 +417,9 @@ export function createSession(chain: Chain) {
     } finally { if (l === ledger) setRegistering(undefined); }
   }
 
+  /** Whether an action can go through Solana's queue here. */
+  const forces = () => mine().forces();
+
   /** Where a Solana account is. It takes no wallet. */
   async function crossing(address: string): Promise<Crossing> {
     const network = chain.network();
@@ -511,7 +514,7 @@ export function createSession(chain: Chain) {
     passkeys, waits,
     /** Whether a passkey makes the wallet's keys, so that there is no recovery code. */
     ofPasskey: async () => (await keeper?.ofPasskey())?.makes === true,
-    registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana,
+    registering, openAccount, credentials, asset, crossing, forces, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana,
     refresh: (force?: boolean) => force === true ? again() : refresh(),
     refreshLinks,
     watchLinks(read: () => LinkCheck): () => void {
