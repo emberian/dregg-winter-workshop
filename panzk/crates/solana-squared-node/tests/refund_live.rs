@@ -291,7 +291,28 @@ fn paid_nonzero_call_refunds_once_and_the_queue_continues() {
     assert_eq!(l1.unclaimed(outbox, 2).unwrap(), [0]);
     let leaf = ExitLeaf { mint: [0; 32], decimals: 0, amount: PAID, recipient: refund, call_hash: [0; 32] };
     let prior = l1.balance(&refund).unwrap();
-    l1.claim_exit(outbox, &[leaf], 0, None).unwrap();
+    // A caller has the confirmed inbox number, not the batch or outbox.
+    // Find the unpaid exit without a key, then use the ordinary claim CLI.
+    let manifest = net.0.dir.join("network.toml");
+    let lookup = |n: u64| {
+        let status = Command::new(BIN).args(["message", "status", "--network"]).arg(&manifest)
+            .args(["--entry", &n.to_string(), "--refund"]).output().unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        let mut v: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(v["status"], "settled");
+        v.get_mut("open_refund").unwrap().take()
+    };
+    assert_eq!(lookup(entry - 1), Value::Null);
+    let found = lookup(entry);
+    assert_eq!(found, json!({
+        "batch": seq, "outbox": outbox, "index": 0, "lamports": PAID,
+        "recipient": Pubkey::new_from_array(refund).to_string(),
+    }));
+    let claim = Command::new(BIN).args(["claim", "--manifest"]).arg(&manifest)
+        .arg("--payer-key").arg(net.0.dir.join("keys/payer.key"))
+        .args(["--seq", &found["batch"].to_string()]).output().unwrap();
+    assert!(claim.status.success(), "{}", String::from_utf8_lossy(&claim.stderr));
+    assert_eq!(lookup(entry), Value::Null);
     assert_eq!(l1.balance(&refund).unwrap(), prior + PAID);
     assert_eq!(l1.balance(&other).unwrap(), untouched);
     assert!(l1.unclaimed(outbox, 1).unwrap().is_empty());

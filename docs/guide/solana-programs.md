@@ -128,7 +128,7 @@ The node provides these reads over HTTP.
 
 **What happens to it.** The batch maker and each committee member run the message. For a program installed after genesis the prover also gets the file and an opening under the batch's initial root. It checks the deployed program, repeats the run and compares the result with the batch's claim. The vault checks the last proof over the batch and its execution proofs. If a prover stops, another can take the job when its lease expires.
 
-**Which programs can I call?** You can call a program named in the manifest, or [a program deployed later](#deploy-a-program-on-the-ledger) when the node advertises `queuedCalls`. The proof covers one signer and one instruction, an sBPF version 0 or 3 program, a successful return and no calls into other programs. The node checks whether both the ledger step and the execution fit. Earlier queue entries can still change the accounts before yours runs.
+**Which programs can I call?** You can call a program named in the manifest, or [a program deployed later](#deploy-a-program-on-the-ledger) when the node advertises `queuedCalls`. The proof of a successful call covers one signer and one instruction, an sBPF version 0 or 3 program, and no calls into other programs. The node checks whether both the ledger step and the execution fit. Earlier queue entries can still change the accounts before yours runs.
 
 **Try the whole path.** The following test starts a local network, deposits funds, posts three calls from two users and stops a prover while its proof is in progress. The other prover completes settlement. The test checks both account openings against the same state root read from the vault. The two counters must end at 7 and 9.
 
@@ -137,6 +137,26 @@ scripts/emit-all solift/last-proof-custody-span solift/vault-node panzk/crossing
   solift/stake solift/vault-trampoline panzk/solana-squared-sbpf-evidence panzk/fold-keys
 DSIG_PIN=0 cargo test --locked -p solana-squared-node --test programs_live -- \
   --ignored --exact two_users_count_and_the_vault_settles_it --nocapture
+```
+
+### Find and collect a refund
+
+The CLI checks a call before signing and refuses a failing preview. An earlier entry can still change the result, and a signer can also post directly. On a local proof network the node can refund a paid call when it proves that one instruction returned a nonzero code. The instruction must use only the payer's existing plain System wallet and a program named at genesis. The execution must fit the proof, call no other program and leave its input buffer unchanged. A host error, an unsupported instruction or a missing proof is insufficient.
+
+The batch advances the queue and creates a return (`BACK`) for the full posted amount at the designated refund address. The ledger keeps no fee or account writes from that call. Solana transaction fees are separate.
+
+Use the entry number you saved. This read needs Solana RPC and a node with the batch history. It requires no signing key.
+
+```sh
+solana-squared message status --network net/network.toml --entry <entry> --refund
+```
+
+An `open_refund` shows the recipient, lamports, batch number, outbox and payment index. The node identifies which entry the batch returned. Use a node you trust for that association. The CLI checks the payment against the vault's outbox and checks that it remains unclaimed. A null result only means the lookup found no outstanding refund. The entry may still be waiting, or someone may already have claimed it.
+
+To pay the outstanding exits, use `open_refund.batch` as `--seq`. One proof can settle several batches together. The command attempts all unclaimed exits in that settlement and uses the recorded destinations. The key below pays the Solana fees. A small refund can wait until the recipient has enough lamports to keep its account open.
+
+```sh
+solana-squared claim --manifest net/network.toml --payer-key me.key --seq <batch>
 ```
 
 ### What can stop it

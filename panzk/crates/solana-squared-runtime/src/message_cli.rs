@@ -51,6 +51,9 @@ pub enum Operation {
         at: At,
         #[arg(long)]
         entry: u64,
+        /// Look for a native refund still open in the custody outbox. Requires batch history and Solana RPC.
+        #[arg(long)]
+        refund: bool,
     },
 }
 
@@ -93,6 +96,68 @@ fn wait(desk: &Desk, entry: u64, seconds: u64) -> Result<Value, String> {
     }
 }
 
+/// First batch whose exclusive inbox cursor passed this entry. Several
+/// batches may have identical cursors, or one proof may cover many batches.
+fn batch_of(entry: u64, last: u64, mut through: impl FnMut(u64) -> Result<u64, String>) -> Result<u64, String> {
+    let (mut low, mut high) = (0, last);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if through(mid)? > entry { high = mid } else { low = mid + 1 }
+    }
+    if through(low)? <= entry {
+        return Err(format!("this node has no batch for entry {entry} yet"));
+    }
+    Ok(low)
+}
+
+/// The node supplies the BACK tag and entry number. Solana's outbox binds
+/// the native payment and its position, and records whether it is still due.
+/// A closed outbox has no payment left to show.
+fn open_refund(m: &NetworkManifest, node: &str, desk: &Desk, entry: u64) -> Result<Option<Value>, String> {
+    use dsig_solana_wire::ledger_run::BACK;
+    if !m.execution.custody_span() {
+        return Err("refund lookup needs a proof custody span".into());
+    }
+    let l1 = SolanaRpcL1Client::from_manifest(m, None, None)?;
+    let head = l1.head()?;
+    if entry >= head.consumed { return Ok(None); }
+    let vault = m.vault_address()?;
+    let read = |seq| {
+        let (header, exits, _) = crate::ops::paid_by(node, seq)?;
+        if header.instance != vault || header.seq != seq {
+            return Err("a header of another batch or vault".to_string());
+        }
+        Ok((header, exits))
+    };
+    let last = num(&desk.ask("/status", None)?, "certified_seq")?;
+    let seq = batch_of(entry, last, |n| Ok(read(n)?.0.inbox))?;
+    let Some(payout) = l1.settled_with(seq, read)? else { return Ok(None) };
+    let mut matches = payout.own.clone().filter(|&i| {
+        let x = &payout.exits[i];
+        x.kind == BACK && x.data == [entry, 0, 0, 0]
+    });
+    let Some(i) = matches.next() else { return Ok(None) };
+    if matches.next().is_some() { return Err("more than one return for the same entry".into()); }
+    if !l1.unclaimed(payout.outbox, payout.exits.len())?.contains(&i) { return Ok(None); }
+    let exit = &payout.exits[i];
+    Ok(Some(json!({
+        "batch": seq, "outbox": payout.outbox, "index": i, "lamports": exit.amount,
+        "recipient": Pubkey::new_from_array(exit.recipient).to_string(),
+    })))
+}
+
+#[test]
+fn refund_batch_uses_the_first_strictly_larger_cursor() {
+    let cursors = [0, 0, 2, 2, 2, 3, 3, 7];
+    let find = |entry| batch_of(entry, 7, |n| Ok(cursors[n as usize]));
+    for (entry, seq) in [2, 2, 5, 7, 7, 7, 7].into_iter().enumerate() {
+        assert_eq!(find(entry as u64), Ok(seq));
+    }
+    assert!(find(7).is_err());
+    assert_eq!(batch_of(0, 0, |_| Ok(2)), Ok(0));
+    assert!(batch_of(0, 7, |_| Err("missing history".into())).is_err());
+}
+
 pub fn run(what: Operation) -> Result<(), String> {
     match what {
         Operation::Call { at, key_file, program, accounts, data, lamports, dry_run, wait: seconds } => {
@@ -116,8 +181,16 @@ pub fn run(what: Operation) -> Result<(), String> {
             println!("{}", json!({ "entry": num(&status, "entry")?, "status": text(&status, "status")?, "units": would["units"], "message_hex": hex::encode(&bytes) }));
             Ok(())
         }
-        Operation::Status { at, entry } => {
-            println!("{}", Desk::new(&at)?.ask(&format!("/messages/{entry}"), None)?);
+        Operation::Status { at, entry, refund } => {
+            let m = NetworkManifest::load(&at.network)?;
+            let desk = Desk::from_manifest(&m, at.node.as_deref())?;
+            let mut v = desk.ask(&format!("/messages/{entry}"), None)?;
+            if refund {
+                if num(&v, "entry")? != entry { return Err("another inbox entry".into()); }
+                let node = at.node.as_deref().unwrap_or(&m.light_client_url).trim_end_matches('/');
+                v["open_refund"] = json!(open_refund(&m, node, &desk, entry)?);
+            }
+            println!("{v}");
             Ok(())
         }
     }
