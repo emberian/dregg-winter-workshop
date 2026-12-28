@@ -51,7 +51,7 @@ private theorem data_byte (mem : Heap) (c : Word) (k : Nat) :
   · rw [ite_eq_left (by omega)]
     rfl
   split
-  · rw [inputByte_mask _ _ _ (by omega)]
+  · rw [inputByte_mask _ _ _]
     split <;> split <;> first | rfl | omega
   · rw [inputByte_zero, ite_eq_right (by omega)]
 

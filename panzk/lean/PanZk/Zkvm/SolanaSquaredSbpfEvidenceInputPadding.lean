@@ -35,8 +35,7 @@ private theorem bytesOf {c mark ret : Word} {h : Holding} {came after : Bool}
 theorem AccountSequence.padding (s : AccountSequence H Q mem Program Curve p keyPtr rows) :
     InputPadding mem p := by
   intro a ha
-  obtain ⟨r, hr, rfl⟩ := s.lookup ha
-  have valid := s.valid r hr
+  obtain ⟨r, _, rfl, valid⟩ := s.lookupValid ha
   obtain ⟨cells, l, l'⟩ := valid.fields
   obtain ⟨_, _, _, _, access, data, _⟩ := valid
   obtain ⟨ret, before, _, after, _⟩ := data.digests

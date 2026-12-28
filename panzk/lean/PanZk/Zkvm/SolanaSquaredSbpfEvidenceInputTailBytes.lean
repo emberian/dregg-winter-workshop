@@ -12,7 +12,7 @@ open PanZk.Zkvm.SolanaSquared.Book
 
 set_option autoImplicit false
 
-theorem inputByte_mask (x len : Word) (k : Nat) (hk : k < 8) :
+theorem inputByte_mask (x len : Word) (k : Nat) :
     inputByte (x &&& (byteShlSpec 1#64 len - 1#64)) k =
       if k < len.toNat % 8 then inputByte x k else 0#8 := by
   have mask : (byteShlSpec 1#64 len - 1#64).toNat = 2^(len.toNat % 8 * 8) - 1 :=
@@ -95,7 +95,7 @@ theorem tailWord_inRange (mem : Heap) (msg dataAt len : Word) (key : Dg) (j k : 
     simp only [offset, data, show 8*j < len.toNat by omega, ↓reduceIte, BitVec.xor_zero]
     split
     · exact read
-    · rw [inputByte_mask _ _ k hk, ite_eq_left (by omega)]
+    · rw [inputByte_mask _ _ k, ite_eq_left (by omega)]
       exact read
   · simp only [data, ↓reduceIte]
     have zero : inputByte (if 8*j < len.toNat then
@@ -105,7 +105,7 @@ theorem tailWord_inRange (mem : Heap) (msg dataAt len : Word) (key : Dg) (j k : 
       split
       · split
         · omega
-        rw [inputByte_mask _ _ k hk, ite_eq_right (by omega)]
+        rw [inputByte_mask _ _ k, ite_eq_right (by omega)]
       · exact inputByte_zero k
     rw [zero, BitVec.zero_xor]
 

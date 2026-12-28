@@ -77,19 +77,28 @@ theorem DataBlockOk.oldBytes {c left cs ret} (run : DataBlockOk mem c left cs re
     rw [BitVec.getLsbD_and,show (3#64).getLsbD 0 = true by rfl,Bool.and_true] at ih
     exact ih
 
+/-- The six initial cells are checked in either branch of the head call.
+Only the remaining bytes can require a continuation. -/
+theorem DataHeadOk.checkedColumn {c bits cs ret} (run : DataHeadOk mem c bits cs ret)
+    (q : Nat) (hq : q ∈ List.range 6) :
+    columnSafe mem (bits.getLsbD 0) (c + 11#64) (dataField mem c bits 10 + 8#64)
+      ((mem (c + 10#64)).1 + 8#64) (byteShlSpec 1#64 (dataField mem c bits 10)) q := by
+  cases run with
+  | finish step _ | more step _ => exact step.safe q hq
+
 theorem DataHeadOk.oldBytes {c bits cs ret} (run : DataHeadOk mem c bits cs ret) :
     OldBytes mem (c + 11#64) (bits.getLsbD 0) (dataField mem c bits 10 + 8#64)
       ((mem (c + 10#64)).1 + 8#64) (byteShlSpec 1#64 (dataField mem c bits 10)) := by
+  refine oldBytes_part (by decide : 6 ≤ 17) run.checkedColumn ?_
   cases run with
   | @finish _ _ _ st spill count _ step out =>
-    refine oldBytes_part (by decide : 6 ≤ 17) step.safe ?_
     have h := step.lastEq.symm
     rw [decide_eq_true_eq] at h
     intro lo j active
     rw [BitVec.toNat_sub,w64,BitVec.toNat_ofNat] at active
     split at h <;> omega
   | @more _ _ _ st spill count _ step next =>
-    refine oldBytes_part (by decide : 6 ≤ 17) step.safe fun _ => ?_
+    intro _
     have len := step.length
     have ih := next.oldBytes
     rw [MlDsaBook.getD_append_r (by omega), MlDsaBook.getD_append_r (by omega),
@@ -102,6 +111,6 @@ theorem DataHeadOk.oldBytes {c bits cs ret} (run : DataHeadOk mem c bits cs ret)
     rw [BitVec.add_assoc,← hflags]
     exact ih
 
-#assert_std_axioms DataBlockOk.oldBytes DataHeadOk.oldBytes
+#assert_std_axioms DataBlockOk.oldBytes DataHeadOk.checkedColumn DataHeadOk.oldBytes
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence

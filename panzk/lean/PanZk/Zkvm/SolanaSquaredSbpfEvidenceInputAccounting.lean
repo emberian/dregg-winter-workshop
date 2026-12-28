@@ -23,6 +23,14 @@ theorem AccountSequence.lookup (s : AccountSequence H Q mem Program Curve p keyP
   obtain ⟨r, hr, eq⟩ := List.mem_map.mp h
   exact ⟨r, hr, BitVec.eq_of_toNat_eq eq⟩
 
+/-- Lookup in the checked account walk returns the row at the requested
+message index together with the evidence for those very cells and images. -/
+theorem AccountSequence.lookupValid (s : AccountSequence H Q mem Program Curve p keyPtr rows)
+    {a : Word} (ha : a.toNat < (keyCount mem (inputMsg mem p)).toNat) :
+    ∃ r ∈ rows, r.view.i = a ∧ r.Valid H Q mem Program Curve p keyPtr := by
+  obtain ⟨r, hr, index⟩ := s.lookup ha
+  exact ⟨r, hr, index, s.valid r hr⟩
+
 theorem AccountRow.Valid.fields {r : AccountRow} (rd : r.Valid H Q mem Program Curve p keyPtr) :
     r.view.cells = cellsAtKey mem p r.view.i ∧
     r.view.len = (cellLengths mem r.view.cells).1 ∧
@@ -36,8 +44,7 @@ theorem AccountRow.Valid.fields {r : AccountRow} (rd : r.Valid H Q mem Program C
 theorem AccountSequence.sizes (s : AccountSequence H Q mem Program Curve p keyPtr rows) :
     InputSizes mem p := by
   intro a ha
-  obtain ⟨r, hr, rfl⟩ := s.lookup ha
-  have valid := s.valid r hr
+  obtain ⟨r, _, rfl, valid⟩ := s.lookupValid ha
   obtain ⟨cells, l, l'⟩ := valid.fields
   obtain ⟨_, _, _, _, access, _⟩ := valid
   dsimp only
@@ -74,7 +81,8 @@ theorem AccountSequence.coverage {base end_ lastWords len dict n changes machine
   rw [s.differences_eq, count]
   rfl
 
-#assert_std_axioms AccountSequence.lookup AccountSequence.sizes AccountSequence.differences_eq
+#assert_std_axioms AccountSequence.lookup AccountSequence.lookupValid
+  AccountSequence.sizes AccountSequence.differences_eq
   AccountSequence.coverage
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
