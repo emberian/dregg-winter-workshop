@@ -9,6 +9,13 @@
 //! the child's unified segment are tied to the absorbed header words by
 //! `Dsig.Sheetpan.Header.template`, and the prior-claim cells to the Keccak
 //! and lookup cells by `standard_claims::prepare_link`.
+//!
+//! Which slots the child's transcript is replayed into, and in which order
+//! they are absorbed and drawn, is `Dsig.Sheetpan.UnifiedSchedC.run`, the
+//! Lean program compiled into this crate (`build.rs`): [`record_dynamic`]
+//! runs it and supplies its one operation, `us_step`.
+//! `Dsig.Sheetpan.UnifiedSched.kinds_run`: its order is the compiled
+//! verifier's (`Dsig.Verifier.UnifiedC.dynK`).
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
 use crate::gadgets::{fill_sumcheck_deg2, fill_sumcheck_deg3, fill_sumcheck_deg4_monomial};
 use crate::lean_piece::{deg2_chain, deg3_chain, deg4_chain, zero_claim};
@@ -38,7 +45,6 @@ const OUTER_END: usize = 288;
 const FFT: usize = 320;
 const SCRATCH: usize = 384;
 pub(super) const INNER: usize = 448;
-const FREE: usize = 480 * 8;
 
 /// Segment-relative BinExt slot numbers, with eight u64 words per slot.
 #[derive(Default)]
@@ -120,14 +126,66 @@ pub fn dummy(child_spec: &UnifiedStepSpec, dim: usize) -> Result<UnifiedStepProo
     })
 }
 
-struct Writer<'a> {
+unsafe extern "C" {
+    /// `Dsig.Sheetpan.UnifiedSchedC.run`: the replay of a child's unified
+    /// argument, as calls of `us_step` on `cx`.
+    #[allow(clippy::too_many_arguments)]
+    fn us_run(cx: u64, t: u64, m: u64, kw: u64, kbe: u64, d: u64, bb: u64, nl: u64, ts: u64, tln: u64, tr: u64, tl: u64, tp: u64, bv: u64) -> u64;
+}
+
+/// The tags `Dsig.Sheetpan.UnifiedSchedC.run` gives its steps (the table
+/// in its docstring).
+mod tag {
+    pub const TAU_OUTER: usize = 0;
+    pub const ALPHA_OUTER: usize = 1;
+    pub const R_OUTER: usize = 3;
+    pub const WORD_FINAL: usize = 4;
+    pub const BE_FINAL: usize = 5;
+    pub const FFT_R0: usize = 6;
+    pub const FFT_BATCH: usize = 7;
+    pub const FFT_CW: usize = 8;
+    pub const FFT_MSG: usize = 9;
+    pub const FFT_RHO: usize = 10;
+    pub const FFT_FINALS: usize = 11;
+    pub const FFT_BETA: usize = 12;
+    pub const FFT_COEFFS: usize = 13;
+    pub const ALPHA_IN: usize = 14;
+    pub const GAMMA_W: usize = 15;
+    pub const GAMMA_BE: usize = 16;
+    pub const TAIL_BIT: usize = 17;
+    pub const TAIL_SLOT: usize = 18;
+    pub const TAIL_LANE: usize = 19;
+    pub const TAU_B: usize = 20;
+    pub const TAU_R: usize = 21;
+    pub const TAU_L: usize = 22;
+    pub const TAU_P: usize = 23;
+    pub const BETA_T: usize = 24;
+    pub const BETA_F: usize = 25;
+    pub const TR_ZETA: usize = 26;
+    pub const TR_ETA: usize = 27;
+    pub const SQ_ZETA: usize = 28;
+    pub const RHO: usize = 30;
+    pub const TABLE_VAL: usize = 31;
+    pub const COUNT: usize = 32;
+}
+
+/// What `us_step` works on while the compiled schedule runs: the child's
+/// transcript, the unified segment's words, the values its prover sent in
+/// the order its verifier receives them, and the first slot of every step
+/// by its tag.
+struct Replay<'a> {
     seg: SegId,
     rec: &'a mut TranscriptRecorder,
     dst: &'a mut Vec<SqueezeDstSpan>,
     words: &'a mut [u64],
-    next: usize,
+    sent: std::vec::IntoIter<E>,
+    slots: [Vec<usize>; tag::COUNT],
+    /// One past the last slot a step named.
+    end: usize,
+    failed: bool,
 }
-impl Writer<'_> {
+
+impl Replay<'_> {
     fn put(&mut self, slot: usize, v: E) {
         Region::write_slot(self.words, 0, slot, 0, v)
     }
@@ -137,50 +195,71 @@ impl Writer<'_> {
     fn values(&self, slots: &[usize]) -> Vec<E> {
         slots.iter().map(|&s| self.value(s)).collect()
     }
-    fn absorb(&mut self, slot: usize, msg: &[E]) {
-        for (j, &v) in msg.iter().enumerate() {
-            self.put(slot + j, v);
+    /// One step of the schedule: kind 0 absorbs the next `n` sent values
+    /// from the slots at `slot`, kind 1 draws a challenge into `slot`,
+    /// kind 2 keeps `slot` for a value outside the transcript.
+    fn step(&mut self, kind: u64, tag: u64, slot: u64, n: u64) {
+        let (Ok(tag), Ok(slot), Ok(n)) = (usize::try_from(tag), usize::try_from(slot), usize::try_from(n)) else {
+            self.failed = true;
+            return;
+        };
+        let end = slot.saturating_add(n);
+        if self.failed || tag >= tag::COUNT || kind > 2 || end > self.words.len() / 8 {
+            self.failed = true;
+            return;
         }
-        self.rec.absorb_witness_exts(self.seg, slot * 8, msg);
+        self.end = self.end.max(end);
+        self.slots[tag].push(slot);
+        match kind {
+            0 => {
+                let msg: Vec<E> = self.sent.by_ref().take(n).collect();
+                if msg.len() != n {
+                    self.failed = true;
+                    return;
+                }
+                for (j, &v) in msg.iter().enumerate() {
+                    self.put(slot + j, v);
+                }
+                self.rec.absorb_witness_exts(self.seg, slot * 8, &msg);
+            }
+            1 => {
+                self.dst.push(SqueezeDstSpan {
+                    sqz_word_offset: self.rec.squeezed_words(),
+                    sqz_word_stride: 0,
+                    seg: self.seg,
+                    base_word: slot * 8,
+                    stride_words: 0,
+                    count: 1,
+                    elem_words: 5,
+                });
+                let value = self.rec.challenge_ext().0;
+                self.put(slot, value);
+            }
+            _ => {}
+        }
     }
-    fn message<const N: usize>(&mut self, msg: &[E; N]) -> [usize; N] {
-        let start = self.next;
-        self.next += N;
-        self.absorb(start, msg);
-        std::array::from_fn(|i| start + i)
+    fn one(&self, tag: usize) -> Result<usize, String> {
+        match self.slots[tag][..] {
+            [slot] => Ok(slot),
+            _ => Err("unified schedule".into()),
+        }
     }
-    fn draw(&mut self, slot: usize) -> usize {
-        self.dst.push(SqueezeDstSpan {
-            sqz_word_offset: self.rec.squeezed_words(),
-            sqz_word_stride: 0,
-            seg: self.seg,
-            base_word: slot * 8,
-            stride_words: 0,
-            count: 1,
-            elem_words: 5,
-        });
-        let value = self.rec.challenge_ext().0;
-        self.put(slot, value);
-        slot
+    fn run<const N: usize>(&self, tag: usize) -> Vec<[usize; N]> {
+        self.slots[tag].iter().map(|&s| std::array::from_fn(|i| s + i)).collect()
     }
-    fn scalar(&mut self) -> usize {
-        let slot = self.next;
-        self.next += 1;
-        self.draw(slot)
-    }
-    fn draws(&mut self, count: usize) -> Vec<usize> {
-        (0..count).map(|_| self.scalar()).collect()
-    }
-    fn rounds<M: AsRef<[E]>>(&mut self, start: usize, msgs: &[M]) -> Vec<usize> {
-        msgs.iter()
-            .enumerate()
-            .map(|(i, msg)| {
-                let loc = (start + i) * 8 + 1;
-                self.absorb(loc, msg.as_ref());
-                self.draw(loc + msg.as_ref().len())
-            })
-            .collect()
-    }
+}
+
+/// The schedule's one operation (`Dsig.Sheetpan.UnifiedSchedC.Ops.step`).
+///
+/// # Safety
+/// `cx` is the address of the [`Replay`] that [`record_dynamic`] passes to
+/// `us_run` for the duration of that call, and nothing else borrows it
+/// meanwhile.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn us_step(cx: u64, t: u64, kind: u64, tag: u64, slot: u64, n: u64) -> u64 {
+    let replay = unsafe { &mut *(cx as usize as *mut Replay<'_>) };
+    replay.step(kind, tag, slot, n);
+    t.wrapping_add(1)
 }
 
 fn segment<'a>(layout: &Layout, seg: SegId, words: &'a mut [u64]) -> Result<&'a mut [u64], String> {
@@ -294,46 +373,96 @@ pub fn record_dynamic(
         spec.dynamic_positions.extend(start..start + chunk.len());
     }
     rec.absorb_const_count(prior.len());
-    let mut wr = Writer {
+    let fft_rounds = |i: usize| D_FINAL - 2 * (i + 1);
+    let (tr, tl, tp) = child_spec.link_dims();
+    let widest = |f: fn(&Region) -> usize| child_spec.binext_regions.iter().map(f).max().unwrap();
+    // The values in the order the child's verifier receives them.
+    let mut sent: Vec<E> = proof.outer.iter().flatten().copied().collect();
+    sent.extend(proof.word_finals.iter().chain(&proof.be_finals).flatten());
+    sent.push(fft.cw_val);
+    for layer in &fft.layers {
+        sent.extend(layer.rounds.iter().flatten());
+        sent.extend(layer.finals);
+    }
+    sent.extend(proof.inner.iter().flatten());
+    sent.push(proof.table_val);
+    let mut wr = Replay {
         seg: main,
         rec,
         dst,
         words: w,
-        next: FREE,
+        sent: sent.into_iter(),
+        slots: std::array::from_fn(|_| vec![]),
+        end: 0,
+        failed: false,
     };
+    let args = [
+        n,
+        child_spec.word_regions.len(),
+        child_spec.binext_regions.len(),
+        D_FINAL,
+        f.batch_vars,
+        LAYERS,
+        widest(|r| r.slot_vars),
+        widest(|r| r.lane_vars),
+        tr,
+        tl,
+        tp,
+        dim,
+    ]
+    .map(|x| x as u64);
+    let [m, kw, kbe, d, bb, nl, ts, tln, a_tr, a_tl, a_tp, bv] = args;
+    // SAFETY: `wr` outlives the call, and only `us_step` reaches it meanwhile.
+    unsafe { us_run(&raw mut wr as usize as u64, 0, m, kw, kbe, d, bb, nl, ts, tln, a_tr, a_tl, a_tp, bv) };
+    if wr.failed || wr.sent.next().is_some() || wr.end > 6000 {
+        return Err("unified schedule".into());
+    }
+    let take = |wr: &mut Replay<'_>, tag: usize| std::mem::take(&mut wr.slots[tag]);
     let mut s = Slots::default();
-    s.tau_outer = wr.draws(n);
-    s.alpha_outer = wr.scalar();
-    s.r_outer = wr.rounds(OUTER, &proof.outer);
+    s.tau_outer = take(&mut wr, tag::TAU_OUTER);
+    s.alpha_outer = wr.one(tag::ALPHA_OUTER)?;
+    s.r_outer = take(&mut wr, tag::R_OUTER);
     s.outer_final = (OUTER + n) * 8;
     zero_claim(&mut reg, OUTER)?;
     deg3_chain(&mut reg, OUTER, n)?;
     let r = wr.values(&s.r_outer);
     fill_sumcheck_deg3(wr.words, OUTER, E::ZERO, &proof.outer, &r);
-    s.word_finals = proof
-        .word_finals
-        .iter()
-        .map(|row| wr.message(row))
-        .collect();
-    s.be_finals = proof.be_finals.iter().map(|row| wr.message(row)).collect();
+    s.word_finals = wr.run(tag::WORD_FINAL);
+    s.be_finals = wr.run(tag::BE_FINAL);
 
-    s.fft_r0 = wr.draws(f.d_final());
-    s.fft_batch = wr.draws(f.batch_vars);
-    s.fft_cw_val = wr.message(&[fft.cw_val])[0];
+    s.fft_r0 = take(&mut wr, tag::FFT_R0);
+    s.fft_batch = take(&mut wr, tag::FFT_BATCH);
+    s.fft_cw_val = wr.one(tag::FFT_CW)?;
+    s.fft_finals = wr.run(tag::FFT_FINALS);
+    let rhos = take(&mut wr, tag::FFT_RHO);
+    let betas = take(&mut wr, tag::FFT_BETA);
+    let firsts = take(&mut wr, tag::FFT_MSG);
+    if s.fft_finals.len() != LAYERS
+        || betas.len() != 2 * LAYERS
+        || rhos.len() != (0..LAYERS).map(fft_rounds).sum::<usize>()
+        || firsts.len() != rhos.len()
+    {
+        return Err("unified schedule".into());
+    }
     let mut v = fft.cw_val;
     let mut start = FFT;
-    for layer in &fft.layers {
+    let mut done = 0;
+    for (i, layer) in fft.layers.iter().enumerate() {
         let count = layer.rounds.len();
         let scratch = SCRATCH + start - FFT;
+        // The chain is installed where the schedule replays the layer.
+        if firsts[done] != start * 8 + 1 {
+            return Err("unified schedule".into());
+        }
         s.fft_initial.push(start * 8);
         s.fft_final.push((start + count) * 8);
-        let slots = wr.rounds(start, &layer.rounds);
+        let slots = rhos[done..done + count].to_vec();
+        done += count;
         let r = wr.values(&slots);
         s.fft_rho.push(slots);
         deg4_chain(&mut reg, start, count, scratch)?;
         fill_sumcheck_deg4_monomial(wr.words, start, scratch, v, &layer.rounds, &r);
-        s.fft_finals.push(wr.message(&layer.finals));
-        let betas = [wr.scalar(), wr.scalar()];
+        let betas = [betas[2 * i], betas[2 * i + 1]];
         let [x, y] = betas.map(|i| wr.value(i));
         s.fft_betas.push(betas);
         let [a, b, c, d] = layer.finals;
@@ -342,49 +471,33 @@ pub fn record_dynamic(
         v = lo ^ y * (lo ^ hi);
         start += count + 1;
     }
-    s.fft_coeffs_val = wr.next;
-    wr.put(wr.next, v);
-    wr.next += 1;
+    s.fft_coeffs_val = wr.one(tag::FFT_COEFFS)?;
+    wr.put(s.fft_coeffs_val, v);
 
-    let (tr, tl, tp) = child_spec.link_dims();
-    s.alpha_in = wr.scalar();
-    s.gamma_w = wr.scalar();
-    s.gamma_be = wr.scalar();
-    s.tail_bit = wr.draws(9);
-    s.tail_slot = wr.draws(
-        child_spec
-            .binext_regions
-            .iter()
-            .map(|r| r.slot_vars)
-            .max()
-            .unwrap(),
-    );
-    s.tail_lane = wr.draws(
-        child_spec
-            .binext_regions
-            .iter()
-            .map(|r| r.lane_vars)
-            .max()
-            .unwrap(),
-    );
-    s.tau_b = wr.draws(6);
-    s.tau_r = wr.draws(tr);
-    s.tau_l = wr.draws(tl);
-    s.tau_p = wr.draws(tp);
-    s.beta_t = wr.scalar();
-    s.beta_f = wr.scalar();
-    s.tr_zeta = wr.scalar();
-    s.tr_eta = wr.scalar();
-    s.sq_zeta = wr.scalar();
+    s.alpha_in = wr.one(tag::ALPHA_IN)?;
+    s.gamma_w = wr.one(tag::GAMMA_W)?;
+    s.gamma_be = wr.one(tag::GAMMA_BE)?;
+    s.tail_bit = take(&mut wr, tag::TAIL_BIT);
+    s.tail_slot = take(&mut wr, tag::TAIL_SLOT);
+    s.tail_lane = take(&mut wr, tag::TAIL_LANE);
+    s.tau_b = take(&mut wr, tag::TAU_B);
+    s.tau_r = take(&mut wr, tag::TAU_R);
+    s.tau_l = take(&mut wr, tag::TAU_L);
+    s.tau_p = take(&mut wr, tag::TAU_P);
+    s.beta_t = wr.one(tag::BETA_T)?;
+    s.beta_f = wr.one(tag::BETA_F)?;
+    s.tr_zeta = wr.one(tag::TR_ZETA)?;
+    s.tr_eta = wr.one(tag::TR_ETA)?;
+    s.sq_zeta = wr.one(tag::SQ_ZETA)?;
 
     s.inner_init = 8 * INNER;
     s.inner_final = 8 * (INNER + dim);
-    s.rho = wr.rounds(INNER, &proof.inner);
-    let point = wr.values(&s.rho);
-    s.table_val = wr.message(&[proof.table_val])[0];
-    if wr.next > 6000 {
-        return Err("unified slots overflow".into());
+    s.rho = take(&mut wr, tag::RHO);
+    if s.rho.len() != dim || s.rho[0] != 8 * INNER + 3 {
+        return Err("unified schedule".into());
     }
+    let point = wr.values(&s.rho);
+    s.table_val = wr.one(tag::TABLE_VAL)?;
     deg2_chain(&mut reg, INNER, dim)?;
     // The caller replaces this zero by the independently assembled target.
     // Challenges, messages and verification equations do not depend on it.
