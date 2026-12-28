@@ -53,14 +53,11 @@ tree or either parser. The same signed statement fixes the request, the
 opening secret, and a release digest made with this tree's return value.
 The last step from the tree return to the list's MTH is in
 `committed_response`. -/
-theorem WebEntryFacts.signed_opening (f : WebEntryFacts sp H Q m pre cfg ret v)
-    (hb : PublicHttps.HasPublicHttps directoryWebChildBook cWebWords)
-    (hs : IsComp H Q sp) (hp : Book.IsPerm keccakP12Perm sp) :
-    let pol := pinnedPolicy (v.blk 12) (v.blk 13) (v.blk 14) (v.blk 15) (v.blk 16)
+def SignedOpening (sp : SpongeRel) (m : Heap) (v : WebVals) (pol : WebPolicy) : Prop :=
     let stmt := arenaStatement (shifted m (v.x 68))
     let ep := webEndpoint m v
     pol.Ok ∧ Signed87 pol stmt ∧
-    ∃ sh spki s opened tr bs,
+    ∃ sh spki s opened tr bs rj,
       PqTlsn.Spec.Wire.parse stmt = some (.shared sh) ∧ StatementUnder pol sh ∧
       spki.length = 32 ∧ PqTlsn.Spec.Wire.serverId (toU8 ep.host) spki = some sh.core.serverId ∧
       sh.core.template = requestTemplate (profileGet ep.host ep.path) ∧
@@ -73,15 +70,24 @@ theorem WebEntryFacts.signed_opening (f : WebEntryFacts sp H Q m pre cfg ret v)
       sh.release = .relayed (PqTlsn.Spec.Keccak.keccak256Sponge
         (PqTlsn.Spec.Records.responseDomain ++ sh.core.sid ++ PqTlsn.Spec.Wire.le 4 (v.x 70).toNat ++
           toU8 ((recAt m (m tr).1).words.flatMap wordBytes))) ∧
-      ranAt sp 27#64 m 0#64 (v.loc 2) [v.x 69 + v.loc 1, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64] bs := by
+      ranAt sp 27#64 m 0#64 (v.loc 2) [v.x 69 + v.loc 1, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64] bs ∧
+      ranAt sp 28#64 m bs (v.loc 2)
+        ([v.x 69 + v.loc 1, 0#64, 0#64, 0#64, 0#64, v.x 75, 1#64, 0#64, 0#64, 0#64, 0#64,
+          0#64, 0#64, 0#64, 1#64, 10#64, 66#64] ++ (v.acc0.words ++ [0#64])) rj
+
+theorem WebEntryFacts.signed_opening (f : WebEntryFacts sp H Q m pre cfg ret v)
+    (hb : PublicHttps.HasPublicHttps directoryWebChildBook cWebWords)
+    (hs : IsComp H Q sp) (hp : Book.IsPerm keccakP12Perm sp) :
+    SignedOpening sp m v (pinnedPolicy (v.blk 12) (v.blk 13) (v.blk 14) (v.blk 15) (v.blk 16)) := by
+  unfold SignedOpening
   obtain ⟨_, hq⟩ := f.quorum_ok hb hs hp
   obtain ⟨ok, _, sig, sh, parsed, under, core, release⟩ := f.signed_fields hq
   obtain ⟨spki, spkiLen, server⟩ := f.server hb hp
-  obtain ⟨s, opened, tr, bs, _, h32, hw, ho, ha, ht, _, root, hh, _⟩ := f.response
+  obtain ⟨s, opened, tr, bs, rj, h32, hw, ho, ha, ht, _, root, hh, hj⟩ := f.response
   have count : (v.x 49).toNat ≤ 4 := hq.2.2.1
   dsimp only
   rw [← f.pinnedPolicy_eq rfl rfl rfl rfl rfl count]
-  refine ⟨ok, sig, sh, spki, s, opened, tr, bs, parsed, under, spkiLen, ?_, ?_, h32, ?_, ho, ha, ht, ?_, hh⟩
+  refine ⟨ok, sig, sh, spki, s, opened, tr, bs, rj, parsed, under, spkiLen, ?_, ?_, h32, ?_, ho, ha, ht, ?_, hh, hj⟩
   · rw [core, f.fields.2.1]
     exact server
   · rw [core, f.fields.2.2.1]
