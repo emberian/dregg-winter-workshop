@@ -454,7 +454,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut proof = c.prove(book, &room, [92; 32]).unwrap();
         eprintln!("collection proof in {:?}, {} bytes", start.elapsed(), proof.proof.to_bytes().len());
-        let verify = |claim, room, proof| book.verify_transition(&terms, place.inst, claim, room, proof);
+        let verify = |claim: &Claim, room: &SemTileCounts, proof: &LastWireProof| book.verify_transition(&terms, place.inst, claim, room, proof);
         verify(claim, &room, &proof).unwrap();
         let mut wrong = room.clone();
         wrong.activations[9] += 1;
