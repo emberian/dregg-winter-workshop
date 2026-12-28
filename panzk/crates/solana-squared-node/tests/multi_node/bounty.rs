@@ -339,14 +339,19 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     let fund = Move::Fund { principal, bounty, payment: PAYS };
     // Neither what no payment of the circuit takes out again, nor a bounty beyond the prizes for all of its rows, has a proof. A maker that leaves its own check out is refused by the program.
     let all = REWARD * u64::try_from(Measure::of(&c.now.circuit).cost).unwrap();
-    for (principal, bounty, payment, why) in [(PAYS + 1, 0, PAYS, "whole number of payments"), (0, all + 1, 0, "beyond the prizes for all rows")] {
+    // One more lamport is all that tells a refused one from one that the program takes, at the same place.
+    for (principal, bounty, payment, why) in [
+        (PAYS, 0, PAYS, ""), (PAYS + 1, 0, PAYS, "whole number of payments"), (0, all, 0, ""), (0, all + 1, 0, "beyond the prizes for all rows"),
+    ] {
         let action = Move::Fund { principal, bounty, payment };
-        let refused = format!("{:?}", c.now.after(&c.terms, &action).unwrap_err());
-        assert!(refused.contains(why), "{refused}");
+        match c.now.after(&c.terms, &action) {
+            Ok(_) => assert_eq!(why, ""),
+            Err(e) => assert!(!why.is_empty() && format!("{e:?}").contains(why), "{e:?}"),
+        }
         let place = panzk_zkvm::solana_squared::step::closing::Place { tx: [9; 4], nonce: 0, slot: slot0, key: c.key, inst: n.inst };
         let leg = Leg { terms: &c.terms, before: &c.now, action: &action, finding: None, place: &place, vk: c.vk(), with: None };
         let run = contract::contract_book().execute_with_args(25, 0, 0, &c.terms.hash(), 1 << 32, c.now.commitment(), leg.heap().unwrap());
-        assert!(run.is_err() || run.is_ok_and(|r| r.statement.outcome != panzk_zkvm::sem_vm::SemOutcome::Ok), "{why}");
+        assert_eq!(run.is_ok_and(|r| r.statement.outcome == panzk_zkvm::sem_vm::SemOutcome::Ok), why.is_empty(), "{why}");
     }
     let (funded_after, _, fund_tx) = c.move_action(
         &n,
