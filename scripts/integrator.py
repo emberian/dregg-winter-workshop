@@ -1654,15 +1654,27 @@ PANIC = re.compile(r"thread '([^']*)'[^\n]*panicked at ([^\n]+)\n([^\n]*)(?:\n +
 
 
 def whys(text, src):
-    """[test, place, message] for each panic a test run printed, the first of each test. One that is to panic and is not among the run's failures did as it should."""
-    failed = set(re.findall(r"^    (\S+)$", text.rpartition("\nfailures:\n")[2], re.M))
-    meant = set(re.findall(r"\btest (\S+) - should panic \.\.\.", text)) - failed
+    """Attribute libtest failures by name. Keep crashes outside completed tests."""
     out = {}
-    for m in PANIC.finditer(text):
-        if m[1] in meant:
-            continue
-        msg = m[3].strip() + (f" ({m[4].strip()[:60]} / {m[5].strip()[:60]})" if m[4] else "")
-        out.setdefault(m[1], [m[1], m[2].strip().rstrip(":").replace(str(src) + "/", ""), msg[:300]])
+    # One gate may run several binaries. A panic hook prints even when
+    # a passing test catches a panic on a separately named thread.
+    for run in re.split(r"(?=^==== \S+$|^running \d+ tests?$)", text, flags=re.M):
+        end = re.search(r"^test result: (?:ok|FAILED)\. \d+ passed; (\d+) failed;", run, re.M)
+        body = run[:end.start()] if end else run
+        failed = set(re.findall(r"^    (\S+)$", body.rpartition("\nfailures:\n")[2], re.M))
+        complete = end and run.startswith("running ") and int(end[1]) == len(failed)
+        meant = set(re.findall(r"\btest (\S+) - should panic \.\.\.", body)) - failed
+        for m in PANIC.finditer(run):
+            if m.start() < len(body) and (m[1] in meant or (complete and m[1] not in failed)):
+                continue
+            msg = m[3].strip() + (f" ({m[4].strip()[:60]} / {m[5].strip()[:60]})" if m[4] else "")
+            out.setdefault(m[1], [m[1], m[2].strip().rstrip(":").replace(str(src) + "/", ""), msg[:300]])
+        if complete:
+            for name in sorted(failed):
+                out.setdefault(name, [name, "", "no panic message"])
+        # A stack overflow aborts the runner without invoking the panic hook.
+        for m in re.finditer(r"^thread '([^']+)'[^\n]* has overflowed its stack\nfatal runtime error: ([^\n]+)", run, re.M):
+            out[m[1]] = [m[1], "", m[2].strip()[:300]]
     return list(out.values())
 
 
@@ -1878,10 +1890,16 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         st = "no-test-matched"
     fails = list(dict.fromkeys(re.findall(RUNNERS[g["target"]][2] if g.get("cmd") else r"^test (\S+) \.\.\. FAILED", text, re.M)))
     note = miss or " ".join(fails[:4]) + (f" and {len(fails) - 4} more" if len(fails) > 4 else "")
-    p = re.search(r"panicked at ([^\n]+)\n([^\n]*)", text)
-    if st != "green" and p:
-        note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
-    return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
+    why = whys(text, src) if st != "green" else []
+    if why:
+        note += " [" + " ".join(filter(None, (why[0][1], why[0][2][:160]))) + "]"
+    elif st != "green" and not PANIC.search(text):
+        # Commands can also report a panic without a libtest thread prefix.
+        p = re.search(r"panicked at ([^\n]+)\n([^\n]*)", text)
+        if p:
+            note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
+    return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": why}
+
 
 
 def lagging(g, res, behind):

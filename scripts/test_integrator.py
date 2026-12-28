@@ -232,6 +232,55 @@ class SharedRust(unittest.TestCase):
 
 
 class GateResults(unittest.TestCase):
+    def test_worker_panics_are_not_failed_tests(self):
+        log = """==== runtime
+running 2 tests
+thread 'panics' (11) panicked at /src/net.rs:35:9:
+a proof that cannot be made
+test net::shutdown ... ok
+thread 'deploy::missing' (12) panicked at /src/deploy.rs:97:5:
+assertion failed
+  left: 2
+ right: 1
+test deploy::missing ... FAILED
+
+failures:
+
+failures:
+    deploy::missing
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+"""
+        self.assertEqual(I.whys(log, "/src"), [["deploy::missing", "deploy.rs:97:5", "assertion failed (2 / 1)"]])
+        # A later executable may abort before it can print any summary.
+        interrupted = "==== later\nrunning 1 test\nthread 'worker' panicked at /src/later.rs:5:1:\ncrash\n"
+        self.assertEqual([w[0] for w in I.whys(log + interrupted, "/src")], ["deploy::missing", "worker"])
+        green = "==== earlier\nrunning 1 test\nthread 'caught' panicked at /src/a.rs:1:1:\nexpected\n" \
+                "test first ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        self.assertEqual(I.whys(green + log, "/src"), I.whys(log, "/src"))
+
+    def test_failed_test_without_its_own_panic_keeps_its_name(self):
+        report = "running 1 test\ntest missing - should panic ... FAILED\n\nfailures:\n    missing\n\n" \
+                 "test result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+        self.assertEqual(I.whys(report, "/src"), [["missing", "", "no panic message"]])
+        # A truncated or unrecognised failure list cannot rule out a crash.
+        panic = "thread 'worker' panicked at /src/f.rs:7:2:\nboom\n"
+        self.assertEqual(I.whys(panic + report.replace("    missing", ""), "/src"),
+                         [["worker", "f.rs:7:2", "boom"]])
+
+    def test_crashes_after_a_summary_or_in_another_binary_survive(self):
+        ok = "running 1 test\ntest caught ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
+        tail = "thread 'main' panicked at /src/foo.rs:37:1:\nafter the tests\n"
+        overflow = ("==== runtime\nrunning 2 tests\ntest a ... ok\n"
+                    "thread 'book::nested' (74433) has overflowed its stack\n"
+                    "fatal runtime error: stack overflow, aborting\n")
+        self.assertEqual(I.whys(ok + tail + overflow, "/src"),
+                         [["main", "foo.rs:37:1", "after the tests"],
+                          ["book::nested", "", "stack overflow, aborting"]])
+        # A captured per-test log from run_merged has no harness summary.
+        fragment = "thread 'actual' panicked at /src/bar.rs:7:11:\nassert failed\n"
+        self.assertEqual(I.whys(fragment, "/src"), [["actual", "bar.rs:7:11", "assert failed"]])
+
     def test_verdict_separates_carried_greens_from_pending_and_fresh_runs(self):
         green = dict(status="green", commit="abc", secs=5, peak=20, line="lane\tcrate")
         why = "skipped in b2, unchanged executable and tracked inputs (last run b1)"
