@@ -39,10 +39,8 @@ structure ValidScan (m : Heap) (key : Bytes) (x : SRec) (ks : Shape) : Prop wher
 theorem ValidScan.start (args : r.carry = initialCarry base p 1#64 count room len acc)
     (bound : r.arg0.toNat ≤ r.arg1.toNat) (small : r.arg1.toNat < 2^32)
     (seg : SegAt m p (.key key)) : ValidScan m key r [] := by
-  refine ⟨⟨.nil _, ?_, Nat.zero_le _, .inl ?_⟩, ?_, ?_, ?_, bound, small⟩
+  refine ⟨Safe.start args, ?_, ?_, ?_, bound, small⟩
   all_goals unfold cur; rw [args]
-  · rfl
-  · rfl
   · exact (by decide : (0#64).toNat < 8)
   · exact seg
   · rfl
@@ -81,9 +79,7 @@ theorem ValidScan.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     (prev : Parsed [] ks x l) : Parsed [] next y (l ++ consumed m x) := by
   apply prev.advance hb hs e w mv st
   intro reset eq
-  have d := s.safe.depth
-  rw [eq] at d
-  exact mv.reset w reset (BitVec.toNat_inj.mp d)
+  exact mv.reset w reset (s.safe.empty_iff.mp eq)
 
 theorem ValidScan.parsed (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     (init : ValidScan m key r []) (state : cur r 1 = 0#64) (run : ReadPath big m sp allow r x l) :
@@ -96,8 +92,7 @@ theorem ValidScan.document (s : ValidScan m key x ks) (parsed : Parsed [] ks x l
     {want : Dg} (end' : endAt H Q want x.carry) :
     ∃ v : JVal, v.NumsOk ∧ jsonLex l = some (ser v) ∧ readJson l = some v := by
   have le : ks.length ≤ ([] : Shape).length := by
-    have depth : cur x 3 = 0#64 := end'.empty
-    rw [← s.safe.depth, depth]; exact Nat.le_refl _
+    exact Nat.le_of_eq (congrArg List.length (s.safe.empty_iff.mpr end'.empty))
   have st : cur x 1 = 5#64 ∨ cur x 1 = 4#64 := end'.complete
   unfold Parsed at parsed
   rcases st with done|scalar
@@ -127,7 +122,8 @@ theorem strictDocument (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
   rw [remaining, ptr] at out
   exact out
 
-#assert_std_axioms validInduction ValidScan.parsed strictDocument
+#assert_std_axioms ValidScan.start ValidScan.successor ValidScan.advance ValidScan.document
+  validInduction ValidScan.parsed strictDocument
 #print axioms validInduction
 #print axioms ValidScan.parsed
 #print axioms strictDocument

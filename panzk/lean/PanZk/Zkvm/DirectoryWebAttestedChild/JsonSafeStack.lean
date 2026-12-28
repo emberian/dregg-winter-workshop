@@ -54,6 +54,20 @@ structure Safe (m : Heap) (x : SRec) (ks : List FrameTag) : Prop where
   bound : ks.length ≤ x.arg0.toNat
   matched : oneBit (cur x 4)
 
+/-- The installed entry has no saved frames and has matched no segment.
+The stream may already have consumed an HTTP header. -/
+theorem Safe.start {base p count room len : Word} {acc : Book.Dg}
+    (args : x.carry = initialCarry base p 1#64 count room len acc) : Safe m x [] := by
+  refine ⟨.nil _, ?_, Nat.zero_le _, .inl ?_⟩ <;> unfold cur <;> rw [args] <;> rfl
+
+/-- A reset at nonzero depth cannot be justified by an empty stack. -/
+theorem Safe.empty_iff (s : Safe m x ks) : ks = [] ↔ cur x 3 = 0#64 := by
+  constructor
+  · intro empty
+    exact BitVec.toNat_inj.mp (s.depth.trans (List.length_eq_zero_iff.mpr empty))
+  · intro zero
+    exact List.length_eq_zero_iff.mp (s.depth.symm.trans (congrArg BitVec.toNat zero))
+
 /-- Each observation is recovered from the actual read, including the
 index tested in state two and the pointer used when popping. -/
 structure SeenTop (m : Heap) (x : SRec) (ks : List FrameTag) (V : Val) : Prop where
@@ -106,7 +120,7 @@ theorem Safe.nextMatch (w : Wiring cell m sp x y V) (mv : Move m x y V a)
     exact (s.top w small bound (mv.reset w reset)).prev
   · exact s.matched
 
-#assert_std_axioms Safe.top Safe.nextMatch
+#assert_std_axioms Safe.start Safe.empty_iff Safe.top Safe.nextMatch
 #print axioms Safe.top
 #print axioms Safe.nextMatch
 end PanZk.Zkvm.SolanaSquared.DirectoryWebChild

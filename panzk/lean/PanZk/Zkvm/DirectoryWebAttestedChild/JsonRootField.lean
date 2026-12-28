@@ -74,6 +74,17 @@ def Compare (focus : Option JVal) (key seen : Bytes) (x : SRec) : Prop :=
 def MatchName (focus : Option JVal) (key name : Bytes) (x : SRec) : Prop :=
   focus = none → cur x 4 = if name = key then 1#64 else 0#64
 
+/-- Spaces and the colon preserve the result of the closing quote. -/
+theorem MatchName.preserve (agree : MatchName focus key name x) (md : cur y 4 = cur x 4) :
+    MatchName focus key name y :=
+  fun pre => md.trans (agree pre)
+
+/-- Before capture the match bit means equality of the entire key.
+A proper prefix cannot count as a match. -/
+theorem MatchName.hit_iff (agree : MatchName none key name x) :
+    cur x 4 = 1#64 ↔ name = key := by
+  by_cases eq : name = key <;> simp [agree rfl, eq]
+
 /-- Only the outer object requires an order invariant. Nested values
 are checked by the same strict subdocument proof at relative depth one. -/
 inductive RootStage (key : Bytes) (focus : Option JVal) (x : SRec) : Shape → Bytes → Prop where
@@ -104,16 +115,12 @@ theorem RootStage.selected (h : RootStage key none x [.object] l)
     ∃ q put, Ordered key none q put ∧ Outside l (q ++ memberBytes key) false := by
   cases h with
   | value pc obj lex same =>
-    have agree := same rfl
-    rw [md] at agree
-    split at agree
-    · rename_i e
-      rw [e] at lex; exact ⟨_,_,obj,lex⟩
-    · contradiction
+    rw [same.hit_iff.mp md] at lex
+    exact ⟨_, _, obj, lex⟩
   | child _ _ _ _ _ begun => exact (begun rfl state).elim
   | first _ pc | more pc | name pc | colon pc => rw [state] at pc; contradiction
 
-#assert_std_axioms Ordered.skip Ordered.hit Member.nextField RootStage.selected
+#assert_std_axioms Ordered.skip Ordered.hit Member.nextField MatchName.preserve MatchName.hit_iff RootStage.selected
 #print axioms Ordered.skip
 #print axioms Ordered.hit
 #print axioms Member.nextField

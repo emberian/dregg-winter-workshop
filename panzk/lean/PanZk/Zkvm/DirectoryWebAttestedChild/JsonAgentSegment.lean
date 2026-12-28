@@ -92,16 +92,12 @@ theorem checkKey_bwp {zero tag param : U} {key : DW}
     have val : (V i.id).toNat = j := by
       rw [hi, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
     rw [← wd.2]
-    constructor
-    · intro e
-      rw [← padEq]
-      apply lt
-      have same : V i.id = V count.id := BitVec.eq_of_toNat_eq (val.trans (e.trans countEq.symm))
-      simp [on, en, hl, same]
-    · intro e
+    refine KeyWordOk.of_checks val countEq padEq ?_ ?_
+    · intro same
+      exact lt (by simp [on, en, hl, same])
+    · intro later
       rw [← z]
-      apply eq
-      simp [on, en, ha, val, countEq, e]
+      exact eq (by simp [on, en, ha, later])
   intro _ _ _ _ ⟨_, _, inv⟩
   refine .pure fun _ _ _ on tagEq => ⟨?_, inv on tagEq⟩
   have en : (V isKey.id).getLsbD 0 = true := by simp [hk', tagEq, hone]

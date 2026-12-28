@@ -38,28 +38,18 @@ theorem rootPrefix (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     ValidScan m key x [.object] ∧
       ∃ q put, Ordered key none q put ∧ Outside l (q ++ memberBytes key) false := by
   have init := ValidScan.start args bound small seg
-  have pc : cur r 1 = 0#64 := by unfold cur; rw [args]; rfl
-  have md : cur r 4 = 0#64 := by unfold cur; rw [args]; rfl
-  have depth : cur r 3 = 0#64 := by unfold cur; rw [args]; rfl
-  have clear : Clean m r := by
-    refine ⟨?_,?_⟩ <;> rw [depth]
-    · exact .root _
-    · exact Nat.zero_le _
-  have initial : RootProgress m key [] r [] := by
-    refine ⟨Parsed.start pc, fun _ => ⟨.scanning clear md ⟨?_⟩, ?_, fun _ => md⟩⟩
-    · intro h; rw [pc] at h; contradiction
-    · simp [InRoot]
-  have all := validInduction hb init path (RootProgress m key) initial (by
-    intro u v old new W action bs s _ e w mv st miss pos h
-    exact h.advance hb hs s e w mv st miss (by omega))
-  obtain ⟨shape,s,h⟩ := all
+  obtain ⟨shape,s,h⟩ := validInduction hb init path (RootProgress m key)
+    (RootProgress.start args) (by
+      intro u v old new W action bs s _ e w mv st miss pos h
+      exact h.advance hb hs s e w mv st miss (by omega))
+  have root : InRoot shape := by
+    apply Classical.byContradiction; intro out
+    rw [h.outside s.one out] at yes
+    contradiction
   simp only [selects, atState, activeAt, selected, Bool.and_eq_true, decide_eq_true_eq] at yes
   obtain ⟨⟨_, state⟩, ⟨d, matchDepth⟩, fresh⟩ := yes
   rw [s.one] at d matchDepth
-  obtain ⟨_,inside,outside⟩ := h.2 fresh
-  have root : InRoot shape := by
-    apply Classical.byContradiction; intro out
-    rw [outside out] at matchDepth; contradiction
+  have inside := (h.2 fresh).2.1
   have len := s.safe.depth
   rw [d] at len
   have same : shape = [.object] := by

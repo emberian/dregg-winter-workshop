@@ -46,6 +46,31 @@ def RootProgress (m : Heap) (key : Bytes) (ks : Shape) (x : SRec) (l : Bytes) : 
   Parsed [] ks x l ∧ (cur x 10 = 0#64 → Before m x key l ∧
     (InRoot ks → RootStage key none x ks l) ∧ (¬InRoot ks → cur x 4 = 0#64))
 
+/-- The empty prefix is outside the root. No key comparison or match
+has been carried across the body boundary. -/
+theorem RootProgress.start {base p count room len : Word} {acc : Book.Dg}
+    (args : x.carry = initialCarry base p 1#64 count room len acc) :
+    RootProgress m key [] x [] := by
+  have pc : cur x 1 = 0#64 := by unfold cur; rw [args]; rfl
+  have md : cur x 4 = 0#64 := by unfold cur; rw [args]; rfl
+  have depth : cur x 3 = 0#64 := by unfold cur; rw [args]; rfl
+  have clear : Clean m x := by
+    refine ⟨?_,?_⟩ <;> rw [depth]
+    · exact .root _
+    · exact Nat.zero_le _
+  refine ⟨Parsed.start pc, fun _ => ⟨.scanning clear md ⟨?_⟩, ?_, fun _ => md⟩⟩
+  · intro h; rw [pc] at h; contradiction
+  · simp [InRoot]
+
+/-- A one-key request cannot begin its capture outside the outer object,
+even at depth one inside a top-level array. -/
+theorem RootProgress.outside (h : RootProgress m key ks x l) (one : cur x 6 = 1#64)
+    (out : ¬ InRoot ks) : selects m x = false := by
+  by_cases fresh : cur x 10 = 0#64
+  · have md := (h.2 fresh).2.2 out
+    simp [selects, selected, one, md]
+  · simp [selects, selected, fresh]
+
 theorem RootProgress.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     (s : ValidScan m key x ks) (e : Edge big m sp x y)
     (w : Wiring cell m sp x y V) (mv : Move m x y V a) (st : StackMove (V 283) ks next a)
@@ -84,6 +109,6 @@ theorem RootProgress.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
       | scanning clear md _ => exact mismatchStable w mv s h.1 clear md was
       | matched hit => have zero := absent was; rw [hit.matchDepth] at zero; contradiction
 
-#assert_std_axioms RootProgress.advance
+#assert_std_axioms RootProgress.start RootProgress.outside RootProgress.advance
 #print axioms RootProgress.advance
 end PanZk.Zkvm.SolanaSquared.DirectoryWebChild

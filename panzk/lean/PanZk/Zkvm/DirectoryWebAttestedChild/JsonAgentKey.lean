@@ -19,6 +19,21 @@ of eight the first unused word is required to be less than one. -/
 def KeyWordOk (k j : Nat) (x : Word) : Prop :=
   (j = k / 8 → x.toNat < 2 ^ (8 * (k % 8))) ∧ (k / 8 < j → x = 0#64)
 
+/-- Translate the two guarded checks in `checkSegment` using the
+program's quotient, power-of-two bound and loop index. At a multiple
+of eight the first guard enforces a strict bound of one. -/
+theorem KeyWordOk.of_checks {k j : Nat} {index whole limit x : Word}
+    (slot : index.toNat = j) (count : whole.toNat = k / 8)
+    (pad : limit.toNat = 2 ^ (8 * (k % 8)))
+    (last : index = whole → x.toNat < limit.toNat)
+    (after : whole.toNat < index.toNat → x = 0#64) : KeyWordOk k j x := by
+  constructor
+  · intro e
+    rw [← pad]
+    exact last (BitVec.eq_of_toNat_eq (slot.trans (e.trans count.symm)))
+  · intro lt
+    exact after (by rw [slot, count]; exact lt)
+
 theorem KeyWordOk.zero {k i : Nat} {x : Word} (ok : KeyWordOk k (i / 8) x)
     (ge : k ≤ i) : byteOf x (i % 8) = 0 := by
   have lt : x.toNat < 2 ^ (8 * (i % 8)) := by
@@ -27,6 +42,20 @@ theorem KeyWordOk.zero {k i : Nat} {x : Word} (ok : KeyWordOk k (i / 8) x)
     · rw [ok.2 (by omega)]
       exact Nat.pow_pos (by decide)
   rw [byteOf, Nat.div_eq_of_lt lt, Nat.zero_mod]
+
+/-- A nonzero byte at or beyond the declared length rules out the
+word checks, including in the unused part of the last partial word. -/
+theorem nonzero_padding_refused {k i : Nat} {x : Word}
+    (ge : k ≤ i) (nz : byteOf x (i % 8) ≠ 0) : ¬ KeyWordOk k (i / 8) x :=
+  fun ok => nz (ok.zero ge)
+
+-- At offset nine, the second byte of the second word is padding.
+example : ¬ KeyWordOk 9 1 256#64 :=
+  nonzero_padding_refused (i := 9) (by decide) (by decide)
+
+-- The ninth byte is already padding when the first word is full.
+example : ¬ KeyWordOk 8 1 1#64 :=
+  nonzero_padding_refused (i := 8) (by decide) (by decide)
 
 /-- The bytes compared by region 28 come from exactly the same cells as
 the checked words. This holds for both parities of the path pointer. -/
@@ -52,6 +81,6 @@ theorem agent_key_path {mem : Heap} {p : Word}
   · simpa [streamByte, h, show i / 16 = 1 by omega, show ¬ i % 16 < 8 by omega, keyBlock,
       Dg.words] using zero
 
-#assert_std_axioms agent_key_path
+#assert_std_axioms KeyWordOk.of_checks KeyWordOk.zero nonzero_padding_refused agent_key_path
 #print axioms agent_key_path
 end PanZk.Zkvm.SolanaSquared.DirectoryWebChild

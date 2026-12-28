@@ -33,6 +33,56 @@ theorem keyAction (w : Wiring cell m sp x y V) (mv : Move m x y V a)
   have k : bit V 372 = true := by rw [w.stringBits.isKey, mode]; rfl
   cases mv.enabled <;> simp_all [skipSpace] <;> grind only
 
+/-- Opening a key resets the cursor and the prefix flag. Before the
+first match, a state expecting a key cannot still be awaiting a value. -/
+theorem Compare.start (mv : Move m x y V .key) (pre : focus = none → Before m x key l) :
+    Compare focus key [] y := by
+  intro eq
+  obtain ⟨pos, ok⟩ := mv.keyInit rfl
+  have md : cur x 4 = 0#64 := by
+    cases pre eq with
+    | scanning _ h _ => exact h
+    | matched h =>
+      cases mv.enabled with
+      | key state _ =>
+        rcases h.state with h|h <;> rcases state with s|s <;> rw [s] at h <;> contradiction
+  exact ⟨by simp [mv.matched, Json.Action.pop, md], by rw [pos]; rfl, ok ▸ KeyPrefix.start _⟩
+
+/-- One more literal key byte on the logged scanner edge. Its cursor
+cannot wrap because the opening quote already occupied one byte. -/
+theorem Compare.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    (e : Edge big m sp x y) (s : ValidScan m key x [.object])
+    (pc : cur x 1 = 3#64) (mode : cur x 9 = 1#64) (str : InString seen seen false)
+    (cmp : Compare focus key seen x) (neq : currentByte m x ≠ 34)
+    (room : seen.length < x.arg0.toNat) : Compare focus key (seen ++ [currentByte m x]) y := by
+  intro pre
+  obtain ⟨md, pos, pref⟩ := cmp pre
+  have depth : cur x 3 = 1#64 := BitVec.toNat_inj.mp s.safe.depth
+  have nxt := keyEdge hb hs e s.path s.one pc mode depth md pos pref str
+  dsimp only at nxt
+  rw [ite_eq_right neq] at nxt
+  obtain ⟨_, _, _, md', step, ok, _⟩ := nxt
+  refine ⟨md', ?_, ok⟩
+  rw [step, BitVec.toNat_add, pos, List.length_append, List.length_singleton]
+  exact Nat.mod_eq_of_lt (by
+    change seen.length + 1 < 2^64
+    exact Nat.lt_of_le_of_lt room x.arg0.isLt)
+
+/-- The closing quote tests both the prefix and the length on this
+particular edge. Its result is consumed at the following value. -/
+theorem Compare.close (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    (e : Edge big m sp x y) (s : ValidScan m key x [.object])
+    (pc : cur x 1 = 3#64) (mode : cur x 9 = 1#64) (str : InString seen seen false)
+    (cmp : Compare focus key seen x) (quote : currentByte m x = 34) :
+    MatchName focus key seen y := by
+  intro pre
+  obtain ⟨md, pos, pref⟩ := cmp pre
+  have depth : cur x 3 = 1#64 := BitVec.toNat_inj.mp s.safe.depth
+  have nxt := keyEdge hb hs e s.path s.one pc mode depth md pos pref str
+  dsimp only at nxt
+  rw [ite_eq_left quote] at nxt
+  exact nxt.2.2.1
+
 theorem nameAdvance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     (e : Edge big m sp x y) (w : Wiring cell m sp x y V) (mv : Move m x y V a)
     (st : StackMove (V 283) [.object] next a) (s : ValidScan m key x [.object])
@@ -40,7 +90,6 @@ theorem nameAdvance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     (mode : cur x 9 = 1#64) (str : InString seen seen false) (cmp : Compare focus key seen x)
     (len : (l ++ (34 :: seen)).length ≤ x.arg0.toNat) :
     RootStage key focus y next (l ++ (34 :: seen) ++ consumed m x) := by
-  have depth : cur x 3 = 1#64 := BitVec.toNat_inj.mp s.safe.depth
   have out := key_of_run hb hs e.parent e.reg e.ok pc mode str
   change currentByte m x ≠ 92 ∧ (if currentByte m x = 34 then _ else _) at out
   rcases keyAction w mv pc mode with rfl|rfl
@@ -56,19 +105,9 @@ theorem nameAdvance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
         simp [eq, w.here, out.1]
       rw [ite_eq_right neq] at out
       have mode' : cur y 9 = 1#64 := by simp [mv.mode,esc,w.stringBits.escape,bs,mode]
-      have more : Compare focus key (seen ++ [currentByte m x]) y := by
-        intro pre
-        obtain ⟨md,pos,pref⟩ := cmp pre
-        have nxt := keyEdge hb hs e s.path s.one pc mode depth md pos pref str
-        dsimp only at nxt
-        rw [ite_eq_right neq] at nxt
-        obtain ⟨_,_,_,md',step,ok,_⟩ := nxt
-        refine ⟨md',?_,ok⟩
-        have lt := s.bound
-        have ne : x.arg0.toNat ≠ x.arg1.toNat := fun h => w.nonend (BitVec.toNat_inj.mp h)
+      have more := cmp.advance hb hs e s pc mode str neq (by
         rw [List.length_append, List.length_cons] at len
-        rw [step, BitVec.toNat_add, pos, List.length_append, List.length_singleton]
-        exact Nat.mod_eq_of_lt (by change seen.length + 1 < 2^64; omega)
+        omega)
       have bytes : consumed m x = [currentByte m x] := by rw [mv.bytes]; rfl
       rw [bytes, List.append_assoc, List.cons_append]
       exact .name mv.state obj lex mode' out.2 more
@@ -77,13 +116,7 @@ theorem nameAdvance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     | endKey _ close _ =>
       have b : currentByte m x = 34 := by
         rw [w.branches.close, Bool.and_eq_true] at close; exact of_decide_eq_true close.2
-      have agree : MatchName focus key seen y := by
-        intro pre
-        obtain ⟨md,pos,pref⟩ := cmp pre
-        have nxt := keyEdge hb hs e s.path s.one pc mode depth md pos pref str
-        dsimp only at nxt
-        rw [ite_eq_left b] at nxt
-        exact nxt.2.2.1
+      have agree := cmp.close hb hs e s pc mode str b
       have bytes : consumed m x = [34] := by rw [mv.bytes,b]; rfl
       rw [bytes, List.append_assoc]
       exact .colon mv.state obj (lex.quoted str) agree
@@ -95,17 +128,9 @@ theorem quoteAdvance (mv : Move m x y V .key) (st : StackMove (V 283) [.object] 
   change next = [.object] at st
   subst next
   cases mv.enabled with
-  | key state b =>
+  | key _ b =>
     rw [mv.bytes,b]
-    refine .name mv.state obj lex (by simp [mv.mode]) (seen := []) string_start ?_
-    intro eq
-    obtain ⟨pos,ok⟩ := mv.keyInit rfl
-    have md : cur x 4 = 0#64 := by
-      cases pre eq with
-      | scanning _ h _ => exact h
-      | matched h =>
-        rcases h.state with h|h <;> rcases state with s|s <;> rw [s] at h <;> contradiction
-    exact ⟨by simp [mv.matched, Json.Action.pop, md], by rw [pos]; rfl, ok ▸ KeyPrefix.start _⟩
+    exact .name (seen := []) mv.state obj lex (by simp [mv.mode]) string_start (Compare.start mv pre)
 
 theorem selectedName (s : ValidScan m key x [.object]) (pc : cur x 1 = 0#64)
     (fresh : cur x 10 = 0#64) (miss : selects m x = false)
@@ -113,13 +138,12 @@ theorem selectedName (s : ValidScan m key x [.object]) (pc : cur x 1 = 0#64)
     (agree : MatchName none key name x) : key ≠ name := by
   have depth : cur x 3 = 1#64 := BitVec.toNat_inj.mp s.safe.depth
   intro eq
-  have hit := agree rfl
-  rw [eq] at hit
+  have hit := agree.hit_iff.mpr eq.symm
   unfold selects atState activeAt at miss
   rw [nw] at miss
   simp [selected, hit, pc, depth, s.one, fresh] at miss
 
-#assert_std_axioms nameAdvance quoteAdvance selectedName
+#assert_std_axioms Compare.start Compare.advance Compare.close nameAdvance quoteAdvance selectedName
 #print axioms nameAdvance
 #print axioms quoteAdvance
 #print axioms selectedName

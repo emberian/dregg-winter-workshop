@@ -93,21 +93,20 @@ theorem RootStage.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     · obtain ⟨sp,md,bs,ws⟩ := spaceStep mv
       change next = [.object] at st; subst next
       rw [bs]
-      exact .colon (sp.trans pc) obj (lex.space ws) (fun eq => md.trans (agree eq))
+      exact .colon (sp.trans pc) obj (lex.space ws) (agree.preserve md)
     · cases mv.enabled with
       | colon _ b =>
         change next = [.object] at st; subst next
         rw [mv.bytes,b]
-        refine .value (name := name) mv.state obj ?_ (fun eq => ?_)
-        · simpa [memberBytes,List.append_assoc,Json.Action.retry] using lex.punct (b := 58) (by decide)
-        · simpa [mv.matched,Json.Action.pop] using agree eq
+        refine .value mv.state obj ?_ (agree.preserve (by simp [mv.matched, Json.Action.pop]))
+        simpa [memberBytes,List.append_assoc,Json.Action.retry] using lex.punct (b := 58) (by decide)
   | @value bs q name put pc obj lex agree =>
     by_cases space : a = .space
     · subst a
       obtain ⟨sp,md,b,ws⟩ := spaceStep mv
       change next = [.object] at st; subst next
       rw [b]
-      exact .value (sp.trans pc) obj (lex.space ws) (fun eq => md.trans (agree eq))
+      exact .value (sp.trans pc) obj (lex.space ws) (agree.preserve md)
     · obtain ⟨nw,begin',bytes,newPc⟩ := activeValue w mv pc space
       refine .child obj lex ?_ (by rw [bytes]; simp) ?_ (fun _ => newPc)
       · intro before
