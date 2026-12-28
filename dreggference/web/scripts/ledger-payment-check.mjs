@@ -80,6 +80,14 @@ try {
   };
   const save = async label => {
     const [d] = await Promise.all([page.waitForEvent("download"), button(label).click()]);
+    const name = d.suggestedFilename();
+    const command = await page.locator(".snippet pre").textContent();
+    assert.match(name, /^(invoice|payment)-[0-9a-f]{64}\.json$/);
+    assert.ok(command.includes(name));
+    if (label === "Download invoice") {
+      assert.match(command, /--payee "\$PAYEE" --lamports "\$LAMPORTS" --reference "\$REFERENCE" --max-fee "\$MAX_FEE"/);
+      assert.ok(!command.includes(JSON.parse(initial.request).terms.reference));
+    } else assert.ok(command.includes("ledger receipt"));
     return readFile(await d.path(), "utf8");
   };
 

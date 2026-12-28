@@ -3,7 +3,7 @@ import { Show, createSignal } from "solid-js";
 import { Solana, Unconfirmed, baseUrl } from "../../wallet-ext/src/node";
 import { address32, base58 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
-import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
+import { Copy, CopyButton, Facts, Field, Go, Panel, doing } from "../ui";
 import { download } from "./protocol_actions";
 
 type Inputs = {
@@ -23,6 +23,23 @@ type Checked = {
 };
 type Vault = { owner: string; executable: boolean; data: [string, string] };
 type Snapshot = { address: string; instance: string; code: string; commitment: string; state_hex: string };
+
+function filename(v: Checked) {
+  return (v.state === "request" ? "invoice-" : "payment-") + v.transaction + ".json";
+}
+
+// Only the verified hex digest enters the command. Even a signed reference
+// is arbitrary input. Leave the choice of all approval values to the payer.
+function terminal(v: Checked) {
+  const local = ' --network network.toml --in "$CHILD"';
+  if (v.state !== "request") return "solana-squared ledger receipt" + local + " --payment " + filename(v);
+  return [
+    "(set -uC",
+    "solana-squared ledger pay" + local + ' --key "$KEY_FILE" --request ' + filename(v) +
+      ' --payee "$PAYEE" --lamports "$LAMPORTS" --reference "$REFERENCE" --max-fee "$MAX_FEE" > payment-' + v.transaction + ".json",
+    ")",
+  ].join("\n");
+}
 
 async function read(file: File) {
   if (file.size > 65536) throw new Error("Use a ledger payment file up to 64 KiB.");
@@ -58,7 +75,7 @@ async function verify(chain: Chain, inputs: Inputs) {
   const result = await escapeCall<Checked>({ ledgerPayment: {
     pin, request, answer, vault: network.vault, owner: address32(value.owner), executable: value.executable, opening, snapshots,
   } }, Uint8Array.from(atob(value.data[0]), c => c.charCodeAt(0)));
-  if (typeof result.envelope !== "string") throw new Error("Reload the updated payment reader or use the CLI.");
+  if (typeof result.envelope !== "string" || !/^[0-9a-f]{64}$/.test(result.transaction)) throw new Error("Reload the updated payment reader or use the CLI.");
   if (network !== chain.network() || node.url !== chain.node().url) throw new Error("The network changed. Check again.");
   return { result, network, url: node.url, inputs };
 }
@@ -120,7 +137,10 @@ export function LedgerPayment(p: { chain: Chain }) {
         split(!separate());
         update({ answer: undefined });
       }}>{separate() ? "Use one file" : "Add a separate answer"}</button></div>
-      <Show when={separate()}>{pick("Payer’s answer", "answer")}</Show>
+      <Show when={separate()}>
+        <p class="note">Choose your original invoice above. Add the payer’s answer or the complete returned payment below to check for an exact match.</p>
+        {pick("Payer’s answer", "answer")}
+      </Show>
       <Go of={review} name="Check payment" busy="Checking the parent and child…"
         disabled={busy() || !inputs().pin || !inputs().rpc.trim() || !inputs().request || (separate() && !inputs().answer)} />
     </div>
@@ -133,12 +153,22 @@ export function LedgerPayment(p: { chain: Chain }) {
         ["Ledger", <Copy text={v.terms.ledger} what="ledger path" />], ["Transaction", <Copy text={v.transaction} what="transaction" />],
         ["Finalized parent sequence", v.parentSequence],
       ]} />
-      <button type="button" disabled={busy()} onClick={() => download(
-        (v.state === "request" ? "invoice-" : "payment-") + v.transaction + ".json", v.envelope
-      )}>{v.state === "request" ? "Download invoice" : "Download signed payment"}</button>
+      <button type="button" disabled={busy()} onClick={() => download(filename(v), v.envelope)}>
+        {v.state === "request" ? "Download invoice" : "Download signed payment"}
+      </button>
+      <details class="chapter">
+        <summary>{v.state === "request" ? "Sign locally with the CLI" : "Check the receipt with the CLI"}</summary>
+        <p>Use your own <code>network.toml</code> and set <code>CHILD</code> to your trusted ledger path.
+          {" "}Run this from the directory with the downloaded file. <a href="#/docs/ledgers">Child ledger guide</a></p>
+        <Show when={v.state === "request"}>
+          <p>Set <code>KEY_FILE</code> to the local key file with its signing journal beside it.
+            {" "}Set <code>PAYEE</code>, <code>LAMPORTS</code>, <code>REFERENCE</code> and <code>MAX_FEE</code> from your agreement.
+            {" "}The command refuses to overwrite an existing payment.</p>
+        </Show>
+        <div class="snippet"><pre>{terminal(v)}</pre><CopyButton text={terminal(v)} name="Copy command" /></div>
+      </details>
       <Show when={v.state === "request"}>
-        <p>Send the invoice to the payer. Confirm the ledger, payee, amount, fee and reference separately.
-          {" "}The payer signs the downloaded invoice locally with <code>ledger pay --request</code> and returns the resulting payment file.</p>
+        <p>Send the invoice to the payer. The payer signs locally and returns the resulting payment file.</p>
       </Show>
       <Show when={v.state === "settled"}>
         <p>Both signatures, balances and nonces match the finalized payment. The file holds the signatures.
