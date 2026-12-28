@@ -155,6 +155,75 @@ theorem Paid.two_prices {t' : Trace} {via tx' : Dg} {mid : Impl} {rest nonce' sl
     refine .inr (.inr (.inr ⟨bc, ab, ?_, ?_⟩)) <;> unfold prizeFor <;> omega
   · exact .inr (.inr (.inl ⟨same, first.2.1, second.1⟩))
 
-#assert_std_axioms Paid.price Paid.settled_by_steps Paid.two_prices
+
+open PanZk.Zkvm.SolanaSquared.AgileWrap (Outer Inner Room selected)
+open PanZk.Zkvm.SolanaSquared.RvCfgWrap (compression)
+open PanZk.Zkvm.TransparentDuplex (realSponge)
+
+/-- The three wrapper exceptions retained by checked_leg. -/
+def WrapperFault (outer : Outer) (ds : Room → Inner) (args : Dg) (mem : Heap)
+    (base : Word) (parent : Trace) : Prop :=
+  let p := heapOf parent.arena
+  (TransparentMachine.readBy mem base.toNat ≠ outer.D ∧
+    TransparentMachine.nameOf 12 (TransparentMachine.readBy mem base.toNat) =
+      TransparentMachine.nameOf 12 outer.D) ∨
+  AgileWrap.TermsCollision p (ds .step).name (ds .upgrade).name args ∨
+  AgileWrap.NameCollision p (ds (AgileWrap.roomOf p)).D
+
+/-- Compare the two signed debits starting at the closing calls. They
+name one account, instance and terms, and the first post-state is exactly
+the second pre-state. Only the two calls are required here. No claim is
+made that an intervening transaction could not have occurred. -/
+theorem checked_pair_price {outer : Outer} (ds : Room → Inner) (args : Dg)
+    {mem mem' : Heap} {base base' : Word} {parent parent' t' : Trace}
+    {via tx' : Dg} {id : AccountId} {mid : Impl} {rest nonce' slot' g0 g1 : Word}
+    (first : Closing.Checked (BookSem Closing.closingBook mem (realSponge 12 0x1f)) mem base outer.name)
+    (gain : Closing.Gains (Closing.outOf mem base) pre via
+      (AgileWrap.terms compression (ds .step).name (ds .upgrade).name args) d0 d1)
+    (place : Closing.Where (Closing.outOf mem base) tx key inst nonce slot)
+    (check : AgileWrap.checkStatement AgileWrap.book RvCfgWrap.entryId
+      (selected (Closing.outOf mem base)) parent = true)
+    (child : AgileWrap.checkStatement agileBook entryId (AgileWrap.statement (heapOf parent.arena)) t = true)
+    (tag : (B (heapOf t.arena) 1).d = 6#64)
+    (account : checkAccount (heapOf t.arena) id im w mid via d0 left = true)
+    (second : Closing.Checked (BookSem Closing.closingBook mem' (realSponge 12 0x1f)) mem' base' outer.name)
+    (gain' : Closing.Gains (Closing.outOf mem' base') via post
+      (AgileWrap.terms compression (ds .step).name (ds .upgrade).name args) g0 g1)
+    (place' : Closing.Where (Closing.outOf mem' base') tx' key inst nonce' slot')
+    (check' : AgileWrap.checkStatement AgileWrap.book RvCfgWrap.entryId
+      (selected (Closing.outOf mem' base')) parent' = true)
+    (child' : AgileWrap.checkStatement agileBook entryId (AgileWrap.statement (heapOf parent'.arena)) t' = true)
+    (tag' : (B (heapOf t'.arena) 1).d = 6#64)
+    (account' : checkAccount (heapOf t'.arena) id mid w new post g0 rest = true) :
+    let m := heapOf t.arena
+    let n := heapOf t'.arena
+    WrapperFault outer ds args mem base parent ∨ WrapperFault outer ds args mem' base' parent' ∨
+    (termBlocks m ≠ termBlocks n ∧ args = chain (comp hashBlock) (termBlocks m) ∧
+      args = chain (comp hashBlock) (termBlocks n)) ∨
+    PriceFault t via left im w mid ∨ PriceFault t' post rest mid w new ∨
+    (left ≠ (B n 1).a ∧ via = heldName hashBlock m mid w left ∧
+      via = heldName hashBlock n mid w (B n 1).a) ∨
+    (codeSteps new.code < codeSteps mid.code ∧ codeSteps mid.code < codeSteps im.code ∧
+      d0.toInt + g0.toInt = -(prizeFor m im new : Int) ∧
+      rest.toNat + prizeFor m im new = (B m 1).a.toNat) := by
+  rcases AgileWrap.checked_leg outer ds args first gain place check child with
+    bad | bad | ⟨_, bad | ⟨a, _⟩⟩
+  · exact .inl (.inl bad)
+  · exact .inl (.inr (.inl bad))
+  · exact .inl (.inr (.inr bad))
+  right
+  rcases AgileWrap.checked_leg outer ds args second gain' place' check' child' with
+    bad | bad | ⟨_, bad | ⟨b, _⟩⟩
+  · exact .inl (.inl bad)
+  · exact .inl (.inr (.inl bad))
+  · exact .inl (.inr (.inr bad))
+  right
+  by_cases same : termBlocks (heapOf t.arena) = termBlocks (heapOf t'.arena)
+  · have rate := congrArg Dg.c (List.cons.inj (List.cons.inj same).2).1.symm
+    exact .inr (Paid.two_prices (paid_of_move a gain place tag account)
+      (paid_of_move b gain' place' tag' account') rate)
+  · exact .inl ⟨same, a.commitment, b.commitment⟩
+
+#assert_std_axioms Paid.price Paid.settled_by_steps Paid.two_prices checked_pair_price
 
 end PanZk.Zkvm.SolanaSquared.Agile.Dag.Receiver
