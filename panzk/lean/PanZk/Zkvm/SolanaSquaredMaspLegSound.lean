@@ -663,7 +663,7 @@ section Entry
 open Pool5Leg (hash32FramedSpec rawSpec absorbSpec chunksSpec frontierSpec viewSpec frontierPushSpec
   frontierRootSpec keySpec outputs EmptyTableValid PathCallsChecked readD50 gapLeaf expectedTxSpec scopeSpec bindingSpec
   readNode_bwp neZeroD_bwp frontierM_bwp viewM_bwp hash32FramedM_bwp eqDM'_bwp
-  frontierPushM_bwp sameGridM_bwp frontierRootM_bwp insertM_bwp Inserted d50Val publish_bwp accepted_region emptyTable_valid)
+  frontierPushM_bwp sameGridM_bwp frontierRootM_bwp insertM_bwp ShownAt shownEdit d50Val publish_bwp accepted_region emptyTable_valid)
 
 
 attribute [local irreducible] hash32FramedSpec rawSpec absorbSpec chunksSpec frontierSpec viewSpec frontierPushSpec
@@ -742,8 +742,8 @@ structure StateUpdate (P : Permutation) (mem : Heap) : Prop where
     let count := if full then (mem 16#64).2 else (mem 16#64).2 + 1#64
     let t0 : VState D50 := ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩
     ∃ (mid last : VState D50),
-      Inserted (gapLeaf P) (pair P 27) t0 (d50Val (keySpec P (dgS S (nameWords + 8)))) mid ∧
-      Inserted (gapLeaf P) (pair P 27) mid (d50Val (keySpec P (dgS S (nameWords + 12)))) last ∧
+      ShownAt P mem proofAt t0 (d50Val (keySpec P (dgS S (nameWords + 8)))) mid ∧
+      ShownAt P mem (proofAt + runCells) mid (d50Val (keySpec P (dgS S (nameWords + 12)))) last ∧
       viewSpec P mem postTree (BitVec.ofNat 64 last.depth) last.root (BitVec.ofNat 64 last.next)
         newBase count (mem 19#64).1 (mem 19#64).2 (mem 18#64).2 (readD50 mem 24#64) = recAt mem 32#64
 
@@ -1539,6 +1539,79 @@ theorem registered_d12 {r : SRec} {vk desc : Dg} {dom : UInt8}
   · exact .inl ⟨e, v.termsCommit.trans pin⟩
 
 #assert_std_axioms registered_d12
+
+open PanZk.Pool.GlobalNullifiers.Located
+  (Edit Accepted after gapsOf CollisionAmong edits_located spent_twice_located)
+
+-- MASP's frontier starts four cells earlier than the Pool5 leg's. The
+-- siblings here come from this book's two runs, at proofAt and proofAt + runCells.
+/-- The two nullifiers that an accepted entry spends: the keys of the child's words. -/
+def spentKey (P : Permutation) (mem : Heap) (second : Bool) : Nat :=
+  let S := heapStream mem ((mem 9#64).1 + (mem ((mem 9#64).1 + 4#64)).2)
+  d50Val (keySpec P (dgS S (nameWords + if second then 12 else 8)))
+
+/-- The two insertions that the heap shows, in trees of depths `d` and `d'`. -/
+def shownPair (P : Permutation) (mem : Heap) (d d' : Nat) : List (Edit D50) :=
+  [shownEdit mem proofAt d (spentKey P mem false), shownEdit mem (proofAt + runCells) d' (spentKey P mem true)]
+
+/-- The published state after has the nullifiers' tree `t`. -/
+def PublishesTree (P : Permutation) (mem : Heap) (t : VState D50) : Prop :=
+  let n3 := (mem 16#64).1 + 1#64 + 1#64 + 1#64
+  let (_, postTree) := frontierSpec P mem (BitVec.ofNat 64 postAt) n3
+  let full := decide ((mem 16#64).2 = BitVec.ofNat 64 256)
+  let newBase := if full then BitVec.ofNat 64 anchorsAt + 2#64 else BitVec.ofNat 64 anchorsAt
+  let count := if full then (mem 16#64).2 else (mem 16#64).2 + 1#64
+  viewSpec P mem postTree (BitVec.ofNat 64 t.depth) t.root (BitVec.ofNat 64 t.next)
+    newBase count (mem 19#64).1 (mem 19#64).2 (mem 18#64).2 (readD50 mem 24#64) = recAt mem 32#64
+
+/-- An accepted entry has let its two insertions through, from the tree of the state before to the one it publishes. -/
+theorem book_entry_accepted {r : SRec} (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
+    (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64) :
+    ∃ d d' u, Accepted (gapLeaf P) (pair P 27) MAX_400 maxDepth
+        ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩ (shownPair P mem d d') u ∧ PublishesTree P mem u := by
+  have ⟨_, hv⟩ := book_entry_sound hs hp htbl run id ok
+  obtain ⟨mid, last, h1, h2, hpost⟩ := hv.nullifiersAndPostOk
+  exact ⟨_, _, last, Accepted.append h1 h2, hpost⟩
+
+/-- **The nullifiers of an accepted entry are new, and the state it publishes is that of the honest tree which has them.** `G` is
+the honest tree of the nullifiers `hist` spent so far, and the state before is of it. The other case is a collision between two
+of the inputs that hashing `G`, the trees made of it and the paths shown in the heap takes. -/
+theorem book_entry_global_nullifiers_sound {r : SRec} {hist : List Nat} {G : GState}
+    (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
+    (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64)
+    (inv : Inv MAX_400 startDepth maxDepth hist G)
+    (hpre : G.toV (gapLeaf P) (pair P 27) = ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩) :
+    ∃ d d', let es := shownPair P mem d d'
+      (Inv MAX_400 startDepth maxDepth (hist ++ [spentKey P mem false, spentKey P mem true]) (after G es) ∧
+        PublishesTree P mem ((after G es).toV (gapLeaf P) (pair P 27))) ∨
+      CollisionAmong (gapLeaf P) (pair P 27) (gapsOf G es) (Located.pairsOf (gapLeaf P) (pair P 27) G es) := by
+  obtain ⟨d, d', u, acc, pub⟩ := book_entry_accepted hs hp htbl run id ok
+  rw [← hpre] at acc
+  refine ⟨d, d', ?_⟩
+  rcases edits_located _ inv acc with ⟨i, e⟩ | c
+  · exact .inl ⟨i, e ▸ pub⟩
+  · exact .inr c
+
+/-- An entry that spends a nullifier of `hist`, or one nullifier twice, is accepted only with such a collision. -/
+theorem book_entry_spent_twice {r : SRec} {hist : List Nat} {G : GState}
+    (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
+    (run : BookSem book mem sponge r) (id : r.region = BitVec.ofNat 64 entryId) (ok : r.status = 0#64)
+    (inv : Inv MAX_400 startDepth maxDepth hist G)
+    (hpre : G.toV (gapLeaf P) (pair P 27) = ⟨(mem 17#64).1.toNat, readD50 mem 20#64, (mem 17#64).2.toNat⟩)
+    (twice : spentKey P mem false ∈ hist ∨ spentKey P mem true ∈ hist ∨ spentKey P mem false = spentKey P mem true) :
+    ∃ d d', let es := shownPair P mem d d'
+      CollisionAmong (gapLeaf P) (pair P 27) (gapsOf G es) (Located.pairsOf (gapLeaf P) (pair P 27) G es) := by
+  obtain ⟨d, d', u, acc, _⟩ := book_entry_accepted hs hp htbl run id ok
+  rw [← hpre] at acc
+  refine ⟨d, d', spent_twice_located inv acc fun nd => ?_⟩
+  simp only [shownPair, shownEdit, List.map_cons, List.map_nil, List.nodup_append, List.nodup_cons, List.mem_cons,
+    List.not_mem_nil, or_false] at nd
+  rcases twice with h | h | h
+  · exact nd.2.2 _ h _ (.inl rfl) rfl
+  · exact nd.2.2 _ h _ (.inr rfl) rfl
+  · exact nd.2.1.1 h
+
+#assert_std_axioms book_entry_accepted book_entry_global_nullifiers_sound book_entry_spent_twice
 
 end Entry
 
