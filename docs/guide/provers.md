@@ -94,10 +94,31 @@ cores was not measured on a quiet machine.
 
 ## Settle a custody span
 
-The Rust client can settle several consecutive batches with one LastProof.
-A network's ordinary prover does not select this path automatically. Use
-`solana-squared-runtime` and a vault that
-[registered the span verifier](monitoring.md) when it opened.
+Check `execution.room` in `network.toml`. On a network with a
+`custody-span:` pin, the producer offers a network prover the consecutive
+certified batches waiting at the vault. Five waiting batches can settle
+in one proof. A single ready batch can settle immediately. An outside
+prover can prove steps for the committee while the network prover is
+away. Only the network prover submits the custody settlement.
+
+A span ends at or before a committee change. It can cover up to 64
+batches, 256 inbox records and 256 exits. The proof has room for eight
+committee places, counting stake weights. Keep the signing records with
+the members' keys. A member can repeat an approval but cannot sign a
+different statement with the same one-time key. If the producer cannot
+collect enough approvals, it retries with a shorter prefix, down to
+a batch already signed on its own. Epochs of 385 to 768 batches have
+only the one signature slot per batch, so those settle individually.
+
+Watch the certified header number, the vault settlement counter and the
+inbox cursor separately. One proof of five headers advances the vault
+counter by one. The inbox advances by however many records the five
+batches took in. After a restart, check the accepted state root before
+retrying the upload.
+
+The span verifier is fixed when the vault opens. Changing a running
+prover's files cannot convert a network with a different pin.
+To build the verifier and the prover's matching files, run
 
 ```sh
 scripts/emit-all solift/last-proof-custody-span
@@ -105,6 +126,9 @@ scripts/emit-all solift/last-proof-custody-span
 
 In `dsig-v2/crates/dsig-lastproof/artifacts`, register the program built from
 `last_proof_span.so` with the circuit name in `last_proof_span.name`.
+
+### Using the Rust client directly
+
 Give `LastProver::new` the text of `wired-19.plan`, the bytes of
 `last_proof_span.rows` and that program's address. Keep the corresponding
 `panzk/crates/panzk-zkvm/artifacts/sem_vm` directory with the prover.
@@ -120,7 +144,7 @@ Give `LastProver::new` the text of `wired-19.plan`, the bytes of
    the ledger before the first batch, the ordered records, the previous
    inbox chain and the frame's reference slot. Save the chain before the
    vault closes the records. The room allows up to 256 records, 256 exits
-   and eight committee members. The run must also fit the room's other
+   and eight committee places. The run must also fit the room's other
    limits. Obtain approval for the whole statement unless the vault's
    force window permits the entries alone.
 4. Call `VaultClient::prove_custody_span`, save the returned `LastProof`,
@@ -138,6 +162,18 @@ and later claims. See [measured costs](monitoring.md#what-a-custody-span-costs).
 cargo test --locked -p solana-squared-runtime --lib -- \
   l1::external::custody_span::tests:: --include-ignored --nocapture --test-threads=1
 ```
+
+To measure a backlog on a local network with separate processes, run
+
+```sh
+cargo test --locked -p solana-squared-node --test custody_live_batch -- \
+  backlog::five_waiting_batches --ignored --exact --nocapture
+```
+
+The test times each header from the light client's observation of its
+certificate to the corresponding vault update. That interval includes
+the time with the network prover offline. Fees and compute units come
+from the prover's transactions, including receipt cleanup.
 
 ## What a prover can do wrong
 
