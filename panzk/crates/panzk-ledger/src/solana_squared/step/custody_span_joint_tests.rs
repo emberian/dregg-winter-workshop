@@ -2,7 +2,7 @@
 use super::*;
 use crate::solana_squared::{
     slot_encrypt::L1WindowKeys,
-    step::{Keys as Signer, account, closed::custody::opening},
+    step::{Auth, Keys as Signer, StepLeg, Transaction, account, closed::custody::opening},
 };
 use dsig_solana_wire::{bridge_vault::SettleStatementV3, kept::Accounts, samasika::Tip};
 use std::path::Path;
@@ -45,6 +45,10 @@ fn row(batch: &Batch, pre: &Ledger, seq: u64, trail: Hash, inbox_chain: Hash) ->
 
 impl Fixture {
     fn new(early: bool) -> Self {
+        Self::build(early, false)
+    }
+
+    fn build(early: bool, claimed: bool) -> Self {
         let names = opening(&VAULT, [2; 50]);
         let inst = names.instance();
         let genesis = Ledger::genesis(vec![(WHO, account(&[1; 4], &[0; 4]))], &[]).unwrap();
@@ -63,6 +67,11 @@ impl Fixture {
                 batch.deposit(WHO, 11).unwrap();
             } else {
                 batch.tick();
+            }
+            if claimed {
+                let salt = [31 + i as u64; 4];
+                let leg = StepLeg { key: WHO, commitment: salt, moves: Default::default(), auth: Auth::Claimed };
+                batch.transaction(&Transaction { salt, legs: vec![leg], ..Default::default() }).unwrap();
             }
             let (h, body) = row(&batch, &post, 1 + i as u64, end, link);
             post = batch.ledger().clone();
@@ -98,7 +107,8 @@ impl Fixture {
         );
         let windows = L1WindowEpoch::new(window_keys()).unwrap();
         // Distinct members sign the two alternatives, with the same committee.
-        let a = Signer::sizing();
+        let claimed_signer = claimed.then(|| Signer::new([35; 32]));
+        let a = claimed_signer.as_ref().unwrap_or_else(|| Signer::sizing());
         let b = Signer::new([19; 32]);
         let nonce = CHANGE_FROM / 16 + 1;
         let mut approval = Approval { threshold: 1, members: vec![(a.vk(), None), (b.vk(), None)], nonce };
@@ -204,6 +214,52 @@ impl Fixture {
         let records = self.pre.all_entries().unwrap().into_iter().map(|e| e.record).collect();
         Kept { accounts: Accounts::new(records).unwrap(), blocks: self.pre.beside() }
     }
+}
+
+#[test]
+fn claimed_history_binds_each_header_and_the_joined_claim_and_flow_order() {
+    let f = Fixture::build(true, true);
+    let rows = f.rows();
+    let req = f.request(&rows);
+    let c = req.check_history().unwrap();
+    assert!(req.check().is_err()); // The original entry still refuses claims.
+    let tape = c.tape;
+    assert_eq!(tape.claims.len(), 2);
+    assert_ne!(tape.claims[0], tape.claims[1]);
+    for (i, batch) in f.batches.iter().enumerate() {
+        assert_eq!(batch.claims(), &tape.claims[i..=i]);
+    }
+    assert!(check_shown(&tape.claims, &[]).is_err());
+    assert!(check_shown(&tape.claims, &[Shown::Left, Shown::Left]).is_err());
+    assert!(check_shown(&[], &[]).is_err());
+
+    let st = tape.run().unwrap().statement;
+    check_step(&tape, &st).unwrap();
+    let mut wrong = tape.clone();
+    wrong.claims.swap(0, 1);
+    assert!(check_step(&wrong, &st).is_err());
+    let mut wrong = tape.clone();
+    let Claim::Leg { vk, .. } = &mut wrong.claims[0] else { panic!("expected leg") };
+    vk[0] ^= 1;
+    assert!(check_step(&wrong, &st).is_err());
+    for i in [0, 1, 5, 9] {
+        let mut wrong = st.clone();
+        wrong.outs[i] ^= 1;
+        assert!(check_step(&tape, &wrong).is_err());
+    }
+
+    let mut prior = req.prior;
+    prior.trail[0] ^= 1;
+    assert!(Request { prior, ..req }.check_history().is_err());
+    let mut reversed = f.rows();
+    reversed.reverse();
+    assert!(Request { archive: &reversed, ..req }.check_history().is_err());
+    let mut altered = f.rows();
+    let mut other = altered[0].tape.clone();
+    other.claims[0] = tape.claims[1].clone();
+    assert_eq!(other.published(), altered[0].body);
+    altered[0].tape = &other;
+    assert!(Request { archive: &altered, ..req }.check_history().is_err());
 }
 
 #[test]

@@ -18,7 +18,10 @@ use crate::solana_squared::{
     evidence::Exit,
     slot_encrypt::L1WindowEpoch,
     step::{
-        CHANGE_FROM, ProvingTape, batch_statement, chain,
+        CHANGE_FROM, ProvingTape, Root, batch_statement, chain,
+        claims::Claim,
+        closing::{Shown, closing_book},
+        fold::{CLOSING_KEY, Child, FIRST_ROOM, ROOMS},
         on_solana::{self, Entry},
         settle::header_of,
     },
@@ -143,22 +146,67 @@ struct History {
 // Check both every physical run and the final transparent child against
 // the same ordered flow and action accounting. Only run-local return and
 // remaining fuel come from the execution being checked.
+fn expected(tape: &ProvingTape, claims: &[Root], st: &SemVmStatement) -> SemVmStatement {
+    batch_statement(
+        &tape.inst,
+        &tape.pre,
+        &tape.post,
+        tape.acts,
+        &chain(claims),
+        [&tape.deposits, &tape.exits],
+        [FUEL, st.ret0, st.fuel_out],
+    )
+}
+
 fn check_step(tape: &ProvingTape, st: &SemVmStatement) -> Result<(), String> {
-    if !tape.claims.is_empty()
-        || *st
-            != batch_statement(
-                &tape.inst,
-                &tape.pre,
-                &tape.post,
-                tape.acts,
-                &[0; 4],
-                [&tape.deposits, &tape.exits],
-                [FUEL, st.ret0, st.fuel_out],
-            )
-    {
-        return Err("joint step differs from the archived actions or flows".into());
+    let told = tape.told().map_err(|e| format!("joint claims: {e:?}"))?;
+    if *st != expected(tape, &told.claims, st) {
+        return Err("joint step differs from the archived actions, claims or flows".into());
     }
     Ok(())
+}
+
+// Some closing records use only selected fields of a supplied Claim, with
+// the rest supplied by the leg proof. Compare the whole claim here. For
+// grouped proofs ClosingBook checks the ordered digests against the child.
+fn check_shown(mut claims: &[Claim], shown: &[Shown<'_>]) -> Result<(), String> {
+    if claims.is_empty() {
+        return Err("no joint claims to close".into());
+    }
+    for item in shown {
+        let (width, last) = match *item {
+            Shown::Left | Shown::Paired(..) => return Err("joint closing would leave a claim".into()),
+            Shown::Bound(c, _) | Shown::Proven(c, _) | Shown::Transmitted(c, _) | Shown::Below(c, _) => (1, Some(c)),
+            Shown::Traded(orders, c, _) => {
+                let n = orders.proof.statement.outs.first().ok_or("missing order count")?;
+                let width = usize::try_from(*n).ok().and_then(|n| n.checked_add(1)).ok_or("joint order overflow")?;
+                (width, Some(c))
+            }
+            Shown::Rights(r) => (r.claims, None),
+            Shown::Executed(by) => (by.count(), None),
+        };
+        let (part, rest) = claims.split_at_checked(width).ok_or("too many joint claims shown")?;
+        if part.is_empty() || last.is_some_and(|c| part.last() != Some(c)) {
+            return Err("shown claim differs from the ordered physical claims".into());
+        }
+        claims = rest;
+    }
+    if !claims.is_empty() {
+        return Err("missing joint claim evidence".into());
+    }
+    Ok(())
+}
+
+fn verify_child(tape: &ProvingTape, child: &Child, key: usize, claims: &[Root], statement: SemVmStatement) -> Result<(), String> {
+    if child.key != key
+        || child.claims != claims
+        || child.deposits != tape.deposits
+        || child.exits != tape.exits
+        || *child.statement() != statement
+    {
+        return Err("joint child differs from the authenticated tape".into());
+    }
+    crate::checked::here(|| child.holds())
 }
 
 impl<'a> Request<'a> {
@@ -214,9 +262,8 @@ impl<'a> Request<'a> {
                 || batch.instance() != &inst
                 || batch.pre != post.root()
                 || batch.acts == 0
-                || !batch.claims().is_empty()
             {
-                return Err("wrong archive body, step, epoch or empty/unclosed batch".into());
+                return Err("wrong archive body, step, epoch or empty batch".into());
             }
             // Runtime appends recovery blocks without introducing pointers.
             // Rebuild the complete tape from the physical batch and accept
@@ -298,6 +345,13 @@ impl<'a> Request<'a> {
     }
 
     fn check(&self) -> Result<Checked<'a>, String> {
+        if self.batches.iter().any(|batch| !batch.claims().is_empty()) {
+            return Err("unclosed joint batch".into());
+        }
+        self.check_history()
+    }
+
+    fn check_history(&self) -> Result<Checked<'a>, String> {
         let opening = host::Opening::read(self.input).ok_or("malformed joint opening")?;
         let s = opening.statement();
         let p = self.prior;
@@ -436,6 +490,45 @@ impl JointBook {
         entropy: Hash,
     ) -> Result<(SemExecution, Plan), String> {
         let (c, arena) = self.prepare(keys, request, room, entropy)?;
+        self.finish(c, table, arena)
+    }
+
+    /// Prove the checked physical tapes as one step child and close every
+    /// claim, in order. The two seeds are for the step and closing proofs.
+    /// Return the very span whose arena entry 24 checked, for a separate V3
+    /// run. The caller still supplies the authenticated history and cut and
+    /// must authorize settlement as for [`Self::run`].
+    pub fn run_claimed(
+        &self,
+        keys: &Keys,
+        request: &Request<'_>,
+        table: Kept,
+        room: &str,
+        shown: &[Shown<'_>],
+        entropy: [Hash; 2],
+    ) -> Result<(SemExecution, Plan, CustodySpan), String> {
+        let c = request.check_history()?;
+        let tape = &c.tape;
+        check_shown(&tape.claims, shown)?;
+        let key = FIRST_ROOM + ROOMS.iter().position(|r| *r == room).ok_or("unknown joint step room")?;
+        let told = tape.told().map_err(|e| format!("joint claims: {e:?}"))?;
+        let batch = tape.prove_child(room, entropy[0]).map_err(|e| format!("joint child: {e:?}"))?;
+        verify_child(tape, &batch, key, &told.claims, expected(tape, &told.claims, batch.statement()))?;
+
+        let closed = closing_book()
+            .prove_child(&tape.inst, keys, &batch, shown, entropy[1])
+            .map_err(|e| format!("joint closing: {e:?}"))?;
+        let mut statement = expected(tape, &[], closed.statement());
+        statement.entry_region = 9; // ClosingBook, as in fold::Child::read
+        statement.args.extend(keys.digest());
+        verify_child(tape, &closed, CLOSING_KEY, &[], statement)?;
+
+        let (span, arena) = self.span(keys, request, &c, closed)?;
+        let (exec, plan) = self.finish(c, table, arena)?;
+        Ok((exec, plan, span))
+    }
+
+    fn finish(&self, c: Checked<'_>, table: Kept, arena: Vec<u64>) -> Result<(SemExecution, Plan), String> {
         let exec = self.execute(&c.opening, arena)?;
         let st = &exec.statement;
         let public = [&st.args[..], &st.pre_root, &st.settled_root, &st.outs].concat();
@@ -448,9 +541,14 @@ impl JointBook {
 
     fn prepare<'a>(&self, keys: &Keys, request: &Request<'a>, room: &str, entropy: Hash) -> Result<(Checked<'a>, Vec<u64>), String> {
         let c = request.check()?;
-        let s = c.opening.statement();
         let child = c.tape.prove_child(room, entropy).map_err(|e| format!("joint child: {e:?}"))?;
         check_step(&c.tape, child.statement())?;
+        let (_, arena) = self.span(keys, request, &c, child)?;
+        Ok((c, arena))
+    }
+
+    fn span(&self, keys: &Keys, request: &Request<'_>, c: &Checked<'_>, child: Child) -> Result<(CustodySpan, Vec<u64>), String> {
+        let s = c.opening.statement();
         let p = request.prior;
         let mut span = CustodySpan::new(child, p.vault, p.installed, request.pre, c.records.to_vec(), p.record_link, s.l1_ref_slot)?;
         if let Some(a) = request.approval {
@@ -461,7 +559,7 @@ impl JointBook {
         }
         let mut arena = span.arena(keys).map_err(|e| format!("joint child arena: {e:?}"))?;
         extend(&mut arena, &c.entries, &c.section, &c.post, request.input)?;
-        Ok((c, arena))
+        Ok((span, arena))
     }
 
     fn execute(&self, opening: &host::Opening<'_>, arena: Vec<u64>) -> Result<SemExecution, String> {
