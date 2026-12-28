@@ -1707,6 +1707,13 @@ fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
     // Proved reflex agents are settled by SovereignBook; native contracts remain omitted.
     assert_eq!((&told["settledBy"], told.get("agents"), told.get("contracts")), (&Value::from("proof"), Some(&Value::Bool(true)), None));
     assert!(told.get("agentShape").and_then(Value::as_str).is_some_and(|s| s.len() == 64));
+    // These identify the installed program and its proof shape. Unlike
+    // the keys freshly created by keygen, both are stable across networks.
+    for field in ["agentBrainShape", "agentBrainPin"] {
+        let id = told[field].as_str().expect("keygen must name the installed agent brain");
+        assert_eq!(id.len(), 64, "{field}");
+        assert_eq!(kept[field], told[field], "stale {field} in the recorded network");
+    }
     assert!(told["agentBeacon"]["roots"].as_array().is_some_and(|r| !r.is_empty()));
     assert!(told["agentBeacon"]["holders"].as_array().is_some_and(|h| !h.is_empty()));
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { prepareAgent, rebalancerPin, observationWords, encodeBrainTermsHex, encodeMindVkHex, parseAssetCaps } from "../src/lib/agent_brain.ts";
 
 test("encodeMindVkHex encodes tag 1 + 32-byte pin + 18 zero high bytes", () => {
@@ -93,4 +94,14 @@ test("creation forwards the reviewed key without code and binds the review to th
   assert.throws(() => prepareAgent(draft, "ef".repeat(32)), /installed/);
   assert.throws(() => prepareAgent({ ...draft, slbc_hex: "00", slrn_hex: "01" }, pin), /installed/);
   assert.equal(prepareAgent({ ...draft, mind_hex: "00".repeat(16) }, undefined).requestedPin, undefined);
+});
+
+test("the actual network fixture offers the installed rebalancer only with both proof shapes", () => {
+  const network = JSON.parse(readFileSync(new URL("./network.json", import.meta.url), "utf8"));
+  const pin = rebalancerPin(network);
+  assert.match(pin, /^[0-9a-f]{64}$/);
+  assert.equal(pin, network.agentBrainPin);
+  for (const key of ["agentShape", "agentBrainShape", "agentBrainPin"])
+    assert.equal(rebalancerPin({ ...network, [key]: undefined }), undefined);
+  assert.equal(rebalancerPin({ ...network, agentBrainPin: network.agentBrainShape }), undefined);
 });

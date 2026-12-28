@@ -83,6 +83,8 @@
   },
   "agents": true,
   "agentShape": "0814bbfc7000290d00f29120e23fb0a2df5ff3bd4d155ee3f226891c49739635",
+  "agentBrainShape": "8eb43d58717429f9c25536b4038e219d15edf44aa704134cdc9e7bcb7c4d7e0b",
+  "agentBrainPin": "54c358a274773f1e54c8e0b9310bf1c05ec23bbf48d20001197a24d2078d75fc",
   "agentBeacon": {
     "depth": 14,
     "roots": [
