@@ -13,6 +13,8 @@ import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
 import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
+import { hallLink, matchesHall } from "../lib/partition_open";
+import { isPortfolioMarket } from "../../wallet-ext/src/portfolio";
 import { ClaimsView } from "./claims";
 import { MarketInstruments } from "./market_instruments";
 import { WayOut } from "./way_out";
@@ -85,7 +87,7 @@ export function Markets(p: {
     const s = chain.state();
     if (kind !== "claims" || !s || !chain.network()?.oneTime) return [];
     return (a.bearerPartitions ?? []).filter(v => v.basisOf === address &&
-      publicHallReady(actionMethod(chain), s, a, v)).map(v => v.hall!.address);
+      publicHallReady(actionMethod(chain), s, a, v) && matchesHall(at, v.hall!.address)).map(v => v.hall!.address);
   };
   const tools = (a: All) => kind !== "new" && (
     !!a.darkLadder
@@ -150,11 +152,13 @@ export function Markets(p: {
           <WayOut session={session} into="trade" />
         </section></Show>
         <For each={publicHalls(x())}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
-        <Show when={closed()}><p class="notice" role="status">
+        <Show when={kind === "claims" && at.startsWith("hall/") && !publicHalls(x()).length}>
+          <p class="notice" role="status">This public hall is unavailable on the current network.</p>
+        </Show>
+        <Show when={closed() && kind !== "new" && !at.startsWith("hall/")}><p class="notice" role="status">
           <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer &&
             marketReady(chain, x(), "scoringDealer", c.dealer.address, c.dealer))}
-            fallback={<>{kind === "claims" ? "Private claim orders are unavailable here." : kind === "new" ?
-              "Opening a private claim market is unavailable here." : "Trading needs current proof support for this account."} <a href="#/markets/notes">Trade where you can</a></>}>
+            fallback={<>{kind === "claims" ? "Private claim orders are unavailable here." : "Trading needs current proof support for this account."} <a href="#/markets/notes">Trade where you can</a></>}>
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
@@ -700,7 +704,13 @@ function PublicBid(p: { session: Session; all: All; id: string; ready: boolean }
     return (units(price(), 9) ?? 0n) * (units(lots(), 0) ?? 0n);
   };
   const send = doing(() => p.session.act(l => l.hallBid(p.id, BigInt(mask()), units(lots(), 0) ?? 0n, units(price(), 9) ?? 0n)));
+  const terms = () => { const row = v(); return isPortfolioMarket(row) ? row : undefined; };
   return <Panel title="Public partition hall">
+    <Show when={terms()}>{row => <>
+      <h3>{row().name}</h3>
+      <Facts of={[["Issuer", base58(row().address)], ["Set price", sol(row().q)], ["Cutoff", row().cut]]} />
+      <a href={hallLink(row().basisOf, p.id)}>Link to this hall</a>
+    </>}</Show>
     <Facts of={[["Hall", base58(p.id)], ["Orders", hall().orders.length], ["Closes at slot", hall().closes], ["Expiry slot", v().deadline]]} />
     <p>The node reports L1 proof support for public bids. Check your receipt after submitting. The outcome depends on a reported value at slot {v().publicationSlot}.</p>
     <p>{v().trust}</p>

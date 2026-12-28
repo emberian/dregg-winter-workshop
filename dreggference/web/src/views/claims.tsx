@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Markets whose claims add up: a loan nobody can be liquidated of, a price in tranches, ranges, and a forecast.
 import { For, Show, createMemo, createResource, createSignal } from "solid-js";
+import { OpenLink, PartitionOpen } from "./partition_open";
 import { Dealer } from "./market_instruments";
 import type { Chain } from "../chain";
 import { TOKEN, TOKEN_PLACES, base58, count, decimal, said, sol, some, token, units } from "../format";
@@ -45,7 +46,10 @@ function asks(m: ClaimMarket, w: ClaimWatch): string {
 
 export function ClaimsView(p: { closed: boolean; refresh: () => void; chain: Chain; session: Session; of: Markets; ready: boolean; address: string | null; at: string }) {
   const select = (address: string) => { location.hash = "#/markets/claims/" + base58(address); };
-  if (p.address === null) return p.closed ? <></> : <Open session={p.session} of={p.of} opened={select} />;
+  if (p.address === null) return p.closed
+    ? <PartitionOpen chain={p.chain} of={p.of} refresh={p.refresh} />
+    : <Open session={p.session} of={p.of} opened={select} />;
+  if (p.at.startsWith("hall/")) return <OpenLink chain={p.chain} of={p.of} />;
   const market = () => p.of.claims.find(c => c.of.address === p.address);
   const leg = () => {
     const match = /^(?:(?:leg|claim)\/)?(\d+)$/.exec(p.at);
@@ -57,6 +61,7 @@ export function ClaimsView(p: { closed: boolean; refresh: () => void; chain: Cha
     {m => <Show when={!p.at || leg() !== undefined} fallback={
       <p class="empty">This leg is unavailable. <a href={"#/markets/claims/" + base58(m().of.address)}>View all legs</a></p>
     }>
+      <OpenLink chain={p.chain} of={p.of} />
       <Show when={"curve" in m().of.shape || !!m().dealer}>
         <Dealer desk={{ chain: p.chain, session: p.session, get all() { return p.of; }, get claim() { return m().of.address; }, refresh: p.refresh }} market={m()} />
       </Show>
