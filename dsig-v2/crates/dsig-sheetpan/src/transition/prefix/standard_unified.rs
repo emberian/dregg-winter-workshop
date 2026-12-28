@@ -9,41 +9,32 @@
 //! the child's unified segment are tied to the absorbed header words by
 //! `Dsig.Sheetpan.Header.template`, and the prior-claim cells to the Keccak
 //! and lookup cells by `standard_claims::prepare_link`.
-use crate::bshout::BinExtShoutProof;
 use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
-use crate::gadgets::{
-    SumcheckHighDegLayout, fill_sumcheck_deg2, fill_sumcheck_deg3, fill_sumcheck_deg4_monomial,
-};
-use crate::lean_piece::{deg2_chain, deg3_chain, deg4_chain};
-use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
+use crate::gadgets::{fill_sumcheck_deg2, fill_sumcheck_deg3, fill_sumcheck_deg4_monomial};
+use crate::lean_piece::{deg2_chain, deg3_chain, deg4_chain, zero_claim};
+use crate::structured::RowBinExtRegion as Region;
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
-use dsig_binfield::{BinExt as E, GF2_64};
+use dsig_binfield::BinExt as E;
 use dsig_slab::{Claim, Layout, SegId};
 
 pub const SEGMENT_VARS: usize = 22;
-pub const PRIOR_WORD: usize = 0;
 pub const PIN_WORD: usize = 128 * 8;
 
-/// Segment-relative raw pin address for the child statement. Slots
-/// 0..128 hold a forest child's two prior claims; a compact child's five
-/// are read from the cells that hold them (`standard_claims::Prior`).
+/// Segment-relative raw pin address for the child statement. The child's
+/// prior claims are read from the cells that hold them (`standard_claims::Prior`).
 pub fn compact_pin_word(i: usize) -> usize {
     PIN_WORD + (i / 5) * 8 + i % 5
 }
 
-const DIM: usize = 29;
-/// Table variables of a compact child: 27, or 28 in a registration whose
-/// keys verify two children.
+/// Table variables of a child: 27, or 28 in a registration whose keys verify two children.
 const COMPACT_DIMS: std::ops::RangeInclusive<usize> = 27..=28;
-const PRODUCT: SumcheckHighDegLayout = SumcheckHighDegLayout {
-    base_lane: 64,
-    count: 10,
-    deg: 8,
-};
+/// FFT layers of a child and the variables its first layer starts from.
+const LAYERS: usize = 5;
+const D_FINAL: usize = 13;
 const OUTER: usize = 256;
-const K: usize = 288;
-const OH: usize = 304;
+/// The outer chain ends below this lane.
+const OUTER_END: usize = 288;
 const FFT: usize = 320;
 const SCRATCH: usize = 384;
 pub(super) const INNER: usize = 448;
@@ -54,14 +45,6 @@ const FREE: usize = 480 * 8;
 pub struct Slots {
     pub alpha_outer: usize,
     pub outer_final: usize,
-    pub bs_read: usize,
-    pub bs_k_final: usize,
-    pub bs_t_val: usize,
-    pub bs_e_val: usize,
-    pub bs_prod_final: usize,
-    pub bs_beta: usize,
-    pub bs_oh_final: usize,
-    pub bs_gamma_ind: usize,
     pub fft_cw_val: usize,
     pub fft_coeffs_val: usize,
     pub alpha_in: usize,
@@ -77,12 +60,6 @@ pub struct Slots {
     pub table_val: usize,
     pub tau_outer: Vec<usize>,
     pub r_outer: Vec<usize>,
-    pub bs_tau_i: Vec<usize>,
-    pub bs_r_k: Vec<usize>,
-    pub bs_r_i: Vec<usize>,
-    pub bs_tau_m: Vec<usize>,
-    pub bs_tau_i2: Vec<usize>,
-    pub bs_zp: Vec<usize>,
     pub fft_r0: Vec<usize>,
     /// The block coordinate of a child whose FFT covers several codewords.
     pub fft_batch: Vec<usize>,
@@ -96,8 +73,6 @@ pub struct Slots {
     pub tau_l: Vec<usize>,
     pub tau_p: Vec<usize>,
     pub rho: Vec<usize>,
-    pub bs_prod_finals: [usize; 7],
-    pub bs_oh_finals: [usize; 6],
     pub fft_rho: Vec<Vec<usize>>,
     pub fft_finals: Vec<[usize; 4]>,
     pub fft_betas: Vec<[usize; 2]>,
@@ -112,41 +87,30 @@ pub struct Ports {
     pub value_word: usize,
 }
 
-// Width and the optional lookup are both fixed by the registered child,
-// whose table has `dim` variables. No witness field can select a shorter
-// branch or change the pin packing.
-fn shape(child_spec: &UnifiedStepSpec, dim: usize) -> Result<(usize, usize), String> {
-    match (child_spec.bshout.is_some(), dim) {
-        (true, DIM) => Ok((6, 15)),
-        (false, d) if COMPACT_DIMS.contains(&d) => Ok((5, 13)),
-        _ => Err("unsupported unified child width".into()),
+// The width is fixed by the registered child, whose table has `dim`
+// variables. No witness field can select another branch.
+fn shape(child_spec: &UnifiedStepSpec, dim: usize) -> Result<(), String> {
+    if child_spec.bshout.is_some() || !COMPACT_DIMS.contains(&dim) {
+        return Err("unsupported unified child width".into());
     }
+    Ok(())
 }
 
 /// Zero messages of the shape a child with a `dim`-variable table sends.
 pub fn dummy(child_spec: &UnifiedStepSpec, dim: usize) -> Result<UnifiedStepProof, String> {
-    let (layers, d_final) = shape(child_spec, dim)?;
+    shape(child_spec, dim)?;
     let z = E::ZERO;
     Ok(UnifiedStepProof {
         outer: vec![vec![z; 3]; child_spec.max_outer_vars()],
         word_finals: vec![[z; 3]; child_spec.word_regions.len()],
         be_finals: vec![[z; 3]; child_spec.binext_regions.len()],
-        bshout: child_spec.bshout.as_ref().map(|_| BinExtShoutProof {
-            read: z,
-            k_rounds: vec![[z; 2]; 14],
-            t_val: z,
-            e_val: z,
-            prod_rounds: vec![vec![z; 8]; 10],
-            prod_finals: vec![z; 7],
-            oh_rounds: vec![vec![z; 3]; 13],
-            oh_finals: [z; 6],
-        }),
+        bshout: None,
         ring_frob: None,
         fft_gkr: Some(Radix4FftGkrProof {
             cw_val: z,
-            layers: (0..layers)
+            layers: (0..LAYERS)
                 .map(|i| Radix4FftLayerProof {
-                    rounds: vec![[z; 4]; d_final - 2 * (i + 1)],
+                    rounds: vec![[z; 4]; D_FINAL - 2 * (i + 1)],
                     finals: [z; 4],
                 })
                 .collect(),
@@ -242,7 +206,7 @@ pub fn fill_inner(
 ) -> Result<E, String> {
     // The recorder checks this count against the key. This shared
     // witness helper never emits or selects verifier constraints.
-    if proof.inner.len() != DIM && !COMPACT_DIMS.contains(&proof.inner.len()) {
+    if !COMPACT_DIMS.contains(&proof.inner.len()) {
         return Err("wrong inner rounds".into());
     }
     let w = segment(layout, main, words)?;
@@ -270,100 +234,20 @@ pub fn record_dynamic(
     digest: &[u8; 50],
     chosen: usize,
 ) -> Result<Ports, String> {
-    record_with_key(
-        layout,
-        main,
-        child_spec,
-        pins,
-        prior,
-        proof,
-        rec,
-        dst,
-        words,
-        spec,
-        Some((digest, chosen)),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_with_key(
-    layout: &Layout,
-    main: SegId,
-    child_spec: &UnifiedStepSpec,
-    pins: &[u64],
-    prior: &[Claim],
-    proof: &UnifiedStepProof,
-    rec: &mut TranscriptRecorder,
-    dst: &mut Vec<SqueezeDstSpan>,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-    selected: Option<(&[u8; 50], usize)>,
-) -> Result<Ports, String> {
-    let s = record_core(
-        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, selected, false,
-    )?;
-    let w = &words[layout.word_range(main)];
-    Ok(Ports {
-        point: s
-            .rho
-            .iter()
-            .map(|&slot| Region::read_slot(w, 0, slot, 0))
-            .collect(),
-        value: proof.table_val,
-        point_word: s.rho[0] * 8,
-        value_word: s.table_val * 8,
-        slots: s,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_core(
-    layout: &Layout,
-    main: SegId,
-    child_spec: &UnifiedStepSpec,
-    pins: &[u64],
-    prior: &[Claim],
-    proof: &UnifiedStepProof,
-    rec: &mut TranscriptRecorder,
-    dst: &mut Vec<SqueezeDstSpan>,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-    selected: Option<(&[u8; 50], usize)>,
-    forest: bool,
-) -> Result<Slots, String> {
     let w = segment(layout, main, words)?;
     // Every prior claim is lifted to the child's table.
     let dim = prior.first().map_or(0, |x| x.0.len());
-    let (layers, d_final) = shape(child_spec, dim)?;
+    shape(child_spec, dim)?;
     let fft = proof.fft_gkr.as_ref().ok_or("missing unified FFT")?;
     let f = child_spec.fft_gkr.as_ref().ok_or("missing child FFT spec")?;
     let n = child_spec.max_outer_vars();
     let valid = |r: &[Vec<E>], n, d| r.len() == n && r.iter().all(|v| v.len() == d);
-    let lookup = match (&child_spec.bshout, &proof.bshout) {
-        (Some(b), Some(bs))
-            if b.log_k == 14
-                && b.log_n == 10
-                && bs.k_rounds.len() == 14
-                && valid(&bs.prod_rounds, 10, 8)
-                && bs.prod_finals.len() == 7
-                && valid(&bs.oh_rounds, 13, 3) =>
-        {
-            Some((b, bs))
-        }
-        (None, None) => None,
-        _ => return Err("inconsistent unified lookup shape".into()),
-    };
-    let pin_limit = if lookup.is_some() {
-        PRODUCT.base_lane * 8 - PIN_WORD / 8
-    } else {
-        (OUTER * 8 - PIN_WORD / 8) * 5
-    };
-    if child_spec.ring_frob.is_some()
+    if proof.bshout.is_some()
+        || child_spec.ring_frob.is_some()
         || proof.ring_frob.is_some()
         || pins.len() != child_spec.dynamic_positions.len()
-        || pins.len() > pin_limit
-        || prior.len() != if forest { 2 } else { 5 }
-        || (forest && dim != 27)
+        || pins.len() > (OUTER * 8 - PIN_WORD / 8) * 5
+        || prior.len() != 5
         || prior.iter().any(|x| x.0.len() != dim)
         || child_spec.word_regions.is_empty()
         || child_spec.binext_regions.is_empty()
@@ -371,17 +255,17 @@ fn record_core(
         || proof.be_finals.len() != child_spec.binext_regions.len()
         || proof.word_finals.len() + proof.be_finals.len() > 128
         || n == 0
-        || n >= K - OUTER
+        || n >= OUTER_END - OUTER
         || !valid(&proof.outer, n, 3)
-        || f.num_layers() != layers
-        || f.d_final() != d_final
-        || fft.layers.len() != layers
+        || f.num_layers() != LAYERS
+        || f.d_final() != D_FINAL
+        || fft.layers.len() != LAYERS
         || fft
             .layers
             .iter()
             .enumerate()
-            .any(|(i, l)| l.rounds.len() != d_final - 2 * (i + 1))
-        || (!forest && proof.inner.len() != dim)
+            .any(|(i, l)| l.rounds.len() != D_FINAL - 2 * (i + 1))
+        || proof.inner.len() != dim
         || child_spec.transcript.is_none()
         || child_spec.squeeze.is_none()
     {
@@ -391,49 +275,23 @@ fn record_core(
     // Eight slots per lane; all extension values carry their canonical
     // three-word tails, including scratch used by the final checks.
     let mut reg = Region::new(main, SEGMENT_VARS - 12, 3);
-    if let Some((bytes, chosen)) = selected {
-        if lookup.is_some() {
-            return Err("dynamic digest requires compact child".into());
-        }
-        let counter = super::dynamic_header::counter(layout)?;
-        let mut digest = [0u64; 7];
-        for (word, chunk) in digest.iter_mut().zip(bytes.chunks(8)) {
-            let mut buf = [0; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            *word = u64::from_le_bytes(buf);
-        }
-        for _ in 0..2 {
-            rec.absorb_witness_words(counter, chosen, &digest);
-        }
-    } else {
-        let digest = child_spec.spec_digest();
-        rec.absorb_const_app_digest(&digest);
-        rec.absorb_const_app_digest(&digest);
+    let counter = super::dynamic_header::counter(layout)?;
+    let mut selected = [0u64; 7];
+    for (word, chunk) in selected.iter_mut().zip(digest.chunks(8)) {
+        let mut buf = [0; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        *word = u64::from_le_bytes(buf);
     }
-    if lookup.is_none() {
-        // SFQ1 has no product chain. Reuse its space for 9,600 public
-        // words. They enter this tape as raw words, never as scalars.
-        // Skip each slot's canonical three-word zero tail.
-        for (i, chunk) in pins.chunks(5).enumerate() {
-            let at = compact_pin_word(i * 5);
-            w[at..at + chunk.len()].copy_from_slice(chunk);
-            let start = layout.word_range(main).start + at;
-            spec.dynamic_positions.extend(start..start + chunk.len());
-        }
-    } else {
-        for (i, &pin) in pins.iter().enumerate() {
-            let at = PIN_WORD + 8 * i;
-            Region::write_slot(w, 0, at / 8, 0, E::from_gf64(GF2_64(pin)));
-            spec.dynamic_positions
-                .push(layout.word_range(main).start + at);
-        }
-        for j in 0..pins.len().min(8) {
-            reg.push_lin(
-                PIN_WORD / 64,
-                (pins.len() - j).div_ceil(8),
-                L::same(j as u32).with_term(T::same_gf64(j as u32, 0)),
-            );
-        }
+    for _ in 0..2 {
+        rec.absorb_witness_words(counter, chosen, &selected);
+    }
+    // Up to 9,600 public words. They enter this tape as raw words, never
+    // as scalars. Skip each slot's canonical three-word zero tail.
+    for (i, chunk) in pins.chunks(5).enumerate() {
+        let at = compact_pin_word(i * 5);
+        w[at..at + chunk.len()].copy_from_slice(chunk);
+        let start = layout.word_range(main).start + at;
+        spec.dynamic_positions.extend(start..start + chunk.len());
     }
     rec.absorb_const_count(prior.len());
     let mut wr = Writer {
@@ -443,20 +301,12 @@ fn record_core(
         words: w,
         next: FREE,
     };
-    if forest {
-        for (i, (z, v)) in prior.iter().enumerate() {
-            let start = (PRIOR_WORD + 256 * i) / 8;
-            for (j, &x) in z.iter().chain([v]).enumerate() {
-                wr.put(start + j, x);
-            }
-        }
-    }
     let mut s = Slots::default();
     s.tau_outer = wr.draws(n);
     s.alpha_outer = wr.scalar();
     s.r_outer = wr.rounds(OUTER, &proof.outer);
     s.outer_final = (OUTER + n) * 8;
-    reg.push_lin(OUTER, 1, L::same(0));
+    zero_claim(&mut reg, OUTER)?;
     deg3_chain(&mut reg, OUTER, n)?;
     let r = wr.values(&s.r_outer);
     fill_sumcheck_deg3(wr.words, OUTER, E::ZERO, &proof.outer, &r);
@@ -466,49 +316,6 @@ fn record_core(
         .map(|row| wr.message(row))
         .collect();
     s.be_finals = proof.be_finals.iter().map(|row| wr.message(row)).collect();
-
-    // Read, product and one-hot chains exist only for SFR2.
-    if let Some((b, bs)) = lookup {
-        s.bs_tau_i = wr.draws(b.log_n);
-        s.bs_read = wr.message(&[bs.read])[0];
-        s.bs_r_k = wr.rounds(K, &bs.k_rounds);
-        s.bs_k_final = (K + b.log_k) * 8;
-        let equal = |reg: &mut Region, lane, slot: usize| {
-            reg.push_lin(
-                lane,
-                1,
-                L::same(0).with_term(T::fixed((slot % 8) as u32, 0, (slot / 8) as u32)),
-            )
-        };
-        equal(&mut reg, K, s.bs_read);
-        deg2_chain(&mut reg, K, b.log_k)?;
-        let r = wr.values(&s.bs_r_k);
-        fill_sumcheck_deg2(wr.words, K, bs.read, &bs.k_rounds, &r);
-        [s.bs_t_val, s.bs_e_val] = wr.message(&[bs.t_val, bs.e_val]);
-        for (i, row) in bs.prod_rounds.iter().enumerate() {
-            let lane = PRODUCT.base_lane + i;
-            wr.absorb(8 * lane + 2, &row[..6]);
-            wr.absorb(8 * (lane + SumcheckHighDegLayout::STRIDE), &row[6..]);
-            s.bs_r_i.push(wr.draw(8 * lane + 1));
-        }
-        equal(&mut reg, PRODUCT.base_lane, s.bs_e_val);
-        crate::lean_piece::high_deg_chain(&mut reg, PRODUCT.deg, PRODUCT.base_lane, PRODUCT.count)?;
-        let r = wr.values(&s.bs_r_i);
-        PRODUCT.fill(wr.words, bs.e_val, &bs.prod_rounds, &r);
-        s.bs_prod_final = (PRODUCT.base_lane + PRODUCT.count) * 8;
-        s.bs_prod_finals = wr.message(bs.prod_finals.as_slice().try_into().unwrap());
-        s.bs_tau_m = wr.draws(b.digit_vars());
-        s.bs_tau_i2 = wr.draws(b.log_n);
-        s.bs_beta = wr.scalar();
-        s.bs_zp = wr.rounds(OH, &bs.oh_rounds);
-        s.bs_oh_final = (OH + bs.oh_rounds.len()) * 8;
-        reg.push_lin(OH, 1, L::same(0));
-        deg3_chain(&mut reg, OH, bs.oh_rounds.len())?;
-        let r = wr.values(&s.bs_zp);
-        fill_sumcheck_deg3(wr.words, OH, E::ZERO, &bs.oh_rounds, &r);
-        s.bs_oh_finals = wr.message(&bs.oh_finals);
-        s.bs_gamma_ind = wr.scalar();
-    }
 
     s.fft_r0 = wr.draws(f.d_final());
     s.fft_batch = wr.draws(f.batch_vars);
@@ -570,13 +377,6 @@ fn record_core(
     s.tr_eta = wr.scalar();
     s.sq_zeta = wr.scalar();
 
-    if forest {
-        if wr.next > 6000 {
-            return Err("forest unified slots overflow".into());
-        }
-        spec.binext_regions.push(reg);
-        return Ok(s);
-    }
     s.inner_init = 8 * INNER;
     s.inner_final = 8 * (INNER + dim);
     s.rho = wr.rounds(INNER, &proof.inner);
@@ -590,7 +390,13 @@ fn record_core(
     // Challenges, messages and verification equations do not depend on it.
     fill_sumcheck_deg2(wr.words, INNER, E::ZERO, &proof.inner, &point);
     spec.binext_regions.push(reg);
-    Ok(s)
+    Ok(Ports {
+        point,
+        value: proof.table_val,
+        point_word: s.rho[0] * 8,
+        value_word: s.table_val * 8,
+        slots: s,
+    })
 }
 
 #[test]
@@ -639,7 +445,7 @@ fn compact_unified_transcript_matches_native() {
         dst_spans: vec![],
     });
 
-    let layout = Layout::new(&[("main", SEGMENT_VARS)]).unwrap();
+    let layout = Layout::new(&[("main", SEGMENT_VARS), ("counter", 12)]).unwrap();
     let main = layout.id("main").unwrap();
     let mut rng = BinTranscript::new(b"sfq1/compact-priors");
     let prior: Vec<_> = (0..5)
@@ -658,16 +464,17 @@ fn compact_unified_transcript_matches_native() {
         let mut spec = empty();
         let mut words = vec![0; layout.words()];
         let mut dst = vec![];
-        let result = record_with_key(
+        // The recorder has no constant knowledge of which digest is selected.
+        let vk_digest = child.spec_digest();
+        let result = record_dynamic(
             &layout, main, &child, &pins, &prior, &proof, &mut rec, &mut dst, &mut words, &mut spec,
-            None,
+            &vk_digest, 20,
         );
         if n > 9600 {
             assert!(result.is_err());
             continue;
         }
         let ports = result.unwrap();
-        assert!(ports.slots.bs_r_k.is_empty());
         assert_eq!(ports.slots.fft_rho.len(), 5);
         for (i, &v) in pins.iter().enumerate() {
             assert_eq!(spec.dynamic_positions[i], compact_pin_word(i));
@@ -675,7 +482,7 @@ fn compact_unified_transcript_matches_native() {
         }
         let co = UnifiedStepCo {
             spec: &child,
-            vk_digest: child.spec_digest(),
+            vk_digest,
             dynamic_values: &pins,
             prior_claims: &prior,
             bound: true,
@@ -689,45 +496,10 @@ fn compact_unified_transcript_matches_native() {
         native.absorb_ext(b"value", &[proof.table_val]);
         native.align();
         assert_eq!(*native.state(), rec.checkpoint().0);
-        if n == 1337 {
-            // Dynamic absorption must use exactly the same 14 words
-            // and draw schedule, even when the recorder has no constant
-            // knowledge of which digest is selected.
-            let dynamic =
-                Layout::new(&[("main", SEGMENT_VARS), ("counter", 12)]).unwrap();
-            let mut assignment = vec![0; dynamic.words()];
-            let mut equations = empty();
-            let mut tape = TranscriptRecorder::new(DOMAIN);
-            let mut draws = vec![];
-            let dyn_ports = record_dynamic(
-                &dynamic,
-                dynamic.id("main").unwrap(),
-                &child,
-                &pins,
-                &prior,
-                &proof,
-                &mut tape,
-                &mut draws,
-                &mut assignment,
-                &mut equations,
-                &co.vk_digest,
-                20,
-            )
-            .unwrap();
-            assert_eq!(tape.checkpoint().0, *native.state());
-            assert_eq!(dyn_ports.point, point);
-            let tape = tape.finish();
-            let digest_calls: Vec<_> = tape
-                .witness_spans
-                .iter()
-                .filter(|w| w.seg == dynamic.id("counter").unwrap())
-                .collect();
-            assert_eq!(digest_calls.len(), 2);
-            for sp in digest_calls {
-                assert_eq!(sp.base_word, 20);
-                assert_eq!(sp.words_per_lane(), 7);
-            }
-        }
+        let counter = layout.id("counter").unwrap();
+        let digests: Vec<_> = rec.finish().witness_spans.into_iter().filter(|w| w.seg == counter).collect();
+        assert_eq!(digests.len(), 2);
+        assert!(digests.iter().all(|sp| sp.base_word == 20 && sp.words_per_lane() == 7));
         assert_eq!(point, ports.point);
         assert_eq!(
             terminal,

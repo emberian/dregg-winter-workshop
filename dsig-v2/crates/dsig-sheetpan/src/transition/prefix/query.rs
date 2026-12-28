@@ -14,16 +14,9 @@ impl Query {
     pub fn new(s: &Slots) -> Self {
         let mut v = vec![];
         v.extend(&s.r_outer);
-        v.extend(&s.bs_tau_i);
-        v.extend(&s.bs_r_k);
-        v.extend(&s.bs_r_i);
-        v.extend(&s.bs_zp);
-        if !s.bs_tau_i.is_empty() {
-            v.push(s.bs_gamma_ind);
-        }
         v.extend(&s.fft_r0);
         v.extend(&s.fft_batch);
-        v.extend((0..if s.rho.len() == 29 { 12 } else { 10 }).map(|i| fft::R_COEFFS_WORD / 8 + i));
+        v.extend((0..10).map(|i| fft::R_COEFFS_WORD / 8 + i));
         v.extend(&s.rho);
         // Remaining challenges in UnifiedStepCo::linear_query order.
         v.extend([s.alpha_in, s.gamma_w, s.gamma_be]);

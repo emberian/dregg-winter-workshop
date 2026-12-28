@@ -51,12 +51,11 @@ pub fn finish(
 ) -> Result<E, String> {
     let n = slots.word_finals.len() + slots.be_finals.len();
     // These counts are fixed by the registered child and its recorder.
-    // A missing lookup on an SFR2 transcript must never enable compact mode.
-    let with_lookup = match (slots.rho.len(), slots.bs_r_k.len()) {
-        (29, 14) => true,
-        (27 | 28, 0) => false,
-        _ => return Err("unsupported unified target profile".into()),
-    };
+    // A cycle child has no value lookup in its unified argument: the
+    // template's lookup terms are off, and its slots for them unread.
+    if !matches!(slots.rho.len(), 27 | 28) {
+        return Err("unsupported unified target profile".into());
+    }
     if words.len() != layout.words()
         || layout
             .segments()
@@ -73,12 +72,12 @@ pub fn finish(
     }
     Region::write_slot(&mut words[layout.word_range(main)], 0, BASE, 0, correction);
     let mut params = vec![
-        u64::from(with_lookup),
+        0,
         slots.alpha_in as u64,
         slots.gamma_w as u64,
         slots.gamma_be as u64,
-        slots.bs_read as u64,
-        slots.bs_t_val as u64,
+        0,
+        0,
         n as u64,
         slots.be_finals.len() as u64,
         (CW_WORD / 8) as u64,
@@ -106,16 +105,6 @@ pub fn finish(
 
 #[test]
 fn inner_target_matches_forward_powers() {
-    compare_target(true);
-}
-
-#[test]
-fn sfq1_target_skips_lookup_powers() {
-    compare_target(false);
-}
-
-#[cfg(test)]
-fn compare_target(with_lookup: bool) {
     use crate::transition::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
@@ -126,13 +115,10 @@ fn compare_target(with_lookup: bool) {
     let mut tx = BinTranscript::new(b"sfr2/target-test");
     let mut cells = (0..35).map(|i| [5 + 3 * i, 6 + 3 * i, 7 + 3 * i]);
     let mut s = Slots {
-        rho: vec![0; if with_lookup { 29 } else { 27 }],
-        bs_r_k: if with_lookup { vec![0; 14] } else { vec![] },
+        rho: vec![0; 27],
         alpha_in: 0,
         gamma_w: 1,
         gamma_be: 2,
-        bs_t_val: 3,
-        bs_read: 4,
         word_finals: cells.by_ref().take(6).collect(),
         be_finals: cells.collect(),
         ..Default::default()
@@ -162,9 +148,7 @@ fn compare_target(with_lookup: bool) {
                 }
             }
             scale *= alpha;
-            let tail = [s.bs_t_val, s.bs_read, end[0], end[1], end[2]];
-            let first = if with_lookup { 0 } else { 3 };
-            for &i in &tail[first..] {
+            for i in [CW_WORD / 8, COEFFS_WORD / 8] {
                 expected ^= scale * read(i);
                 scale *= alpha;
             }
@@ -205,7 +189,7 @@ fn compare_target(with_lookup: bool) {
                     continue;
                 }
                 words[j] ^= 1;
-                if j == base + IND_TARGET_WORD && !with_lookup {
+                if j == base + IND_TARGET_WORD {
                     check(&words).unwrap();
                 } else {
                     assert!(check(&words).is_err());
@@ -214,7 +198,7 @@ fn compare_target(with_lookup: bool) {
             }
         }
     }
-    s.rho.resize(if with_lookup { 27 } else { 29 }, 0);
+    s.rho.resize(29, 0);
     let mut words = vec![0; layout.words()];
     assert!(finish(&layout, main, claims, &s, 5, E::ZERO, &mut words, &mut empty()).is_err());
 }

@@ -6,6 +6,8 @@
 //! the corresponding checks. The caller runs TurboShake12 KeccakCo on this
 //! segment and folds its claims into UnifiedStepCo.
 
+use crate::lean_piece::{TAPE_LINKS, Template, install_with};
+#[cfg(test)]
 use crate::structured::LinkRangeRule;
 use crate::transcript_tape::{
     BLOCK_WORDS, RATE_WORDS, RecordedTranscript, SqueezeCheckSpec, SqueezeDstSpan, TranscriptCheckSpec,
@@ -16,7 +18,6 @@ use crate::unified::UnifiedStepSpec;
 use dsig_field::keccak::State;
 use dsig_field::keccak::keccak_p12;
 use dsig_slab::{Layout, SegId};
-use std::collections::BTreeMap;
 
 /// The permutation calls of a compiled tape. The tape's own tests also
 /// read where its final state is and how many words it squeezed.
@@ -69,8 +70,7 @@ pub fn compile_into(
 /// Compile a completed, aligned recording. The recorder's inputs and
 /// outputs supply only the permutation witness. Its message schedule
 /// enters the key via TranscriptCheckSpec. Independent polynomial checks
-/// cover the full rate and all used squeeze words. If the suffix already
-/// occupies the squeeze argument, use exact copies for prefix draws.
+/// cover the full rate and all used squeeze words.
 ///
 /// Only the dedicated Keccak segment is written, including zero-input
 /// permutations for unused instances. Absorb sources and squeeze targets
@@ -87,7 +87,7 @@ pub fn compile_recorded(
     if words.len() != layout.words()
         || spec.transcript.is_some()
         || layout.segments().get(keccak.0).is_none_or(|s| s.vars < 13)
-        || spec.squeeze.as_ref().is_some_and(|s| s.keccak_seg == keccak)
+        || spec.squeeze.is_some()
     {
         return Err("invalid or occupied prefix transcript segment".into());
     }
@@ -153,76 +153,15 @@ pub fn compile_recorded(
     let squeezed_words = squeeze.total_squeezed_words();
     squeeze.dst_spans = SqueezeCheckSpec::coalesce_dst_spans(dst);
 
-    // KeccakCo proves bits 1600..2048 of each boundary are zero. Use
-    // the first such word as the zero origin for the capacity words of
-    // every call that starts a duplex, and chain the calls between them.
-    let starts: Vec<usize> = std::iter::once(0)
-        .chain(transcript.restarts.iter().copied())
-        .collect();
-    for &p in &starts {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: keccak,
-            src_word_base: 25,
-            src_stride_log: 0,
-            dst_seg: keccak,
-            dst_word_base: 32 * p,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (RATE_WORDS..25).map(|i| (0, i)).collect(),
-        });
-    }
-    for (i, &p) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).copied().unwrap_or(calls);
-        if end > p + 1 {
-            spec.link_ranges.push(LinkRangeRule {
-                src_seg: keccak,
-                src_word_base: output + 32 * p,
-                src_stride_log: 5,
-                dst_seg: keccak,
-                dst_word_base: 32 * (p + 1),
-                dst_stride_log: 5,
-                count: end - p - 1,
-                word_pairs: (RATE_WORDS..25).map(|i| (i, i)).collect(),
-            });
-        }
-    }
+    // The capacity words of the calls: `Dsig.Sheetpan.Tape.links`. Each duplex starts from the zero state, whose zero is
+    // input word 25 of call 0 (KeccakCo proves bits 1600..2048 of each boundary are zero).
+    // `Tape.calls_sound` and `CycleTape.tape_draws`: with the two checks below every draw is the native duplex's.
+    static LINKS: std::sync::OnceLock<Result<Template, String>> = std::sync::OnceLock::new();
+    let mut params = vec![calls as u64, output as u64, 1 + transcript.restarts.len() as u64, 0];
+    params.extend(transcript.restarts.iter().map(|&p| p as u64));
+    install_with(&LINKS, TAPE_LINKS, &params, layout, &[keccak], words, spec)?;
     spec.transcript = Some(transcript);
-    if spec.squeeze.is_some() {
-        // The nonzero-origin suffix can keep its own squeeze argument.
-        // Materialize the same stream permutation, including draws that
-        // straddle two rate blocks, as static link rules.
-        let src: Vec<usize> = rec
-            .call_used_words
-            .iter()
-            .enumerate()
-            .flat_map(|(p, &n)| (0..n).map(move |w| output + 32 * p + w))
-            .collect();
-        let mut by_seg = BTreeMap::<usize, Vec<(usize, usize)>>::new();
-        for sp in &squeeze.dst_spans {
-            let pairs = by_seg.entry(sp.seg.0).or_default();
-            for j in 0..sp.count {
-                let off = sp.sqz_word_offset + j * sp.sqz_word_stride;
-                let base = sp.base_word + j * sp.stride_words;
-                pairs.extend((0..sp.elem_words).map(|w| (src[off + w], base + w)));
-            }
-        }
-        for (seg, pairs) in by_seg {
-            for chunk in pairs.chunks(32) {
-                spec.link_ranges.push(LinkRangeRule {
-                    src_seg: keccak,
-                    src_word_base: 0,
-                    src_stride_log: 0,
-                    dst_seg: SegId(seg),
-                    dst_word_base: 0,
-                    dst_stride_log: 0,
-                    count: 1,
-                    word_pairs: chunk.to_vec(),
-                });
-            }
-        }
-    } else {
-        spec.squeeze = Some(squeeze);
-    }
+    spec.squeeze = Some(squeeze);
     let (inputs, outputs) = words[range].split_at_mut(output);
     inputs.fill(0);
     outputs.fill(0);
@@ -299,128 +238,100 @@ mod tests {
 
     #[test]
     fn mixed_prefix_proves_from_domain_to_aligned_boundary() {
-        for occupied in [false, true] {
-            let layout = Layout::new(&[("k", 16), ("data", 15), ("suffix", 13)]).unwrap();
-            let mut words = vec![0; layout.words()];
-            let seg = layout.id("data").unwrap();
-            let k = layout.id("k").unwrap();
-            let suffix = layout.id("suffix").unwrap();
-            let data = layout.word_range(seg);
-            let mut spec = empty_spec();
-            let mut real = BinTranscript::new(DOMAIN);
-            let mut rec = TranscriptRecorder::new(DOMAIN);
-            let raw: [u64; 18] = core::array::from_fn(|i| 100 + i as u64);
-            let ext: [BinExt; 3] =
-                core::array::from_fn(|i| BinExt(core::array::from_fn(|j| GF2_64((10 * i + j + 11) as u64))));
-            let dw = &mut words[data.clone()];
-            dw[..raw.len()].copy_from_slice(&raw);
-            real.absorb_words(b"raw", &raw);
-            rec.absorb_witness_words(seg, 0, &raw);
-            real.absorb_count(b"length", 3);
-            rec.absorb_const_count(3);
-            for (i, e) in ext.iter().enumerate() {
-                dw[24 + 8 * i..29 + 8 * i].copy_from_slice(&e.0.map(|x| x.0));
-            }
-            rec.absorb_witness_exts(seg, 24, &ext);
-            real.absorb_ext(b"message", &ext);
-            let mut dst = vec![SqueezeDstSpan {
-                sqz_word_offset: 0,
-                sqz_word_stride: 5,
+        let layout = Layout::new(&[("k", 16), ("data", 15)]).unwrap();
+        let mut words = vec![0; layout.words()];
+        let seg = layout.id("data").unwrap();
+        let k = layout.id("k").unwrap();
+        let data = layout.word_range(seg);
+        let mut spec = empty_spec();
+        let mut real = BinTranscript::new(DOMAIN);
+        let mut rec = TranscriptRecorder::new(DOMAIN);
+        let raw: [u64; 18] = core::array::from_fn(|i| 100 + i as u64);
+        let ext: [BinExt; 3] =
+            core::array::from_fn(|i| BinExt(core::array::from_fn(|j| GF2_64((10 * i + j + 11) as u64))));
+        let dw = &mut words[data.clone()];
+        dw[..raw.len()].copy_from_slice(&raw);
+        real.absorb_words(b"raw", &raw);
+        rec.absorb_witness_words(seg, 0, &raw);
+        real.absorb_count(b"length", 3);
+        rec.absorb_const_count(3);
+        for (i, e) in ext.iter().enumerate() {
+            dw[24 + 8 * i..29 + 8 * i].copy_from_slice(&e.0.map(|x| x.0));
+        }
+        rec.absorb_witness_exts(seg, 24, &ext);
+        real.absorb_ext(b"message", &ext);
+        let mut dst = vec![SqueezeDstSpan {
+            sqz_word_offset: 0,
+            sqz_word_stride: 5,
+            seg,
+            base_word: 64,
+            stride_words: 8,
+            count: 6,
+            elem_words: 5,
+        }];
+        for i in 0..6 {
+            let r = rec.challenge_ext().0;
+            assert_eq!(r, real.challenge_ext());
+            dw[64 + 8 * i..69 + 8 * i].copy_from_slice(&r.0.map(|x| x.0));
+        }
+        rec.absorb_const_words(&[7; 16]);
+        real.absorb_words(b"full", &[7; 16]);
+        for i in 0..19 {
+            dst.push(SqueezeDstSpan {
+                sqz_word_offset: rec.squeezed_words(),
+                sqz_word_stride: 0,
                 seg,
-                base_word: 64,
-                stride_words: 8,
-                count: 6,
-                elem_words: 5,
-            }];
-            for i in 0..6 {
-                let r = rec.challenge_ext().0;
-                assert_eq!(r, real.challenge_ext());
-                dw[64 + 8 * i..69 + 8 * i].copy_from_slice(&r.0.map(|x| x.0));
-            }
-            rec.absorb_const_words(&[7; 16]);
-            real.absorb_words(b"full", &[7; 16]);
-            for i in 0..19 {
-                dst.push(SqueezeDstSpan {
-                    sqz_word_offset: rec.squeezed_words(),
-                    sqz_word_stride: 0,
-                    seg,
-                    base_word: 128 + i,
-                    stride_words: 0,
-                    count: 1,
-                    elem_words: 1,
-                });
-                dw[128 + i] = rec.draw_word().0;
-                assert_eq!(dw[128 + i], real.draw_word());
-            }
-            // A partial block must change the exported state at align().
-            rec.absorb_witness_words(seg, 11, &raw[11..]);
-            real.absorb_words(b"closing", &raw[11..]);
-            real.align();
-            let mut permutations = vec![KeccakCo { variant: Variant::TurboShake12, seg: k, instances: 16 }];
-            if occupied {
-                // A separate permutation's squeeze constraint remains live.
-                let mut zero = [0; 25];
-                keccak_p12(&mut zero);
-                dw[150] = zero[0];
-                let out = layout.word_range(suffix).start + 64;
-                for base in [out, out + 32] {
-                    words[base..base + 25].copy_from_slice(&zero);
-                }
-                permutations.push(KeccakCo { variant: Variant::TurboShake12, seg: suffix, instances: 2 });
-                spec.squeeze = Some(SqueezeCheckSpec {
-                    keccak_seg: suffix,
-                    call_runs: SqueezeCheckSpec::coalesce_call_used(&[1]),
-                    dst_spans: vec![SqueezeDstSpan {
-                        sqz_word_offset: 0,
-                        sqz_word_stride: 0,
-                        seg,
-                        base_word: 150,
-                        stride_words: 0,
-                        count: 1,
-                        elem_words: 1,
-                    }],
-                });
-            }
-            rec.align();
-            let recorded = rec.finish();
-            let draws = recorded.call_used_words.clone();
-            let ports = compile_recorded(&layout, k, recorded, &dst, &mut words, &mut spec).unwrap();
-            assert_eq!(&ports.state, real.state());
-            assert_eq!(ports.squeezed_words, 49);
-            assert_eq!(spec.squeeze.as_ref().unwrap().keccak_seg, if occupied { suffix } else { k });
-            let boundary = data.start + 160;
-            words[boundary..boundary + 25].copy_from_slice(real.state());
-            ports.link_state(&mut spec, seg, 160);
-            spec.dynamic_positions.extend(boundary..boundary + 25);
-            spec.validate(&layout).unwrap();
-            spec.check_witness(&Bits { layout: &layout, words: &words }, real.state()).unwrap();
+                base_word: 128 + i,
+                stride_words: 0,
+                count: 1,
+                elem_words: 1,
+            });
+            dw[128 + i] = rec.draw_word().0;
+            assert_eq!(dw[128 + i], real.draw_word());
+        }
+        // A partial block must change the exported state at align().
+        rec.absorb_witness_words(seg, 11, &raw[11..]);
+        real.absorb_words(b"closing", &raw[11..]);
+        real.align();
+        let permutations = vec![KeccakCo { variant: Variant::TurboShake12, seg: k, instances: 16 }];
+        rec.align();
+        let recorded = rec.finish();
+        let draws = recorded.call_used_words.clone();
+        let ports = compile_recorded(&layout, k, recorded, &dst, &mut words, &mut spec).unwrap();
+        assert_eq!(&ports.state, real.state());
+        assert_eq!(ports.squeezed_words, 49);
+        let boundary = data.start + 160;
+        words[boundary..boundary + 25].copy_from_slice(real.state());
+        ports.link_state(&mut spec, seg, 160);
+        spec.dynamic_positions.extend(boundary..boundary + 25);
+        spec.validate(&layout).unwrap();
+        spec.check_witness(&Bits { layout: &layout, words: &words }, real.state()).unwrap();
 
-            // Prove complete candidates. None of the negative runs uses
-            // a local witness check or the native verifier as its verdict.
-            let run = |table: Vec<u64>| proves(&layout, &spec, &permutations, table, boundary);
-            assert!(run(words.clone()));
-            let base = layout.word_range(k).start;
-            for i in [
-                data.start + 2,
-                data.start + 35,
-                data.start + 90,
-                data.start + 146,
-                base + ports.state_word + 16,
-                boundary + 24,
-            ] {
-                let mut bad = words.clone();
-                bad[i] ^= 1;
-                assert!(!run(bad), "accepted a change at {i}, occupied={occupied}");
-            }
-            // Supply fresh valid Keccak permutations, all
-            // downstream draws and a new aligned state. Isolate a wrong
-            // constant, initial capacity, mid-chain capacity and top pad.
-            for (first, w) in [(0, 0), (0, 17), (1, 24), (ports.calls - 1, 16)] {
-                let mut delta = [0; 25];
-                delta[w] = 1;
-                let bad = rederive(&layout, k, &words, &ports, first, delta, &draws, &dst, seg, boundary);
-                assert!(!run(bad), "accepted a rederived prefix at call {first} word {w}");
-            }
+        // Prove complete candidates. None of the negative runs uses
+        // a local witness check or the native verifier as its verdict.
+        let run = |table: Vec<u64>| proves(&layout, &spec, &permutations, table, boundary);
+        assert!(run(words.clone()));
+        let base = layout.word_range(k).start;
+        for i in [
+            data.start + 2,
+            data.start + 35,
+            data.start + 90,
+            data.start + 146,
+            base + ports.state_word + 16,
+            boundary + 24,
+        ] {
+            let mut bad = words.clone();
+            bad[i] ^= 1;
+            assert!(!run(bad), "accepted a change at {i}");
+        }
+        // Supply fresh valid Keccak permutations, all
+        // downstream draws and a new aligned state. Isolate a wrong
+        // constant, initial capacity, mid-chain capacity and top pad.
+        for (first, w) in [(0, 0), (0, 17), (1, 24), (ports.calls - 1, 16)] {
+            let mut delta = [0; 25];
+            delta[w] = 1;
+            let bad = rederive(&layout, k, &words, &ports, first, delta, &draws, &dst, seg, boundary);
+            assert!(!run(bad), "accepted a rederived prefix at call {first} word {w}");
         }
     }
 

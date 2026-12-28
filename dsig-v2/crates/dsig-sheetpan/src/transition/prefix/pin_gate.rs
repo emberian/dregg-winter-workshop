@@ -52,7 +52,6 @@ pub fn finish(
             .is_none_or(|s| s.vars != SEGMENT_VARS)
         || layout.segments().get(seg.0).is_none_or(|s| s.vars != VARS)
         || !matches!(slots.rho.len(), 27 | 28)
-        || !slots.bs_r_k.is_empty()
         || rows > 128
         || !(1..=8).contains(&priors)
         || !(3..=32).contains(&bits)

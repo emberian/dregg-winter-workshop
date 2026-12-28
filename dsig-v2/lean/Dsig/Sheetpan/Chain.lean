@@ -109,6 +109,11 @@ def deg4Region : TRegion :=
 
 def deg4 : Tmpl := .one (.region deg4Region)
 
+/-- The claim at lane `start` is zero: how a chain over a sum that must vanish starts. Parameters: lane variables, `start`. -/
+def zeroRow : TRow := { start := P 1, count := 1, c := { terms := [s 0] } }
+
+def zero : Tmpl := .one (.region { seg := 0, laneVars := P 0, slotVars := 3, rows := .one zeroRow })
+
 /-- The two rows of `count` degree-two rounds from `start`. -/
 def deg2Rows : List TRow :=
   [row [s 3] [s 2] [s 4],

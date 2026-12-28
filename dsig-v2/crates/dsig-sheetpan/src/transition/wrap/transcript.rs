@@ -5,7 +5,7 @@
 //! (`dsig_binfield::pcs::forest`) starts a duplex of its own that absorbs
 //! every child's state ([`anchor`], [`record_pool`]).
 
-use crate::structured::{LinkRangeRule, StructWordLin as Lin, StructWordRegion};
+use crate::lean_piece::{TAPE_STATE, TAPE_WORK, Template, install_with};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, pcs::forest::ForestProof};
@@ -289,7 +289,7 @@ pub(in crate::transition) fn record(
     if calls > INSTANCES {
         return Err("PCS transcript call overflow".into());
     }
-    spec.word_regions.push(work(data, query - 1, params));
+    work(layout, data, query - 1, params, words, spec)?;
     Ok((
         Ports {
             tape,
@@ -465,7 +465,7 @@ pub(in crate::transition) fn record_pool(
     if calls > INSTANCES {
         return Err("PCS transcript call overflow".into());
     }
-    spec.word_regions.push(work(data, query - 1, params));
+    work(layout, data, query - 1, params, words, spec)?;
     Ok((
         Ports {
             tape: lead.tape,
@@ -492,17 +492,17 @@ pub(in crate::transition) fn record_pool(
     ))
 }
 
-// The work draw at word `pow` of `data` has its low `pow_bits` bits zero.
-fn work(data: SegId, pow: usize, params: &BinPcsParams) -> StructWordRegion {
-    let mut ctrl = StructWordRegion::new(data, 11, 5);
-    ctrl.push_and(
-        pow / 32,
-        1,
-        Lin::same((pow % 32) as u32),
-        Lin::from_const((1u64 << params.pow_bits) - 1),
-        Lin::zero(),
-    );
-    ctrl
+// The work draw at word `pow` of `data` has its low `pow_bits` bits zero (`Dsig.Sheetpan.Tape.work`).
+fn work(
+    layout: &Layout,
+    data: SegId,
+    pow: usize,
+    params: &BinPcsParams,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    static WORK: std::sync::OnceLock<Result<Template, String>> = std::sync::OnceLock::new();
+    install_with(&WORK, TAPE_WORK, &[pow as u64, (1u64 << params.pow_bits) - 1], layout, &[data], words, spec)
 }
 
 /// Close the tape after the last recorded opening and whatever the
@@ -538,16 +538,10 @@ pub(in crate::transition) fn seal(
     .calls;
     let out = layout.word_range(keccak).len() / 2;
     for &(seg, prior) in anchors {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: keccak,
-            src_word_base: out + 32 * (prior - 1),
-            src_stride_log: 0,
-            dst_seg: seg,
-            dst_word_base: PREFIX - origin(layout, seg)?,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (0..25).map(|i| (i, i)).collect(),
-        });
+        // `Dsig.Sheetpan.Tape.state`, with `state_sound` and `CycleTape.tape_end`.
+        static STATE: std::sync::OnceLock<Result<Template, String>> = std::sync::OnceLock::new();
+        let at = PREFIX - origin(layout, seg)?;
+        install_with(&STATE, TAPE_STATE, &[out, prior, at].map(|x| x as u64), layout, &[keccak, seg], words, spec)?;
     }
     Ok(auth_start)
 }

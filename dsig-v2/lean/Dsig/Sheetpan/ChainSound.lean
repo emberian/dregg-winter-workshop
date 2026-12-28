@@ -202,6 +202,15 @@ theorem deg2_step (hd : d.Lawful) (ps : List Nat) (h : ∀ r ∈ deg2Rows, (r.in
   subst h2 h1
   grind
 
+/-- A chain registered with `Chain.zero` starts at zero. -/
+theorem zero_claim (hd : d.Lawful) (ps : List Nat) (h : (zeroRow.inst ps []).Holds d 3 w) : C d w (ps.getD 1 0) 0 = 0 := by
+  have e := h (ps.getD 1 0) (Nat.le_refl _) (Nat.lt_succ_self _)
+  have z : Limbs.eval d {} = 0 := hd.zero
+  simp only [zeroRow, TRow.inst, TLin.inst, Lin.eval, List.map_nil, List.foldr_nil, List.map_cons, List.foldr_cons, z, TTerm.inst,
+    s, Ex.eval, Term.eval, TLane.inst, LaneRef.resolve, Option.map_none, hd.frob, Bool.false_eq_true, ite_false] at e
+  unfold C
+  grind
+
 /-- **The degree-two chain.** Wherever the rows of `Chain.deg2` at `ps`
     hold over eight slots to a lane, the claim at lane `start + count` is
     the claim at lane `start` reduced through the lanes' `[c0, c2]` rounds,

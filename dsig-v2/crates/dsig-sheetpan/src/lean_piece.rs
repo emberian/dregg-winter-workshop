@@ -43,8 +43,6 @@ pub const PIN_GATE: &[u8] = include_bytes!("../descriptors/pin_gate.spg");
 pub const TARGET: &[u8] = include_bytes!("../descriptors/target.spg");
 /// `Dsig.Sheetpan.Fft.template`.
 pub const FFT: &[u8] = include_bytes!("../descriptors/fft.spg");
-/// `Dsig.Sheetpan.Bs.template`.
-pub const BS: &[u8] = include_bytes!("../descriptors/bs.spg");
 /// `Dsig.Sheetpan.Work.template`.
 pub const WORK: &[u8] = include_bytes!("../descriptors/work.spg");
 /// `Dsig.Sheetpan.Work.Base.template`.
@@ -101,6 +99,14 @@ pub const LINE_PUBLISH: &[u8] = include_bytes!("../descriptors/line_publish.spg"
 pub const LINE_MERGE: &[u8] = include_bytes!("../descriptors/line_merge.spg");
 /// `Dsig.Sheetpan.Line.Fixed.template`: the registered Base digest words of a gate, and zero words past it.
 pub const LINE_FIXED: &[u8] = include_bytes!("../descriptors/line_fixed.spg");
+/// `Dsig.Sheetpan.Tape.links`: the capacity words of a recorded transcript's duplex calls.
+pub const TAPE_LINKS: &[u8] = include_bytes!("../descriptors/tape_links.spg");
+/// `Dsig.Sheetpan.Tape.state`: the duplex state an opening continues from.
+pub const TAPE_STATE: &[u8] = include_bytes!("../descriptors/tape_state.spg");
+/// `Dsig.Sheetpan.Tape.work`: the low bits of the grinding draw are zero.
+pub const TAPE_WORK: &[u8] = include_bytes!("../descriptors/tape_work.spg");
+/// `Dsig.Sheetpan.Chain.zero`: a chain that starts at zero.
+pub const CHAIN_ZERO: &[u8] = include_bytes!("../descriptors/chain_zero.spg");
 /// `Dsig.Sheetpan.Header.template`: a child's statement header tied to the digest its gate selects and its pins.
 pub const HEADER: &[u8] = include_bytes!("../descriptors/header.spg");
 
@@ -1275,6 +1281,12 @@ pub fn deg4_chain(reg: &mut RowBinExtRegion, start: usize, count: usize, t3: usi
     static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
     let ps = [reg.lane_vars, start, count, t3].map(|x| x as u64);
     extend_with(&T, CHAIN4, &ps, reg)
+}
+
+/// The claim of a chain at lane `start` of `reg` is zero (`Dsig.Sheetpan.Chain.zero`, `ChainSound.zero_claim`).
+pub fn zero_claim(reg: &mut RowBinExtRegion, start: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    extend_with(&T, CHAIN_ZERO, &[reg.lane_vars, start].map(|x| x as u64), reg)
 }
 
 /// `count` degree-two rounds `[c0, c2]` from lane `start` of `reg`

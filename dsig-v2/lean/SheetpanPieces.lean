@@ -19,6 +19,7 @@ import Dsig.Sheetpan.MachineMask
 import Dsig.Sheetpan.MachinePcs
 import Dsig.Sheetpan.MachinePaths
 import Dsig.Sheetpan.Header
+import Dsig.Sheetpan.Tape
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -46,7 +47,7 @@ def consts : String :=
 
 def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
-   ("fft.spg", Fft.template.bytes), ("bs.spg", Bs.template.bytes), ("chain4.spg", Chain.deg4.bytes),
+   ("fft.spg", Fft.template.bytes), ("chain4.spg", Chain.deg4.bytes),
    ("chain2.spg", Chain.deg2.bytes), ("chain3.spg", Chain.deg3.bytes),
    ("chain2l.spg", Chain.deg2l.bytes), ("chain_gruen.spg", Chain.gruen.bytes),
    ("chain3m.spg", Chain.deg3m.bytes), ("chain8.spg", HighDeg.deg8.bytes), ("chain9.spg", HighDeg.deg9.bytes),
@@ -67,7 +68,8 @@ def outputs : List (String × ByteArray) :=
    ("machine_mask.spg", MachineMask.template.bytes),
    ("machine_pcs.spg", MachinePcs.template.bytes),
    ("machine_paths.spg", MachinePaths.template.bytes),
-   ("header.spg", Header.template.bytes),
+   ("header.spg", Header.template.bytes), ("chain_zero.spg", Chain.zero.bytes),
+   ("tape_links.spg", Tape.links.bytes), ("tape_state.spg", Tape.state.bytes), ("tape_work.spg", Tape.work.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do
