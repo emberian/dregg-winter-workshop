@@ -35,7 +35,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let m = &mut made.manifest;
     let (shares, quorum) = (m.vault_shares(), u64::from(m.handoff().unwrap().quorum));
     let files: Vec<_> = made.committee.iter().map(|c| RoleConfig::load(c).unwrap().step_key_file.unwrap()).collect();
-    // The vault takes the key of envelopes with every successor, and this one again.
+    // The vault is opened with a key of envelopes. This network's members have none for the next epoch, so the vault is handed none with their successors: nobody could open what is sealed to an old one.
     m.custody.as_mut().unwrap().epoch_key_hash = [0x5e; 32];
     m.forced_windows = None;
     let mut env = Env::new(m, None, &made.keys_dir).unwrap();
@@ -45,7 +45,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let of = |generation| Quorum::each(seats().iter_mut().map(|s| s.vk(generation)).collect(), quorum).unwrap();
     let committees = [of(0), of(1)];
     let [root, next] = committees.each_ref().map(Quorum::root);
-    let rotation = Rotation { committee: next, epoch_key_hash: [0x5e; 32] };
+    let rotation = Rotation { committee: next, epoch_key_hash: [0; 32] };
     let words: Vec<_> = (0..)
         .zip(&made.committee)
         .map(|(i, c)| NextKey::sign(&load_ed25519_signing_key(RoleConfig::load(c).unwrap().secret_key_file.unwrap()).unwrap(), &env.instance, 1, i, &committees[1].members[i as usize].0))
@@ -134,7 +134,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         assert!(settlement(&committees[epoch], &shares, &inst, &batch, &l.observe_vault().unwrap()).unwrap().is_none());
         l.close_receipt(at).unwrap();
         let after = l.head().unwrap();
-        assert_eq!((after.epoch, after.committee, after.epoch_key_hash), if seq == 0 { (0, root, [0x5e; 32]) } else { (1, next, [0x5e; 32]) });
+        assert_eq!((after.epoch, after.committee, after.epoch_key_hash), if seq == 0 { (0, root, [0x5e; 32]) } else { (1, next, [0; 32]) });
         state = batch.after;
     }
 }

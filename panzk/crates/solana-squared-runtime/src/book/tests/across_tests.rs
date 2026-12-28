@@ -837,8 +837,10 @@ fn l1_zk_proof_unlocks_contracts_and_refuses_proof_floor_shortcut() {
     ];
     let a = t.batch(&[], bad_creates, &[]);
     assert_eq!(ok(&a), [false, false, false, false], "legacy Proof::Floor creates must fail closed on L1ZkProof: {:?}", a.results);
-    for res in &a.results {
-        assert!(res.as_ref().unwrap_err().contains("Proof::Floor contract creation is disabled on L1ZkProof"), "{res:?}");
+    // A kernel bounty is made here by program proofs since 73293794a8, so this one is refused for its terms, which are none.
+    let whys = ["Proof::Floor contract creation is disabled on L1ZkProof", "not a kernel contract's terms", "Proof::Floor contract creation is disabled on L1ZkProof", "Proof::Floor contract creation is disabled on L1ZkProof"];
+    for (res, why) in a.results.iter().zip(whys) {
+        assert!(res.as_ref().unwrap_err().contains(why), "{res:?}");
     }
 
     let bad_moves = vec![
