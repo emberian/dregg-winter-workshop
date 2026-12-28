@@ -111,15 +111,11 @@ pub trait PieceTarget {
     fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> Result<(), String>;
 }
 
-impl PieceTarget for [u64] {
+// Whole tables include slices, vectors, arrays and boxed slices. Keep the
+// same call form as the original slice parameter for each of them.
+impl<W: AsMut<[u64]> + ?Sized> PieceTarget for W {
     fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> R<()> {
-        piece.install(layout, segs, self, spec)
-    }
-}
-
-impl PieceTarget for Vec<u64> {
-    fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> R<()> {
-        self.as_mut_slice().install_piece(piece, layout, segs, spec)
+        piece.install(layout, segs, self.as_mut(), spec)
     }
 }
 
