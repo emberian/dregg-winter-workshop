@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A private network can use a joint seal/clock receiver in slot zero.
-//! The account in the manifest's genesis ledger pins which six shapes
-//! apply. A node may follow different ledgers in the same process.
+//! The joint receiver of seals and clocks in slot zero, which every new network has.
+//! One made before it has the seal's alone there. The account in the
+//! manifest's genesis ledger pins which six shapes apply. A node may follow different ledgers in the same process.
 
 use super::{BOUND_SHAPE_NAMES, Candidate, DirectoryWork, DirectoryWorkKind, Kind, StepError};
 

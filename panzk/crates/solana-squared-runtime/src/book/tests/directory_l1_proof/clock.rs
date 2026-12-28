@@ -63,7 +63,8 @@ fn ordinary_paid_edit_positions_and_refusals() {
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let mut t = Two::proof(&made.manifest, dir.path());
-    assert!(!t.sequencer.bound_names.direct_clock);
+    // The key takes the general edit for a clock too.
+    assert!(std::mem::take(&mut t.sequencer.bound_names.direct_clock));
     let (setup, _, key, name) = signed_lease(&mut t, &made.keys_dir);
     let a = t.batch(&[], vec![name], &[]);
     assert!(a.results[0].is_ok(), "{:?}", a.results);
@@ -100,7 +101,7 @@ fn paid_name_same_claims_and_roots() {
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
     };
-    let made = crate::cli::generate_clock_cluster_configs(&opts).unwrap();
+    let made = generate_cluster_configs(&opts).unwrap();
     let m = &made.manifest;
     let mut t = Two::proof(m, dir.path());
     let (setup, payer, key, name) = signed_lease(&mut t, &made.keys_dir);
@@ -227,8 +228,8 @@ fn genesis_pins_each_network_across_restarts() {
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(tmp.path().join(name))
     };
-    let ordinary = generate_cluster_configs(&options("ordinary")).unwrap();
-    let joint = crate::cli::generate_clock_cluster_configs(&options("joint")).unwrap();
+    let ordinary = crate::cli::generate_with_edit_clock(&options("ordinary")).unwrap();
+    let joint = generate_cluster_configs(&options("joint")).unwrap();
     let open = |made: &crate::cli::GeneratedCluster, direct: bool| {
         let manifest = NetworkManifest::load(&made.network).unwrap();
         let inst = manifest.step_chain().unwrap().instance();
@@ -258,8 +259,4 @@ fn genesis_pins_each_network_across_restarts() {
     let mut changed = joint.manifest.clone();
     changed.genesis_ledger_hex = ordinary.manifest.genesis_ledger_hex.clone();
     assert!(crate::core::proves_for(&changed, false).unwrap_err().contains("genesis directory"));
-    let mut public = options("refused");
-    public.l1_rpc_url = Some("https://example.invalid".into());
-    assert!(crate::cli::generate_clock_cluster_configs(&public).is_err());
-    assert!(!public.out_dir.exists());
 }

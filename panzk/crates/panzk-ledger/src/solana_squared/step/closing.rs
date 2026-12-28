@@ -525,6 +525,27 @@ impl ClosingBook {
         self.prove_run(batch, shown, self.run(inst, keys, batch, shown)?, entropy)
     }
 
+    /// Take in as many of `calls` as fit beside the batch, from the first, and return how many. Positions are among the claims
+    /// the batch still has. A closing costs the same with one program's proof in it as with three. A refused proof fails the whole closing.
+    pub fn prove_calls(&'static self, inst: &Root, keys: &Keys, batch: &Child, calls: &[(usize, &Claim, &ProgramCall)], entropy: [u8; 32]) -> Result<(Child, usize), StepError> {
+        let room = room();
+        for n in (1..=calls.len().min(room.activations[BOUND as usize])).rev() {
+            let mut shown = vec![Shown::Left; batch.claims.len()];
+            for &(at, claim, by) in &calls[..n] {
+                match shown.get_mut(at) {
+                    Some(slot @ Shown::Left) => *slot = Shown::Transmitted(claim, by),
+                    Some(_) => return Err(StepError::Shape("the same claim twice")),
+                    None => return Err(StepError::Shape("no such claim")),
+                }
+            }
+            let exec = self.run(inst, keys, batch, &shown)?;
+            if SemTileCounts::of(&exec).fits(&room) {
+                return Ok((self.prove_run(batch, &shown, exec, entropy)?, n));
+            }
+        }
+        Err(StepError::Shape("no program's proof fits in this closing"))
+    }
+
     /// Take the longest fitting prefix and return how many legs it closed. Positions are among the claims
     /// the batch still has. Only an oversized run may be split. A refused proof fails the whole closing.
     pub fn prove_below(&'static self, inst: &Root, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)], entropy: [u8; 32]) -> Result<(Child, usize), StepError> {

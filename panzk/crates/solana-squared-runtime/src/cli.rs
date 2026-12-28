@@ -1725,19 +1725,15 @@ fn uneven(stakes: &[u64], what: &str, without: &str) -> String {
 
 use panzk_zkvm::solana_squared::step::closing::directory::clock::Profile as DirectoryProfile;
 
-/// A fresh private rehearsal with the joint seal/clock receiver. The
-/// resulting network.toml carries its key in the directory account. Use
-/// the usual node and prover entry points on subsequent starts.
-pub fn generate_clock_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
-    if o.l1_rpc_url.as_deref().is_some_and(|url| !crate::l1::is_local(url)) {
-        return Err("the joint directory receiver is for private local networks".into());
-    }
-    crate::names::bound::BoundDescriptors::load(DirectoryProfile::SealClock)?;
-    generate_profile(o, false, false, DirectoryProfile::SealClock)
+/// A network as they were made before the directory's clock had a proof of its own: it moves by the proof of an edit,
+/// which costs what a name costs. Such networks run on, by the key in their genesis.
+#[cfg(test)]
+pub(crate) fn generate_with_edit_clock(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
+    generate_profile(o, false, false, DirectoryProfile::Ordinary)
 }
 
 fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result<GeneratedCluster, String> {
-    generate_profile(o, rich, defer_flow, DirectoryProfile::Ordinary)
+    generate_profile(o, rich, defer_flow, DirectoryProfile::SealClock)
 }
 
 fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_profile: DirectoryProfile) -> Result<GeneratedCluster, String> {
