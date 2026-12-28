@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Run from web/. Real market tab, wallet Ledger, review and journal. Node,
-// account verification and the signer use synthetic public test values.
+// Run from a built web tree. Real market tab, Ledger, wallet.wasm approval
+// and journal. Explicit synthetic recording for node and account reads.
+// No network accepts these signatures. Every POST loses its reply.
 import assert from "node:assert/strict";
 import { createServer } from "vite";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
@@ -32,12 +33,25 @@ try {
     const { MarketInstruments, render, createSignal } = await import("/src/views/market_instruments.tsx");
     const { Ledger } = await import("/wallet-ext/src/ledger.ts");
     const { Node, Unanswered, actionJson } = await import("/wallet-ext/src/node.ts");
-    const { base58 } = await import("/wallet-ext/src/wire.ts");
+    const { base58, hex } = await import("/wallet-ext/src/wire.ts");
+    const { Core } = await import("/wallet-ext/src/core.ts");
     const { portfolioOrder, termsOf } = await import("/wallet-ext/src/portfolio-order.ts");
     const { planPair, portfolioMarkets } = await import("/wallet-ext/src/portfolio.ts");
     const key = i => i.toString(16).padStart(2, "0").repeat(32);
-    const pay = key(8), claimant = key(7), mode = "l1_proof";
-    const here = handoff?.owner ?? pay, signingKey = here === claimant ? key(15) : key(13);
+    const pins = { vault: key(17), instance: key(9), bridge: key(14), chain: "10".repeat(50) };
+    const signer = await Core.load(await (await fetch("/src/wasm/wallet.wasm")).arrayBuffer());
+    function testAccount(seed) {
+      signer.open(new Uint8Array(32).fill(seed));
+      const vk = signer.call({ oneTimeKeyIn: { vault: pins.vault } });
+      return { vk, home: signer.call({ accountAt: { key: vk } }) };
+    }
+    // Fixed, disposable test wallets. Each fresh browser opens only its own
+    // signer. The payer learns the claimant's public account before funding.
+    const other = handoff ? undefined : testAccount(7);
+    if (other) signer.lock();
+    const me = testAccount(handoff ? handoff.owner === handoff.row.claimant ? 7 : 9 : 8);
+    const here = me.home, signingKey = me.vk, mode = "l1_proof";
+    const pay = handoff?.row.payer ?? here, claimant = handoff?.row.claimant ?? other.home;
     const bearerPartitions = [1, 2].map(i => ({
       address: key(i), basisOf: key(10), name: "Index " + i, legs: ["Low", "High"], q: "101", cut: String(10*i),
       prices: null, proofMode: mode, deadline: i === 1 ? "85" : "90", publicationSlot: "80", resolution: "awaiting_publication",
@@ -46,8 +60,8 @@ try {
     }));
     const venueProofs = bearerPartitions.map(v => ({ venue: "claims", address: v.address, proofMode: mode }));
     const [markets, set] = createSignal({ slot: "4", claims: [], bearerPartitions, venueProofs, marginPositions: [] });
-    const net = { name: "Portfolio test", instance: key(9), proved: true, oneTime: true, anchor: key(18), vault: key(17),
-      chain: key(16), bridge: key(14), sequencer: "https://test.invalid", rpc: "https://test.invalid" };
+    const net = { name: "Portfolio test", ...pins, proved: true, oneTime: true, anchor: key(18),
+      sequencer: "https://test.invalid", rpc: "https://test.invalid" };
     const state = () => ({ slot: markets().slot, commitment: key(12), batches: markets().slot, light: "00",
       l1Proved: true, venueProofs: markets().venueProofs });
     const seq = () => String(Number(markets().slot) - 1);
@@ -59,15 +73,15 @@ try {
     const owner = () => ({ seq: seq(), nonce: markets().slot === "4" ? "5" : "6", lamports: balance(), under: signingKey, mine: true, plain: false,
       commitment: "01" + "00".repeat(49) });
     const journal = new Map(), calls = { quotes: 0, approvals: 0, posts: 0 };
-    let last, corrupt = false;
+    let last, signature, corrupt = false;
     const wallet = {
-      account: { publicKey: key(19), address: base58(key(19)) },
+      account: signer.call("account"),
       oneTimeKey: async () => signingKey, network: async () => net, lists: () => journal,
       core: { call(r) {
-        if (r.accountAt) return here;
+        if (r.accountAt) return signer.call(r);
         if (r.verifyLight) return chain.light();
         if (r.verifyAccount) return r.verifyAccount.account.address === here ? owner() :
-          { ...owner(), mine: false, under: key(15) };
+          { ...owner(), mine: false, under: other.vk };
         throw Error("Unknown wallet operation");
       } },
       async approve({ update }) {
@@ -86,8 +100,18 @@ try {
               update.fee !== 0n || update.salt !== q.salt || q.keys.length !== 2) throw Error("Wrong pickup");
         } else if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
             update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt) throw Error("Wrong approval");
-        return { auth: ["aabb"], uses: [{ account: here, digest: q.message_hex, nonce: q.nonce }],
-          change: null, tx: q.tx, until: q.until, from: here, to: q.home };
+        const request = { update: { ...update, signed: Array.from({ length: Number(q.nonce) }, (_, n) => String(n)) } };
+        const review = signer.call({ review: { request, pins } });
+        const expected = f ? "Fund a two-market portfolio" : "Receive a portfolio payment";
+        if (review.refused || review.title !== expected ||
+            !review.effects.some(e => e.label === "Last valid slot" && e.text === q.until))
+          throw Error(review.refused ?? "Wrong wallet review");
+        const signed = signer.call({ authorize: { request, pins, shown: review.shown,
+          random: hex(crypto.getRandomValues(new Uint8Array(32))) } });
+        if (signed.uses[0]?.digest !== q.message_hex || signed.tx !== q.tx || signed.change ||
+            !/^[a-f0-9]{8880}$/.test(signed.auth[0])) throw Error("Wrong one-time authorization");
+        signature = signed.auth[0];
+        return signed;
       },
     };
     Object.assign(Node.prototype, {
@@ -124,7 +148,7 @@ try {
       },
       async market(v) {
         calls.posts++;
-        if (v.act !== "margin" || v.signature_hex !== "aabb" || actionJson(v.order) !== actionJson(last.order))
+        if (v.act !== "margin" || !signature || v.signature_hex !== signature || actionJson(v.order) !== actionJson(last.order))
           throw Error("Wrong submission");
         throw new Unanswered("Lost reply");
       },
@@ -295,7 +319,7 @@ try {
   assert.equal(pickup.entry.venuePayment.cost, "-51");
   assert.equal(pickup.entry.venuePayment.fee, "0");
   assert.deepEqual(errors, []);
-  console.log("PASS synthetic recording, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
+  console.log("PASS synthetic node recording, real wallet.wasm signatures, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
 } catch (e) {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page) console.error(await page.evaluate(() => ({
