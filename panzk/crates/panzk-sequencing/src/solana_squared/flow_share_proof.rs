@@ -348,6 +348,18 @@ pub struct FlowShareKeys {
 }
 
 impl FlowShareKeys {
+    /// The clearing leg's epoch reference (Lean `Pool5FlowClear.epochRef`).
+    /// Bind the complete public key and ordered verification roots independently
+    /// of which seats answered. The caller validates the deal and its range and
+    /// authenticates this reference against the pre-rotation state.
+    pub fn epoch_ref(&self, epoch: u64, flow: &super::flow_curve::FlowEpochKey) -> Hash {
+        let digest = dsig_field::keccak::digest50_framed(
+            b"solana-squared.flow-epoch/v1",
+            &[&epoch.to_le_bytes(), &flow.to_bytes(), &self.to_bytes()],
+        );
+        digest[..32].try_into().expect("32-byte Flow reference")
+    }
+
     /// The keys of the seats of `deal`, for the `slots` batches from `first` on. A seat makes its own again from its secret ([`FlowSeatSecret::share_prover`]).
     pub fn deal(deal: &FlowKeyDeal, first: u64, slots: u32) -> Result<Self, FlowError> {
         let made = std::thread::scope(|s| {
@@ -918,6 +930,35 @@ mod tests {
         let mut other = share.clone();
         other.d_share[200][1] ^= 1;
         assert_ne!(Lines::of_venue(&[9; 32], &sum.batch_u_digest(), &u_hat, &other, 1).sums, lines.sums);
+    }
+
+    #[test]
+    fn epoch_ref_binds_both_headers_in_order() {
+        let deal = FlowKeyDeal::deal_seeded([7; 32], 4, 3, 0, 0).unwrap();
+        let keys = FlowShareKeys::deal(&deal, 8, 3).unwrap();
+        let flow = deal.epoch_key;
+        let epoch = 0x0807_0605_0403_0201_u64;
+        let got = keys.epoch_ref(epoch, &flow);
+
+        // Independently frame the label and each of the three strings as the leg reads them.
+        let mut bytes = Vec::new();
+        for part in [b"solana-squared.flow-epoch/v1".as_slice(), &[1,2,3,4,5,6,7,8], &flow.to_bytes(), &keys.to_bytes()] {
+            bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(part);
+        }
+        let mut expected = [0; 32];
+        dsig_field::keccak::turboshake256(&bytes, 0x1f, &mut expected);
+        assert_eq!(got, expected);
+        assert_ne!(got, keys.epoch_ref(epoch + 1, &flow));
+        let mut different = flow.clone();
+        different.matrix_seed[0] ^= 1;
+        assert_ne!(got, keys.epoch_ref(epoch, &different));
+        let mut moved = keys.clone();
+        moved.first += 1;
+        assert_ne!(got, moved.epoch_ref(epoch, &flow));
+        let mut swapped = keys;
+        swapped.keys.swap(0, 1);
+        assert_ne!(got, swapped.epoch_ref(epoch, &flow));
     }
 
     #[test]
