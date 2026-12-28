@@ -299,7 +299,7 @@ function FirstVisit(p: Context) {
   const steps = createMemo(() => [
     { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
-    ...(names() ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took. Its proof takes five to nine minutes, and a withdrawal made after it waits for that." }] : []),
+    ...(names() ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took. Its proof takes a few minutes, and a withdrawal made after it waits for that." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
     { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Private swap (trade now)", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
