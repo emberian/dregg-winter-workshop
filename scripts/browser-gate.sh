@@ -56,6 +56,11 @@ case "$1" in
     if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
       exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
     fi
+    if [[ "${DEMO_ONLY:-}" == shared_book ]]; then
+      # The walk prices against the initial pool and creates the first offer.
+      # A background maker would add unrelated orders and change the quote.
+      exec node "$root/scripts/browser-network.mjs" --no-maker node --test --test-reporter=spec --test-name-pattern='^shared_book:' "$1"
+    fi
     exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
   scripts/ledger-payment-check.mjs)
     (

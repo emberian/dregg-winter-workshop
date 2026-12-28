@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { collection, offerReturns, requireCollection } from "../wallet-ext/src/book-receipt.ts";
-import { bookTransfer, checkBook } from "./shared-book-check.mjs";
+import { bookTransfer, checkBook, checkJourney } from "./shared-book-check.mjs";
 
 const book = "fe".repeat(32), owner = "12".repeat(32), other = "34".repeat(32), asset = "97";
 const nonce = 34n, digest = "65".repeat(32), position = 6n;
@@ -58,4 +58,42 @@ test("maker receives both unspent reserves and what was sold, with the exact rev
     { ask: true }, { asset: "98" }, { owner: other }, { fee: 0n }])
     assert.throws(() => requireCollection(slot, owner, asset, 5000n, { ...seen, ...change }), /offer changed/);
   assert.throws(() => requireCollection(slot, owner, asset, 5000n), /offer changed/);
+});
+
+test("three grants, deposits, the inventory trade and all exits belong to the same participants", () => {
+  const users = [owner, other, "56".repeat(32)].map((account, i) => ({
+    owner: account, to: String(71 + i).repeat(32), grant: 20_000_000n,
+    deposit: i < 2 ? 300_000_000n : 500_000_000n, amount: [100_000_000n, 62_499_995n, 337_162_504n][i],
+  }));
+  const clmm = "ab".repeat(32), bought = 89_904_319n;
+  const deposit = users.flatMap(u => [u.grant, u.deposit].map(lamports => ({ items: [{ is: "deposit", to: u.owner, lamports }] })));
+  const inventory = { digest: "aa".repeat(32), salt: "00".repeat(8) + Buffer.from("ssq-prov").toString("hex"), items: [
+    { is: "leg", account: users[2].owner, signed: false, asset, amount: bought, lamports: -400_005_000n },
+    { is: "leg", account: clmm, signed: false, asset, amount: -bought, lamports: 400_000_000n }, fee,
+  ] };
+  const exits = users.map(u => ({ digest: u.to, items: [
+    { is: "leg", account: u.owner, signed: true, lamports: -u.amount - 5000n, amount: 0n },
+    { is: "exit", to: u.to, lamports: u.amount }, fee,
+  ] }));
+  const all = [...deposit, inventory, tx, ...exits];
+  const read = tape => checkJourney(tape, { users, clmm, asset, bought, transfers: [digest] });
+  read(all);
+  for (const change of [
+    a => { a[2].items[0].to = owner; },
+    a => { a[5].items[0].lamports++; },
+    a => { a[6].items[0].amount++; },
+    a => { a[6].items[1].account = owner; },
+    a => { a[7].digest = "78".repeat(32); },
+    a => { a[8].items[0].account = other; },
+    a => { a[8].items[0].signed = false; },
+    a => { a[9].items[1].to = users[0].to; },
+    a => { a[9].items[1].lamports--; },
+    a => { a[10].items[2] = { is: "fee", lamports: 0n }; },
+    a => { a.push(a[10]); },
+    a => { a.pop(); },
+  ]) {
+    const tape = structuredClone(all);
+    change(tape);
+    assert.throws(() => read(tape), assert.AssertionError);
+  }
 });

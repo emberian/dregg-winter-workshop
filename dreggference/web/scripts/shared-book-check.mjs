@@ -2,6 +2,7 @@
 // Same market as multi_node/shared_book_localnet.rs. Each participant uses the
 // website in a fresh browser context. Only the observer reads the batch tape.
 import assert from "node:assert/strict";
+import { address32 } from "../wallet-ext/src/wire.ts";
 
 const FEE = 5_000n, LOT = 25_000_000n, SOLD = 62_500_001n;
 const GROSS = 6n * LOT + 5n * (SOLD - LOT);
@@ -65,9 +66,47 @@ export function checkBook(view, book, owners, posted, swept, collected = []) {
   return b;
 }
 
+// In this isolated network the three grants and deposits are sequential.
+// Bind the initial inventory trade and each paid exit to those same owners.
+// A matching balance on Solana alone would also pass for an unrelated payer.
+export function checkJourney(tape, { users, clmm, asset, bought, transfers }) {
+  assert.equal(users.length, 3);
+  for (const key of ["owner", "to"]) {
+    for (const u of users) assert.match(u[key], hex);
+    assert.equal(new Set(users.map(u => u[key])).size, 3);
+  }
+  const items = tape.flatMap(tx => tx.items);
+  const deposits = items.filter(i => i.is === "deposit").map(i => [i.to, i.lamports]);
+  assert.deepEqual(deposits, users.flatMap(u => [[u.owner, u.grant], [u.owner, u.deposit]]));
+  const payments = tape.filter(tx => tx.items.some(i => ["leg", "exit", "fee"].includes(i.is)));
+  assert.equal(payments.length, 1 + transfers.length + users.length);
+  for (const tx of payments) {
+    assert.match(tx.digest, hex);
+    assert.deepEqual(tx.items.filter(i => i.is === "fee"), [{ is: "fee", lamports: FEE }]);
+  }
+  assert.equal(new Set(payments.map(tx => tx.digest)).size, payments.length);
+  const [inventory, ...rest] = payments;
+  assert.equal(inventory.salt.slice(16, 32), Buffer.from("ssq-prov").toString("hex"));
+  const legs = inventory.items.filter(i => i.is === "leg");
+  assert.equal(inventory.items.length, 3);
+  assert.deepEqual(legs.map(i => [i.account, i.signed, i.asset, i.lamports, i.amount]), [
+    [users[2].owner, false, asset, -400_000_000n - FEE, bought],
+    [clmm, false, asset, 400_000_000n, -bought],
+  ]);
+  // Each digest was already opened against its own signed nonce by bookTransfer.
+  assert.deepEqual(rest.slice(0, transfers.length).map(tx => tx.digest), transfers);
+  for (const [i, u] of users.entries()) {
+    const { items } = rest[transfers.length + i];
+    assert.equal(items.length, 3);
+    assert.deepEqual(items.filter(x => x.is === "exit"), [{ is: "exit", to: u.to, lamports: u.amount }]);
+    const leg = items.find(x => x.is === "leg");
+    assert.deepEqual([leg?.account, leg?.signed, leg?.lamports, leg?.amount], [u.owner, true, -u.amount - FEE, 0n]);
+  }
+}
+
 export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop, lamportsOnSolana, solanaKey, base58, settle }) {
   const { publicQuotes } = await import("../src/lib/public_quotes.ts");
-  const { settledBatches, signedAction } = await import("./settled-action.mjs");
+  const { settledBatches, settledBook, signedAction } = await import("./settled-action.mjs");
   const market = () => ask("/markets"), m = await market();
   assert.deepEqual([m.l1Proved, m.feeParts, m.clmm.proofMode, m.clmm.l1Proved, m.openSharedBook?.proofMode],
     [true, "10", "l1_proof", true, "l1_proof"]);
@@ -76,6 +115,9 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
   const route = addr => "markets/book/" + base58(addr), clmm = "markets/clmm/" + base58(m.clmm.address);
   assert.equal(net.oneTime, true);
   const wallets = [], owners = [], digests = new Set();
+  const start = BigInt((await ask("/state")).batches);
+  let previous;
+  const openingPath = "/light/account/" + book;
   let position = 0n, retained = 0n, held = 0n;
   const button = (at, name) => at.getByRole("button", { name, exact: typeof name === "string" });
   const decimal = n => sol(n).split(" ")[0];
@@ -94,7 +136,7 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
       return await here.innerText().catch(() => "") === sol(cash + deposit);
     });
     await settle();
-    const w = { ...v, cash: cash + deposit, tokens: 0n, posts: 0, receipts: [], solana };
+    const w = { ...v, grant: cash, deposit, cash: cash + deposit, tokens: 0n, posts: 0, receipts: [], solana };
     v.page.on("request", req => { if (isMarket(req)) w.posts++; });
     wallets.push(w);
   }
@@ -125,13 +167,28 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
 
   async function submit(w, press, expected, change) {
     const from = BigInt((await ask("/state")).batches);
-    let response;
-    const see = r => { if (isMarket(r.request()) && r.ok()) response = r; };
+    let response, opening, submitted;
+    // Capture the last successful opening before this visitor's POST, not a
+    // background refresh after the order. Creation has no prior opening.
+    const sending = req => { if (isMarket(req)) submitted = { req, opening }; };
+    const see = r => {
+      if (r.request().method() === "GET" && new URL(r.url()).pathname.endsWith(openingPath) && r.ok()) opening = r;
+      if (isMarket(r.request()) && r.ok()) response = r;
+    };
+    w.page.on("request", sending);
     w.page.on("response", see);
     try {
       await press.click();
       await until(w.who + " sends " + expected.act, async () => { await w.noFailure(); return response; });
-    } finally { w.page.off("response", see); }
+    } finally {
+      w.page.off("response", see);
+      w.page.off("request", sending);
+    }
+    assert.equal(submitted?.req, response.request());
+    if (previous) {
+      assert.ok(submitted.opening, w.who + " must read the existing book before posting");
+      await settledBook(net, previous.head, previous.view, book, (await submitted.opening.json()).ok);
+    }
     const ok = (await response.json()).ok;
     assert.equal(ok?.proofMode, "l1_proof");
     const signed = signedAction(response), { owner, nonce, action } = signed;
@@ -155,10 +212,11 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     assert.equal(ok.filled, true);
     if (expected.act === "quote") assert.deepEqual(ok.gained, change.map(String));
     else assert.deepEqual([ok.paid, ok.proofSteps], [String(PAID), 3]);
-    let tx;
+    let tx, settled;
     for await (const { head, tape } of settledBatches(ask, net, from)) {
       if (!tape.some(step => step.items.some(x => x.is === "leg" && x.account === owner && x.nonce === nonce))) continue;
       assert.equal(tx, undefined);
+      settled = head;
       tx = bookTransfer(tape, signed, { book, asset: m.asset, position, cash, tokens });
       const title = action.act === "order" ? "Order to a book" : action.qty ? "Offer in an order book" : "Offer taken out";
       w.receipts.push({ seq: head.seq, delta: cash - FEE, title,
@@ -172,6 +230,17 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     w.tokens += tokens;
     retained -= cash;
     held -= tokens;
+    const view = await market(), account = await ask(openingPath);
+    const opened = await settledBook(net, settled, view, book, account);
+    const fees = position > 4n ? TOLL : 0n;
+    assert.deepEqual(opened.reserves, {
+      lamports: String(retained - fees), tokens: String(held), fees: String(fees), withheld: "0",
+    });
+    if (action.act === "quote" && action.qty) {
+      const slot = opened.slots.find(s => s.orderId === String(action.slot));
+      assert.equal(slot?.postingNonce, String(nonce));
+    }
+    previous = { head: settled, view };
   }
 
   const seller = wallets[2];
@@ -192,7 +261,7 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     await panel.getByLabel(/^Price/).fill(decimal(price * 1_000_000n));
     await submit(w, button(panel, "Leave the offer"),
       { act: "quote", ask: false, slot: BigInt(i + 1), qty: LOT, price: price * 1_000_000n }, [-price * LOT, 0n]);
-    checkBook(await market(), book, owners, i + 1, false);
+    checkBook(previous.view, book, owners, i + 1, false);
     await reopen(w);
     // Neither maker observes the take. Recovery has to reread the book.
     if (i === 1 || i === 3) await w.page.goto("about:blank");
@@ -227,7 +296,7 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
   t.diagnostic("same " + SOLD + " atoms at slot " + live.slot + ", pool " + floor + ", shared " + PAID + ", fee " + FEE + " on either");
   await submit(seller, button(review, "Place the order"),
     { act: "order", sell: true, amount: SOLD, limit: "5000000", least: floor }, [PAID, -SOLD]);
-  checkBook(await market(), book, owners, 4, true);
+  checkBook(previous.view, book, owners, 4, true);
   await reopen(seller);
 
   const collected = [];
@@ -251,18 +320,18 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     await submit(w, button(row, remaining === "0" ? "Collect proceeds" : "Cancel and collect"),
       { act: "quote", slot: BigInt(id), price: 0n, qty: 0n }, proceeds);
     collected.push(id);
-    checkBook(await market(), book, owners, 4, true, collected);
+    checkBook(previous.view, book, owners, 4, true, collected);
   }
   assert.equal(digests.size, 9);
   assert.deepEqual([held, retained], [0n, TOLL]);
   assert.deepEqual(wallets.map(w => w.tokens), [LOT, SOLD - LOT, bought - SOLD]);
 
-  const destinations = new Set();
+  const users = [];
   for (const [i, amount] of [100_000_000n, 62_499_995n, PAID].entries()) {
     const w = wallets[i], to = solanaKey().address;
     await reopen(w);
     assert.equal(await lamportsOnSolana(to), 0);
-    destinations.add(to);
+    users.push({ owner: owners[i], grant: w.grant, deposit: w.deposit, to: address32(to), amount });
     await w.go("you/pay");
     await button(w.page, "Withdraw").first().click();
     await w.page.getByLabel("Amount").first().fill(decimal(amount));
@@ -278,5 +347,8 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     await w.end();
     t.diagnostic(w.who + " withdrew " + sol(amount) + " to " + to);
   }
-  assert.equal(destinations.size, 3);
+  const history = [];
+  for await (const { tape } of settledBatches(ask, net, start)) history.push(tape);
+  checkJourney(history.reverse().flat(), { users, clmm: m.clmm.address, asset: m.asset, bought, transfers: [...digests] });
+  t.diagnostic(history.length + " settled batches after setup, 9 book updates, 8 pre-submit openings and 3 paid exits");
 }

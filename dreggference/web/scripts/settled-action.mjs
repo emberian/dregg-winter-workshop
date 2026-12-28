@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { steps } from "../src/batch.ts";
 import { valueExitProof } from "../wallet-ext/src/custody.ts";
+import { verifySharedBook } from "../wallet-ext/src/checked-book.ts";
 import { Core } from "../wallet-ext/src/core.ts";
 import { Solana } from "../wallet-ext/src/node.ts";
 import { evidence } from "../wallet-ext/src/tape.ts";
@@ -69,6 +70,18 @@ export async function settledKey(net, address, account) {
     [address, head.seq, shown.lamports, shown.nonce, shown.commitment.slice(0, 64)]);
   checkDirectDigest(checker, await vault(net), head);
   return shown;
+}
+
+// Bind the public view and opening to the same finalized header yielded by
+// settledBatches. The caller supplies either a direct read or the actual
+// response received by a visitor before submitting an order.
+export async function settledBook(net, head, markets, address, account) {
+  const checker = await core(), anchor = net.anchor;
+  const shown = checker.call({ verifyLight: { anchor } }, Buffer.from(account.package_hex, "hex"));
+  assert.equal(shown.instance, net.vault);
+  assert.deepEqual([shown.seq, shown.digest, shown.postState], [head.seq, head.digest, head.postState]);
+  const state = { slot: markets.slot, commitment: head.postState, batches: String(BigInt(head.seq) + 1n) };
+  return verifySharedBook(checker, anchor, { account: async () => account }, state, markets, address);
 }
 
 // Walk back from the latest settled header over verified state transitions.
