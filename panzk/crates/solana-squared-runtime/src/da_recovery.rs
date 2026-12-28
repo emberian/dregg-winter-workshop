@@ -1175,16 +1175,17 @@ mod tests {
         let (mut leaves, mut spent) = (NoteLog::<Hash>::default(), NoteLog::<(Hash, u64)>::default());
         let (mut roots, mut waits) = (pre.anchors().to_vec(), BTreeMap::new());
         let clear = FlowClear { tick: 3, price: 13, size: 2, k_buy: 19, k_sell: 256 };
+        let hash = |kind: u8, n: u64| -> Hash { std::array::from_fn(|i| if i < 8 { n.to_le_bytes()[i] } else { kind }) };
         for seq in 0..ANCHORS as u64 + 4 {
             let had = [leaves.len(), spent.len(), 0];
-            let cm = [seq as u8 + 1; 32];
+            let cm = hash(1, seq);
             leaves.append(&[cm]);
             if seq % 3 == 1 {
-                spent.append(&[([seq as u8 + 100; 32], 0)]);
+                spent.append(&[(hash(2, seq), 0)]);
             }
-            roots.push([seq as u8 + 200; 32]);
+            roots.push(hash(3, seq));
             roots.drain(..roots.len().saturating_sub(ANCHORS));
-            if seq % 2 == 0 { waits.insert([seq as u8 / 4 + 1; 32], clear) } else { waits.pop_first().map(|x| x.1) };
+            if seq % 2 == 0 { waits.insert(hash(4, seq / 4), clear) } else { waits.pop_first().map(|x| x.1) };
             let all = |l: &NoteLog<Hash>| l.iter().copied().collect::<Vec<_>>();
             let gone: Vec<(Hash, u64)> = spent.iter().copied().collect();
             let mut post = Shielded::restore(pool.shielded, inst, pool.notes, 0, &all(&leaves), roots.clone(), &gone, 0).unwrap();
