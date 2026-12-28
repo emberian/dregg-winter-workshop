@@ -3,6 +3,7 @@ import { For, type JSX, Match, Show, Suspense, Switch, createEffect, createMemo,
 import { render } from "solid-js/web";
 import { address32 } from "../wallet-ext/src/wire";
 import { type Chain, PLACE, createChain } from "./chain";
+import { methodLabel, networkMethod } from "./lib/settlement";
 import { appEnabled } from "./lib/action_outcome";
 import { swapPrivacySummary } from "./lib/own_account";
 import { base58, count, decimal, lasts, short, sol, some, token } from "./format";
@@ -128,7 +129,7 @@ function NetworkStrip(p: { chain: Chain }) {
   const timed = createMemo(() => settlementSeries(home.value(), 30));
   const median = createMemo(() => medianMs(timed()));
   const batch = (seq: number) => <a href={"#/network/batch/" + seq}>#{count(seq)}</a>;
-  const method = () => status()?.settled_by === "proof" ? "Proof settlement" : "Settlement method unknown";
+  const method = () => methodLabel[networkMethod(chain)];
   return <section class="network-readings" aria-label="Network activity">
     <MetricStrip label="Settlement and liquidity">
       <Metric label="Certified batch" value={!status() ? "Unavailable" : status()?.certified_seq == null ? "None yet" : batch(status()!.certified_seq!)}
@@ -313,7 +314,7 @@ function Overview(p: Context) {
         <Show when={chain.status()?.l1_slot != null}>Solana slot {count(chain.status()!.l1_slot)}</Show>
       </a>
     </div>
-    <p class="lead">Solana² is a network of its own that settles on Solana. You bring SOL in, pay, trade and hold it there in public or in private, and take it back out.{chain.status()?.settled_by === "proof" ? " Solana checks a proof of every batch before it pays anything out." : ""} The SOL here is test SOL, without value. <a href="#/docs/about">How it works</a></p>
+    <p class="lead">Solana² is a network of its own that settles on Solana. You bring SOL in, pay, trade and hold it there in public or in private, and take it back out.{networkMethod(chain) === "proof" ? " Solana checks a proof of every batch before it pays anything out." : ""} The SOL here is test SOL, without value. <a href="#/docs/about">How it works</a></p>
     <div class="deck-tools">
       <div class="lookup"><Search chain={chain} at="/" /></div>
       <nav class="start-here" aria-label="Quick actions">

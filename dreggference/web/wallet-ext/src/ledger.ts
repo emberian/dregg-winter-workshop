@@ -5,6 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tabRecipient } from "./payword.ts";
+import { registrationReadiness, sameDeployment, settlementMethod, venueMode } from "./readiness.ts";
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
@@ -357,36 +358,7 @@ export function assertVenueProofMode(
   throw new Error(`Refusing to submit to ${venue}: ${mode === undefined ? "the node does not report how it settles" : `venue reports proofMode "${mode}"`}.`);
 }
 
-const MODE_RANK: Record<ProofMode, number> = { unproved: 0, circuit_checked: 1, l1_proof: 2 };
-
-function knownMode(mode: ProofMode | undefined): ProofMode | undefined {
-  return typeof mode === "string" && Object.hasOwn(MODE_RANK, mode) ? mode : undefined;
-}
-
-/** Resolve a venue's proof mode from its direct field and its own `(venue, address)` row in `venueProofs`.
- *  When `address` is provided, never fall back to another account with the same venue name. */
-export function venueMode(
-  direct: ProofMode | undefined,
-  venueProofs: readonly VenueSettlement[] | undefined,
-  address?: string,
-  venue?: string,
-): ProofMode | undefined {
-  const row = venueProofs
-    ? address
-      ? venueProofs.find(v => v.address === address && (!venue || v.venue === venue))
-      : venue
-        ? venueProofs.find(v => v.venue === venue)
-        : undefined
-    : undefined;
-  const fromRow = row?.proofMode;
-  if (direct !== undefined && fromRow !== undefined) {
-    const a = knownMode(direct), b = knownMode(fromRow);
-    if (!a) return direct;
-    if (!b) return fromRow;
-    return MODE_RANK[a] <= MODE_RANK[b] ? a : b;
-  }
-  return direct !== undefined ? direct : fromRow;
-}
+export { venueMode };
 
 /** What a private swap came to, as amounts that a page can write in SOL and in the token. */
 export function settledSwap(sell: boolean, asset: string, escrow: bigint, received: bigint, returned: bigint): string {
@@ -2108,7 +2080,7 @@ export class Ledger {
       const { node, n, me, here } = await this.#pinned(), before = await node.state(), a = await this.#mine();
       const of = (signature: string) => ({ ...action, fee: new U64(FEE), salt: words(salt), payer: { account: { signer_pubkey_hex: me, signature_hex: signature } } });
       const salt = hex(crypto.getRandomValues(new Uint8Array(32))), q = check(await node.marketQuote<BearerQuote>({ venue: "bearer_trade", of: of("") }));
-      this.#requireProofVenue(venueName ?? "bearer", venueMode(undefined, before.venueProofs, q.home, venueName));
+      this.#requireProofVenue(venueName ?? "bearer", venueMode(undefined, before.venueProofs, q.home, venueName ?? (action.do === "dealer_trade" ? "scoringDealer" : undefined)));
       if (q.holder !== here || !q.keys.includes(here) || !q.keys.includes(q.home)) throw new Error("The node quoted this for another account.");
       const deltas = [{ asset: "0", delta: BigInt(q.lamports) }, { asset: q.asset, delta: BigInt(q.amount) }].filter(d => d.delta);
       if (BigInt(a.lamports) + BigInt(q.lamports) < 0n) throw new Error("Your public account has not enough SOL for this.");
@@ -2729,10 +2701,11 @@ export class Ledger {
       const { node, n } = await this.#pinned(), address = await this.here();
       const mode = opts.mode ?? "scoped_public";
       if (mode !== "scoped_secret") await this.#note(id, { name });
-      const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
-      this.#checked(n, s0);
+      const [info, s0, status] = await Promise.all([node.namesV2(), node.state(), node.status().catch(() => undefined)]);
+      const ready = registrationReadiness(settlementMethod(n, status), s0, info);
       if (!info.v2) throw new Error("This network has no directory v2 setup.");
-      this.#requireProofVenue("directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
+      if (!this.#checked(n, s0) || ready !== "available")
+        throw new Error("Refusing to submit to directoryV2 without a current proof for this account.");
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
@@ -2794,6 +2767,7 @@ export class Ledger {
       };
       const request = { name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null,
         ...(parsed.origin ? { origin: parsed.origin } : {}), v2: meta } };
+      if (!sameDeployment(n, await this.wallet.network())) throw new Error("Network changed during registration.");
       const approved = evaluation ? await this.wallet.approveEvaluatedName!(request, evaluation) : await this.wallet.approve(request);
       const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string;
         attestation?: string | null; statement?: string | null;

@@ -6,7 +6,9 @@
 import { createMemo, createResource, createRoot, createSignal } from "solid-js";
 export { venueSettlement } from "./lib/settlement";
 import type { VenueStatus, VenueSummary, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
-import { directoryProof, type DirectoryService } from "./lib/directory_proof";
+import { actionReadiness, registrationReadiness, type Readiness } from "../wallet-ext/src/readiness";
+import { actionMethod } from "./lib/settlement";
+import type { DirectoryService } from "./lib/directory_proof";
 import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrder, asked } from "./chain";
 import type { NodeDesk } from "../wallet-ext/src/credentials";
 import { Reader, base58, said, count, decimal, short, sol, some, token } from "./format";
@@ -185,7 +187,7 @@ type Source = "the markets" | "the directory" | "the studio" | "the ledgers insi
 export type Directory = ReturnType<typeof make>;
 
 function make(chain: Chain) {
-  type Got = { network: ReturnType<Chain["network"]>; things: Thing[]; markets: (Markets & { rootBook?: RootBook }) | null; house: string | null; silent: Source[] };
+  type Got = { batches: string; network: ReturnType<Chain["network"]>; things: Thing[]; markets: (Markets & { rootBook?: RootBook }) | null; house: string | null; silent: Source[] };
   const [got, { refetch }] = createResource(() => chain.network() && chain.state() ? chain.url() + " " + chain.state()!.batches : undefined, async (): Promise<Got> => {
     const network = chain.network(), node = chain.node(), s = chain.state()!, runs = chain.runs(), silent: Source[] = [], things: Thing[] = [];
     const from = <T,>(has: boolean, ask: () => Promise<T>, what: Source): Promise<T | null> => has ? ask().catch(() => { silent.push(what); return null; }) : Promise.resolve(null);
@@ -231,7 +233,7 @@ function make(chain: Chain) {
     const key = names?.key_hex ?? studio?.key_hex;
     if (key) things.push({ kind: "directory", address: key, names, studio });
     if (layers?.child) things.push({ kind: "child", address: layers.child.address, of: layers.child, holder: layers.holder });
-    return { network, things, markets, house: markets?.house ?? null, silent };
+    return { network, batches: s.batches, things, markets, house: markets?.house ?? null, silent };
   });
   // The issuer can be unavailable while the account index is complete.
   const [desk, { refetch: refreshIssuer }] = createResource(
@@ -281,6 +283,7 @@ function make(chain: Chain) {
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,
+    fresh: () => !got.loading && !!current() && current()?.batches === chain.state()?.batches,
     retry: () => void refetch(),
     /** What did not answer when it was asked: of those nothing is known, which is not that there is none. */
     silent: () => current()?.silent ?? [],
@@ -303,10 +306,19 @@ export function directory(chain: Chain): Directory {
 }
 /** These services share a single account. The presence of a read endpoint
  * or a proof for another service on that account does not authorize writes. */
+export function directoryReadiness(chain: Chain, venue: DirectoryService): Readiness {
+  const method = actionMethod(chain);
+  if (method !== "proof") return method;
+  const dir = directory(chain), state = chain.state();
+  if (!state || !dir.fresh()) return "unknown";
+  const account = dir.all().find(t => t.kind === "directory");
+  if (venue === "directoryV2") return registrationReadiness(method, state, account?.names);
+  const key = venue === "credentials" ? dir.issuer()?.account : account?.studio?.key_hex;
+  return actionReadiness(method, venue, key, undefined, state);
+}
+
 export function directoryWrite(chain: Chain, venue: DirectoryService): boolean {
-  if (!chain.runs().proved || chain.status()?.settled_by !== "proof") return false;
-  const account = directory(chain).all().find(t => t.kind === "directory");
-  return directoryProof(chain.state(), account?.address, venue);
+  return directoryReadiness(chain, venue) === "available";
 }
 
 /** What an address is called, where the list has been read and knows it. A page has one network. */

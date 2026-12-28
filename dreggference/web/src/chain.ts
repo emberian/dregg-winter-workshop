@@ -7,6 +7,7 @@ import { type AgentBeacon, Node, type NodeState, type TransportStatus, baseUrl, 
 import { parseAgentBeacon } from "./lib/agent_proof";
 import { fetched } from "../wallet-ext/src/prover";
 import { type Network, networkOf, readNetwork } from "../wallet-ext/src/wallet";
+import { settlementMethod } from "../wallet-ext/src/readiness";
 import { unhex } from "../wallet-ext/src/wire";
 import { type Header, type RawBatch, type Step, evidence, header, steps } from "./batch";
 import { concat, said } from "./format";
@@ -36,7 +37,7 @@ export type Round = { seq: number; round: number; takes: boolean; waiting: numbe
 /** What a network has beside accounts that pay, as its node says in `GET /network`. */
 const PARTS = ["notes", "markets", "agents", "contracts", "provenTreasuries", "provenContracts", "programCalls", "layers", "names", "studio", "credentials", "proved"] as const;
 export type Runs = Record<typeof PARTS[number], boolean>;
-const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), proved: raw.settledBy === "proof" }) as Runs;
+const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), proved: settlementMethod(raw) === "proof" }) as Runs;
 /** A network that this site shows. */
 export type Place = { url: string; name: string; runs: Runs; vault: string };
 /** The networks of this site (`solana-squared front`). A server that has one network and no such list says so with anything that is no JSON. */
@@ -67,7 +68,7 @@ type State = Omit<NodeState, "window"> & { window: WindowOrder[] };
 export type Status = {
   role: string; /** The commit of the node's program, as whoever built it said. Nothing where nobody said it. */ build?: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
   /** What Solana takes a batch on: a proof that it checks. */
-  settled_by?: "proof";
+  settled_by?: "proof" | "committee"; l1Proved?: boolean;
   vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; staked: number; bonded: number; convicted: boolean;
     wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
   l1?: { answered_ms_ago: number | null; error: string | null };
@@ -119,6 +120,7 @@ export function createChain() {
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
   const [agentBeacon, setAgentBeacon] = createSignal<AgentBeacon>();
+  const [unsupported, setUnsupported] = createSignal(false);
   const [transport, setTransport] = createSignal<TransportStatus>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<State>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
@@ -216,7 +218,7 @@ export function createChain() {
     lastSettled = undefined;
     read.clear();
     update(() => {
-      setUrl(at); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
+      setUrl(at); setUnsupported(false); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
       setNetwork(undefined); setAgentBeacon(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
       setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
       setSavedExit(undefined); setExitProblem(undefined);
@@ -268,8 +270,10 @@ export function createChain() {
       try {
         if (!n) {
           // This page and the wallet in it go on asking the address the user gave, which may be a gateway, whatever the node calls itself.
-          const raw = await node.network() as Record<string, unknown>, got = networkOf({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
+          const raw = await node.network();
           if (mine !== run) return;
+          setUnsupported(settlementMethod(raw) === "unsupported");
+          const got = networkOf({ ...raw, rpc: reachable(String(raw.rpc), node.url), sequencer: node.url }), known = pins()[node.url];
           if (known !== undefined && known !== got.anchor && ours) localStorage.setItem(RESTARTED + got.vault, "1");
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
@@ -287,6 +291,8 @@ export function createChain() {
         if (mine === run) setLink({ is: "up" });
       } catch (e) {
         if (!n) {
+          // A retry must read a fresh pair with its /network. A saved pin is for recovery only.
+          first = undefined;
           // If every network node is down, restore the last pinned Network descriptor from this
           // browser so the frozen-vault exit door (#/you/escape) can still talk directly to Solana RPC.
           try {
@@ -294,7 +300,7 @@ export function createChain() {
             if (raw) {
               const cached = readNetwork(JSON.parse(raw));
               if (mine === run && pins()[node.url] === cached.anchor) {
-                setNetwork(n = cached);
+                if (!network()) setNetwork(cached);
                 void exitFile(cached).then(file => {
                   if (mine === run && file && file.seq > (savedExit() ?? 0)) setSavedExit(file.seq);
                 }, () => undefined);
@@ -320,7 +326,7 @@ export function createChain() {
   void places().then(setNetworks, () => undefined);
   return {
     /** What this network has, and the networks of this site. */
-    runs, networks,
+    runs, networks, unsupported,
     /** The network of this site, other than this one, that has `what`. */
     other: (what: keyof Runs) => networks().find(p => p.url !== url() && p.runs[what]),
     /** The network of this site whose vault's name begins with `tag`, as a link has it. `null` where there is none now: it is of another site, or was replaced by a new vault. */

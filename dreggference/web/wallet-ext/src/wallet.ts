@@ -2,6 +2,7 @@
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
 import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
+import { settlementMethod } from "./readiness.ts";
 import type { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
 import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, treeOf } from "./credentials.ts";
@@ -127,21 +128,9 @@ export function readNetwork(v: unknown): Network {
   const l1EpochKey = n.l1EpochKey;
   if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length < 404 || l1EpochKey.length > 131220 ||
       !/^535351574b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 window epoch key.");
-  let proved: boolean | undefined;
-  const checkBool = (k: string, val: unknown) => {
-    if (typeof val !== "boolean") throw new Error(k + " is not true or false.");
-    if (!val) throw new Error("Solana does not check this network by proofs, and this wallet works no other.");
-    proved = true;
-  };
-  if (n.proved !== undefined) checkBool("proved", n.proved);
-  if (n.l1Proved !== undefined) checkBool("l1Proved", n.l1Proved);
-  for (const k of ["settledBy", "settled_by"] as const) {
-    const s = n[k];
-    if (s !== undefined) {
-      if (s !== "proof") throw new Error(k + " is not proof, and this wallet works no other network.");
-      checkBool(k, true);
-    }
-  }
+  const proved = settlementMethod(n) === "proof" ? true : undefined;
+  if (!proved && [n.proved, n.l1Proved, n.settledBy, n.settled_by].some(v => v !== undefined))
+    throw new Error("This wallet requires consistent proof settlement.");
   let l1Proofs: L1ProofsStatus | undefined;
   const rawProofs = n.l1Proofs ?? n.l1_proofs;
   if (rawProofs != null) {
@@ -466,7 +455,9 @@ export class Wallet {
     const node = new Node(url);
     const [net, status] = await Promise.all([node.network(), node.status().catch(() => undefined)]);
     const l1Proofs = net.l1Proofs ?? net.l1_proofs ?? status?.l1_proofs;
-    const proved = net.proved ?? net.l1Proved ?? status?.l1Proved ?? (net.settledBy !== undefined ? net.settledBy === "proof" : status?.settled_by !== undefined ? status.settled_by === "proof" : undefined);
+    const proved = settlementMethod(net, status) === "proof" ? true : undefined;
+    if (!proved && (status?.settled_by !== undefined || status?.l1Proved !== undefined))
+      throw new Error("The node does not report consistent proof settlement.");
     const parsed = networkOf({ ...net, ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), sequencer: node.url });
     const transport = await transportStatus(parsed.sequencer, parsed.relays, parsed.onionGateway, { vault: parsed.vault, anchor: parsed.anchor });
     const pinned = transport.mode === "onion" && transport.gateway !== parsed.sequencer

@@ -4,7 +4,8 @@ import { Show, createResource } from "solid-js";
 import type { Chain, Runs } from "../chain";
 import { type Home, apart, live } from "../explorer";
 import { base58, count, short, size, sol, some } from "../format";
-import { directory, objectHref } from "../objects";
+import { methodLabel, networkMethod } from "../lib/settlement";
+import { directory, directoryWrite, objectHref } from "../objects";
 import { Copy, type Fact, Facts, Panel } from "../ui";
 import { Seen, onDevnet } from "./links";
 
@@ -41,6 +42,7 @@ function Standing(p: { chain: Chain; need: keyof Runs; hash: string; there: stri
 
 export function About(p: { chain: Chain }) {
   const { chain } = p, vault = () => chain.status()?.vault;
+  const method = () => networkMethod(chain);
   const app = (kind: "agent" | "contract" | "child") => {
     const matches = directory(chain).all().filter(t => t.kind === kind);
     return matches.length === 1 ? objectHref(matches[0]!) : "#/apps";
@@ -53,7 +55,9 @@ export function About(p: { chain: Chain }) {
         <p class="lead">Solana² groups payments into batches and runs them off Solana. A vault on Solana holds the SOL and records one fingerprint of all accounts and balances, called the state root.</p>
         <h2>How a payment settles<Show when={chain.network()}>{n => <> on {n().name}</>}</Show></h2>
         <p>Your wallet signs the payment. {!chain.status() ? "The sequencer or a producer" : chain.producers() ? "A producer selected by stake" : "The sequencer"} chooses which payments go into a batch. The vault checks the order of batches and that no more SOL leaves than came in.</p>
-        <p><strong>The vault checks a proof and signatures.</strong> The proof shows that applying the ledger rules to the previous state gives the new root. Even if a quorum signs an invalid batch, the vault rejects it.</p>
+        <Show when={method() === "proof"} fallback={<p>{methodLabel[method()]}. This wallet requires proof settlement for market orders.</p>}>
+          <p><strong>The node reports proof settlement.</strong> The vault checks a proof that applying the ledger rules to the previous state gives the new root. To confirm a particular payment, check its receipt.</p>
+        </Show>
         <p>Once the vault records the new root, the batch is settled. A Solana program can <a href="#/docs/build">check your balance against that root</a>.</p>
 
         <h2>How recursive proofs work</h2>
@@ -92,7 +96,7 @@ export function About(p: { chain: Chain }) {
               <p class="note">{onDevnet(chain) ? "Solana Devnet uses test SOL with no monetary value." : "The operator runs Solana locally. The SOL here is for testing and balances can disappear on restart."}</p>
             </Show>
             <Facts of={[
-              ["Settlement", "Proof and signatures"],
+              ["Settlement", methodLabel[method()]],
               ["Vault", key(network().vault, "vault address")], ["Program", key(network().bridge, "program address")],
               ...(vault() ? [["Vault balance", sol(vault()!.held_lamports)], ["Batches settled", count(vault()!.seq)]] as Fact[] : []),
             ]} />
@@ -103,11 +107,11 @@ export function About(p: { chain: Chain }) {
               <a href="#/you/pay">Send a payment</a>
               <a href="#/network/accounts">Browse accounts</a>
               <Standing chain={chain} need="layers" hash={app("child")} there="Move a program account between ledgers" />
-              <Standing chain={chain} need="markets" hash="#/markets" there="Trade on a market" />
+              <Standing chain={chain} need="markets" hash="#/markets" there="Browse markets" />
               <Standing chain={chain} need="agents" hash={app("agent")} there="Write to an agent" />
               <Standing chain={chain} need="contracts" hash={app("contract")} there="Find a bounty" />
-              <Standing chain={chain} need="studio" hash="#/apps/studio" there="Create a piece in Studio" />
-              <Standing chain={chain} need="names" hash="#/apps/names" there="Register a name" />
+              <Standing chain={chain} need="studio" hash="#/apps/studio" there="Browse Studio" />
+              <Standing chain={chain} need="names" hash="#/apps/names" there={directoryWrite(chain, "directoryV2") ? "Register a name" : "Look up names"} />
             </nav>
           </Panel>
         </>}</Show>

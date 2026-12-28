@@ -10,7 +10,7 @@ import type { Enqueued, Upload } from "../../wallet-ext/src/custody";
 import type { DirectoryQuote } from "../../wallet-ext/src/name-registration";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
-import { directory, directoryWrite, objectHref } from "../objects";
+import { directory, directoryReadiness, directoryWrite, objectHref } from "../objects";
 import { registrations } from "../lib/naming_status";
 import { ShadowError } from "../lib/naming_client";
 import type { Exchange, ExchangeResult, Start } from "../lib/naming_v2";
@@ -711,7 +711,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
           </Show>
         </Panel>
       }>
-        <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
+        <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. {directoryReadiness(p.chain, "directoryV2") === "awaiting_setup" ? "Registration is waiting for directory setup." : "Registration requires a proof for the directory on this network."}</p>}>
           <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
             <YourName chain={p.chain} session={session} />
             <For each={session.view()?.names ?? []}>{n => <Record chain={p.chain} session={session} name={n} />}</For>
