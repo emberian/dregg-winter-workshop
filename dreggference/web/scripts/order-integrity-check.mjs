@@ -120,6 +120,71 @@ try {
       dispose();
     }
 
+    // A single public order and two local quotes. Only explicit submission asks the node about the selected one.
+    {
+      const [slot, nextSlot] = createSignal("7");
+      const network = { ...net, anchor: "anchor", name: "One network", proved: true };
+      const pool = "aa".repeat(32), book = "bb".repeat(32), unit = 1n << 64n;
+      const snapshot = () => ({
+        slot: slot(), asset: "1", feeParts: "1", l1Proved: true, claims: [], ownBookProofMode: "l1_proof",
+        clmm: { address: pool, proofMode: "l1_proof", batchStepLimit: 8, sqrtPrice: String(unit * 5n / 2n),
+          reserves: { lamports: "10000", tokens: "10000" }, liquidity: "1000", tick: 1,
+          ticks: [1n, 2n, 3n, 4n].map((x, i) => ({ sqrtPrice: String(unit * x), net: ["1000", "0", "0", "-1000"][i] })) },
+        books: slot() === "9" ? [] : [{ address: book, house: false, shared: true, proofMode: "l1_proof", batchStepLimit: 3,
+          makers: ["cc".repeat(32)], slots: [{ maker: 1, seq: "1", ask: true, price: "7500000", qty: "100", owed: "0" }] }],
+      });
+      const requests = [], trades = [];
+      let resolveQuote;
+      const publicChain = { ...chain, network: () => network, link: () => ({ is: "up" }), runs: () => ({ proved: true, markets: true }),
+        state: () => ({ slot: slot(), batches: slot(), commitment: "state" + slot(), of: { asset: "1" } }),
+        node: () => ({ markets: async () => snapshot(), marketQuote: q => {
+          requests.push(q);
+          return new Promise(resolve => { resolveQuote = pays => resolve({ pays, proofSteps: 1, crosses: 1 }); });
+        } }),
+      };
+      ledger = { ...ledger, trade: async (...args) => { trades.push(args); return "Reviewed."; } };
+      const publicSession = { ...session, view: () => ({ account: { mine: true, asset: "1", lamports: "5501", tokens: "100" } }) };
+      dispose = render(() => Markets({ chain: publicChain, session: publicSession, kind: "clmm", address: pool, at: "", tools: () => null }), root);
+      await tick();
+      const btn = prefix => [...root.querySelectorAll(".form button")].find(b => b.textContent.startsWith(prefix));
+      const give = () => el('[aria-label="Give"]'), bound = () => el(".slack label:last-child input");
+      btn("Max").click();
+      check("reserve the separate SOL fee once", give().value === "0.000000501");
+      btn("0.5% less").click();
+      input(bound(), "0.009");
+      el(".form details").open = true;
+      btn("Review Shared book").click();
+      check("local review preserves amount and limit without contacting the node", !requests.length && !trades.length &&
+        give().value === "0.000000501" && bound().value === "0.009" && el('[aria-label="Estimated receipt"]').textContent === "0.000066");
+      btn("Place the order").click();
+      input(bound(), "0.008");
+      resolveQuote("66"); await tick();
+      check("a changed limit stops even an identical receipt", !trades.length && root.innerText.includes("Review it again"));
+      btn("Place the order").click();
+      nextSlot("8"); await tick();
+      resolveQuote("66"); await tick();
+      check("a refreshed snapshot requires review without changing venue", !trades.length && btn("Place the order").disabled &&
+        give().value === "0.000000501" && bound().value === "0.008" && root.innerText.includes("Shared book"));
+      btn("Review current quote").click();
+      btn("Place the order").click(); resolveQuote("67"); await tick();
+      check("the node cannot silently change the payout", !trades.length);
+      btn("Place the order").click(); resolveQuote("66"); await tick();
+      const [venue, sale, amountIn, least, priceLimit, pin] = trades[0];
+      check("one order reaches the ledger with its reviewed terms", requests.length === 4 &&
+        requests.every(q => q.venue === "book" && q.address === book && q.amount === "501" && !q.sell) &&
+        trades.length === 1 && venue === book && !sale && amountIn === 501n && least === 66n && priceLimit === 8000000n &&
+        pin.slot === "8" && pin.commitment === "state8" && pin.address === book && pin.asset === "1" && pin.anchor === network.anchor);
+      nextSlot("9"); await tick();
+      check("a missing book leaves the order and price limit in place", btn("Place the order").disabled &&
+        bound().value === "0.008" && root.innerText.includes("No full fill within your limit.") && !btn("Review Concentrated pool"));
+      input(bound(), "0.009");
+      check("an eligible pool never replaces a missing book", btn("Place the order").disabled && !!btn("Review Concentrated pool"));
+      btn("Review Concentrated pool").click();
+      check("explicit pool review keeps the draft local", !btn("Place the order").disabled && requests.length === 4 &&
+        trades.length === 1 && give().value === "0.000000501" && bound().value === "0.009");
+      dispose();
+    }
+
     const hall = { address: "ab", stores: ["a1", "a2"], batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],
       market: { goods: [{ name: "First" }, { name: "Second" }], most: "10", levels: 100, level: "1000000" } };
     chain.node = () => ({ markets: async () => {

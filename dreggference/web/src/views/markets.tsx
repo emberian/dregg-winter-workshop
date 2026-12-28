@@ -3,10 +3,11 @@
 import { For, type JSX, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { inWorker, type Prove } from "../../wallet-ext/src/prover";
-import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
+import { TOKEN, base58, count, decimal, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
-import { matchingHallOrders, priceOf, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal, rootOf } from "../quoting";
-import { venueTakesActs } from "../lib/settlement";
+import { matchingHallOrders, priceOf, quoteCombinatorialHallLocal } from "../quoting";
+import { ORDER_FEE, publicQuotes, type PublicQuote } from "../lib/public_quotes";
+import { marketReady, venueTakesActs } from "../lib/settlement";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
@@ -159,13 +160,13 @@ export function Markets(p: {
             <HallView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "clmm"}>
-            <PoolView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
+            <PoolView fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "claims" || kind === "new"}>
             <ClaimsView closed={closed(x())} refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
           </Match>
           <Match when={kind === "book"}>
-            <Offers chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} here={here()} at={at}
+            <Offers fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} here={here()} at={at}
               book={x().books.find(b => b.address === address)!} />
           </Match>
         </Switch>
@@ -420,7 +421,7 @@ function saved(o: HallResult["orders"][number], prices: readonly (string | bigin
 
 // --- The pool ---
 
-function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
+function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
   const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice);
   const ranges = createMemo(() => {
     const { ticks, tick } = pool();
@@ -435,11 +436,9 @@ function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean;
   const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
-      <Show when={!p.closed}><Panel title="Trade with the pool" note="Orders are public. The pool’s liquidity is fixed.">
-        <Show when={now() && BigInt(pool().liquidity)} fallback={<p class="empty">No liquidity at the current price.</p>}>
-          <Order chain={p.chain} session={p.session} ready={p.ready} all={p.of} book={null} mid={now()} feeParts={p.of.feeParts} />
-        </Show>
-      </Panel></Show>
+      <Show when={!p.closed}>
+        <Order chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={null} mid={now()} />
+      </Show>
       <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} across fixed liquidity. Prices are in SOL per {TOKEN}.</>}>
         <div class="scroll"><table><thead><tr><th>From</th><th>To</th><th>Relative liquidity</th></tr></thead>
           <tbody><For each={shown()}>{r => <tr data-here={r.here || undefined}>
@@ -452,110 +451,126 @@ function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean;
   </div>;
 }
 
-/** An order that is filled whole or not at all, estimated locally. */
-function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; book: string | null; mid: bigint; feeParts: string; offer?: All["books"][number]["slots"][number] | undefined }) {
-  const takersOnly = () => p.book === null ? p.all.clmm.takersOnly === true : p.all.books.find(b => b.address === p.book)?.takersOnly === true;
+/** One public order. Only an explicit review changes the selected venue. */
+function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boolean; all: All; book: string | null; mid: bigint; offer?: All["books"][number]["slots"][number] | undefined }) {
+  const initial = p.book ?? p.all.clmm.address, asset = p.all.asset;
   const [sell, setSell] = createSignal(p.offer ? !p.offer.ask : false);
   const [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5");
-  // Where proofs settle, an order to somebody's own book is signed with a price: the visitor's, or else the last price that the shown quote goes to.
-  const priced = () => p.book !== null && p.all.ownBookProofMode === "l1_proof" && p.all.books.find(b => b.address === p.book)?.house === false;
-  const worst = () => {
-    const slots = p.all.books.find(b => b.address === p.book)?.slots.filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === !sell()).map(s => BigInt(s.price)) ?? [];
-    return slots.sort((a, b) => a < b === !sell() ? -1 : a === b ? 0 : 1)[(q()?.crosses ?? 0) - 1];
+  const [limit, setLimit] = createSignal(p.offer && !p.all.books.find(b => b.address === p.book)?.takersOnly
+    ? decimal(BigInt(p.offer.price), 9).replaceAll(",", "") : "");
+  const [setting, setSetting] = createSignal(!!p.offer);
+  const [review, setReview] = createSignal<{ address: string; venue: PublicQuote["venue"]; snapshot: All }>();
+  const draft = createMemo(() => ({
+    sell: sell(), give: units(amount(), sell() ? 6 : 9) ?? 0n, tolerance: units(slack(), 2) ?? -1n,
+    limit: limit().trim() ? units(limit(), 9) ?? 0n : undefined,
+  }));
+  const quotes = createMemo(() => {
+    const m = p.all, state = p.chain.state();
+    const slot = p.fresh && p.chain.link().is === "up" ? state?.slot : undefined;
+    return publicQuotes(m, { ...draft(), slot, asset: state?.of && state.of.asset !== asset ? "" : asset },
+      (kind, v) => marketReady(p.chain, m, kind, v.address, v));
+  });
+  const selected = (r: PublicQuote) => r.address === (review()?.address ?? initial) &&
+    r.venue === (review()?.venue ?? (p.book === null ? "clmm" : "book"));
+  const row = createMemo(() => quotes().find(selected));
+  const expired = () => !!review() && review()!.snapshot !== p.all;
+  const q = createMemo(() => {
+    const fill = row()?.fill;
+    if (fill) recordQuoteMs(fill.quoteMs);
+    return fill;
+  });
+  const out = (n: bigint) => sell() ? sol(n) : token(n);
+  const label = (r: PublicQuote) => r.name + " " + short(/^[0-9a-f]{64}$/.test(r.address) ? base58(r.address) : "—");
+  const account = () => p.ready ? good(p.session.view()?.account) : undefined;
+  const has = () => {
+    const a = account();
+    if (!a) return;
+    const cash = BigInt(a.lamports);
+    return sell() ? (a.asset === asset ? BigInt(a.tokens) : 0n) : cash > ORDER_FEE ? cash - ORDER_FEE : 0n;
   };
-  const [limit, setLimit] = createSignal(!takersOnly() && p.offer ? decimal(BigInt(p.offer.price), 9).replaceAll(",", "") : "");
+  const funds = () => {
+    const a = account();
+    if (!a) return "Open your account first.";
+    if (BigInt(a.lamports) < ORDER_FEE) return "You need SOL for the network fee.";
+    if (draft().give > has()!) return sell() ? `Not enough ${TOKEN} for this order.` : "Not enough SOL for the order and network fee.";
+  };
   let mounted = true;
   onCleanup(() => { mounted = false; });
-  const give = createMemo(() => units(amount(), sell() ? 6 : 9) || undefined), below = () => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; };
-  // A sell has a floor: rounding the square root down could admit a price below it.
-  const venueLimit = (price: bigint) => {
-    if (p.book !== null) return price;
-    const root = rootOf(price);
-    return sell() && root * root * 1_000_000n < (price << 128n) ? root + 1n : root;
-  };
-  const q = createMemo(() => {
-    const n = give();
-    const fee = BigInt(p.feeParts), sellSide = sell();
-    if (!n || n >= (1n << 62n) || fee < 0n || fee > 10_000n) return undefined;
-    const lim = !takersOnly() && limit().trim() ? units(limit(), 9) : undefined;
-    if (!takersOnly() && limit().trim() && !lim) return undefined;
-    if (p.book === null) {
-      const res = quoteClmmSwapLocal({
-        sqrtPriceQ64: BigInt(p.all.clmm.sqrtPrice),
-        activeTick: p.all.clmm.tick,
-        ticks: p.all.clmm.ticks,
-        liquidity: BigInt(p.all.clmm.liquidity),
-        reserves: p.all.clmm.reserves,
-        ...(lim !== undefined ? { limitSqrtPriceQ64: venueLimit(lim) } : {}),
-        feePartsBps: fee,
-        sellTokens: sellSide,
-        giveAtoms: n,
-      });
-      recordQuoteMs(res.quoteMs);
-      return res.paysAtoms > 0n ? { pays: res.paysAtoms, crosses: res.crosses } : undefined;
-    }
-    const b = p.all.books.find(x => x.address === p.book);
-    if (!b) return undefined;
-    const res = quoteOrderbookLocal({
-      slots: b.slots,
-      feePartsBps: fee,
-      sellTokens: sellSide,
-      giveAtoms: n,
-      ...(lim !== undefined ? { limitPriceLamports: lim } : {}),
-    });
-    recordQuoteMs(res.quoteMs);
-    if (b.shared && res.crosses > (b.batchStepLimit ?? 3)) return undefined;
-    return res.paysAtoms > 0n ? { pays: res.paysAtoms, crosses: res.crosses } : undefined;
-  });
-  const pays = () => q()?.pays, least = () => {
-    const got = pays(), tolerance = below();
-    return got && tolerance !== undefined ? (got * (10_000n - tolerance) + 9_999n) / 10_000n : undefined;
-  };
-  const out = (n: bigint) => sell() ? sol(n) : token(n);
   const go = doing(async () => {
-    const n = give(), at = !takersOnly() && limit().trim() ? units(limit(), 9) : undefined;
-    if (!n) throw new Error("Enter an amount above zero.");
-    if (below() === undefined) throw new Error("Say how much less you accept, under 100%.");
-    if (!takersOnly() && limit().trim() && !at) throw new Error(`The limit is an amount of SOL for one ${TOKEN}.`);
-    const l = least();
-    if (!l) throw new Error("No whole fill at this amount and limit.");
-    // The snapshot omits the venue's accumulated fee balances. Check that it can still take this order.
-    const ledger = p.session.ledger(), book = p.book, sale = sell(), quoted = q();
-    const bound = at !== undefined ? venueLimit(at) : priced() ? worst() : undefined;
+    const r = row(), input = draft(), m = p.all, network = p.chain.network(), state = p.chain.state();
+    if (!r?.fill || !network || !state || expired() || funds()) throw new Error(funds() ?? "Review a current quote first.");
+    const { address, fill } = r, ledger = p.session.ledger(), choice = review();
+    const book = r.venue === "book" ? address : null;
     const venue = book === null ? { venue: "clmm" } : { venue: "book", address: book };
-    const answer = await p.chain.node().marketQuote<{ pays: string }>({ ...venue, sell: sale, amount: String(n) });
-    // What is sent is what was shown: the same quote on the page now, and the same from the node. A batch that came meanwhile and left both as they were changes nothing:
-    // on a busy network one comes every few seconds, and the quote is a new object with each.
-    const now = q();
-    if (!mounted || ledger !== p.session.ledger() || l !== least() || !quoted || now?.pays !== quoted.pays || now.crosses !== quoted.crosses ||
-        BigInt(answer.pays) !== quoted.pays) throw new Error("The order or quote changed. Review it again.");
-    return p.session.act(x => x.trade(book, sale, n, l, bound));
+    // Only the chosen order reaches the node. It checks fee balances and proof room omitted from the snapshot.
+    const answer = await p.chain.node().marketQuote<{ pays: string; crosses: number; proofSteps: number | null }>(
+      { ...venue, sell: input.sell, amount: String(input.give) });
+    if (!mounted || ledger !== p.session.ledger() || network !== p.chain.network() || state.commitment !== p.chain.state()?.commitment ||
+        m !== p.all || input !== draft() || choice !== review() || !row()?.fill || funds() ||
+        answer.pays !== String(fill.pays) || answer.crosses !== fill.crosses ||
+        (answer.proofSteps !== null && answer.proofSteps !== fill.steps)) {
+      throw new Error("The order or quote changed. Review it again.");
+    }
+    return p.session.act(x => x.trade(book, input.sell, input.give, fill.least, fill.bound, {
+      anchor: network.anchor, commitment: state.commitment, slot: m.slot, asset, feeParts: m.feeParts, address, pays: fill.pays,
+    }));
   });
+  const choose = (r: PublicQuote) => {
+    if (!r.fill || !quotes().includes(r) || go.state().is === "busy") return;
+    go.clear();
+    setReview({ address: r.address, venue: r.venue, snapshot: p.all });
+  };
   const gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
-  const has = () => { const a = good(p.session.view()?.account); return p.ready && a ? BigInt(sell() ? a.tokens : a.lamports) : undefined; };
-  const rate = () => { const n = give(), got = pays(); if (!n || !got || got <= 0n) return; const [coins, usd] = sell() ? [Number(got) / 1e9, Number(n) / 1e6] : [Number(n) / 1e9, Number(got) / 1e6]; return usd / coins; };
-  const turn = () => { const got = pays(); setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
-  const [setting, setSetting] = createSignal(!!p.offer);
-  return <div class="form" onInput={go.clear}>
-    <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : dial(has()!, sell() ? 6 : 9) + " " + gives()} />
-      <Turn turn={turn} /><Sum name="Estimated receipt" of={gets()} value={!pays() ? "–" : decimal(pays()!, sell() ? 9 : 6)} /></div>
-    <Show when={give() && !pays()}><p class="fine" role="status">No matching quote for this amount and limit.</p></Show>
-    <Lines of={[
-      rate() !== undefined && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
-      ["You get at least", <>{least() === undefined ? "–" : out(least()!)} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
-      !!q()?.crosses && ["Goes through", some(q()!.crosses, p.book === null ? "range" : "offer")],
-      ["Trading fee", `${decimal(BigInt(p.feeParts), 2)}% (included)`],
-      ["Network fee", "0.000005 SOL"]]} />
-    <Show when={setting()}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric />
-      <Show when={!takersOnly()}><Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL/${TOKEN}`} value={limit()} set={setLimit} numeric help={`Reference price ${decimal(p.mid, 9)} SOL/${TOKEN}`} /></Show></div></Show>
-    <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} disabled={!least()} name="Place the order" busy="Waiting for the batch…" /></Show>
-    <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
-  </div>;
+  const rate = () => {
+    const n = draft().give, got = q()?.pays;
+    if (!got || !n) return;
+    return sell() ? Number(n) * 1000 / Number(got) : Number(got) * 1000 / Number(n);
+  };
+  const turn = () => { const got = q()?.pays; setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
+  const original = () => (review()?.address ?? initial) === initial;
+  return <Panel title={original() ? (p.book === null ? "Trade with the pool" : "Trade with this book") : "Review public order"}
+    note={row()?.venue === "clmm" ? "Orders are public. The pool’s liquidity is fixed." : "Orders are public. The best price fills first, then the oldest offer at that price."}>
+    <Show when={original() && p.offer}>{s => <p class="note">Selected offer {s().ask ? "sells" : "buys"} {token(s().qty)} at {sol(s().price)} each. Your order trades against the entire book.</p>}</Show>
+    <div class="form" onInput={go.clear}>
+      <div class="sums"><Sum name="You give" label="Give" of={gives()} value={amount()} set={setAmount} places={sell() ? 6 : 9} most={has()} has={has() === undefined ? undefined : decimal(has()!, sell() ? 6 : 9) + " " + gives() + " available"} />
+        <Turn turn={turn} /><Sum name="Estimated receipt" of={gets()} value={q() ? decimal(q()!.pays, sell() ? 9 : 6) : "–"} /></div>
+      <Show when={!q()}><p class="fine" role="status">{row()?.reason ?? "Your selected venue is no longer available."}</p></Show>
+      <Lines of={[
+        ["Venue", row() ? label(row()!) : "Unavailable"],
+        rate() !== undefined && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
+        ["You get at least", <>{q() ? out(q()!.least) : "–"} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
+        !!q() && ["Goes through", some(q()!.steps, row()?.venue === "clmm" ? "range" : "offer")],
+        !!q()?.bound && [sell() ? "Price floor" : "Price ceiling", sol(draft().limit ?? q()!.bound!) + "/" + TOKEN],
+        !!q() && ["Trading fee", `${sol(q()!.fee)} (${decimal(BigInt(p.all.feeParts), 2)}%, included)`],
+        ["Network fee", sol(ORDER_FEE) + " separately"]]} />
+      <Show when={setting()}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric />
+        <Show when={!row()?.takersOnly || limit()}><Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL/${TOKEN}`} value={limit()} set={setLimit} numeric help={original() ? `Reference price ${decimal(p.mid, 9)} SOL/${TOKEN}` : undefined} /></Show></div></Show>
+      <details>
+        <summary>Compare public quotes · slot {p.all.slot}</summary>
+        <p class="fine">{p.chain.network()?.name} · {sell() ? token(draft().give) : sol(draft().give)} in. Estimates include trading fees. The network fee is separate. No price is reserved.</p>
+        <ul class="log"><For each={quotes()}>{r => <li>
+          <strong>{label(r)}</strong>
+          <Show when={r.fill} fallback={<p>{r.reason}</p>}>{fill => <>
+            <p>{out(fill().pays)} · minimum {out(fill().least)}</p>
+            <Show when={!selected(r) || expired()} fallback={<small>Selected</small>}>
+              <button type="button" class="text" disabled={go.state().is === "busy"} onClick={() => choose(r)}>Review {label(r)}</button>
+            </Show>
+          </>}</Show>
+        </li>}</For></ul>
+      </details>
+      <Show when={expired() && q()}><p role="status">The snapshot changed. <button type="button" class="text" onClick={() => choose(row()!)}>Review current quote</button></p></Show>
+      <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}>
+        <Show when={q() && funds()}><p class="fine" role="status">{funds()}</p></Show>
+        <Go of={go} disabled={!q() || expired() || !!funds()} name="Place the order" busy="Waiting for the batch…" />
+      </Show>
+      <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
+    </div>
+  </Panel>;
 }
 
 // --- The books ---
 
-function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
+function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
   const book = () => p.book;
   const own = () => p.of.books.find(b => !b.shared && p.here !== undefined && b.makers[0] === p.here);
   // The house's book is for takers alone where proofs settle. Books of the accounts' own are another circuit, and the node says whether it has it.
@@ -571,18 +586,11 @@ function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; r
   };
   const url = () => "#/markets/book/" + base58(book().address);
   return <div class="columns">
-    <Show when={!p.closed}><Panel title="Trade with this book" note="Orders are public. The best price fills first, then the oldest offer at that price.">
-      <Show when={p.at}>
-        <Show when={offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
-          {s => <p class="note">Selected offer {s().ask ? "sells" : "buys"} {token(s().qty)} at {sol(s().price)} each. Your order trades against the entire book.</p>}
-        </Show>
+    <Show when={!p.closed}>
+      <Show when={!p.at || offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
+        <Order chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={book().address} offer={offer()} mid={mid()} />
       </Show>
-      <Show when={!p.at || offer()}>
-        <Show when={side(true).length || side(false).length} fallback={<p class="empty">No open offers in this book.</p>}>
-          <Order chain={p.chain} session={p.session} ready={p.ready} all={p.of} book={book().address} offer={offer()} mid={mid()} feeParts={p.of.feeParts} />
-        </Show>
-      </Show>
-    </Panel></Show>
+    </Show>
     <Show when={!p.closed && book().house && p.ready && p.of.openSharedBook}>{at =>
       <Panel title="Start the shared book" note="Your offer opens one book for everyone trading this pair.">
         <Rest session={p.session} ready={p.ready} own={undefined} mid={mid()} shared={at().address} here={p.here} minimum={p.of.sharedMinimum} />
