@@ -674,6 +674,148 @@ theorem table_eq (as : List Lin) (n : Nat) (h : as.length = n) : as = (List.rang
   intro i h1 h2
   simp [at', List.getD_eq_getElem?_getD, h1]
 
-#assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift
+omit hd in
+theorem S_zero (n : Nat) : S n (fun _ => (0 : F)) = 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [S, ih]; grind
+
+omit hd in
+theorem piSrc_lt (b : Nat) (hb : b < 25) : piSrc b < 25 := by revert b; decide
+
+omit hd in
+/-- A rotated sum from the two copied coefficient tables, as the rows of `wiring` combine them. -/
+theorem zs_value (a0 a1 b0 b1 cl H : Nat → F)
+    (hcl : ∀ i, i < 15 → cl i = conv (cut 8 a0) (cut 8 fun j => b0 (7 - j)) 7 i)
+    (hH : ∀ q, q < 8 → H q = S 8 fun k => a1 k * b1 ((k + 8 - q) % 8)) (r : Nat) (hr : r < 64) :
+    (cl (7 + r % 8) * H (r / 8) + if r % 8 = 0 then 0 else cl (r % 8 - 1) * H ((r / 8 + 1) % 8)) =
+      rot (fun z => a0 (z % 8) * a1 (z / 8)) (fun z => b0 (z % 8) * b1 (z / 8)) r := by
+  rw [rot_split a0 a1 b0 b1 r hr H hH, hcl _ (by omega), rot_low a0 b0 (r % 8) (by omega)]
+  by_cases h : r % 8 = 0
+  · rw [ite_eq_left h, S_congr (f := fun j => if r % 8 ≤ j then 0 else a0 j * b0 (j + 8 - r % 8)) (g := fun _ => (0 : F))
+      fun j _ => ite_eq_left (by omega), S_zero]
+    grind
+  · rw [ite_eq_right h, hcl _ (by omega), rot_carry a0 b0 (r % 8) (by omega) (by omega)]
+
+/-- **The transposed layer.** `x` and `u` are the position points of a layer and of the next, `β` its batching coin. -/
+theorem wiring_spec (x u : Nat → Lin) (β : Lin) (hx : ∀ i, Own (x i)) (hu : ∀ i, Own (u i)) (hβ : β.const = {}) :
+    Spec d w lane (wiring x u β) fun v => ∀ l, On lane l →
+      let X := fun i => E d w l (x i)
+      let U := fun i => E d w l (u i)
+      E d w l v.w = S 25 (fun b => weights X (E d w l β) b * lanes X U (piSrc b)) ∧
+      (∀ i, i < 8 → Own (at' v.lo i) ∧ E d w l (at' v.lo i) = eqT [X 0, X 1, X 2] i) ∧
+      (∀ i, i < 8 → Own (at' v.hi i) ∧ E d w l (at' v.hi i) = eqT [X 3, X 4, X 5] i) ∧
+      ∀ b, b < 25 → Own (at' v.lanes b) ∧ E d w l (at' v.lanes b) = weights X (E d w l β) b := by
+  unfold wiring
+  refine .bind (eq3_spec hd x hx) fun xLo => ?_
+  refine .bind (eq3_spec hd (fun i => x (3 + i)) fun i => hx _) fun xHi => ?_
+  refine .bind (eq3_spec hd u hu) fun uLo => ?_
+  refine .bind (eq3_spec hd (fun i => u (3 + i)) fun i => hu _) fun uHi => ?_
+  refine .bind (karatsuba_spec hd _ _) fun cLo0 => ?_
+  refine .bind (karatsuba_spec hd _ _) fun cHi0 => ?_
+  refine .bind (tabM_spec fun i => copy_spec hd _) fun cLo => ?_
+  refine .bind (tabM_spec fun i => copy_spec hd _) fun cHi => ?_
+  dsimp only
+  refine .bind (eq25_spec hd (fun i => x (6 + i)) fun i => hx _) fun ex => ?_
+  refine .bind (eq25_spec hd (fun i => u (6 + i)) fun i => hu _) fun eu => ?_
+  refine .bind (tabM_spec fun c => copy_spec hd _) fun cu => ?_
+  refine .bind (P := Each (fun r (y : Nat × Lin) => y.1 = r ∧ ∀ l, On lane l → E d w l y.2 =
+      E d w l (at' cLo (7 + r % 8)) * E d w l (at' ((List.range 8).map fun r => if r = 0 then at' cHi 7 else at' cHi (7 + r) + at' cHi (r - 1)) (r / 8)) +
+      if r % 8 = 0 then 0 else E d w l (at' cLo (r % 8 - 1)) *
+        E d w l (at' ((List.range 8).map fun r => if r = 0 then at' cHi 7 else at' cHi (7 + r) + at' cHi (r - 1)) ((r / 8 + 1) % 8))) usedRotations)
+    (.mapM (fun r => ?_) _) fun z => ?_
+  · refine .bind (mul_spec hd _ _) fun p0 => ?_
+    split
+    · next h => exact .pure fun h0 => ⟨rfl, fun l hl => by rw [h0.2.2 l hl]; grind⟩
+    · next h => exact .bind (mul_spec hd _ _) fun p1 => .pure fun h1 h0 => ⟨rfl, fun l hl => by rw [E_add hd, h0.2.2 l hl, h1.2.2 l hl]⟩
+  refine .bind (tabM_spec (P := fun s v => ∀ l, On lane l → E d w l v =
+      (E d w l (at' eu s) + E d w l (at' cu ((s + 4) % 5))) * E d w l ((z.lookup (rho.getD s 0)).getD zero) +
+        E d w l (at' cu ((s + 1) % 5)) * E d w l ((z.lookup ((rho.getD s 0 + 1) % 64)).getD zero)) fun s =>
+    .bind (mul_spec hd _ _) fun p0 => .bind (mul_spec hd _ _) fun p1 => .pure fun h1 h0 l hl => by
+      rw [E_add hd, h0.2.2 l hl, h1.2.2 l hl]; dsimp only; rw [E_add hd]) fun t => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun e1 => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun e2 => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun ps => .pure ?_
+  intro hps he2 he1 ht hz hcu heu hex hcHi hcLo hcHi0 hcLo0 huHi huLo hxHi hxLo l hl
+  dsimp only
+  -- The four tables of three variables, the two of five.
+  have vxl : ∀ i, i < 8 → E d w l (at' xLo i) = eqT [E d w l (x 0), E d w l (x 1), E d w l (x 2)] i :=
+    fun i hi => (hxLo.2 i hi).2 l hl
+  have vxh : ∀ i, i < 8 → E d w l (at' xHi i) = eqT [E d w l (x 3), E d w l (x 4), E d w l (x 5)] i :=
+    fun i hi => by have e := (hxHi.2 i hi).2 l hl; simpa only [Nat.add_zero, Nat.reduceAdd] using e
+  have vul : ∀ i, i < 8 → E d w l (at' uLo i) = eqT [E d w l (u 0), E d w l (u 1), E d w l (u 2)] i :=
+    fun i hi => (huLo.2 i hi).2 l hl
+  have vuh : ∀ i, i < 8 → E d w l (at' uHi i) = eqT [E d w l (u 3), E d w l (u 4), E d w l (u 5)] i :=
+    fun i hi => by have e := (huHi.2 i hi).2 l hl; simpa only [Nat.add_zero, Nat.reduceAdd] using e
+  have vex : ∀ i, i < 25 → E d w l (at' ex i) = lane5 (fun i => E d w l (x i)) i :=
+    fun i hi => by have e := (hex.2 i hi).2 l hl; simpa only [lane5, Nat.add_zero, Nat.reduceAdd] using e
+  have veu : ∀ i, i < 25 → E d w l (at' eu i) = lane5 (fun i => E d w l (u i)) i :=
+    fun i hi => by have e := (heu.2 i hi).2 l hl; simpa only [lane5, Nat.add_zero, Nat.reduceAdd] using e
+  -- The two products of polynomials, copied.
+  have conv_of : ∀ (a b c : List Lin) (xa xb : Nat → F), b.length = 8 → (∀ j, j < 8 → E d w l (at' a j) = xa j) →
+      (∀ j, j < 8 → E d w l (at' b j) = xb j) → Prod d w lane 8 a b.reverse c →
+      ∀ i, E d w l (at' c i) = conv (cut 8 xa) (cut 8 fun j => xb (7 - j)) 7 i := by
+    intro a b c xa xb hb ha hb' hp i
+    have e := (hp i).2 l hl
+    rw [cut_congr ha, cut_congr (a := fun j => E d w l (at' b.reverse j)) (b := fun j => xb (7 - j)) fun j hj => by
+      rw [at'_reverse b hb j hj]; exact hb' (7 - j) (by omega)] at e
+    exact e
+  have vcl : ∀ i, i < 15 → E d w l (at' cLo i) = conv (cut 8 fun i => eqT [E d w l (x 0), E d w l (x 1), E d w l (x 2)] i)
+      (cut 8 fun j => eqT [E d w l (u 0), E d w l (u 1), E d w l (u 2)] (7 - j)) 7 i :=
+    fun i hi => ((hcLo.2 i hi).2.2 l hl).trans (conv_of _ _ _ _ _ huLo.1 vxl vul hcLo0 i)
+  have vch : ∀ i, i < 15 → E d w l (at' cHi i) = conv (cut 8 fun i => eqT [E d w l (x 3), E d w l (x 4), E d w l (x 5)] i)
+      (cut 8 fun j => eqT [E d w l (u 3), E d w l (u 4), E d w l (u 5)] (7 - j)) 7 i :=
+    fun i hi => ((hcHi.2 i hi).2.2 l hl).trans (conv_of _ _ _ _ _ huHi.1 vxh vuh hcHi0 i)
+  -- The rotations.
+  have vH : ∀ q, q < 8 → E d w l (at' ((List.range 8).map fun r => if r = 0 then at' cHi 7 else at' cHi (7 + r) + at' cHi (r - 1)) q) =
+      S 8 fun k => eqT [E d w l (x 3), E d w l (x 4), E d w l (x 5)] k * eqT [E d w l (u 3), E d w l (u 4), E d w l (u 5)] ((k + 8 - q) % 8) := by
+    intro q hq
+    rw [at'_table, if_pos hq, ← rot_high _ _ q hq]
+    by_cases h : q = 0
+    · rw [if_pos h, if_pos h, vch 7 (by omega)]
+    · rw [if_neg h, if_neg h, E_add hd, vch _ (by omega), vch _ (by omega)]
+  have vz : ∀ r, r ∈ usedRotations → E d w l ((z.lookup r).getD zero) =
+      rot (bit6 fun i => E d w l (x i)) (bit6 fun i => E d w l (u i)) r := by
+    intro r hr
+    have e := lookup_each (P := fun r v => ∀ l, On lane l → E d w l v =
+      E d w l (at' cLo (7 + r % 8)) * E d w l (at' ((List.range 8).map fun r => if r = 0 then at' cHi 7 else at' cHi (7 + r) + at' cHi (r - 1)) (r / 8)) +
+      if r % 8 = 0 then 0 else E d w l (at' cLo (r % 8 - 1)) *
+        E d w l (at' ((List.range 8).map fun r => if r = 0 then at' cHi 7 else at' cHi (7 + r) + at' cHi (r - 1)) ((r / 8 + 1) % 8))) hz r hr l hl
+    rw [e]
+    exact zs_value _ _ _ _ (fun i => E d w l (at' cLo i)) _ vcl vH r (used_lt r hr)
+  -- The columns and the lanes before rho and pi.
+  have vcu : ∀ c, c < 5 → E d w l (at' cu c) = col (fun i => E d w l (u i)) c := by
+    intro c hc
+    rw [(hcu.2 c hc).2.2 l hl]
+    dsimp only
+    rw [E_sumS hd, S_congr (n := 5) fun y hy => veu (c + 5 * y) (by omega)]
+    simp only [S, col, Nat.mul_zero, Nat.add_zero, Nat.mul_one, Nat.reduceMul]
+    grind
+  have vt : ∀ s, s < 25 → E d w l (at' t s) = lanes (fun i => E d w l (x i)) (fun i => E d w l (u i)) s := by
+    intro s hs
+    obtain ⟨m0, m1⟩ := mem_used s hs
+    rw [ht.2 s hs l hl, veu s hs, vcu _ (by omega), vcu _ (by omega), vz _ m0, vz _ m1]
+    rfl
+  have vlanes : ∀ b, b < 25 → Own (at' ((List.range 25).map fun b => at' ex b + at' e1 ((b % 5 + 4) % 5 + 5 * (b / 5)) +
+      at' e2 ((b % 5 + 3) % 5 + 5 * (b / 5))) b) ∧ E d w l (at' ((List.range 25).map fun b => at' ex b +
+      at' e1 ((b % 5 + 4) % 5 + 5 * (b / 5)) + at' e2 ((b % 5 + 3) % 5 + 5 * (b / 5))) b) =
+      weights (fun i => E d w l (x i)) (E d w l β) b := by
+    intro b hb
+    have h1 : (b % 5 + 4) % 5 + 5 * (b / 5) < 25 := by omega
+    have h2 : (b % 5 + 3) % 5 + 5 * (b / 5) < 25 := by omega
+    rw [at'_table, if_pos hb]
+    refine ⟨((hex.2 b hb).1.add (he1.2 _ h1).1).add (he2.2 _ h2).1, ?_⟩
+    rw [E_add hd, E_add hd, (he1.2 _ h1).2.2 l hl, (he2.2 _ h2).2.2 l hl]
+    dsimp only
+    rw [E_frob hd l 1 β hβ, vex b hb, vex _ h1, vex _ h2]
+    simp only [weights, Nat.pow_one]
+  refine ⟨?_, fun i hi => ⟨(hxLo.2 i hi).1, vxl i hi⟩, fun i hi => ⟨(hxHi.2 i hi).1, vxh i hi⟩, vlanes⟩
+  rw [table_eq ps 25 hps.1, E_sumS hd]
+  refine S_congr fun b hb => ?_
+  rw [(hps.2 b hb).2.2 l hl]
+  dsimp only
+  rw [(vlanes b hb).2, vt _ (piSrc_lt b hb)]
+
+#assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
 
 end Dsig.Sheetpan.KeccakRowsSound
