@@ -67,6 +67,60 @@ def traceRecord (abi : StateAbi) (t : SemVmLinks.Trace) : SRec :=
     t.entry entryWRet0, t.entry entryWFuelOut, t.entry entryWStatus,
     entryPreRoots.map t.entry ++ (stateEntryArgs abi false).map t.entry⟩
 
+namespace TraceHashes
+
+open PanZk.Zkvm.SemVmLinks (SpongeReal PermReal spongeRec compRec)
+open PanZk.WitnessedCall.Text (ksOf lanesOf_ksOf perm_lane)
+
+private theorem lane (s : Nat → Word) (j : Nat) (hj : j < 25) :
+    (permute ((List.range 25).map s)).getD j 0#64 = keccakPRounds 12 12 s j := by
+  have mapped : ∀ k < 25, s k = PanZk.WitnessedCall.Text.lanesOf (ksOf ((List.range 25).map s)) k := by
+    intro k hk
+    rw [lanesOf_ksOf _ _ hk]
+    simp [List.getD_eq_getElem?_getD, hk]
+  rw [perm_lane s _ mapped j hj]
+  simp [permute, List.getD_eq_getElem?_getD, hj]
+
+/-- Materialize once per record, keeping the full 12/50 word checks. -/
+def sponge (io : List Word) :=
+  let out := permute ((List.range 25).map (sponge64InitState 0x1f fun i => io.getD i 0#64))
+  decide (io.length = 12 ∧ ∀ j ∈ List.range 4, io.getD (8+j) 0#64 = out.getD j 0#64)
+
+def permutation (io : List Word) :=
+  let out := permute ((List.range 25).map fun j => if j < 25 then io.getD j 0#64 else 0#64)
+  decide (io.length = 50 ∧ ∀ i ∈ List.range 25, io.getD (25+i) 0#64 = out.getD i 0#64)
+
+private theorem sponge_iff (io : List Word) : sponge io = true ↔ SpongeReal 12 0x1f io := by
+  simp only [sponge, decide_eq_true_eq, List.mem_range, SpongeReal]
+  refine and_congr_right fun _ => forall_congr' fun j => forall_congr' fun hj => ?_
+  rw [lane _ j (by omega)]
+
+private theorem permutation_iff (io : List Word) : permutation io = true ↔ PermReal 12 io := by
+  simp only [permutation, decide_eq_true_eq, List.mem_range, PermReal]
+  refine and_congr_right fun _ => forall_congr' fun j => forall_congr' fun hj => ?_
+  rw [lane _ j hj]
+
+def check (T : SemVmLinks.Trace) : Bool :=
+  ((List.range (2 ^ T.spongeLg)).all fun j => sponge (spongeRec T j)) &&
+  T.tabs.all fun t => (compile t.1).alignedPorts.all fun p =>
+    if isPerm p then t.2.all fun w => permutation (p.vals.map w)
+    else (List.range t.2.length).all fun i => sponge (compRec T t.1 p i)
+
+theorem check_eq (T : SemVmLinks.Trace) : check T = BoundStateTrace.hashes T := by
+  have choose (p : Prop) [Decidable p] (x y : Bool) :
+      (if p then x else y) = true ↔ ((p → x = true) ∧ (¬ p → y = true)) := by
+    by_cases h : p <;> simp [h]
+  apply Bool.eq_iff_iff.mpr
+  simp only [check, BoundStateTrace.hashes, Bool.and_eq_true, List.all_eq_true,
+    choose, sponge_iff, permutation_iff, decide_eq_true_eq]
+
+#guard sponge (Dg.zero.words ++ Dg.zero.words ++ (compress Dg.zero Dg.zero).words)
+#guard !sponge (List.replicate 12 0)
+#guard permutation (List.replicate 25 0 ++ permute (List.replicate 25 0))
+#guard !permutation (List.replicate 50 0)
+
+end TraceHashes
+
 /-- Recheck a state trace at the supplied ABI.
 The wide root copy includes the pre-root and terms. -/
 def checkState (book : SemBook) (abi : StateAbi) (id : Nat) (t : SemVmLinks.Trace) : Bool :=
@@ -76,7 +130,7 @@ def checkState (book : SemBook) (abi : StateAbi) (id : Nat) (t : SemVmLinks.Trac
     decide (T.RootCopy (stateEntryRecord abi false)) &&
     ((tableLanes T.tabs).all fun l => decide (l.1 ∈ book.srcs) &&
       decide ((compile l.1).circuit.Sat l.2) && checkProducts192 (compile l.1) l.2) &&
-    BoundStateTrace.links book T && BoundStateTrace.hashes T
+    BoundStateTrace.links book T && TraceHashes.check T
 
 theorem state_checked {book : SemBook} {abi : StateAbi} {id : Nat}
     (compat : BoundStateTrace.Compatible book) {t : SemVmLinks.Trace} (ok : checkState book abi id t = true) :
@@ -87,7 +141,7 @@ theorem state_checked {book : SemBook} {abi : StateAbi} {id : Nat}
         ∀ i < abi.nouts, t.entry (sOut abi false i) =
           spineWord (heapOf t.arena) ((heapOf t.arena) (traceRecord abi t).ret).2 i) := by
   let T := stateFor abi id t
-  simp only [checkState, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at ok
+  simp only [checkState, TraceHashes.check_eq, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at ok
   obtain ⟨⟨⟨⟨⟨en, sat⟩, copy⟩, rows⟩, good⟩, hash⟩ := ok
   have links := BoundStateTrace.links_ok good
   have lanes := (checked_links_sound192 book compat.field compat.costs T
@@ -209,7 +263,7 @@ theorem fixed_orders (ok : parent g root inbox p o b = some e) (input : Bytes �
   · exact .inl ⟨op, sat, receipt_spent same ⟨_, PanZk.Pool.PoolBanked.pool5SpendBanked_sat 12 _ _ sat⟩⟩
   · exact .inr bad
 
-#assert_std_axioms trace_checked executeParent_sound parent_transition parent_fresh fixed_orders
+#assert_std_axioms TraceHashes.check_eq trace_checked executeParent_sound parent_transition parent_fresh fixed_orders
 
 end PanZk.Zkvm.SolanaSquared.Pool5FlowClear
 
