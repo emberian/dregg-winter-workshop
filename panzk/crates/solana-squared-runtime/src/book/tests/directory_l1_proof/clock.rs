@@ -4,7 +4,7 @@
 
 use super::*;
 use panzk_zkvm::solana_squared::step::closing::directory::{
-    DirectoryWork, DirectoryWorkKind as Kind, clock as profile,
+    DirectoryWork, DirectoryWorkKind as Kind, clock::Profile,
 };
 
 fn legs(a: &Assembled) -> Vec<(usize, &DirectoryWork)> {
@@ -36,12 +36,9 @@ fn prove_and_check(m: &NetworkManifest, a: &Assembled, path: &str) {
     assert!(verify(&proof, &claim).is_err());
 }
 
-/// One fresh process per profile. The registered gate runs this test alone
-/// so no other network can have populated a descriptor cache first.
 #[test]
 #[ignore = "private directory key, two recursive paid proofs; see directory-clock.tsv"]
 fn paid_name_same_claims_and_roots() {
-    profile::select_seal_clock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let opts = KeygenOptions {
         max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
@@ -49,7 +46,7 @@ fn paid_name_same_claims_and_roots() {
         execution: L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
     };
-    let made = generate_cluster_configs(&opts).unwrap();
+    let made = crate::cli::generate_clock_cluster_configs(&opts).unwrap();
     let m = &made.manifest;
     let mut t = Two::proof(m, dir.path());
     let (setup, action) = configure(&t, &made.keys_dir);
@@ -127,14 +124,12 @@ fn paid_name_same_claims_and_roots() {
 /// Use the same receiver and target slot on either side of a real enqueue.
 /// At the next slot the pending item is due and no clock may advance.
 #[test]
-#[ignore = "private directory key; see directory-clock.tsv"]
 fn queued_clock_keeps_the_edit_receiver() {
-    use names::bound::{prepare_edit, show_pending_edit, test_env};
+    use names::bound::{prepare_edit, show_pending_edit, test_env_for};
     use od::{Action, Forced, Mode, NotarylessJudge, ReceiptRoster, Registration};
 
-    profile::select_seal_clock().unwrap();
     let inst = [7; 4];
-    let env = test_env(inst);
+    let env = test_env_for(inst, Profile::SealClock);
     let judge = NotarylessJudge::new(env.home);
     let mut dir = env.genesis_directory();
     let studio = names::studio();
@@ -174,4 +169,54 @@ fn queued_clock_keeps_the_edit_receiver() {
     assert_eq!(dir.last_clock(), slot);
     assert_eq!(tick(&dir), Kind::Edit);
     assert!(Replay::new(&dir, &judge, &Action::AdvanceClock(slot + 1)).is_err());
+}
+
+/// Load keys from the two networks in alternating order, including a
+/// sequencer and a prover reopening their on-disk configs and logs.
+#[test]
+fn genesis_pins_each_network_across_restarts() {
+    use crate::config::{RoleConfig, RoleKind};
+    use crate::core::{NodeCore, check_keys};
+    let tmp = tempfile::tempdir().unwrap();
+    let options = |name: &str| KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, pool: false, tickets: 8,
+        seats: 20, producers: vec![30, 25, 20, 15, 10],
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(tmp.path().join(name))
+    };
+    let ordinary = generate_cluster_configs(&options("ordinary")).unwrap();
+    let joint = crate::cli::generate_clock_cluster_configs(&options("joint")).unwrap();
+    let open = |made: &crate::cli::GeneratedCluster, direct: bool| {
+        let manifest = NetworkManifest::load(&made.network).unwrap();
+        let inst = manifest.step_chain().unwrap().instance();
+        let key = BoundDirectoryEnv::load(&manifest, inst).unwrap().key;
+        assert_eq!(key.shapes.len(), 6);
+        let ledger = manifest.genesis_ledger().unwrap();
+        assert_eq!(ledger.get(&names::account()).unwrap().as_vk().unwrap().vk, wide(&key.bound_vk()));
+        for path in [&made.sequencer, &made.provers[0]] {
+            let cfg = RoleConfig::load(path).unwrap();
+            let node = NodeCore::open(&cfg, &NetworkManifest::load(&cfg.network_manifest).unwrap()).unwrap();
+            assert_eq!(node.env().bound_names.direct_clock, direct);
+            assert_eq!(node.env().bound_names.key, key);
+        }
+        key.shapes
+    };
+    let standard = open(&ordinary, false);
+    let selected = open(&joint, true);
+    assert_ne!(standard[0], selected[0]);
+    assert_eq!(standard[1..], selected[1..]);
+    assert_eq!(open(&ordinary, false), standard);
+    assert_eq!(open(&joint, true), selected);
+    let mut wrong = joint.manifest.clone();
+    wrong.directory_epoch += 1;
+    for role in [RoleKind::Sequencer, RoleKind::Prover] {
+        assert!(check_keys(&wrong, role, false).unwrap_err().contains("genesis directory"));
+    }
+    let mut changed = joint.manifest.clone();
+    changed.genesis_ledger_hex = ordinary.manifest.genesis_ledger_hex.clone();
+    assert!(crate::core::proves_for(&changed, false).unwrap_err().contains("genesis directory"));
+    let mut public = options("refused");
+    public.l1_rpc_url = Some("https://example.invalid".into());
+    assert!(crate::cli::generate_clock_cluster_configs(&public).is_err());
+    assert!(!public.out_dir.exists());
 }

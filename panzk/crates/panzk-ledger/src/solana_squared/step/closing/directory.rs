@@ -10,7 +10,7 @@
 
 mod tags;
 pub mod clock;
-pub use clock::bound_shape_names;
+use clock::Profile;
 // These books can be proved independently. They are not in the installed directory key.
 pub mod gifts;
 pub mod web;
@@ -134,7 +134,7 @@ pub fn directory_bound_key(
     pins: Pins,
 ) -> Result<(ProvenKey, [Descriptor; 6]), StepError> {
     let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
-    for name in bound_shape_names() {
+    for name in BOUND_SHAPE_NAMES {
         loaded.push(super::descriptor(verifier_dir, name).map_err(|_| StepError::Shape("missing bound directory descriptor"))?);
     }
     let shapes: [Descriptor; 6] = loaded.try_into().map_err(|_| StepError::Refused)?;
@@ -155,11 +155,12 @@ enum Kind {
     Trade,
     Mint,
     Move,
+    SealClock,
 }
 
 impl Kind {
     fn program(self) -> &'static SemVmProgram {
-        static BOOKS: [OnceLock<SemVmProgram>; 6] = [const { OnceLock::new() }; 6];
+        static BOOKS: [OnceLock<SemVmProgram>; 7] = [const { OnceLock::new() }; 7];
         BOOKS[self as usize].get_or_init(|| {
             macro_rules! book {
                 ($name:literal) => {
@@ -167,7 +168,7 @@ impl Kind {
                 };
             }
             let bytes = match self {
-                Self::Seal if clock::enabled() => book!("directory_seal_clock"),
+                Self::SealClock => book!("directory_seal_clock"),
                 Self::Seal => book!("directory_seal"),
                 Self::Edit => book!("directory_edit"),
                 Self::Scoped => book!("credential_scoped"),
@@ -182,14 +183,14 @@ impl Kind {
     }
 
     fn entry(self) -> u64 {
-        if self == Self::Seal { 0 } else { 9 }
+        if matches!(self, Self::Seal | Self::SealClock) { 0 } else { 9 }
     }
 
     fn room(self) -> SemTileCounts {
+        if self == Self::SealClock {
+            return SemTileCounts { activations: vec![1, 1, 1], arena_words: 4096, hash_ops: 64 };
+        }
         if self == Self::Seal {
-            if clock::enabled() {
-                return SemTileCounts { activations: vec![1, 1, 1], arena_words: 4096, hash_ops: 64 };
-            }
             return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
         }
         if self == Self::Edit {
@@ -372,13 +373,13 @@ impl Candidate {
             return Err(StepError::Refused);
         }
         let Binding { instance, tx, account, nonce, slot } = binding;
-        let request = if matches!(kind, Kind::Seal | Kind::Mint | Kind::Move) {
+        let request = if matches!(kind, Kind::Seal | Kind::SealClock | Kind::Mint | Kind::Move) {
             None
         } else {
             let descriptor = match kind {
                 Kind::Edit => pins.edit,
                 Kind::Scoped | Kind::Trade => pins.gate,
-                Kind::Seal | Kind::Mint | Kind::Move => unreachable!(),
+                Kind::Seal | Kind::SealClock | Kind::Mint | Kind::Move => unreachable!(),
             };
             if descriptor == ZERO {
                 return Err(StepError::Shape("no receiver for this action"));
@@ -668,7 +669,7 @@ impl Candidate {
             edit_child: None,
             ran: Arc::default(),
         };
-        work.verify_with(None, None).map_err(|_| StepError::Refused)?;
+        work.verify_with(Profile::Ordinary, None, None).map_err(|_| StepError::Refused)?;
         Ok(work)
     }
 
@@ -702,7 +703,7 @@ impl Candidate {
             edit_child: Some((child_pre, child_post, child_arena)),
             ran: Arc::default(),
         };
-        work.verify_with(Some(edit_desc), None).map_err(|_| StepError::Refused)?;
+        work.verify_with(Profile::Ordinary, Some(edit_desc), None).map_err(|_| StepError::Refused)?;
         Ok(work)
     }
 
@@ -736,7 +737,7 @@ impl Candidate {
             edit_child: None,
             ran: Arc::default(),
         };
-        work.verify_with(None, Some(guest_desc)).map_err(|_| StepError::Refused)?;
+        work.verify_with(Profile::Ordinary, None, Some(guest_desc)).map_err(|_| StepError::Refused)?;
         Ok(work)
     }
 }
@@ -752,9 +753,11 @@ pub enum DirectoryWorkKind {
 }
 
 impl DirectoryWorkKind {
-    fn kind(self) -> Kind {
+    fn kind(self, profile: Profile) -> Kind {
         match self {
-            Self::Seal | Self::Clock => Kind::Seal,
+            Self::Seal if profile == Profile::SealClock => Kind::SealClock,
+            Self::Seal => Kind::Seal,
+            Self::Clock => Kind::SealClock,
             Self::Edit => Kind::Edit,
             Self::StudioMove => Kind::Move,
             Self::StudioMint(_) => Kind::Mint,
@@ -799,13 +802,14 @@ impl DirectoryWorkKind {
             3 => Some(Self::StudioMint(0)),
             4 => Some(Self::StudioMint(1)),
             5 => Some(Self::StudioMint(2)),
-            6 if clock::enabled() => Some(Self::Clock),
+            6 => Some(Self::Clock),
             _ => None,
         }
     }
 }
 
 struct InstalledDirectoryDescriptors {
+    profile: Profile,
     shape_digests: [Root; 6],
     shapes: [Descriptor; 6],
     edit_child: Descriptor,
@@ -850,7 +854,7 @@ impl DirectoryWork {
 
     /// The program that this leg's proof is of as it is installed, and its account's key: how large the proof is before there is one.
     pub fn bound(&self) -> Result<(Descriptor, ProvenKey), String> {
-        Ok((Self::installed(&self.shapes)?.shapes[self.kind.shape_index()].clone(), self.key()))
+        Ok((self.installed()?.shapes[self.kind.shape_index()].clone(), self.key()))
     }
 
     fn place_outs(&self) -> [u64; 17] {
@@ -859,9 +863,32 @@ impl DirectoryWork {
         out
     }
 
-    fn installed(shapes: &[Root; 6]) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
-        static CACHE: Mutex<Option<(std::path::PathBuf, Arc<InstalledDirectoryDescriptors>)>> =
-            Mutex::new(None);
+    fn installed(&self) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
+        let ordinary = Self::load_profile(Profile::Ordinary)?;
+        let selected = if self.shapes == ordinary.shape_digests {
+            if self.kind == DirectoryWorkKind::Clock {
+                return Err("ordinary directory key has no direct clock".into());
+            }
+            ordinary
+        } else {
+            // Only slot zero can vary. The exact six names also enter
+            // bound_vk, checked against the claim before execution.
+            if self.shapes[1..] != ordinary.shape_digests[1..] {
+                return Err("unregistered bound directory shapes".into());
+            }
+            let joint = Self::load_profile(Profile::SealClock)?;
+            if self.shapes != joint.shape_digests {
+                return Err("unregistered bound directory shapes".into());
+            }
+            joint
+        };
+        Ok(selected)
+    }
+
+    fn load_profile(profile: Profile) -> Result<Arc<InstalledDirectoryDescriptors>, String> {
+        type Cached = Option<(std::path::PathBuf, Arc<InstalledDirectoryDescriptors>)>;
+        static CACHE: [Mutex<Cached>; 2] = [const { Mutex::new(None) }; 2];
+        let cache = &CACHE[profile as usize];
         let rooms = std::env::var_os("SSQ_L1_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
@@ -870,14 +897,14 @@ impl DirectoryWork {
             });
         let dir = rooms.parent().ok_or("missing verifier directory")?.join("verifier");
         let descs = {
-            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().and_then(|(p, d)| (p == &dir).then(|| d.clone()))
         };
         let descs = match descs {
             Some(cached) => cached,
             None => {
                 let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
-                for name in bound_shape_names() {
+                for name in profile.shape_names() {
                     loaded.push(super::descriptor(&dir, name)?);
                 }
                 let loaded_shapes: [Descriptor; 6] =
@@ -891,19 +918,17 @@ impl DirectoryWork {
                 let studio_guests: [Descriptor; 4] =
                     guests.try_into().map_err(|_| "studio guest count")?;
                 let fresh = Arc::new(InstalledDirectoryDescriptors {
+                    profile,
                     shape_digests,
                     shapes: loaded_shapes,
                     edit_child,
                     studio_guests,
                 });
-                let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((dir, fresh.clone()));
                 fresh
             }
         };
-        if shapes != &descs.shape_digests {
-            return Err("unregistered bound directory shapes".into());
-        }
         Ok(descs)
     }
 
@@ -922,8 +947,7 @@ impl DirectoryWork {
         Ok(())
     }
 
-    fn execute_outer_with(&self, studio_guest: Option<&Descriptor>) -> Result<SemExecution, String> {
-        let kind = self.kind.kind();
+    fn execute_outer_with(&self, kind: Kind, studio_guest: Option<&Descriptor>) -> Result<SemExecution, String> {
         let mut arena = self.arena.clone();
         match self.kind {
             DirectoryWorkKind::Seal | DirectoryWorkKind::Clock => {
@@ -1064,13 +1088,14 @@ impl DirectoryWork {
 
     fn verify_with(
         &self,
+        profile: Profile,
         edit_child_desc: Option<&Descriptor>,
         studio_guest: Option<&Descriptor>,
     ) -> Result<(), String> {
         match self.kind {
             DirectoryWorkKind::Edit => self.verify_edit_with(edit_child_desc).map(|_| ()),
             DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
-                self.execute_outer_with(studio_guest).map(|_| ())
+                self.execute_outer_with(self.kind.kind(profile), studio_guest).map(|_| ())
             }
         }
     }
@@ -1086,7 +1111,7 @@ impl DirectoryWork {
         studio_guest: Option<&Descriptor>,
     ) -> Result<(), String> {
         self.check_claim_binding(inst, claim)?;
-        self.verify_with(edit_child_desc, studio_guest)
+        self.verify_with(Profile::Ordinary, edit_child_desc, studio_guest)
     }
 
     /// Check that this work shows `claim`: it matches the exact claim, its shapes match the
@@ -1094,10 +1119,11 @@ impl DirectoryWork {
     /// this way in milliseconds; L1 checks the proof.
     pub fn check(&self, inst: &Root, claim: &Claim) -> Result<(), String> {
         self.check_claim_binding(inst, claim)?;
-        let descs = Self::installed(&self.shapes)?;
+        let descs = self.installed()?;
         self.ran
             .get_or_init(|| {
                 self.verify_with(
+                    descs.profile,
                     Some(&descs.edit_child),
                     self.kind.guest_index().map(|i| &descs.studio_guests[i]),
                 )
@@ -1111,6 +1137,7 @@ impl DirectoryWork {
     /// separation matching `core::child_seeds` and `DoorWork::prove`.
     fn prove_with(
         &self,
+        profile: Profile,
         claim: &Claim,
         shape: &Descriptor,
         edit_child_desc: Option<&Descriptor>,
@@ -1127,7 +1154,7 @@ impl DirectoryWork {
                 .try_into()
                 .unwrap()
         };
-        let kind = self.kind.kind();
+        let kind = self.kind.kind(profile);
         let proof = match self.kind {
             DirectoryWorkKind::Edit => {
                 let child_exec = self.verify_edit_with(edit_child_desc)?;
@@ -1161,7 +1188,7 @@ impl DirectoryWork {
                     .map_err(|e| format!("prove directory_edit: {e:?}"))?
             }
             DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
-                let exec = self.execute_outer_with(studio_guest)?;
+                let exec = self.execute_outer_with(kind, studio_guest)?;
                 LastWireProof::of(kind.program(), exec, kind.opening(), &kind.room(), seed_for(1))
                     .map_err(|e| format!("prove bound directory leg: {e:?}"))?
             }
@@ -1177,8 +1204,9 @@ impl DirectoryWork {
 
     /// Produce the lane-18 [`ProgramCall`] (`SSQREG01`) for `claim` from installed descriptors.
     pub fn prove(&self, claim: &Claim) -> Result<ProgramCall, String> {
-        let descs = Self::installed(&self.shapes)?;
+        let descs = self.installed()?;
         self.prove_with(
+            descs.profile,
             claim,
             &descs.shapes[self.kind.shape_index()],
             Some(&descs.edit_child),

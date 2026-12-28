@@ -1721,7 +1721,24 @@ fn uneven(stakes: &[u64], what: &str, without: &str) -> String {
     format!("with the stakes {stakes:?} no number of equal shares, one a producer, opens {what} for every two thirds of the stake that lock a batch and for no third of it. Spread the stake, or make the network without them ({without})")
 }
 
+use panzk_zkvm::solana_squared::step::closing::directory::clock::Profile as DirectoryProfile;
+
+/// A fresh private rehearsal with the joint seal/clock receiver. The
+/// resulting network.toml carries its key in the directory account. Use
+/// the usual node and prover entry points on subsequent starts.
+pub fn generate_clock_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
+    if o.l1_rpc_url.as_deref().is_some_and(|url| !crate::l1::is_local(url)) {
+        return Err("the joint directory receiver is for private local networks".into());
+    }
+    crate::names::bound::BoundDescriptors::load(DirectoryProfile::SealClock)?;
+    generate_profile(o, false, false, DirectoryProfile::SealClock)
+}
+
 fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result<GeneratedCluster, String> {
+    generate_profile(o, rich, defer_flow, DirectoryProfile::Ordinary)
+}
+
+fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_profile: DirectoryProfile) -> Result<GeneratedCluster, String> {
     // Where there are many producers they are the committee, and vote for their stake. The numbers of the roster are for wallets, who count its members.
     let (n, f) = if o.producers.is_empty() { (o.committee_size, o.fault_bound) } else { (o.producers.len() as u32, (o.producers.len() as u32 - 1) / 3) };
     if n == 0 || n > MAX_MEMBERS as u32 || f >= n {
@@ -2132,7 +2149,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         None if !o.chains.is_empty() => return Err("a network without markets follows no chain".into()),
         None => None,
     };
-    let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::load(&manifest, chain.instance())?);
+    let mut accounts = crate::names::genesis(&crate::names::bound::BoundDirectoryEnv::for_genesis(&manifest, chain.instance(), directory_profile)?);
     if let Some((issuer_pubkey_hex, issuer_acct, issuer_first)) = &issuer {
         let hex32 = |r: &Root| hex::encode(crate::book::address_of(r));
         let issuer_key = panzk_zkvm::tab::PqVerifierKey::mldsa44(hex::decode(issuer_pubkey_hex).map_err(|e| format!("the issuer's key: {e}"))?).map_err(|e| format!("the issuer's key: {e:?}"))?;

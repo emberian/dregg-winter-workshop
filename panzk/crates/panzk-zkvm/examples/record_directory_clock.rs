@@ -10,7 +10,6 @@ use panzk_zkvm::solana_squared::{
 };
 
 fn main() {
-    clock::select_seal_clock().unwrap();
     let dir = std::path::PathBuf::from(std::env::args_os().nth(1).expect("verifier directory")).join(clock::SHAPE);
     let state = Directory::genesis([7; 50], FORCE_WINDOW);
     let meta = DirectoryMeta::of_directory(&state, 0, ZERO, ZERO).commitment();
@@ -22,6 +21,7 @@ fn main() {
     let binding = Binding { instance: [7; 4], tx: [8; 4], account: [9; 4], nonce: 0, slot: 1 };
     let replay = Replay::new(&state, &NotarylessJudge::new([10; 50]), &Action::SealBatch(binding.slot)).unwrap();
     let seal = Candidate::directory(pins, binding, before, [meta; 2], &replay).unwrap();
+    let seal = seal.joint_seal().unwrap();
     let proof = seal.prove(None, [11; 32]).unwrap();
     proof.verify().unwrap();
     println!("{}: {:?}, {} proof bytes", clock::SHAPE, seal.room(), proof.proof.to_bytes().len());

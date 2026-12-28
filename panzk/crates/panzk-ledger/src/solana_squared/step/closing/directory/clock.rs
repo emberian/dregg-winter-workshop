@@ -1,33 +1,38 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A private network can use a joint seal/clock receiver in slot zero.
-//! Pin one six-shape key for the lifetime of the process, before any
-//! descriptor cache, genesis, or proving worker sees the directory.
+//! The account in the manifest's genesis ledger pins which six shapes
+//! apply. A node may follow different ledgers in the same process.
 
-use super::{BOUND_SHAPE_NAMES, DirectoryWork, DirectoryWorkKind, OnceLock};
+use super::{BOUND_SHAPE_NAMES, Candidate, DirectoryWork, DirectoryWorkKind, Kind, StepError};
 
 pub const SHAPE: &str = "directory_seal_clock";
-static SELECTED: OnceLock<bool> = OnceLock::new();
 
-/// Opt in before loading the network. A peer or a serialized work item
-/// cannot select this key. Existing networks continue to use directory_seal.
-pub fn select_seal_clock() -> Result<(), &'static str> {
-    if *SELECTED.get_or_init(|| true) {
-        Ok(())
-    } else {
-        Err("the ordinary directory key is already in use")
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Profile {
+    Ordinary,
+    SealClock,
+}
+
+impl Profile {
+    pub fn shape_names(self) -> [&'static str; 6] {
+        let mut names = BOUND_SHAPE_NAMES;
+        if self == Self::SealClock {
+            names[0] = SHAPE;
+        }
+        names
     }
 }
 
-pub fn enabled() -> bool {
-    *SELECTED.get_or_init(|| false)
-}
-
-pub fn bound_shape_names() -> [&'static str; 6] {
-    let mut names = BOUND_SHAPE_NAMES;
-    if enabled() {
-        names[0] = SHAPE;
+impl Candidate {
+    /// Record both branches in the same room, without changing the ordinary
+    /// recorder's choice or changing a directory edit into a seal.
+    pub fn joint_seal(mut self) -> Result<Self, StepError> {
+        if self.kind != Kind::Seal {
+            return Err(StepError::Refused);
+        }
+        self.kind = Kind::SealClock;
+        Ok(self)
     }
-    names
 }
 
 // The first 216 cells of the edit child end at the receipt roster.
@@ -42,7 +47,7 @@ impl DirectoryWork {
     /// configuration and before/after commitments. A nonempty queue needs
     /// the general receiver's authenticated oldest slot and deadline.
     pub fn prefer_direct_clock(mut self) -> Self {
-        if self.kind != DirectoryWorkKind::Edit || !enabled() {
+        if self.kind != DirectoryWorkKind::Edit {
             return self;
         }
         let Some((_, _, child)) = &self.edit_child else { return self };
@@ -61,7 +66,7 @@ impl DirectoryWork {
 
     pub(super) fn check_dispatch(&self) -> Result<(), String> {
         let direct = self.kind == DirectoryWorkKind::Clock;
-        if direct && (!enabled() || self.arena.len() != CLOCK_WORDS)
+        if direct && self.arena.len() != CLOCK_WORDS
             || self.arena.get(DISPATCH) != Some(&u64::from(direct))
         {
             return Err("wrong directory seal/clock arena or selector".into());

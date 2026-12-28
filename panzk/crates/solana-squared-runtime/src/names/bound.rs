@@ -13,7 +13,7 @@ use panzk_zkvm::solana_squared::oblivious_directory_account as od;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
-    BOUND_SHAPE_NAMES, Binding, bound_shape_names, clock, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
+    BOUND_SHAPE_NAMES, Binding, clock::Profile, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
     Pins, StudioKeys, TagSet, authority_root, build_edit_child_arena,
     dir_authority_with_roster_digest, edit_child_room, execute_edit_child,
 };
@@ -40,14 +40,16 @@ pub(crate) struct BoundDescriptors {
 }
 
 impl BoundDescriptors {
-    pub(crate) fn load() -> Result<Arc<Self>, String> {
-        static CACHE: Mutex<Option<Arc<BoundDescriptors>>> = Mutex::new(None);
-        let mut guard = CACHE.lock().map_err(|e| format!("bound descriptor lock: {e}"))?;
-        if let Some(cached) = &*guard {
+    pub(crate) fn load(profile: Profile) -> Result<Arc<Self>, String> {
+        type Cached = Option<(std::path::PathBuf, Arc<BoundDescriptors>)>;
+        static CACHE: [Mutex<Cached>; 2] = [const { Mutex::new(None) }; 2];
+        let dir = crate::core::sem_vm_dir()?;
+        let mut guard = CACHE[profile as usize].lock().map_err(|e| format!("bound descriptor lock: {e}"))?;
+        if let Some((_, cached)) = guard.as_ref().filter(|(path, _)| path == &dir) {
             return Ok(cached.clone());
         }
         let load = installed;
-        let names = bound_shape_names();
+        let names = profile.shape_names();
         let shapes = [
             load(names[0])?,
             load(names[1])?,
@@ -79,7 +81,7 @@ impl BoundDescriptors {
             move_desc,
             studio_keys,
         });
-        *guard = Some(loaded.clone());
+        *guard = Some((dir, loaded.clone()));
         Ok(loaded)
     }
 }
@@ -102,7 +104,26 @@ pub struct BoundDirectoryEnv {
 }
 
 impl BoundDirectoryEnv {
+    /// The directory account of the network's genesis ledger already pins
+    /// the exact ordered six descriptors and the configuration. No separate
+    /// runtime switch can disagree with it, even after a cold restart.
     pub fn load(m: &NetworkManifest, inst: Root) -> Result<Self, String> {
+        let ledger = m.genesis_ledger()?;
+        let held = super::held(&ledger).ok_or("no directory account in genesis")?;
+        let ordinary = Self::for_genesis(m, inst, Profile::Ordinary)?;
+        let env = if held.vk == wide(&ordinary.key.bound_vk()) {
+            ordinary
+        } else {
+            Self::for_genesis(m, inst, Profile::SealClock)
+                .map_err(|e| format!("genesis directory key differs from the ordinary key and the joint receiver is unavailable: {e}"))?
+        };
+        if held.vk != wide(&env.key.bound_vk()) || held.commitment != wide(&env.genesis_frame().commitment()) {
+            return Err("genesis directory key or frame disagrees with the installed descriptors and manifest pins".into());
+        }
+        Ok(env)
+    }
+
+    pub(crate) fn for_genesis(m: &NetworkManifest, inst: Root, profile: Profile) -> Result<Self, String> {
         let toprf_key_commit: [u8; 50] = match &m.directory_toprf_key_commit_hex {
             Some(h) if !h.trim().is_empty() => decode_hex_exact("directory_toprf_key_commit_hex", h)?,
             _ => [0u8; 50],
@@ -133,11 +154,11 @@ impl BoundDirectoryEnv {
             }
             _ => od::ReceiptRoster::EMPTY.commitment(),
         };
-        Self::of(inst, toprf_key_commit, m.directory_epoch, lease, roster_digest)
+        Self::of(inst, toprf_key_commit, m.directory_epoch, lease, roster_digest, profile)
     }
 
-    fn of(inst: Root, toprf_key_commit: [u8; 50], directory_epoch: u64, lease: od::LeasePolicy, roster_digest: Root) -> Result<Self, String> {
-        let descs = BoundDescriptors::load()?;
+    fn of(inst: Root, toprf_key_commit: [u8; 50], directory_epoch: u64, lease: od::LeasePolicy, roster_digest: Root, profile: Profile) -> Result<Self, String> {
+        let descs = BoundDescriptors::load(profile)?;
         let home = super::v2::home(&super::Names::scope(&inst));
         let dir_authority =
             dir_authority_with_roster_digest(&toprf_key_commit, &home, lease, roster_digest);
@@ -154,7 +175,7 @@ impl BoundDirectoryEnv {
             asset: 0,
         };
         Ok(Self {
-            direct_clock: clock::enabled(),
+            direct_clock: profile == Profile::SealClock,
             descs,
             pins,
             key,
@@ -462,5 +483,10 @@ pub(crate) fn append_directory_seal(
 /// The directory of a network that has no committee of its own, for tests of what needs no manifest.
 #[cfg(test)]
 pub(crate) fn test_env(inst: Root) -> BoundDirectoryEnv {
-    BoundDirectoryEnv::of(inst, [0; 50], 0, od::LeasePolicy::DISABLED, od::ReceiptRoster::EMPTY.commitment()).unwrap()
+    test_env_for(inst, Profile::Ordinary)
+}
+
+#[cfg(test)]
+pub(crate) fn test_env_for(inst: Root, profile: Profile) -> BoundDirectoryEnv {
+    BoundDirectoryEnv::of(inst, [0; 50], 0, od::LeasePolicy::DISABLED, od::ReceiptRoster::EMPTY.commitment(), profile).unwrap()
 }

@@ -3882,7 +3882,12 @@ pub fn proves_for(manifest: &NetworkManifest, gpu: bool) -> Result<(), String> {
 /// proving path locally, so derive its key independently of the recording.
 pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
-    manifest.step_chain()?;
+    let chain = manifest.step_chain()?;
+    if manifest.execution.program_calls() {
+        // Independent provers do not necessarily open a NodeCore. Refuse a
+        // mismatched directory receiver here, before accepting any jobs.
+        crate::names::bound::BoundDirectoryEnv::load(manifest, chain.instance())?;
+    }
     if gpu && !cfg!(feature = "vulkan") {
         return Err("a device needs a build with the vulkan feature".into());
     }

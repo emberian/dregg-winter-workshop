@@ -102,14 +102,14 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::l2_rollup_finality::port::BOOKS as FINALITY_BOOKS;
     use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE, autopoietic, hall, margin_plan, partition_feed};
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, PASS_SHAPE, WORD_SHAPE};
-    use super::closing::directory::bound_shape_names;
+    use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         autopoietic::SHAPE, hall::SHAPE, margin_plan::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, AGENT_FULFIL_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::super::note_box::SHAPE, super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
         "pool5", "payword", "payword_leg", "payword_wrap", "masp_leg", "masp_wrap",
-    ]).chain(&bound_shape_names())
+    ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain(FINALITY_BOOKS.iter().flat_map(|name| [
             std::path::Path::new("finality").join(format!("{name}.semstate")),
@@ -127,7 +127,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
 /// only need their original descriptors. Each venue key binds its own shape.
 pub fn additional_venues(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     use super::super::venue_circuit::general::margin_plan;
-    [margin_plan::STRIDED_SHAPE].into_iter()
+    [margin_plan::STRIDED_SHAPE, super::closing::directory::clock::SHAPE].into_iter()
         .map(|name| std::path::Path::new("verifier").join(name).join("verifier.desc"))
         .filter(|f| dir.join(f).is_file()).collect()
 }
