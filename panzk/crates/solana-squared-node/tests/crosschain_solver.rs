@@ -48,13 +48,80 @@ impl Drop for Net {
     fn drop(&mut self) { let _ = self.0.down(); }
 }
 
-fn wait<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
+fn wait<T>(what: &str, read: impl FnMut() -> Option<T>) -> T {
+    wait_observing(what, read, || None)
+}
+
+// Only a job that currently covers the first unsettled, certified batch
+// can explain a blocked order. A request without a worker is not a job.
+fn proving(s: &Value) -> Option<u64> {
+    let next = s["l1_seq"].as_u64()?;
+    if s["settled_by"] != "proof" || s["certified_seq"].as_u64()? < next { return None }
+    s["proving"].as_array()?.iter().any(|job| {
+        job["first"].as_u64().is_some_and(|i| i <= next)
+            && job["last"].as_u64().is_some_and(|i| i >= next)
+            && job["provers"].as_array().is_some_and(|by| by.iter().any(Value::is_u64))
+    }).then_some(next)
+}
+
+fn wait_solver<T>(what: &str, m: &NetworkManifest, solver: &mut Process, read: impl FnMut() -> Option<T>) -> T {
+    let url = format!("{}/status", m.sequencer_url.trim_end_matches('/'));
+    wait_observing(what, read, || {
+        if let Some(exit) = solver.0.try_wait().unwrap() { panic!("solver ended during {what}: {exit}") }
+        let status = ureq::get(&url).timeout(Duration::from_secs(2)).call().ok()?.into_json::<Value>().ok()?;
+        proving(&status["ok"])
+    })
+}
+
+fn order_budget(observed: Duration) -> Duration {
+    (Duration::from_secs(180) + observed).min(Duration::from_secs(20 * 60))
+}
+
+fn wait_observing<T>(what: &str, mut read: impl FnMut() -> Option<T>, mut probe: impl FnMut() -> Option<u64>) -> T {
     let start = Instant::now();
+    let (mut observed, mut last, mut prior) = (Duration::ZERO, None, None);
     loop {
-        if let Some(v) = read() { return v }
-        assert!(start.elapsed() < Duration::from_secs(180), "timed out waiting for {what}");
+        if let Some(v) = read() {
+            if !observed.is_zero() { eprintln!("{what} after {:.1?}, including {observed:.1?} with a proof active", start.elapsed()); }
+            return v
+        }
+        let elapsed = start.elapsed();
+        if last.is_none_or(|at| elapsed.saturating_sub(at) >= Duration::from_secs(5)) {
+            let current = probe();
+            // Credit only consecutive samples of the same batch, never
+            // the worker's self-reported age or time before this wait.
+            if let Some(at) = last.filter(|_| current.is_some() && prior == current) {
+                observed += elapsed.saturating_sub(at).min(Duration::from_secs(6));
+            } else if current != prior {
+                eprintln!("{what} after {elapsed:.1?}, active proof {current:?}, previous {prior:?}");
+            }
+            prior = current;
+            last = Some(elapsed);
+        }
+        assert!(elapsed < order_budget(observed),
+            "timed out waiting for {what} after {elapsed:.1?}, including {observed:.1?} with a proof active");
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+#[test]
+fn order_wait_requires_a_worker_at_the_certified_frontier() {
+    assert_eq!(order_budget(Duration::ZERO), Duration::from_secs(180));
+    assert_eq!(order_budget(Duration::from_secs(100)), Duration::from_secs(280));
+    assert_eq!(order_budget(Duration::from_secs(1800)), Duration::from_secs(1200));
+    let worker = json!({"first": 2, "last": 2, "provers": [0,1], "for_ms": 87209});
+    let mut state = json!({"l1_seq": 2, "certified_seq": 2, "settled_by": "proof", "proving": [worker]});
+    assert_eq!(proving(&state), Some(2));
+    for (key, bad) in [("certified_seq",json!(1)), ("l1_seq",json!(3)), ("settled_by",json!("unknown")), ("proving",json!([]))] {
+        let mut x = state.clone();
+        x[key] = bad;
+        assert_eq!(proving(&x), None);
+    }
+    state["proving"][0]["provers"] = json!([]);
+    assert_eq!(proving(&state), None);
+    state["proving"][0]["provers"] = json!([1]);
+    state["proving"][0]["first"] = json!(3);
+    assert_eq!(proving(&state), None);
 }
 
 fn l1_payer(net: &Net) -> [u8; 32] {
@@ -441,7 +508,7 @@ fn round_trip(token_order: bool) {
     assert!(refused(&other), "an anchor from another than the authority");
     send(register);
     checkpoint();
-    let solver = start();
+    let mut solver = start();
     let scope = amm::scope(&m.step_chain().unwrap().instance(), &notes);
     let inst = m.step_chain().unwrap().instance();
     let submit = |action: &MempoolAction| -> Value {
@@ -474,8 +541,8 @@ fn round_trip(token_order: bool) {
     save(&orders.join("exit.json"), &Intent::Cashout { to, lamports, fee, spend_wire_hex: hex::encode(&x), change: Some(change) });
     wait("solver reimbursement", || (balance(payee) > before + request.amount / 2).then_some(()));
     let exit_path = state.join(format!("{}.exit", hex::encode(H.keccak256(&x))));
-    let seq = wait("published exit journal", || fs::read(&exit_path).ok());
-    wait("exit paid on Solana", || (l1.balance(&to).unwrap() == lamports).then_some(()));
+    let seq = wait_solver("published exit journal", m, &mut solver, || fs::read(&exit_path).ok());
+    wait_solver("exit paid on Solana", m, &mut solver, || (l1.balance(&to).unwrap() == lamports).then_some(()));
     drop(solver);
     // Drop only the receipt, retaining the pre-submit cursor as if the
     // node's reply had been lost in transit.
@@ -517,8 +584,8 @@ fn round_trip(token_order: bool) {
     assert_eq!(balance(recipient), initial + u128::from(paid_out));
     // It paid, and died before it collected.
     drop(solver);
-    let solver = start();
-    wait("lamports collected by the receipt", || state.join(format!("{id}.collected")).exists().then_some(()));
+    let mut solver = start();
+    wait_solver("lamports collected by the receipt", m, &mut solver, || state.join(format!("{id}.collected")).exists().then_some(()));
     assert!(stage(&kept, Stage::Closed));
     assert_eq!(balance(recipient), initial + u128::from(paid_out), "one payment");
     let gained = l1.balance(&l1_payer(&net)).unwrap() - purse;

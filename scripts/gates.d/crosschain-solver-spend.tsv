@@ -1,1 +1,2 @@
 order-fill	solana-squared-node	test:crosschain_solver	-	solver_spends_match_the_installed_notes_account	light	-	--exact
+order-fill	solana-squared-node	test:crosschain_solver	-	order_wait_requires_a_worker_at_the_certified_frontier	light	-	--exact
