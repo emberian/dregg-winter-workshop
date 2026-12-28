@@ -17,16 +17,38 @@ open PanZk.Zkvm.SolanaSquared.Sovereign.Book
 
 set_option autoImplicit false
 set_option maxRecDepth 8192
-set_option maxHeartbeats 1000000
+set_option maxHeartbeats 1800000
 set_option Elab.async false
 
 variable {H : Comp} {Q : Asked} {sp : SpongeRel}
+
+/-- The six blocks committed by a public request. The fifth block carries
+the group, public flag, path length and a reserved zero word. -/
+def requestCells (mem : Heap) : List Dg :=
+  [cellD mem (cCall 0), cellD mem (cCall 1), cellD mem (cCall 2),
+    cellD mem (cCall 3), cellD mem (cCall 4), cellD mem (cCall 5)]
+
+/-- The entry checks the public flag on the committed request. Inspecting
+the template bytes for private ranges is a separate host operation. -/
+structure RequestOpening (H : Comp) (Q : Asked) (mem : Heap) : Prop where
+  kept : Keep mem [0, 2, 3, 4, 6, 8, 9]
+  transaction : cellD mem cTx = chain H [H (cellD mem cSalt) Dg.zero, cellD mem cMe, cellD mem cKeeper]
+  different : cellD mem cMe ≠ cellD mem cKeeper
+  domain : (cellD mem (cCall 0)).a = 0x2f5447412f515353#64
+  kind : (cellD mem (cCall 0)).b = 9#64
+  publicOnly : (cellD mem (cCall 4)).b = 1#64
+  nonempty : 1 ≤ (cellD mem (cCall 4)).c.toNat
+  short : (cellD mem (cCall 4)).c.toNat ≤ 8
+  reserved : (cellD mem (cCall 4)).d = 0#64
+  asked : ChainIn H Q Dg.zero (requestCells mem)
+  digest : chain H (requestCells mem) = cellD mem (cX 1)
+  narrow : cellD mem (cX 2) = Dg.zero
 
 def prefixC (H : Comp) (Q : Asked) : RegionContract := fun mem _ _ cs _ =>
   let args := cellD mem cArg
   ChainIn H Q Dg.zero (termCells mem) ∧ chain H (termCells mem) = dgAt cs 4 ∧
   ChainIn H Q Dg.zero (oldCells mem) ∧ chain H (oldCells mem) = dgAt cs 0 ∧
-  (cellD mem cAt).c = 9#64 ∧
+  RequestOpening H Q mem ∧ (cellD mem cAt).c = 9#64 ∧
   (cellD mem cAt).d = 0#64 - ((cellD mem (cX 0)).b -
     (if (termD mem 0).a.toNat < (cellD mem (cX 0)).b.toNat then (termD mem 0).a else (cellD mem (cX 0)).b)) ∧
   (cellD mem (cX 0)).a = 3#64 ∧ (oldD mem 1).a.toNat < (termD mem 1).b.toNat ∧
@@ -143,6 +165,58 @@ theorem prefix_region (hs : IsComp H Q sp) (K : BookContracts book)
   mstep payout hpayout
   mstep gain hgain
   mstep u hchecked
+  have hob := b_o1.b
+  have hod' := b_o1.d
+  mstep inboxCount hInboxCount
+  mstep inboxFees hInboxFees
+  mstep duesCount hDuesCount
+  refine (amountM_bwp (by widx)).step ?_
+  intro _ _ _ _ ⟨_, feeBound⟩
+  refine (amountM_bwp (by widx)).step ?_
+  intro _ _ _ _ ⟨_, feesBound⟩
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_, newCounts⟩
+  refine (keepM_bwp [0, 2, 3, 4, 6, 8, 9]).step ?_
+  intro _ _ _ _ ⟨_, kept⟩
+  openBlock salt b_salt hsalt
+  bfrag hashD_bwp hs (by dlt) (by dlt) with first hfirst
+  openChain hs with txExpected etx
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_, txOk⟩
+  have ⟨ma, mb, mc, md⟩ := b_me
+  have ⟨ka, kb, kc, kd⟩ := b_keeper
+  mstep xa exa
+  mstep diffA da
+  mstep xb exb
+  mstep diffB db
+  mstep xc exc
+  mstep diffC dc
+  mstep xd exd
+  mstep diffD dd
+  mstep lo hlo
+  mstep highPart hhigh
+  mstep anyDiff hdiff
+  mstep u distinct
+  openBlock cc0 b_cc0 hcc0
+  openBlock pins b_pins hpins
+  openBlock server b_server hserver
+  openBlock template b_template htemplate
+  openBlock metaD b_meta hmeta
+  openBlock path b_path hpath
+  have nc := b_cc0.c
+  have nt := b_cc0.d
+  bfrag tagM_bwp _ (by widx) (by widx) with requestTag hrequest
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_, domainOk⟩
+  have ⟨_, pub, plen, unused⟩ := b_meta
+  mstep u hp
+  mstep u hmin
+  mstep eight h8
+  mstep u hmax
+  mstep u reserved
+  openChain hs with request hrequestD
+  refine (sameD_bwp (by dlt) (by dlt)).step ?_
+  intro _ _ _ _ ⟨_, requestOk⟩
   refine ⟨fun _ _ _ _ _ _ => ?_⟩
   have zz : (Sovereign.Book.zD zero).v V = Dg.zero := by simp only [DW.v, Sovereign.Book.zD, h0]; rfl
   rw [zz] at htd hod hdue
@@ -157,9 +231,32 @@ theorem prefix_region (hs : IsComp H Q sp) (K : BookContracts book)
     ([V arg.c.id] ++ ((Sovereign.Book.zD zero).v V).words ++ ((Sovereign.Book.zD zero).v V).words ++
       (due.v V).words) 0#64 at del
   rw [zz, hdue.1] at del
+  have opened : RequestOpening H Q mem := by
+    rw [zz, hcc0, hpins, hserver, htemplate, hmeta, hpath] at hrequestD
+    have tagOk := (domainOk rfl).trans hrequest
+    refine ⟨kept rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hrequestD.2, ?_, ?_⟩
+    · rw [zz, hfirst.1, hsalt, zz, hme, hkeeper] at etx
+      exact htx.symm.trans ((txOk rfl).trans etx.1)
+    · intro eq
+      obtain ⟨ea, eb, ec, ed'⟩ := Dg.mk.inj (hme.trans (eq.trans hkeeper.symm))
+      rw [hdiff, BitVec.getLsbD_or, hlo, BitVec.getLsbD_or, hhigh, BitVec.getLsbD_or,
+        da, db, dc, dd, exa, exb, exc, exd, ea, eb, ec, ed'] at distinct
+      simp at distinct
+    · exact congrArg Dg.a (hcc0.symm.trans tagOk)
+    · exact congrArg Dg.b (hcc0.symm.trans tagOk)
+    · rw [← hmeta, ← h1]; exact hp
+    · rw [← hmeta]
+      rw [h1] at hmin
+      exact hmin
+    · rw [← hmeta]
+      rw [h8] at hmax
+      exact hmax
+    · rw [← hmeta, ← h0]; exact reserved
+    · exact hrequestD.1.symm.trans ((requestOk rfl).trans hreq)
+    · exact hhi.symm.trans (reqZero.trans zz)
   unfold prefixC
   rw [← c_p, ← c_t, eT, eO, ed]
-  refine ⟨htd.2, htd.1.symm.trans st, hod.2, hod.1.symm.trans so, ?_, ?_, ?_, ?_, ?_, hdue.2, ?_⟩
+  refine ⟨htd.2, htd.1.symm.trans st, hod.2, hod.1.symm.trans so, opened, ?_, ?_, ?_, ?_, ?_, hdue.2, ?_⟩
   · rw [← hat, ← htag]; exact hmove
   · have term : (t0.v V) = termD mem 0 := ht0
     rw [← hat, ← hx0, ← term]
@@ -209,6 +306,7 @@ theorem fulfil_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     (run : BookSem book mem sp r) (hr : r.region = 0#64) (ok : r.status = 0#64) :
     let i := (cellD mem cArg).c.toNat
     ∃ d ask, s.dues[i]? = some d ∧ d.way = .call ask ∧
+      RequestOpening H Q mem ∧ nar d.to = chain H (requestCells mem) ∧ hi d.to = Dg.zero ∧
       (cellD mem cAt).d = BitVec.ofInt 64 (-((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
       newD mem 7 = duesD H (s.dues.eraseIdx i) ∧ DuesIn H Q (s.dues.eraseIdx i) ∧
       ∀ (host : Host Reflex) (receipt : List UInt8) (keeper : Key) (words : List Nat) (slot : Nat),
@@ -216,7 +314,7 @@ theorem fulfil_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
         step host T slot s (.fulfil keeper receipt) = some
           { s with dues := s.dues.eraseIdx i, inbox := s.inbox ++ [⟨d.to, words.take T.words, T.reply d.lamports⟩] } ∧
         (Move.fulfil keeper receipt).gain host T s = -((d.lamports - T.reply d.lamports : Nat) : Int) := by
-  obtain ⟨qT, eT, qO, eO, _, gain, tag, space, lt, q, deletion⟩ := prefix_of_run hs run hr ok
+  obtain ⟨qT, eT, qO, eO, opened, _, gain, tag, space, lt, q, deletion⟩ := prefix_of_run hs run hr ok
   have hT := chain_eq nb kt.whole qT (eqT.trans eT.symm)
   have hS := chain_eq nb ks.whole qO (eqS.trans eO.symm)
   have b : Before H Q mem T s :=
@@ -226,7 +324,12 @@ theorem fulfil_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
   have inbox := b.good.inbox
   rw [b.old.b1, b.terms.b1, numD_a (by omega), numD_b (by omega)] at space
   obtain ⟨d, ask, here, cells, call, root, known, accepted⟩ := fulfil_of_deleted_call b lt q deletion tag space
-  refine ⟨d, ask, here, call, ?_, root, known, accepted⟩
+  have request : cellD mem (cX 1) = nar d.to :=
+    congrArg (fun xs : List Dg => xs.getD 1 Dg.zero) cells
+  have narrow : cellD mem (cX 2) = hi d.to :=
+    congrArg (fun xs : List Dg => xs.getD 2 Dg.zero) cells
+  refine ⟨d, ask, here, call, opened, request.symm.trans opened.digest.symm,
+    narrow.symm.trans opened.narrow, ?_, root, known, accepted⟩
   have paid : (cellD mem (cX 0)).b = w64 d.lamports :=
     congrArg (fun xs : List Dg => (xs.getD 0 Dg.zero).b) cells
   have small := lt_word (fit.dues d (List.mem_of_getElem? here)).lamports
