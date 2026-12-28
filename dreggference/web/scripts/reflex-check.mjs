@@ -153,6 +153,17 @@ try {
   await builder.getByText("Scheduled relay").waitFor();
   assert.equal(await builder.getByLabel(/Agent address/).inputValue(), base58(id));
   assert.equal(await builder.getByLabel(/Tag to send/).inputValue(), "9");
+  const budget = builder.getByRole("region", { name: "Scheduled payment totals" });
+  await budget.getByText("Budget for 10 letters").waitFor();
+  assert.match(await budget.innerText(), /0\.02 SOL/);
+  assert.match(await budget.innerText(), /0\.000105 SOL/);
+  const delays = builder.getByLabel(/Wake after/);
+  assert.equal(await delays.first().inputValue(), "200");
+  assert.equal(await delays.last().inputValue(), "200");
+  await delays.last().fill("199");
+  await budget.getByText(/A full payout can exceed an epoch cap/).waitFor();
+  await delays.last().fill("200");
+  assert.equal(await budget.getByRole("alert").count(), 0);
   await fit();
   await button("Review rules").click();
   await builder.getByText(/Write to .* with tag 9/).waitFor();

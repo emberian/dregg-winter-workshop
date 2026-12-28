@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template } from "../src/lib/reflex.ts";
+import { relayBudget } from "../src/lib/relay_budget.ts";
 import { copyRules, draftFromAgent, relayTags } from "../src/lib/reflex_copy.ts";
 import { reflexHome } from "../src/lib/reflex_home.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
@@ -153,7 +154,20 @@ test("scheduled relay uses the public tagged target and pays only its fee", () =
   const plan = compileRules(result.policy);
   const check = schedule(plan, { ...sample, slot: "150" });
   const wake = check.rows[1];
-  assert.equal(wake.slot, 250n);
+  assert.equal(wake.slot, 350n); // five complete splits fit in 1000 slots
+  assert.equal(result.policy.rules[1].times, "8"); // the original already used two
+  const budget = relayBudget(result.policy, result.target, 150n, 16382n);
+  assert.equal(budget.n, 8n);
+  assert.equal(budget.spacing, 200n);
+  assert.equal(budget.receiver, 16000000n);
+  assert.equal(budget.extra, 12000000n);
+  assert.equal(budget.sender, 85000n);
+  assert.equal(budget.messages, 40000n);
+  assert.equal(budget.keepers, 45000n);
+  assert.equal(check.rows.at(-1).step.balance, 20000000n - budget.sender);
+  assert.equal(check.rows.at(-1).step.index, -1);
+  assert.deepEqual(budget.payments.map(a => a.total), [8000000n, 8000000n]);
+  assert.deepEqual(budget.warnings, []);
   assert.equal(wake.step.spent, 10000n);
   assert.deepEqual(wake.step.results[0].action, { kind: "write", recipient: addr, tag: 9n, request: 0n, amount: 5000n });
   agent.memory[0] = "10";
@@ -177,4 +191,77 @@ test("no copy if the network, terms, public program or proof policy disagree", (
   const w = snapshot({ ...template("Grants"), rules: [ruleOf("1", actionOf("request"))] });
   const altered = w.draft.mind_hex.slice(0, -16) + le(4) + w.agent.agent_hex.slice(w.draft.mind_hex.length);
   assert.throws(() => copyRules({ ...w.agent, agent_hex: altered }, beacon), /outside this editor/);
+});
+
+test("both epoch caps and the remaining uses constrain an example payment stream", () => {
+  const p = template("Split payment");
+  p.rules[0].actions = [
+    { kind: "pay", to: root, amount: "0.002" }, { kind: "send", to: addr, amount: "0.001" },
+  ];
+  const { state } = snapshot(p);
+  const { policy, target } = draftFromAgent("relay/" + base58(addr) + "/1", state, beacon);
+  // Three full payouts per epoch, for any initial alignment, even across slot 999.
+  const budget = relayBudget(policy, target, 0n, 65534n);
+  assert.equal(budget.spacing, 334n);
+  assert.equal(budget.payments[1].kind, "send");
+  for (let start = 0n; start < 1000n; start++) {
+    const totals = new Map();
+    for (let i = 0n; i < budget.n; i++) {
+      const epoch = (start + i * budget.spacing) / 1000n;
+      const total = (totals.get(epoch) ?? 0n) + target.perLetter;
+      assert.ok(total <= target.cap);
+      totals.set(epoch, total);
+    }
+  }
+  const loop = policy.rules[1];
+  policy.reserve = "0.00002";
+  policy.cap = "0.00001"; // exactly one message and reward per sender epoch
+  const report = () => relayBudget(policy, target, 100n, 65534n);
+  assert.equal(report().spacing, 1000n);
+  assert.equal(report().sender, 105000n);
+  assert.match(report().warnings.join(" "), /epoch cap/);
+  loop.actions[1].after = "1000";
+  assert.deepEqual(report().warnings, []);
+  assert.match(relayBudget(policy, target, 100n, 1999n).warnings.join(" "), /beacon/);
+  loop.times = "9";
+  assert.match(report().warnings.join(" "), /remaining uses/);
+  loop.actions[0].fee = "0.000001";
+  assert.match(report().warnings.join(" "), /letter fee/);
+  loop.actions[0].tag = "7";
+  assert.equal(report(), undefined);
+});
+
+test("no misleading full payout estimate when a tag depends on the draw, or when the full split cannot fit", () => {
+  const p = template("Split payment");
+  p.rules[0].actions = [
+    { kind: "pay", to: root, amount: "0.01" }, { kind: "pay", to: addr, amount: "0.001" },
+  ];
+  const relay = () => draftFromAgent("relay/" + base58(addr) + "/1", snapshot(p).state, beacon);
+  assert.throws(relay, /epoch cap/);
+  p.rules[0].odds = "255";
+  assert.equal(relay().target, undefined);
+});
+
+test("even one letter can leave too little for the final keeper until the next epoch", () => {
+  const p = template("Split payment");
+  p.rules[0].actions[0].to = addr;
+  p.rules[0].actions[1].to = root;
+  // The sender pays 5,000 for the letter and 5,000 per wake.
+  const { policy, target } = draftFromAgent("relay/" + base58(addr) + "/1", snapshot(p).state, beacon);
+  policy.cap = "0.00001";
+  policy.epoch = "10";
+  policy.rules[1].times = "1";
+  policy.rules[0].actions[0].after = "10";
+  policy.rules[1].actions[1].after = "1";
+  const totals = () => relayBudget(policy, target, 0n, 16382n);
+  const run = () => schedule(compileRules(policy), { ...sample, slot: "0" });
+  assert.equal(totals().spacing, 10n);
+  assert.match(totals().warnings.join(" "), /final keeper/);
+  assert.match(run().stop, /keeper reward/);
+  policy.rules[1].actions[1].after = "10";
+  assert.deepEqual(totals().warnings, []);
+  assert.equal(run().stop, "");
+  assert.equal(run().rows.at(-1).step.balance, 20000000n - totals().sender);
+  policy.cap = "0.000015";
+  assert.equal(totals().spacing, 1n);
 });

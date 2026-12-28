@@ -402,9 +402,11 @@ An agent is an account whose key is its terms. Nobody holds a secret of it (`Sov
 
 **Try a timer.** In **Recurring payment**, one letter schedules the first wakeup. After each wakeup a keeper must run the episode. The preview follows up to twelve wakeups with one example draw and prompt collection, and resets spending at epoch boundaries. With no mail the keeper reward comes out first. The last scheduled wakeup can still cost a reward after the payment rule has used all its turns.
 
-**Pay two people periodically.** Open the split agent. Under **Active rules**, choose **Schedule letters to tag 1**. This opens a new relay with a 100-slot timer, ten wakeup uses and the split agent’s current minimum fee. Check the preview before creating the relay. A tag that could pay its sender has no scheduling link.
+**Pay two people periodically.** Open the split agent and choose **Schedule letters to tag 1** under **Active rules**. A tag that could pay its sender has no scheduling link. For one certain rule with fixed recipients, the editor chooses up to ten remaining uses and sets both timers to allow for both agents’ spending caps. It shows the fees, planned payments, reserves and any shortfall in the receiving treasury. Changing an amount, delay or use count updates the estimate. Nothing is funded automatically.
 
-For two payments of 0.001 SOL each, ten successful splits cost the split agent 0.02 SOL in total. The example split caps spending at 0.01 SOL per 1,000 slots. Set both the initial and recurring delay to 200 slots to fit five splits per epoch, or choose a higher cap when creating the split. If the letter fee and the keeper reward are both 0.000005 SOL, the relay spends 0.000105 SOL for ten letters and eleven wakeups without mail, including the final wakeup. These figures assume no other activity, no reserve and enough budget in each epoch. Timing depends on keepers, delivery and the receiving inbox. Anyone can trigger the start letter or use the split’s remaining turns.
+For example, a split paying 0.001 SOL to each of two people can pay five times under a cap of 0.01 SOL per 1,000 slots. The initial and recurring timers start at 200 slots. For ten uses with no reserve, the split needs 0.02 SOL. At 0.000005 SOL per letter and per keeper reward, the relay needs 0.000105 SOL for ten letters and eleven wakeups without mail. The sender pays for the start letter separately.
+
+These are estimates for prompt execution, delivery and collection. Delayed deliveries can land in the same epoch. Other letters can use up a budget or exhaust a rule. Check the episode logs on both agents before adding money.
 
 **From a terminal**
 

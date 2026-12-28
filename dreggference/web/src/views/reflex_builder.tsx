@@ -7,6 +7,7 @@ import { agentProof, describeAgentBeacon, parseAgentBeacon } from "../lib/agent_
 import { available } from "../lib/action_outcome";
 import { unconfirmed } from "../../wallet-ext/src/node";
 import { snapshotMethod } from "../../wallet-ext/src/readiness";
+import { relayBudget } from "../lib/relay_budget";
 import { draftFromAgent } from "../lib/reflex_copy";
 import { reflexHome } from "../lib/reflex_home";
 import { TEMPLATES, actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template,
@@ -331,6 +332,36 @@ function FromAgent(p: { chain: Chain; path: string }) {
   return <Editor chain={p.chain} source={source} />;
 }
 
+function FundingPlan(p: { chain: Chain; policy: Policy; source: Source }) {
+  const budget = createMemo(() => {
+    const snapshot = p.chain.state(), beacon = p.chain.agentBeacon();
+    if (!snapshot || !beacon) return;
+    try {
+      const target = draftFromAgent(p.source.path, snapshot, beacon).target;
+      if (!target) return;
+      const result = relayBudget(p.policy, target, BigInt(snapshot.slot), describeAgentBeacon(beacon, beacon)!.lastCutSlot);
+      return result && { ...result, target };
+    } catch { return; }
+  });
+  return <Show when={budget()} keyed fallback={
+    <p class="fine">A combined estimate needs a recurring relay to one active, fixed payout rule with a certain draw.</p>
+  }>{b => <section class="reflex-summary" aria-label="Scheduled payment totals" data-relay-budget>
+    <h3>Budget for {count(b.n)} {b.n === 1n ? "letter" : "letters"}</h3>
+    <p class="fine">Assumes prompt delivery and collection, empty inboxes, no other spending and the final wakeup. Both totals include reserves. The sender pays the start letter separately.</p>
+    <Facts of={[
+      ["Relay needs", sol(b.sender)], ["Letter fees", sol(b.messages)], ["Keeper rewards", sol(b.keepers)],
+      ["Receiving agent needs", sol(b.receiver)], ["Its current treasury", sol(b.target.treasury)],
+      ["Shortfall at receiver", sol(b.extra)], ["Uses left there", count(b.target.remaining)],
+    ]} />
+    <For each={b.payments}>{a => <p class="fine">{sol(a.total)} total to <Copy text={base58(a.recipient)} what="payout address" />
+      {a.kind === "send" ? " on Solana" : " on Solana²"}</p>}</For>
+    <Show when={b.spacing && b.spacing > 1n}>
+      <p class="fine">Allow at least {count(b.spacing!)} slots between wakeups for both epoch caps. Delays can bunch payments together.</p>
+    </Show>
+    <For each={b.warnings}>{warning => <p role="alert">{warning}</p>}</For>
+  </section>}</Show>;
+}
+
 function Editor(p: { chain: Chain; source?: Source }) {
   const [origin, setOrigin] = createSignal(p.source);
   const fromNetwork = p.chain.network();
@@ -359,7 +390,7 @@ function Editor(p: { chain: Chain; source?: Source }) {
         if (network !== fromNetwork) throw new Error("Reopen the original agent on the selected network.");
         const current = draftFromAgent(src.path, p.chain.state()!, roots);
         if (JSON.stringify(current.policy) !== JSON.stringify(src.policy))
-          throw new Error("The source rules changed. Open the original agent again.");
+          throw new Error("The source rules or remaining uses changed. Open the original agent again.");
       }
       const proposal = reflexRequest(policy(), roots, number());
       const { terms_hex, mind_hex } = proposal.draft;
@@ -382,6 +413,7 @@ function Editor(p: { chain: Chain; source?: Source }) {
             <a href={"#/apps/agent/" + base58(src.id)}>View original agent {base58(src.id)}</a>
           </div>}
         </Show>
+        <Show when={origin()?.target}><FundingPlan chain={p.chain} policy={policy()} source={origin()!} /></Show>
         <div class="actions"><For each={TEMPLATES}>{name =>
           <button type="button" aria-pressed={preset() === name && !edited()} onClick={() => choose(name)}>{name}</button>
         }</For></div>

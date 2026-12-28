@@ -4,6 +4,7 @@
 import type { Agent, AgentBeacon, NodeState } from "../../wallet-ext/src/node.ts";
 import { address32, base58 } from "../../wallet-ext/src/wire.ts";
 import { type Instruction, reflexView } from "./agent_reflex_view.ts";
+import { fixedPayout, timedDefaults } from "./relay_budget.ts";
 import { agentProof } from "./agent_proof.ts";
 import { type Action, type Policy, compileRules, reflexRequest, template } from "./reflex.ts";
 
@@ -73,12 +74,13 @@ export function draftFromAgent(path: string, state: NodeState, beacon: AgentBeac
   if (agents?.length !== 1 || !agentProof(state, id))
     throw new Error("The selected agent is missing or its proof policy is unavailable on this network.");
   const a = agents[0]!, original = copyRules(a, beacon);
-  if (mode === "copy") return { id, policy: original, tag: undefined, path };
+  if (mode === "copy") return { id, policy: original, tag: undefined, path, target: undefined };
   if (!tag || !relayTags(a, original).includes(tag)) throw new Error("Choose an active tag that does not pay its sender.");
   const policy = template("Recurring payment");
   policy.rules[1]!.actions[0] = { kind: "write", to: base58(id), tag, fee: original.fee, request: "0" };
   const plan = compileRules(policy);
   if (BigInt(a.least_fee) + plan.bounty > plan.epochCap)
     throw new Error("This letter and wake reward exceed the example cap. Build a custom relay with your own limits.");
-  return { id, policy, tag, path };
+  const target = fixedPayout(a, original, tag);
+  return { id, policy: target ? timedDefaults(policy, target) : policy, tag, path, target };
 }
