@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentFlow
+import PanZk.Zkvm.TransparentWiringStride
 
 /-! # The wiring coprocessor's transparent verifier
 
@@ -37,9 +38,8 @@ program's: the header absorbs them unchecked, and whoever runs the program compa
 in the exports stream; the program checks that each is `0` or `1` and that they are the absorbed words (`freeBits`).
 
 **What it takes as given.** Nothing but those bits, which it checks: every weight is computed in the program.
-Strided descriptors (`strided_copies`, `strided_zeros`) are evaluated as the
-direct sum over their bits rather than by `eval_affine_sum`'s carry automaton;
-it is the same polynomial, at a cost of a product per constrained bit. -/
+Regular word copies use the compiled wiring receiver's carry automaton. Other
+strided descriptors use the direct sum over their bits. -/
 
 namespace PanZk.Zkvm.TransparentWiring
 
@@ -354,9 +354,26 @@ def Wiring.place (W : Wiring) : List Placed × Nat :=
     (acc.1 + 2 ^ v, acc.2 ++ [{ kind := k, bVars := bv, vars := v, base := acc.1 }])) (0, [])
   (placed, ceilLog2 (max cursor 1))
 
+/-- Use the carry evaluator only for repeated, aligned words. This selects a
+lowering after validation and does not change the transcript or block placement. -/
+def StridedCopy.regular (mu : Nat) (s : StridedCopy) : Bool :=
+  s.width == 64 && 1 < s.count && ceilLog2 s.count + 6 ≤ mu && mu ≤ 64 &&
+    s.src % 64 == 0 && s.dst % 64 == 0 &&
+    s.srcStride % 64 == 0 && s.dstStride % 64 == 0 &&
+    s.src < 2 ^ 64 && s.dst < 2 ^ 64 && s.srcStride < 2 ^ 64 && s.dstStride < 2 ^ 64
+
+def StridedCopy.tree (mu n : Nat) (s : StridedCopy) : Dsig.Compiler.Trace.Tree :=
+  let k := ceilLog2 s.count
+  Dsig.Compiler.Trace.mkAdd (Stride.side mu k n s.src s.srcStride s.count)
+    (Stride.side mu k n s.dst s.dstStride s.count)
+
+/-- One output per descriptor in the original list order. -/
+def copyWeights (r rho : List V) (ss : List StridedCopy) : VM F (List V) :=
+  Stride.compile (r ++ rho) (ss.map (StridedCopy.tree r.length rho.length))
+
 /-- `WiringChallenges`: the drawn point `r`, per placed block its
 `hi_scale = eq(r_≥vars, base >> vars)` and the table `e_k = eq(r_k, k)` of its
-instance coordinates `r_k = r[b_vars..vars]` (`EqWeights`), and in the legacy
+instance coordinates `r_k = r[b_vars..vars]` (`EqWeights`, omitted for the carry evaluator), and in the legacy
 mode the table `e` of `r` (no blocks). -/
 structure Challenges where
   r : List V
@@ -375,8 +392,12 @@ def weights (W : Wiring) : VM F Challenges := do
   let at_ := (← get).cur.apos
   absorbHeader W.compactBytes fun i => W.free.any fun k => W.valuePlace k == i
   let r ← challenges mu
+  let fast := W.stridedCopies.all (StridedCopy.regular r.length)
   let blocks ← placed.mapM fun b => do
-    return (b, ← prod (← eqIndexFactors (r.drop b.vars) (b.base >>> b.vars)), ← eqTable ((r.drop b.bVars).take (b.vars - b.bVars)))
+    let hi ← prod (← eqIndexFactors (r.drop b.vars) (b.base >>> b.vars))
+    if let .stridedCopy _ := b.kind then
+      if fast then return (b, hi, [])
+    return (b, hi, ← eqTable ((r.drop b.bVars).take (b.vars - b.bVars)))
   return { r, blocks, free := ← freeBits W at_ }
 
 /-! ## The target and the weight -/
@@ -470,7 +491,9 @@ def weightAt (W : Wiring) (ch : Challenges) (rho : List V) : VM F V := do
       terms := terms ++ [← mul (e.getD (W.equal.length + k) 0) (← t.at p)]
     return ← sum terms
   let r := ch.r
-  let needBits := !W.equal.isEmpty || !W.fixed.isEmpty || !W.stridedCopies.isEmpty || !W.stridedZeros.isEmpty
+  let fast := if W.stridedCopies.isEmpty then false else W.stridedCopies.all (StridedCopy.regular r.length)
+  let copied ← if fast then copyWeights r rho W.stridedCopies else pure []
+  let needBits := !W.equal.isEmpty || !W.fixed.isEmpty || (if fast then false else !W.stridedCopies.isEmpty) || !W.stridedZeros.isEmpty
   let needWords := !W.wordCopies.isEmpty || !W.fixedWords.isEmpty || !W.slices.isEmpty
   let needRuns := !W.subwordCopies.isEmpty || !W.subwordFixed.isEmpty
   let bits ← if needBits then halves rho else pure default
@@ -501,9 +524,11 @@ def weightAt (W : Wiring) (ch : Challenges) (rho : List V) : VM F V := do
       | .subwordCopies => do
         sum (← W.subwordCopies.zipIdx.mapM fun ((p, q, len), k) => do mul (e k) (← add (← atRun p len) (← atRun q len)))
       | .subwordFixed => do sum (← W.subwordFixed.zipIdx.mapM fun ((p, _, len), k) => do mul (e k) (← atRun p len))
-      | .stridedCopy i => do
-        let s := W.stridedCopies.getD i { src := 0, srcStride := 0, dst := 0, dstStride := 0, count := 0, width := 0 }
-        add (← side r ek bits s.count s.width s.src s.srcStride) (← side r ek bits s.count s.width s.dst s.dstStride)
+      | .stridedCopy i =>
+        if fast then pure (copied.getD i 0)
+        else do
+          let s := W.stridedCopies.getD i { src := 0, srcStride := 0, dst := 0, dstStride := 0, count := 0, width := 0 }
+          add (← side r ek bits s.count s.width s.src s.srcStride) (← side r ek bits s.count s.width s.dst s.dstStride)
       | .stridedZero i => do
         let s := W.stridedZeros.getD i { start := 0, stride := 0, count := 0, width := 0 }
         side r ek bits s.count s.width s.start s.stride
