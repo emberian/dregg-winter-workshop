@@ -1854,7 +1854,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   const tx = "cc".repeat(32), key = "42".repeat(50), digest = n => n.toString(16).padStart(64, "0");
   const place = { key, mode: 2, owner: ownerPin, account: HERE, solana: ME, sequence: "1", expiry: "1009" };
   let mismatch = {}, override = {}, readFailure = false, truncated = false, checked = 0, blind = 0, atSubmit, replay;
-  let wire = {}, pins = {};
+  let wire = {}, pins = {}, batchesRead = 0, openings = 0, afterCheck;
   const leg = (who, amount, nonce, signed) => {
     const data = Buffer.alloc(36 * 8);
     Buffer.from(who, "hex").copy(data);
@@ -1927,6 +1927,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
       return Response.json({ ok: { seq: net.batches - 1, promised: true } });
     }
     if (p.startsWith("/light/batch/")) {
+      batchesRead++;
       const seq = Number(p.split("/").pop());
       return Response.json({ ok: { handoffs_hex: "", header_hex: seq.toString(16).padStart(2, "0"), cert_hex: "00".repeat(12),
         availability_hex: "00".repeat(55), data_hex: body(), exits: [] } });
@@ -1946,8 +1947,11 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
     },
     async check(header) {
       const seq = parseInt(header, 16);
-      return { instance: network.instance, header: digest(seq), batch: String(seq), name: { handle: query },
+      openings++;
+      const answer = { instance: network.instance, header: digest(seq), batch: String(seq), name: { handle: query },
         path: [], slot: "", place: { ...place, owner: foundResult.owner, ...mismatch }, ...override };
+      afterCheck?.();
+      return answer;
     },
   };
   const ledger = new Ledger(wallet, reader);
@@ -1959,6 +1963,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   assert.equal(entry.moved, "-1000000");
   assert.equal(entry.detail, "Registered @alice.");
   assert.equal(reads, 2, "read the certified record again without another payment");
+  assert.deepEqual([batchesRead, openings], [1, 1], "reuse only the payment header across the transient miss");
   assert.equal(updateCalls.length, 1);
   assert.equal(updateCalls[0].lamports, 1_000_000n);
   assert.equal(updateCalls[0].fee, 0n);
@@ -1987,6 +1992,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   // 2. Key rollover: forwards change: { next, auth } inside lease_payment.
   changeObj = { account: HERE, next: "dd".repeat(32), auth: "ee".repeat(32) };
   await ledger.takeName("bob", { mode: "global_handle", evaluation });
+  assert.deepEqual([batchesRead, reads, openings], [2, 3, 2], "one batch fetch, one lookup and one independent opening per ordinary lease");
   assert.deepEqual(submitted.at(-1).lease_payment.change, { next: "dd".repeat(32), auth: "ee".repeat(32) });
   changeObj = null;
 
@@ -2055,6 +2061,19 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   assert.deepEqual([submitted.length, blind, updateCalls.length], counts);
   assert.ok(!remembered().includes("transfer"));
   await assert.rejects(ledger.nameInbox(stale.id), /Check the registration/);
+  foundResult = alice;
+  // An owner can change while the private check is running. Read the new head afresh.
+  const prior = [batchesRead, reads, openings, submitted.length];
+  afterCheck = () => {
+    afterCheck = undefined;
+    net.batches++;
+    foundResult = { ...alice, owner: "99".repeat(32) };
+  };
+  const turnover = await take("turnover");
+  assert.deepEqual([turnover.status, turnover.moved], ["unconfirmed", "-1000000"]);
+  assert.match(turnover.detail, /another owner/);
+  assert.ok(!remembered().includes("turnover"));
+  assert.deepEqual([batchesRead, reads, openings, submitted.length], prior.map((n, i) => n + (i === 3 ? 1 : 2)));
   foundResult = alice;
   for (wire of [{ tx: ME }, { nonce: 3n }, { treasury: PAID }, { key: ME }, { until: 99n }]) {
     const name = "other" + net.batches, other = await take(name);
@@ -2140,6 +2159,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   pins = { instance: ME };
   assert.deepEqual((await fresh().overview()).names, []);
   assert.deepEqual([blind, updateCalls.length, submitted.length], seen.slice(0, 3));
+  assert.equal(reads, seen[3] + 1, "only the pending registration triggers a fresh read on reload");
   await second.lock();
 });
 

@@ -1510,12 +1510,12 @@ export class Ledger {
 
   /** The first batch from `from` to before `end` that has one of the transactions `txs`, by what the committee signed. */
   async #having(node: Node, n: Network, txs: ReadonlySet<string>, from: bigint, end: bigint,
-    inspect?: (head: Checked, tape: string, found: boolean) => boolean | void): Promise<bigint | undefined> {
+    inspect?: (head: Checked, tape: string, found: boolean, header: string) => boolean | void): Promise<bigint | undefined> {
     for (let seq = from; seq < end; seq++) {
       const b = await node.batch(seq), head = this.#batchHeader(n, b);
       if (head.seq !== String(seq)) throw new Error("The node shows another batch.");
       const found = transactions(b.data_hex).some(t => txs.has(t));
-      if (inspect?.(head, b.data_hex, found) !== false && found) return seq;
+      if (inspect?.(head, b.data_hex, found, b.header_hex) !== false && found) return seq;
     }
     return undefined;
   }
@@ -3068,48 +3068,65 @@ export class Ledger {
   // on opening this wallet. The names page can request another read later.
   readonly #lookedForLease = new Set<string>();
 
-  async #currentLease(n: Network, scope: string): Promise<void> {
+  async #currentLease(n: Network, scope: string, route?: string): Promise<void> {
     const now = await this.#pinned();
-    if (!sameDeployment(n, now.n) || scope !== await leaseScope(now.n, now.here, now.me))
+    if (!sameDeployment(n, now.n) || (route !== undefined && route !== now.node.url) || scope !== await leaseScope(now.n, now.here, now.me))
       throw new Error("Return to the original wallet and network to check this registration.");
   }
 
   async #readLease(entry: Entry, retry: boolean): Promise<Partial<Entry>> {
     const { n, node, here, me } = await this.#pinned(), p = entry.lease!, name = entry.name!;
-    await this.#currentLease(n, p.scope);
+    // Keep only a signed header from this payment scan. Never reuse a lookup or its opening.
+    let scanned: { seq: string; digest: string; header: string } | undefined;
     let seq = entry.seq, owner: ReturnType<typeof leaseOwner>, cursor = BigInt(p.cursor ?? p.from);
     for (let attempt = 0; attempt < (retry ? 3 : 1); attempt++) {
       if (attempt) await wait(500);
-      await this.#currentLease(n, p.scope);
+      await this.#currentLease(n, p.scope, node.url);
       try {
         const head = this.#checked(n, await node.state());
         if (!head || !/^[0-9a-f]{64}$/.test(head.digest) || BigInt(head.seq) < BigInt(p.from)) continue;
         if (!seq) {
           const end = BigInt(head.seq) + 1n, stop = end < cursor + 32n ? end : cursor + 32n;
-          const at = await this.#having(node, n, new Set([p.tx]), cursor, stop, (batch, data, found) => {
+          const at = await this.#having(node, n, new Set([p.tx]), cursor, stop, (batch, data, found, header) => {
             if (batch.seq === head.seq && batch.digest !== head.digest) throw new Error("The batch changed.");
+            if (batch.seq === head.seq) scanned = { seq: batch.seq, digest: batch.digest, header };
             return found && paidLease(p, here, data, key => this.wallet.core.call<string>({ accountAt: { key } }));
           });
-          if (at !== undefined) { seq = String(at); owner = undefined; }
+          if (at !== undefined) seq = String(at);
           else if (stop > cursor) cursor = stop;
+          // No reason to ask the directory between pages of the same scan.
+          if (!seq && stop < end) continue;
         }
         // Check the lookup's own opening and handle under the signed header.
         // The node's sequence label alone cannot date a directory snapshot.
+        await this.#currentLease(n, p.scope, node.url);
         const found = await this.#names.find(name, this.wallet.core, node, n);
         const r = found?.receipt;
         // A genuine receipt from the payment batch can predate a transfer.
         // The directory may have advanced since state(), never gone back.
         if (!found || !r || !this.#names.check || BigInt(r.batch) < BigInt(head.seq) ||
             (seq && BigInt(r.batch) < BigInt(seq)) || BigInt(r.batch) + 1n < cursor) continue;
-        const batch = await node.batch(BigInt(r.batch));
-        const checked = await this.#names.check(batch.header_hex, r.bytes);
-        const at = r.batch === head.seq ? head : this.#batchHeader(n, batch);
-        if (at.seq !== r.batch || checked.batch !== at.seq || checked.instance !== n.instance || checked.header !== at.digest) continue;
+        let header: string, at = head;
+        if (r.batch === head.seq && scanned?.seq === r.batch && scanned.digest === head.digest) {
+          header = scanned.header;
+        } else {
+          const batch = await node.batch(BigInt(r.batch));
+          if (r.batch !== head.seq) at = this.#batchHeader(n, batch);
+          header = batch.header_hex;
+        }
+        const checked = await this.#names.check(header, r.bytes);
+        if (at.seq !== r.batch || checked.batch !== at.seq || checked.instance !== n.instance || checked.header !== at.digest) break;
+        // The private lookup and receipt check can span a transfer. Require a
+        // fresh signed head, even if we already verified the payment batch.
+        await this.#currentLease(n, p.scope, node.url);
+        const latest = this.#checked(n, await node.state());
+        if (!latest || latest.seq !== r.batch) continue;
+        if (latest.digest !== at.digest) break;
         owner = leaseOwner(p, name, here, me, found, checked);
-        if (owner && (seq || cursor > BigInt(head.seq))) break;
+        break;
       } catch { /* A stale snapshot or unavailable batch leaves the signed receipt pending. */ }
     }
-    await this.#currentLease(n, p.scope);
+    await this.#currentLease(n, p.scope, node.url);
     const payment = seq ? { seq, moved: String(-BigInt(p.price)) } : {};
     if (owner === "ours" && seq) {
       await this.#remember(name, p.scope);
