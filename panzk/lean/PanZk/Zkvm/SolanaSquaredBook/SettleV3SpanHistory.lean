@@ -200,14 +200,13 @@ def Explains (cfg : Config) (ev : Dg → Backend E) (Says : Dg → (Nat → Word
           table.Has H Q s → Table.Shown H Q pre r.s.post ws d reg counts sums →
           (table.wrote ws d reg counts sums).Has H Q t)
 
-theorem history [Nonempty E] (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
+/-- Produce the history directly from the accepted child and the queue on
+the same branch on which the ledger refinement is available. -/
+theorem explain [Nonempty E] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
     (child : Closing.Runs H Q ev Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
     {s : L2State} (ks : Kept H Q s) (root : rootOf H s = pre)
     (queue : ∀ j (hj : j < r.rs.length), cfg.deposits[s.inbox + j]? = some (spanDepositOf H r.rs[j])) :
-    Broken H Q ∨ Explains cfg ev Says r s := by
-  by_cases nb : Broken H Q
-  · exact .inl nb
-  refine .inr ?_
+    Explains cfg ev Says r s := by
   unfold Explains
   intro opens be
   obtain ⟨_, cursor, _⟩ := (custodySpan_settles bc r child ks.good ks.within ks.root root).resolve_left nb
@@ -231,6 +230,15 @@ theorem history [Nonempty E] (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fix
   intro raw first b installed read
   have pos := List.length_pos_iff.mpr ne
   simp only [check_iff, advance, pos, size, last, word, inbox, ds, ← r.taken.length, true_and]
+
+theorem history [Nonempty E] (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
+    (child : Closing.Runs H Q ev Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
+    {s : L2State} (ks : Kept H Q s) (root : rootOf H s = pre)
+    (queue : ∀ j (hj : j < r.rs.length), cfg.deposits[s.inbox + j]? = some (spanDepositOf H r.rs[j])) :
+    Broken H Q ∨ Explains cfg ev Says r s := by
+  by_cases nb : Broken H Q
+  · exact .inl nb
+  exact .inr (explain nb bc r child ks root queue)
 
 /-- Produce the opening obligation from the entry and its extracted proof
 tree. The checked child supplies the step instance, including when the
@@ -265,7 +273,7 @@ theorem from_book [Nonempty E] {sp : SpongeRel}
     exact r.child.inst
   rw [opened, r.retPost, ← r.base_eq, ← r.key_eq] at proof
   have child := Closing.tree_runs hs nb named.2 signed righted joined proof
-  exact .inr ⟨r, named.1, opened, fun queue => (history bc r child ks root queue).resolve_left nb⟩
+  exact .inr ⟨r, named.1, opened, explain nb bc r child ks root⟩
 
 /-- A successor step instance cannot stand in for the installed instance. -/
 #tooth wrong_instance : ∀ {a b : Cut} {installed opened : Dg}, installed ≠ opened →
@@ -385,7 +393,7 @@ the end by. The reader has precisely the nine rows. -/
     intro ok
     exact (by decide : (9 : Nat) ≠ 2) (congrArg Cut.consumed (check_iff.mp ok).2.2.1)
 
-#assert_std_axioms rows_length check_iff lower_bound consecutive missing_inside history from_book
+#assert_std_axioms rows_length check_iff lower_bound consecutive missing_inside explain history from_book
   wrong_instance repeated_endpoint no_statement_width one_then_eight
 
 end PanZk.Zkvm.SolanaSquared.Book.SpanHistory
