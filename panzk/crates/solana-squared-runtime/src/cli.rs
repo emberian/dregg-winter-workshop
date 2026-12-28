@@ -3119,11 +3119,23 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
                 l1.airdrop_rpc(&me, FAUCET_HAS)?;
             }
         }
+        // Layers deposits and opens the child before it answers /health. Let the
+        // directory settle first so those batches do not become setup prerequisites.
+        // Only new processes are in last. Keep watching a layers process already up.
+        let (layers, last): (Vec<_>, Vec<_>) = last.into_iter().partition(|p| p.name == LAYERS);
         last.into_iter().try_for_each(|p| net.spawn(p))?;
         // The network is good without the explorer, which reads all there is before it answers.
-        net.wait_healthy(&net.processes.iter().map(|p| p.name.as_str()).filter(|n| *n != EXPLORER).collect::<Vec<_>>())?;
+        let wait_healthy = |pending: &[&LocalProcess]| {
+            let running = net.processes.iter().filter(|p| p.name != EXPLORER && !pending.contains(p));
+            net.wait_healthy(&running.map(|p| p.name.as_str()).collect::<Vec<_>>())
+        };
+        wait_healthy(&layers)?;
         if net.manifest.directory_toprf_key_commit_hex.is_some() && net.manifest.execution.program_calls() {
-            await_directory(&net, &net.dir.join("keys/directory/setup.json"), provers, o.on_cluster)?;
+            await_directory(&net, &net.dir.join("keys/directory/setup.json"), provers, o.on_cluster, &layers)?;
+        }
+        if !layers.is_empty() {
+            layers.into_iter().try_for_each(|p| net.spawn(p))?;
+            wait_healthy(&[])?;
         }
         Ok(())
     })();
@@ -3286,7 +3298,7 @@ fn deal_directory_committee(
     Ok(Some(DealtDirectory { seats, toprf_key_commit, lease, receipt_roster }))
 }
 
-fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool) -> Result<(), String> {
+fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool, pending_layers: &[&LocalProcess]) -> Result<(), String> {
     let raw = fs::read(setup_path).map_err(|e| format!("{}: {e}", setup_path.display()))?;
     let setup: crate::names::v2::Setup = serde_json::from_slice(&raw)
         .map_err(|e| format!("{}: {e}", setup_path.display()))?;
@@ -3309,7 +3321,7 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
     let begun = Instant::now();
     let check_alive = || -> Result<(), String> {
         for p in &net.processes {
-            if p.name == EXPLORER || p.url.starts_with(WORKER) {
+            if p.name == EXPLORER || p.url.starts_with(WORKER) || pending_layers.contains(&p) {
                 continue;
             }
             if net.pid(&p.name).and_then(command_line).is_none() {
@@ -3318,18 +3330,20 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
         }
         Ok(())
     };
-    let v2_ready_at = |url: &str| -> Result<bool, String> {
-        let Ok(resp) = poll_agent.get(&format!("{url}/names")).call() else { return Ok(false) };
-        let Ok(v) = resp.into_json::<serde_json::Value>() else { return Ok(false) };
+    let configured_at = |url: &str| -> Result<Option<u64>, String> {
+        let Ok(resp) = poll_agent.get(&format!("{url}/names")).call() else { return Ok(None) };
+        let Ok(v) = resp.into_json::<serde_json::Value>() else { return Ok(None) };
         let ok = &v["ok"];
         let v2 = &ok["v2"];
         if v2.is_null() || ok["account"].is_null() {
-            return Ok(false);
+            return Ok(None);
         }
         if v2["toprfKeyCommit"].as_str() != Some(setup.toprf_key_commit.as_str()) {
             return Err(format!("refusing to replace another directory configured at {url}"));
         }
-        Ok(true)
+        // Use the batch of this very account proof. A later /status can be
+        // ahead of it, and a failed status read is no evidence for batch zero.
+        Ok(ok["account"]["seq"].as_str().and_then(|s| s.parse().ok()))
     };
     let params_ready_at = |url: &str| -> bool {
         let Ok(resp) = poll_agent.get(&format!("{url}/names/v2/params")).call() else { return false };
@@ -3339,42 +3353,37 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
     };
 
     let seq_url = net.manifest.sequencer_url.trim_end_matches('/');
-    let seq_tip = || -> u64 {
-        let Ok(resp) = poll_agent.get(&format!("{seq_url}/status")).call() else { return 0 };
-        let Ok(v) = resp.into_json::<serde_json::Value>() else { return 0 };
-        v["ok"]["certified_seq"]
-            .as_u64()
-            .or_else(|| v["ok"]["next_seq"].as_u64().map(|n| n.saturating_sub(1)))
-            .unwrap_or(0)
-    };
     let lc_url = net.manifest.light_client_url.trim_end_matches('/');
-    // The batch that has it is one of those until here. Without provers nothing settles, and whoever starts such a network knows it.
-    let mut configured = None;
-    let settled_on_l1 = |configure_seq: u64| -> bool {
-        let Ok(resp) = poll_agent.get(&format!("{seq_url}/status")).call() else { return false };
-        let Ok(v) = resp.into_json::<serde_json::Value>() else { return false };
-        v["ok"]["l1_seq"].as_u64().is_some_and(|s| s > configure_seq)
+    let l1_next = || -> Option<u64> {
+        let resp = poll_agent.get(&format!("{seq_url}/status")).call().ok()?;
+        resp.into_json::<serde_json::Value>().ok()?["ok"]["l1_seq"].as_u64()
     };
+    let mut configured = None;
     loop {
         check_alive()?;
-        if configured.is_none() && v2_ready_at(seq_url)? {
-            configured = Some(seq_tip());
+        if configured.is_none() {
+            configured = configured_at(seq_url)?;
         }
-        let mut all_ready = configured.is_some_and(|seq| (provers == 0 && !on_cluster) || settled_on_l1(seq)) && v2_ready_at(lc_url)? && params_ready_at(lc_url);
-        if all_ready {
-            for m in &net.manifest.members {
-                if !v2_ready_at(m.endpoint.trim_end_matches('/'))? {
-                    all_ready = false;
-                    break;
+        let waiting_for = match configured {
+            None => "the sequencer to certify setup",
+            Some(seq) if (provers > 0 || on_cluster) && l1_next().is_none_or(|next| next <= seq) => "L1 settlement",
+            Some(_) if configured_at(lc_url)?.is_none() => "light-client replication",
+            Some(_) if !params_ready_at(lc_url) => "light-client directory parameters",
+            Some(_) => {
+                let mut missing = None;
+                for m in &net.manifest.members {
+                    if configured_at(m.endpoint.trim_end_matches('/'))?.is_none() {
+                        missing = Some(m.endpoint.as_str());
+                        break;
+                    }
                 }
+                let Some(endpoint) = missing else { return Ok(()) };
+                endpoint
             }
-        }
-        if all_ready {
-            return Ok(());
-        }
+        };
         if begun.elapsed() > timeout {
             return Err(format!(
-                "timed out waiting for the directory's setup (by batch {configured:?}) to settle on L1 and replicate to light-client and committee seats:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
+                "timed out waiting for the directory's setup (by batch {configured:?}) at {waiting_for}:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
                 log_tail(&net.dir, "sequencer"),
                 log_tail(&net.dir, "light-client"),
             ));
