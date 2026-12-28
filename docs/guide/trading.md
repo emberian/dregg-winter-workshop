@@ -22,6 +22,8 @@ In the concentrated pool or an order book, enter the amount you want to give and
 
 For example, a seller quoted 0.31 SOL with a 1% tolerance would ordinarily accept 0.3069 SOL. Using a second quote of 0.309 SOL raises the signed minimum to 0.309 SOL. It reserves no liquidity at either venue. An unfilled order can still cost the network fee.
 
+If either quote comes from the shared book, check its full address, asset number and slot. The wallet opens the offers and balances against the signed state, then recalculates the shared quote for your side and amount before asking for approval. Other venues still show estimates. No quote reserves a fill.
+
 On a shared book, **Activity** shows the difference from the saved quote when the wallet finds the signed fill in a verified batch. Wait for **Settled on Solana**. If you lose the reply, reopen the same wallet and check Activity before placing another order.
 
 ## What an order is
@@ -77,6 +79,8 @@ Before signing, review the prices, fills, slot and account changes under `legs`.
 Use `"do":"shielded_lp"` with the same fields and a `pool` bearer to hold the cohort shares as Pool5 notes. Supply the pool address, new commitment and encoded shield or spend proof. The opening uses the quote's ordered `keys`, including the two bearer balances. The funding account signs for reserves and fees. The share pool proves the matching deposit or withdrawal. Redemption first becomes available in the next epoch.
 
 **The shared book.** On proof networks that support it, open the house book and choose **Start the shared book** to post the first offer. Later makers and takers use **Shared order book**. In `GET /markets`, look for `openSharedBook.address` before the first post and the entry in `books` with `shared: true` and `proofMode: "l1_proof"` afterwards. This account stays open when the last maker collects.
+
+For the first offer, the wallet derives the book address from the installed book rules, asset, fee and minimum deposits. There is no existing balance to check yet. For later orders and collections, the wallet checks all 256 places, including the posting nonces, against the account at the reviewed slot. If the state changes, refresh and review again. Older nodes that omit reserves or posting nonces can show estimates only. Connect to an updated node on the same network to trade or collect. If you used the book only for a competing minimum, **Remove comparison** lets you trade at your other venue’s own minimum.
 
 * To post, send `quote` to `/market` with the shared `book`, the current `nextOrderId` as `slot` (1 for the first post), side `ask`, `price` in lamports per million base units, and `qty` in base units. An ask deposits base. A bid deposits the quote cost rounded up. A new bid must be below all asks, and a new ask above all bids.
 * Read `sharedMinimum` for this book. Both sides must satisfy `price × qty ≥ quote × 1,000,000`, and asks need at least `base` units. The defaults are 100,000,000 lamports of order value and 100,000 base units. A lower price increases the minimum quantity. Fills and withdrawals can be smaller.
