@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names: looking somebody up, paying them by theirs, taking one, and what the user calls people. Who a name is of is looked up in this page against the certified ledger.
-import { For, type JSX, Match, Show, Switch, createEffect, createResource, createSignal, onCleanup, onMount } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, onCleanup, onMount } from "solid-js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
@@ -19,7 +19,7 @@ import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
 import { why } from "../../wallet-ext/src/name-tree";
 import { Ports, Record, kept } from "./name-tree";
-import { Copy, type Doing, type Fact, Facts, Field, Go, Lenses, Outcome, Panel, Tabs, bad, doing, good } from "../ui";
+import { Copy, type Doing, type Fact, Facts, Field, Go, Lenses, Outcome, Panel, Tabs, bad, doing, good, onceOpen } from "../ui";
 
 // Refresh the contact list when a name is saved, even if the wallet address is unchanged.
 const [contactRevision, bumpContacts] = createSignal(0);
@@ -322,7 +322,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
         <button type="button" onClick={() => resume?.(false)}>Cancel</button>
       </>}</Show>
       <Go of={run} name={mode() === "scoped_secret" ? "Create private link" : "Register " + (name().trim() ? label() : "a name")}
-        disabled={!name().trim() || !ready() || busy() || alreadyPending()} busy={progress() || "Registering…"} />
+        disabled={!name().trim() || !ready() || busy() || alreadyPending() || !directoryWrite(p.chain, "directoryV2")} busy={progress() || "Registering…"} />
       <Show when={alternative()}>
         <p>The node did not confirm this registration. Look the name up first. The same signed registration can go through Solana’s inbox for separate fees and refundable rent.</p>
         <button type="button" disabled={busy()} onClick={() => { setDirect(undefined); setResuming(undefined); void inbox.start(); }}>Use the Solana inbox</button>
@@ -735,9 +735,10 @@ type Journey = typeof journeys[number][0];
 // Only a public @handle can arrive by URL. Never put a petname or a web identity there.
 function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
   const [tab, setTab] = createSignal<Journey>("handle"), [initial, setInitial] = createSignal(p.initial);
+  const gifts = onceOpen(() => directoryWrite(p.chain, "directoryV2"));
   return <div class="stack">
     <Tabs name="Names" of={journeys} value={tab()} set={t => { setInitial(""); setTab(t); }} />
-    <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<Show when={tab() === "web"}><p role="status">Web gifts require a proof for the directory on this network.</p></Show>}>
+    <Show when={gifts()} fallback={<Show when={tab() === "web"}><p role="status">Web gifts require a proof for the directory on this network.</p></Show>}>
       <div class="found" hidden={tab() !== "web"}><WebGift chain={p.chain} session={p.session} /></div>
     </Show>
     <Show when={tab() === "inclusion"}><DirectoryProofs chain={p.chain} /></Show>
@@ -749,6 +750,11 @@ function NameDirectory(p: { chain: Chain; session: Session; initial: string }) {
 
 function Search(p: { chain: Chain; session: Session; initial: string; routes: boolean }) {
   const { session } = p, [mode, setMode] = createSignal<Mode>(p.routes ? "slot" : "handle");
+  // Whose names form is open: it goes with the wallet, and not with a batch.
+  const registers = createMemo<string | undefined>(was => {
+    const me = session.me()?.address;
+    return me && (was === me || (directoryWrite(p.chain, "directoryV2") && !!good(session.view()?.account))) ? me : undefined;
+  });
   const [text, setText] = createSignal(""), [found, setFound] = createSignal<{ result: Lookup; handle: string }>();
   const [useFiles, setFiles] = createSignal(false);
   const files = () => mode() === "secret" || useFiles();
@@ -816,11 +822,9 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
           </Show>
         </Panel>
       }>
-        <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. {directoryReadiness(p.chain, "directoryV2") === "awaiting_setup" ? "Registration is waiting for directory setup." : "Registration requires a proof for the directory on this network."}</p>}>
-          <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
-            <YourName chain={p.chain} session={session} />
-          </Show>
-        </Show>
+        <Show when={registers()} keyed fallback={<Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. {directoryReadiness(p.chain, "directoryV2") === "awaiting_setup" ? "Registration is waiting for directory setup." : "Registration requires a proof for the directory on this network."}</p>}>
+          <Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>
+        </Show>}>{_me => <YourName chain={p.chain} session={session} />}</Show>
       </Show>
     </div>
   </div>;

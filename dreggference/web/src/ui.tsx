@@ -516,6 +516,10 @@ export const Outcome = (p: { of: Doing }) => {
     </p>
   );
 };
+/** Whether `open` has held since this was shown. After each batch nothing counts as ready for a moment, until the light client has the batch too. A form that stood under that condition was
+ * made anew then, and lost what was typed in it or what came of it. It stays by this one, and asks for the condition itself before it does anything. */
+export const onceOpen = (open: () => boolean) => createMemo<boolean>(was => was || open(), false);
+
 export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean; children?: JSX.Element }) {
   return (
     <div class="go">

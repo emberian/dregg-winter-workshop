@@ -13,7 +13,7 @@ import type { Session } from "../session";
 import { collection, offerReturns } from "../../wallet-ext/src/book-receipt";
 import { checkResult, latestOrder } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
-import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Outcome as ActionOutcome, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
+import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Outcome as ActionOutcome, Panel, Rows, Sum, Turn, bad, doing, good, onceOpen } from "../ui";
 import { hallLink, matchesHall } from "../lib/partition_open";
 import { isPortfolioMarket } from "../../wallet-ext/src/portfolio";
 import { ClaimsView } from "./claims";
@@ -480,7 +480,7 @@ function BookStatus(p: { check: BookCheck; address: string; launch?: boolean }) 
 
 function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
   const check = bookCheck(p);
-  const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice), opened = onceOpen(p);
+  const pool = () => p.of.clmm, now = () => priceOf(pool().sqrtPrice), opened = onceOpen(() => !p.closed);
   const ranges = createMemo(() => {
     const { ticks, tick } = pool();
     let liquidity = 0n;
@@ -508,10 +508,6 @@ function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; 
     </div>
   </div>;
 }
-
-/** Whether the market has been open since the page showed it. For a moment after each batch it is not, until the light client has the batch too. The order's form stays through that with what
- * came of the order: it takes none without a current quote. */
-const onceOpen = (p: { closed: boolean }) => createMemo<boolean>(was => was || !p.closed, false);
 
 /** The most recent public order in this wallet's Activity, even if its
  * original quote, selected offer or entire venue has since disappeared. */
@@ -722,7 +718,7 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
     if (!slot?.maker || slot.qty === "0" || (match[2] && slot.seq !== match[2])) return;
     return slot;
   };
-  const url = () => "#/markets/book/" + base58(book().address), opened = onceOpen(p);
+  const url = () => "#/markets/book/" + base58(book().address), opened = onceOpen(() => !p.closed);
   const receipt = () => book().shared && p.at.startsWith("collect/") ? p.at.slice(8) : undefined;
   const shared = () => p.of.books.find(b => b.shared && b.address !== book().address);
   return <div class="columns">
