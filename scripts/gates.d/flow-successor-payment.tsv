@@ -1,0 +1,1 @@
+flow-successor-payment	solana-squared-runtime	lib	-	book::tests::venues_replay::flow_successor_payment::weighted_pair_paid_after_successor	heavy	GATE_GB=16 RUST_MIN_STACK=67108864	--exact --nocapture --test-threads=1

@@ -13,6 +13,9 @@ use crate::l1_proof::{Claimed, Takes, Words, check};
 use crate::l1_shown::Shown;
 use crate::wire::{AcrossLeg, AcrossProof, ProverJob, ProverOutput, encode_proving_tape};
 
+#[path = "flow_successor_payment.rs"]
+mod flow_successor_payment;
+
 const PLAIN: Root = [1, 0, 0, 0];
 
 /// The trade `v` with the account at its first place, which `payer` signs for.
