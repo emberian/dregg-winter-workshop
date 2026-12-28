@@ -2043,8 +2043,25 @@ impl PartEncoder {
     /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
     /// offsets in the part.
     fn encode(&mut self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
+        assert_eq!(coeffs.len(), 1 << self.m);
+        let m = self.m.min(self.p);
+        self.encode_with(part, last, |p, weights, luts| {
+            // SAFETY: cache_blocks writes every word before anything reads it.
+            let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
+            cache_blocks(Columns::Folded { coeffs, weights }, &mut code, m, luts);
+            code
+        })
+    }
+
+    /// The same part with a caller-supplied first pass. It folds the high
+    /// coefficient bits and runs the layers inside each FFT cache block.
+    fn encode_with(
+        &mut self,
+        part: usize,
+        last: Option<CodeHook<'_>>,
+        first: impl FnOnce(usize, &[GF2_64], &[[[GF2_64; 256]; 4]]) -> Buf<GF2_64>,
+    ) -> Buf<GF2_64> {
         let (m, p) = (self.m, self.p);
-        assert_eq!(coeffs.len(), 1 << m);
         // The basis' factor of coefficient bit `p + i` at every point of the part.
         let mut weights = vec![GF2_64::ONE];
         for i in 0..m.saturating_sub(p) {
@@ -2053,9 +2070,7 @@ impl PartEncoder {
             weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
         }
         set_fft_part(&self.subs, 0, &mut self.luts, p, part);
-        // SAFETY: `cache_blocks` writes every word before anything reads it.
-        let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
-        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(m), &self.luts);
+        let code = first(p, &weights, &self.luts);
         fft_passes(code, p, p - FFT_CACHE_BITS, 0, &self.luts, last, |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
             let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };

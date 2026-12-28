@@ -40,7 +40,12 @@ fn commit_at(params: &BinPcsParams, scratch: &mut [u64], part_bits: usize) -> Bi
     let n = 1usize << (height - OMIT);
     let mut nodes = Vec::with_capacity(2 * n);
     nodes.resize(n, [0; BIN_DIGEST_BYTES]);
-    append_roots(params, coeffs, part_bits, OMIT, &mut nodes);
+    // Each code part reads the same low coefficient indices in bit-reversed
+    // order. Pay for that permutation once up front and undo it afterwards
+    // to leave the caller's scratch in coefficient order.
+    reverse_blocks(coeffs, part_bits);
+    append_roots(params, Coefficients::Reversed(coeffs), part_bits, OMIT, &mut nodes);
+    reverse_blocks(coeffs, part_bits);
     let tree = BinMerkleTree::build_with(0, nodes, n, |level, index, children, parents| {
         hash_addressed_nodes_batch(params.digest_width(), 0, level + OMIT as u32, index, children, parents)
     });
@@ -68,12 +73,50 @@ fn subtree(params: &BinPcsParams, first: usize, code: &[GF2_64]) -> BinMerkleTre
     })
 }
 
-fn append_roots(params: &BinPcsParams, coeffs: &[GF2_64], part_bits: usize, omit: usize, roots: &mut Vec<BinDigest>) {
+enum Coefficients<'a> {
+    Natural(&'a [GF2_64]),
+    Reversed(&'a [GF2_64]),
+}
+
+fn reverse_blocks(coeffs: &mut [GF2_64], p: usize) {
+    assert!(coeffs.len().is_multiple_of(1 << p));
+    for block in coeffs.chunks_exact_mut(1 << p) {
+        let reversed = bit_reversed(block);
+        block.copy_from_slice(&reversed);
+    }
+}
+
+/// Bit reversal of the low p bits commutes with the weighted sum over
+/// the high bits. A cache block thus reads consecutive slices at the
+/// same offset in each block of 2^p coefficients, for every part.
+fn reversed_blocks(coeffs: &[GF2_64], p: usize, weights: &[GF2_64], luts: &[[[GF2_64; 256]; 4]]) -> Buf<GF2_64> {
+    let n = 1 << p;
+    let size = 1 << FFT_CACHE_BITS;
+    assert_eq!(coeffs.len(), weights.len() * n);
+    arena::fill_aligned(n, GF2_64::ZERO, size, 1, |off, dst| {
+        let mut a = vec![GF2_64::ZERO; size];
+        let mut b = vec![GF2_64::ZERO; size];
+        for (i, out) in dst.chunks_exact_mut(size).enumerate() {
+            let at = off + i * size;
+            out.copy_from_slice(&coeffs[at..at + size]);
+            for (block, &weight) in coeffs.chunks_exact(n).zip(weights).skip(1) {
+                crate::clmul::gf64_mul_add_slice(out, &block[at..at + size], weight);
+            }
+            fft_cache_block(out, 0, p, p, p - FFT_CACHE_BITS, luts, &mut a, &mut b);
+            out.copy_from_slice(&a);
+        }
+    })
+}
+
+fn append_roots(params: &BinPcsParams, coeffs: Coefficients<'_>, part_bits: usize, omit: usize, roots: &mut Vec<BinDigest>) {
     let k = params.fold_schedule[0];
     let mut encoder = PartEncoder::with_parts(params, part_bits);
     let mut trace = PhaseTrace::start();
     for part in 0..1usize << (params.word_vars + params.log_inv_rate - part_bits) {
-        let code = encoder.encode(coeffs, part, None);
+        let code = match coeffs {
+            Coefficients::Natural(words) => encoder.encode(words, part, None),
+            Coefficients::Reversed(words) => encoder.encode_with(part, None, |p, weights, luts| reversed_blocks(words, p, weights, luts)),
+        };
         let tree = subtree(params, part << (part_bits - k), &code);
         roots.extend_from_slice(tree.level(part_bits - k - omit));
         trace.lap(format_args!("commit: part {part} encoded and reduced"));
@@ -125,7 +168,7 @@ pub(super) fn canopy(state: &BinProverState, tree: &BinMerkleTree, depth: usize)
         tree.level(depth).to_vec()
     } else {
         let mut level = Vec::with_capacity(1 << depth);
-        append_roots(p, &state.coeffs, PART_BITS.min(p.word_vars), height - depth, &mut level);
+        append_roots(p, Coefficients::Natural(&state.coeffs), PART_BITS.min(p.word_vars), height - depth, &mut level);
         level
     }
 }
@@ -158,17 +201,26 @@ mod tests {
     #[test]
     fn regenerated_paths_match_the_full_tree_and_transcript() {
         for k in [5, 6] {
-            compare_paths(k);
+            compare_paths(k, 17);
         }
     }
 
-    fn compare_paths(k: usize) {
-        let params = BinPcsParams::new_with_schedule(23, 3, vec![k, 10 - k], 7, BinTarget::Common128, 0)
+    #[test]
+    fn streamed_high_coefficients_match_the_full_tree_and_transcript() {
+        // Four coefficient blocks per part. Both the folded weights and
+        // the shifted FFT tables change between successive parts.
+        compare_paths(6, 19);
+    }
+
+    fn compare_paths(k: usize, m: usize) {
+        let params = BinPcsParams::new_with_schedule(m + 6, 3, vec![k, m - 7 - k], 7, BinTarget::Common128, 0)
             .unwrap().with_encoding(OpeningEncoding::CanopyPaths);
         let mut rng = SplitMix64::new(0xfeed);
         let words: Vec<_> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
         let (root, full) = commit(&params, &words);
-        let mut short = commit_at(&params, &mut words.clone(), 17);
+        let mut scratch = words.clone();
+        let mut short = commit_at(&params, &mut scratch, 17);
+        assert_eq!(scratch, crate::gf64::as_words(&full.coeffs));
         assert_eq!(short.commitment(), &root);
         assert!(short.is_aside());
         short.restore(arena::map(words.len(), 1 << 12, |i| GF2_64(words[i])));
