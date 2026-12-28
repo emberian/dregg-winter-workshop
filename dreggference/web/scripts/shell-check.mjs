@@ -75,10 +75,12 @@ function fixture() {
 // A fresh keygen response is the input to the connected page. The
 // recording node receives every request, including the explicit send.
 async function brainChecks() {
-  for (const scenario of ["installed", "missing pin", "stale state"]) {
+  for (const scenario of ["installed", "missing pin", "stale state", "unproved state", "unknown proof status"]) {
     const data = fixture(), sent = [];
     data["/network"] = { ...NETWORK };
     data["/state"].l1Proved = true;
+    if (scenario === "unproved state") data["/state"].l1Proved = false;
+    if (scenario === "unknown proof status") delete data["/state"].l1Proved;
     if (scenario === "missing pin") delete data["/network"].agentBrainPin;
     if (scenario === "stale state") data["/status"].batches = 1;
     const app = await open("/#/apps/agent/new", "light", { width: 390, height: 820 }, (path, body) => {
@@ -99,9 +101,19 @@ async function brainChecks() {
       const request = JSON.parse(body);
       check("review uses only the installed rebalancer", sent.length === 0 && request.kind === "agent_create" &&
         request.mind_hex === "0100000000000000" + NETWORK.agentBrainPin + "00".repeat(18) && request.brain === null);
-      await review.getByRole("button", { name: "Send to node" }).click();
+      const send = review.getByRole("button", { name: "Send to node" });
+      await send.waitFor();
+      check("review offers no link to an uncreated agent", !await review.getByRole("link", { name: /Open agent/ }).count());
+      data["/status"].batches = 1;
+      await review.getByText(/Check the connection and current balance/).waitFor({ timeout: 15_000 });
+      check("a stale snapshot preserves the draft but cannot submit", !await send.count() && !sent.length);
+      data["/status"].batches = 0;
+      await send.waitFor({ timeout: 15_000 });
+      check("the exact same review returns with the matching head", await review.locator("pre").textContent() === body);
+      await send.click();
       await review.getByText(/queued this request for batch 17/).waitFor();
       check("the gateway receives exactly the reviewed bytes once", sent.length === 1 && sent[0] === body);
+      check("a queue receipt alone cannot open the agent", !await review.getByRole("link", { name: /Open agent/ }).count());
     } finally { await app.context().close(); }
   }
 }

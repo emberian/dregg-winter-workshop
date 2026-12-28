@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { brainHome } from "../src/lib/reflex_home.ts";
 import { prepareAgent, rebalancerPin, observationWords, encodeBrainTermsHex, encodeMindVkHex, parseAssetCaps } from "../src/lib/agent_brain.ts";
 
 test("encodeMindVkHex encodes tag 1 + 32-byte pin + 18 zero high bytes", () => {
@@ -104,4 +105,23 @@ test("the actual network fixture offers the installed rebalancer only with both 
   for (const key of ["agentShape", "agentBrainShape", "agentBrainPin"])
     assert.equal(rebalancerPin({ ...network, [key]: undefined }), undefined);
   assert.equal(rebalancerPin({ ...network, agentBrainPin: network.agentBrainShape }), undefined);
+});
+
+test("a brain address binds the reviewed terms, program, proof shape and full instance number", () => {
+  const shape = "bc".repeat(32), program = "aa".repeat(32), n = (1n << 64n) - 1n;
+  const encode = reserve => encodeBrainTermsHex({
+    least: 5000n, reserve, epochCap: 500000n, epochSlots: 100n, bounty: 5000n,
+    room: 8n, words: 8n, lapse: 3600n, delay: 20n, assetCaps: [],
+    beacon: { depth: 22, roots: ["cd".repeat(32)] },
+  });
+  const terms = encode(1000000n);
+  const home = brainHome(terms, program, n, shape);
+  assert.match(home, /^[a-f0-9]{64}$/);
+  assert.notEqual(brainHome(encode(1000001n), program, n, shape), home);
+  assert.notEqual(brainHome(terms, "ab".repeat(32), n, shape), home);
+  assert.notEqual(brainHome(terms, program, n - 1n, shape), home);
+  assert.notEqual(brainHome(terms, program, n, "ef".repeat(32)), home);
+  for (const bad of [0, -1n, n + 1n]) assert.throws(() => brainHome(terms, program, bad, shape));
+  for (const bad of [program, "00".repeat(32), "01"]) assert.throws(() => brainHome(terms, program, n, bad));
+  assert.throws(() => brainHome(terms + "00", program, n, shape));
 });

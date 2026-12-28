@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { For, Index, Match, Show, Switch, createSignal } from "solid-js";
+import { For, Index, Match, Show, Switch, createMemo, createSignal } from "solid-js";
 import { type Receipt, unconfirmed } from "../../wallet-ext/src/node";
+import { brainHome } from "../lib/reflex_home";
+import { agentProof } from "../lib/agent_proof";
 import { ReflexBuilder } from "./reflex_builder";
 import { available, directNode } from "../lib/action_outcome";
 import type { Chain } from "../chain";
@@ -122,9 +124,9 @@ function TransferRows(p: { cross: boolean; set: (value: string) => void }) {
   </>;
 }
 
-type Request = ReturnType<typeof prepare> & { requestedPin?: string };
+type Request = ReturnType<typeof prepare> & { requestedPin?: string; home?: { address: string; shape: string } };
 function Review(p: { chain: Chain; request: Request; draft: Draft; available: string | undefined; descriptor?: string | undefined; edit: () => void }) {
-  const { kind, path, direct, body, requestedPin } = p.request;
+  const { kind, path, direct, body, requestedPin, home } = p.request;
   const payments: [string, string][] = kind === "treasury_pay" ? JSON.parse(p.draft.payouts!) :
     kind === "bounty_pay" ? [[p.draft.to_hex!, p.draft.lamports!]] : [];
   const funds = p.available;
@@ -133,7 +135,15 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
   const command = 'curl -fsS -H "Content-Type: application/json" --data-binary @' + file + ' "$NODE' + path + '"';
   const [busy, setBusy] = createSignal(false), [receipt, setReceipt] = createSignal<Receipt>(), [error, setError] = createSignal(""), [pending, setPending] = createSignal(false);
   const ready = () => (!requestedPin || requestedPin === p.chain.agentBrainPin()) &&
+    (!home || home.shape === p.chain.agentBrainShape()) &&
     (!direct || directNode(p.chain)) && available(p.chain, kind) && network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
+  const listed = () => {
+    if (!home || !receipt() || !ready()) return;
+    const state = p.chain.state();
+    const agent = state?.agents?.find(a => a.address === home.address);
+    if (agent?.mind.is === "brain" && agent.mind.key === requestedPin + "00".repeat(18) && agentProof(state, home.address))
+      return base58(home.address);
+  };
   async function send() {
     if (!ready() || busy() || receipt() !== undefined) return;
     setBusy(true); setError("");
@@ -145,6 +155,7 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
   }
   return <section class="form" aria-label="Review request">
     <p class="fine">POST {path} on {network?.name ?? "a node you choose"} ({size(body.length)}). The node checks proofs and signatures.</p>
+    <Show when={home}>{h => <p>Expected agent address <Copy text={base58(h().address)} what="agent address" /></p>}</Show>
     <Show when={kind === "treasury_open"}>
       <strong>{p.draft.flexible === "yes" ? "Up to " : "Exactly "}{sol(BigInt(p.draft.unit!) * BigInt(p.draft.share!) * BigInt(p.draft.rows!))} per payment</strong>
       <p>Owner account <code>{p.draft.owner}</code></p>
@@ -170,6 +181,7 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
       </Show>
     </Show>
     <Show when={receipt()}>{r => <p role="status">The node queued this request for batch {r().seq}. {r().promised ? "Operator promise received." : "No operator promise."} <a href={"#/network/batch/" + r().seq}>Check inclusion and settlement</a></p>}</Show>
+    <Show when={listed()}>{address => <a href={"#/apps/agent/" + address()}>Open agent to fund it or send a letter</a>}</Show>
     <Show when={error()}><p class="banner" role={pending() ? "status" : "alert"}>{error()}</p></Show>
   </section>;
 }
@@ -230,8 +242,10 @@ function Rebalancer(p: { chain: Chain; pin: string }) {
       if (!/^\d+$/.test(least) || !/^\d+$/.test(epoch) || !BigInt(epoch)) throw new Error("Use whole lamports and at least one slot.");
       const terms_hex = encodeBrainTermsHex({ least: BigInt(least), reserve: min, epochCap: max, epochSlots: BigInt(epoch),
         bounty: BigInt(least), room: 8n, words: 8n, lapse: 3600n, delay: 20n, assetCaps: [], beacon });
-      setRequest(prepareAgent({ terms_hex, mind_hex: encodeMindVkHex(p.pin),
-        number: String(crypto.getRandomValues(new BigUint64Array(1))[0]!) }, p.pin));
+      const shape = p.chain.agentBrainShape(), number = crypto.getRandomValues(new BigUint64Array(1))[0]!;
+      if (!shape) throw new Error("No installed proof shape for this agent.");
+      const request = prepareAgent({ terms_hex, mind_hex: encodeMindVkHex(p.pin), number: String(number) }, p.pin);
+      setRequest({ ...request, home: { shape, address: brainHome(terms_hex, p.pin, number, shape) } });
       setError("");
     } catch (e) { setError(said(e)); }
   }
@@ -245,7 +259,7 @@ function Rebalancer(p: { chain: Chain; pin: string }) {
       <Field name="Slots per epoch" numeric value={slots()} set={v => { setRequest(undefined); setSlots(v); }} />
       <Field name="Letter fee and wake reward" unit="lamports" numeric value={fee()} set={v => { setRequest(undefined); setFee(v); }} />
       <Show when={error()}><p class="banner" role="alert">{error()}</p></Show>
-      <Show when={request()} keyed fallback={<div><button class="primary" type="button" onClick={review}>Review rebalancer</button></div>}>
+      <Show when={request()} keyed fallback={<div><button class="primary" type="button" disabled={p.chain.agentBrainPin() !== p.pin} onClick={review}>Review rebalancer</button></div>}>
         {r => <Review chain={p.chain} request={r} draft={{}} available={undefined} edit={() => setRequest(undefined)} />}
       </Show>
     </div>
@@ -256,6 +270,16 @@ const create = { agent: "agent_create", identity: "agile_create", contract: "bou
 export function NewApp(p: { chain: Chain; kind: string }) {
   const choices = () => ({ ...create, treasury: p.chain.runs().provenTreasuries ? "treasury_open" as const : create.treasury });
   const action = () => Object.hasOwn(create, p.kind) ? choices()[p.kind as keyof typeof create] : undefined;
+  // /status may advance ahead of /state after our own submission.
+  // Keep the review on this deployment, including its instance number.
+  // Buttons still need the matching live proof snapshot at the click.
+  const installed = createMemo<{ network: ReturnType<Chain["network"]>; pin: string } | undefined>(last => {
+    if (action() !== "agent_create") return;
+    const network = p.chain.network(), pin = p.chain.agentBrainPin();
+    if (!network || !p.chain.runs().agents) return;
+    if (last?.network === network && (!pin || pin === last.pin)) return last;
+    return pin ? { network, pin } : undefined;
+  });
   const descriptions = {
     agent_create: "Set up grants, split payments, relays or a recurring payment.",
     agile_create: "Choose an account’s rules and initial verifier.",
@@ -273,8 +297,8 @@ export function NewApp(p: { chain: Chain; kind: string }) {
       <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
     }</For></ul>}>{kind => <>
       <Show when={kind === "agent_create"}><ReflexBuilder chain={p.chain} /></Show>
-      <Show when={kind === "agent_create" && available(p.chain, "agent_create") && p.chain.agentBrainPin()} keyed>
-        {pin => <Rebalancer chain={p.chain} pin={pin} />}
+      <Show when={installed()} keyed>
+        {agent => <Rebalancer chain={p.chain} pin={agent.pin} />}
       </Show>
       <Panel title={kind === "agent_create" ? "Encoded agent request" : "Prepare request"} note="Use the public bytes from your program or prover. Never paste a private key.">
         <ActionForm chain={p.chain} kind={kind} />

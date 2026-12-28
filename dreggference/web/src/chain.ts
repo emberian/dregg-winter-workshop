@@ -119,7 +119,7 @@ export function createChain() {
   const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
-  const [brainPin, setBrainPin] = createSignal<string>();
+  const [brain, setBrain] = createSignal<{ pin: string; shape: string }>();
   const [agentBeacon, setAgentBeacon] = createSignal<AgentBeacon>();
   const [unsupported, setUnsupported] = createSignal(false);
   const [transport, setTransport] = createSignal<TransportStatus>();
@@ -210,7 +210,7 @@ export function createChain() {
     read.clear();
     update(() => {
       setUrl(at); setUnsupported(false); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
-      setNetwork(undefined); setAgentBeacon(undefined); setBrainPin(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
+      setNetwork(undefined); setAgentBeacon(undefined); setBrain(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
       setLight(undefined); setSeen([]);
       setSavedExit(undefined); setExitProblem(undefined);
     });
@@ -272,7 +272,8 @@ export function createChain() {
           setRuns(runsOf(raw));
           const beacon = parseAgentBeacon(raw.agentBeacon);
           setAgentBeacon(beacon);
-          setBrainPin(beacon && beacon.depth <= 24 ? rebalancerPin(raw) : undefined);
+          const pin = beacon && beacon.depth <= 24 ? rebalancerPin(raw) : undefined;
+          setBrain(pin && typeof raw.agentBrainShape === "string" ? { pin, shape: raw.agentBrainShape } : undefined);
           setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
           const tx = await transportStatus(node.url, got.relays, got.onionGateway, { vault: got.vault, anchor: got.anchor });
           if (mine !== run) return;
@@ -333,10 +334,11 @@ export function createChain() {
     settles(seq: number) { return settlementProgress(seq, status(), link().is === "up"); },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
+    agentBrainShape: () => brain()?.shape,
     agentBrainPin() {
       const n = network(), s = state();
       return n && s?.l1Proved === true && status()?.settled_by === "proof" &&
-        link().is === "up" && snapshotMethod(n, status(), s) === "proof" ? brainPin() : undefined;
+        link().is === "up" && snapshotMethod(n, status(), s) === "proof" ? brain()?.pin : undefined;
     },
     url, link, network, agentBeacon, transport, status, state, light, seen, stranger, restarted, batch, savedExit, exitProblem,
     /** This browser has an account on the new network. */

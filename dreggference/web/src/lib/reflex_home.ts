@@ -72,6 +72,23 @@ export function reflexProgram(termsHex: string, mindHex: string, shapeHex: strin
 export function reflexHome(termsHex: string, mindHex: string, number: bigint, shapeHex: string): string {
   if (typeof number !== "bigint") throw new Error("Expected a bigint agent number.");
   const { vk, mind, ruleCount } = reflexProgram(termsHex, mindHex, shapeHex);
+  return initialHome(vk, mind, ruleCount, number);
+}
+
+// A Mind::Vk uses tag 2 in the digest and starts with empty memory.
+// These terms have the same layout as the SOL-only reflex, but the
+// network installs a different proof shape for this kind of program.
+export function brainHome(termsHex: string, pin: string, number: bigint, shape: string) {
+  const valid = /^(?!0{64}$)[0-9a-f]{64}$/;
+  if (!valid.test(pin) || !valid.test(shape) || pin === shape || termsHex.length > 2048)
+    throw new Error("Expected an installed agent program and proof shape.");
+  if (typeof number !== "bigint" || number < 0n || number >= 1n << 64n) throw new Error("Invalid agent number.");
+  const vk = stepBoundKey(unhex(shape), termsRoot(new Reader(termsHex.toLowerCase())), 0n);
+  const mind = chain(block(AGENT, 2n), unhex(pin), ZERO);
+  return initialHome(vk, mind, 0, number);
+}
+
+function initialHome(vk: Uint8Array, mind: Uint8Array, ruleCount: number, number: bigint) {
   // Agent::new starts with one zero firing count per rule. All other fields are empty.
   const memory = chain(...Array.from({ length: ruleCount }, () => ZERO));
   const commitment = chain(block(AGENT, 3n), ZERO, ZERO, ZERO, mind, memory, ZERO, ZERO, ZERO, ZERO, ZERO);
