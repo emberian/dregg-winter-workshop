@@ -2075,6 +2075,8 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, of: Option<
         tibe_master_pk,
         ticket_slab,
         forced_windows: None,
+        // The first batch is of a later slot than 0, and may be of the one that it is now.
+        l1_begins: if o.custody { o.l1_slot.saturating_sub(o.slot_len) } else { 0 },
         round_keys_hex,
         two_gear: (o.two_gear && producers.is_some()).then(crate::config::TwoGear::default),
         producers,

@@ -252,6 +252,8 @@ pub struct Env {
     pub(crate) most_claims: usize,
     /// Milliseconds of a slot of the ledger where Solana's take 400.
     slot_ms: u64,
+    /// L1's slot at the ledger's slot 0, where the vault is beside a verifier.
+    begins: u64,
     /// The vault pins the venue book, which checks the four public relations.
     pub(crate) venues: bool,
     /// Proof-key digests pinned by this vault (`m.execution.keys().concat()`), execution name, and room name.
@@ -322,9 +324,9 @@ impl Env {
         Ok(())
     }
 
-    /// L1's slot at the ledger's slot `slot`. A vault beside a verifier has L1's slots for the ledger's clock, from slot 0 on.
+    /// L1's slot at the ledger's slot `slot`. Where the vault is beside a verifier the manifest names the slot that the ledger's clock begins in.
     pub(crate) fn l1_slot(&self, slot: u64) -> u64 {
-        slot.saturating_mul(self.slot_ms / 400)
+        self.begins.saturating_add(slot.saturating_mul(self.slot_ms / 400))
     }
 
     /// The slots that L1's queue lets an entry wait.
@@ -547,6 +549,7 @@ impl Env {
             posted_deployments,
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
+            begins: m.l1_begins,
             // Custody vaults always register `custody_room::ROOM` as their primary circuit (`core::custody::choose`, pinned by `last_proof.name` at genesis) and draw through its `draws: 1` slot; step-room vaults draw through `ROOMS`.
             drawable: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => {
@@ -1700,7 +1703,7 @@ impl Seats {
             && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&self.roster(env, k.epoch), holder))
     }
 
-    /// Take what batch `seq` of the ledger's slot `slot` brings, and have the windows of the next epoch fixed. A vault beside a verifier has L1's slots for the ledger's clock, from slot 0 on.
+    /// Take what batch `seq` of the ledger's slot `slot` brings, and have the windows of the next epoch fixed. Where the vault is beside a verifier the manifest names the slot that the ledger's clock begins in.
     ///
     /// `shut`: the epochs of the entries that nobody has opened after it. L1 lets an entry wait for no longer than the lease, and the vault goes over to the next epoch no later than that after an epoch's
     /// last batch: so when two leases are over no entry of that epoch comes any more.

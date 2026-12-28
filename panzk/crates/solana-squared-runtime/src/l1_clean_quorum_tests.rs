@@ -60,6 +60,8 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
     let mut state = DeskState::genesis(&env, m).unwrap();
     for seq in 0..3u64 {
         let epoch = usize::from(seq == 2);
+        // The ledger's clock is Solana's, and each batch is of a slot that is there.
+        l.warp_slots(m.slot_len).unwrap();
         let before = l.head().unwrap();
         assert_eq!((before.batch, before.epoch, before.committee), (seq, epoch as u64, [root, next][epoch]));
         l.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();

@@ -464,6 +464,10 @@ pub struct NetworkManifest {
     /// The members' keys of the windows of L1's clock that sealed entries of its queue are sealed to in the first epoch, where the vault takes such entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forced_windows: Option<crate::forced_windows::FirstWindows>,
+    /// The slot of L1 that the ledger's slot 0 begins in, one of the ledger's before the network was made, where the vault is beside a verifier and does not keep it ([`crate::book::Env::l1_slot`]). Whatever counts the ledger's slots from
+    /// its beginning, as the draws of agents do, would be over at once if it were zero on a cluster that has run for years.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub l1_begins: u64,
     /// The members' signed roots of their round seeds for the first epoch ([`crate::core::rounds`]). `None`: a precommit carries no layer, and a lock is opened by what the members answer to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_keys_hex: Option<String>,
@@ -608,6 +612,10 @@ fn genesis_note_vk(snapshot: &str, address: Root) -> Option<[u8; 50]> {
     let vk = ledger.get(&address)?.as_vk()?.vk;
     *LAST.lock().ok()? = Some((id, address, vk));
     Some(vk)
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl NetworkManifest {

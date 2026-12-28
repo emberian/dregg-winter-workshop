@@ -963,6 +963,8 @@ pub(super) struct Settings {
     pub minimum: u64,
     pub producers: Vec<Address>,
     pub slot_len: u64,
+    /// L1's slot at the ledger's slot 0 ([`crate::config::NetworkManifest::l1_begins`]).
+    pub begins: u64,
     pub execution: Address,
 }
 
@@ -2110,7 +2112,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 continue;
             }
             let table = table_of(&stakers);
-            let epoch = samasika::epoch_of(h.slot / settings.slot_len.max(1));
+            let epoch = samasika::epoch_of(h.slot.saturating_sub(settings.begins) / settings.slot_len.max(1));
             // stake.so checks the voter signature on record creation. Only
             // registered producers can use those records to vote. Preserve
             // every record above for withdrawals and watchtower evidence.
@@ -2165,7 +2167,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 inbox_chain: if h.total == h.consumed { h.tip } else { [0; 32] },
                 lease_slots: h.lag,
                 log_seq: 0,
-                genesis: 0,
+                genesis: settings.begins,
                 slot_len: settings.slot_len,
                 tip_hex: hex::encode(Tip::GENESIS.to_bytes()),
                 density: 0,

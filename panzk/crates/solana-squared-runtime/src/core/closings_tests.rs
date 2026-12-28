@@ -331,3 +331,63 @@ fn the_directory_settles_on_the_lean_vault() {
     let (mut s, seq) = names(dir.path(), pin, &verifier);
     s.settles("the directory's setup", seq);
 }
+
+/// An agent under the network's own brain, made and then funded by somebody's account.
+fn funds_an_agent(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> (Market, u64) {
+    use crate::wire::{AgentAct, AgentParty};
+    use panzk_zkvm::solana_squared::agent::{Brain, Mind, Move, Terms, brain_book::HidingBrain};
+    use panzk_zkvm::solana_squared::step::Moves;
+    const GIVEN: u64 = 2_000_000;
+    let mut s = Market::open(dir, pin, verifier);
+    let m = s.b.made.manifest.clone();
+    let brain = Brain::of(HidingBrain::load_rebalancer(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts")).unwrap());
+    let terms = Terms {
+        least: 5_000, reserve: 1_000_000, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
+        asset_caps: vec![], soon_vks: vec![], asks: None, beacon: m.agent_beacon.as_ref().unwrap().beacon().unwrap(),
+    };
+    let mind = Mind::Vk(brain.digest());
+    let me = crate::agent::home(&terms, &mind, 1, m.agent_brain_shape().unwrap());
+    s.acts(MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 1, brain: None });
+    s.until("the agent", |b| b.nodes[&PeerId::Sequencer].common.state().agents.contains_key(&me));
+    s.certified();
+    let fund = {
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        let state = c.state();
+        let (nonce, last) = (state.ledger.get(&s.at).unwrap().as_vk().unwrap().nonce, state.ledger.slot + 40);
+        let action = Move::Fund { from: panzk_zkvm::solana_squared::step::wide(&s.at), lamports: GIVEN };
+        let word = crate::agent::word_moving(
+            &c.env.inst, &me, &state.agents[&me].agent, &action, 2, &s.at, Moves::lamports(-(GIVEN as i64)), (PLAIN, nonce, last), s.keys.vk(),
+        ).unwrap();
+        let auth_hex = hex::encode(s.keys.sign(nonce, &word).unwrap().to_bytes_until(last));
+        MempoolAction::AgentMove {
+            address_hex: hex::encode(address_of(&me)), what: AgentAct::Fund { lamports: GIVEN }, number: 2,
+            with: Some(AgentParty { account: s.at, new_commitment: PLAIN, auth_hex, signer_pubkey_hex: None }),
+        }
+    };
+    s.acts(fund);
+    s.until("its lamports", |b| net(&b.nodes[&PeerId::Sequencer].common.state().ledger.get(&me).unwrap().as_vk().unwrap().port, NATIVE) == i128::from(GIVEN));
+    let seq = s.certified();
+    (s, seq)
+}
+
+/// The members certify an agent's move on the Lean vault's network, and the prover's job has the move that shows it.
+#[test]
+fn an_agents_move_reaches_the_prover_of_the_lean_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = funds_an_agent(dir.path(), [1; 32], crate::vault_program::LEAN);
+    let (job, _) = s.job();
+    let v = serde_json::to_value(&job).unwrap();
+    let shown: Vec<_> = v["span"]["batches"][seq as usize]["runs_hex"].as_array().unwrap().iter()
+        .map(|p| crate::wire::decode_claim_proof(&hex::decode(p.as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert!(matches!(shown[..], [panzk_zkvm::solana_squared::evidence::Proof::ProvedAgent(_)]));
+}
+
+/// **An agent's move settles on the vault that Lean writes.**
+#[test]
+#[ignore = "proves the agent's move, closes it and makes the last proof of 2^19 rows"]
+fn an_agents_move_settles_on_the_lean_vault() {
+    let (pin, verifier) = span_verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = funds_an_agent(dir.path(), pin, &verifier);
+    s.settles("an agent's move", seq);
+}

@@ -2664,7 +2664,8 @@ fn a_batch_opens_a_sealed_entry_that_an_earlier_one_took_in() {
     // What nobody opened is void when its time is over, and not before.
     let last = b.after.sealed[&1].until(m.lease_slots);
     assert_eq!(last, over(window) + m.lease_slots + OPEN_SLOTS);
-    for (slot, left) in [(last / m.slot_len, 1), (last / m.slot_len + 1, 0)] {
+    let last = (last - m.l1_begins) / m.slot_len;
+    for (slot, left) in [(last, 1), (last + 1, 0)] {
         let p = PublicPart { slot, inbox: 2, prices: [1, 1, 1000], ..PublicPart::default() };
         assert_eq!(assemble(&mut env, &b.after, &p, &[], false).unwrap().after.sealed.len(), left);
     }
@@ -4446,7 +4447,8 @@ fn the_members_register_the_next_epochs_windows() {
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
-    let m = &made.manifest;
+    // A ledger that began with Solana, whose slots are then Solana's.
+    let m = &crate::config::NetworkManifest { l1_begins: 0, ..made.manifest.clone() };
     let env = Env::new(m, None, &made.keys_dir).unwrap();
     let keys: Vec<_> = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
     let mut state = DeskState::genesis(&env, m).unwrap();

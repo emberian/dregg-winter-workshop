@@ -1090,6 +1090,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 minimum: manifest.min_bond,
                 producers: manifest.producers.as_ref().map(|p| p.keys()).transpose()?.unwrap_or_default(),
                 slot_len: manifest.slot_len,
+                begins: manifest.l1_begins,
                 execution: execution_name(manifest)?,
             }),
             None => None,
