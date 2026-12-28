@@ -3730,6 +3730,12 @@ impl Sequencer {
                 t.asked = None;
                 t.proof = None;
             }
+            // Certification can prune a proposal before we learn the lock.
+            // Keep the request as the record of this view until a later view
+            // or voting number supersedes it. Never substitute the current tip.
+            if t.asked.as_ref().is_some_and(|a| k.done() > a.number && !k.has(&a.block)) {
+                return Ok(vec![]);
+            }
             let Some(a) = t.asked.take_if(|a| c.now_ms.saturating_sub(a.sent_ms) >= c.retry_ms()) else { return Ok(vec![]) };
             return self.ask(c, Asked { sent_ms: c.now_ms, sent: a.sent.saturating_add(1), ..a });
         }
@@ -6774,6 +6780,44 @@ mod tests {
             assert!(proposed.3.is_some(), "replay must carry X's polka");
             let proof = proposed.4.expect("replay must carry ViewProof");
             wish::verify_offer(&p1.common, 0, 2, &decoded, Some(&polka_x), &proof).unwrap();
+
+            // A retained side block remains the exact value to replay,
+            // even with another candidate on the current chain.
+            let first = out.iter().find_map(|e| match e {
+                NodeEffect::Broadcast { target: BroadcastTarget::AllCommittee, msg: m @ WireMsg::ProposeBlock { .. } } =>
+                    Some(serde_json::to_vec(m).unwrap()),
+                _ => None,
+            }).unwrap();
+            let wait = p1.common.retry_ms();
+            p1.common.now_ms += wait;
+            let again = seq1.call(&p1.common).unwrap();
+            assert!(matches!(again.as_slice(), [NodeEffect::Broadcast { target: BroadcastTarget::AllCommittee, msg }]
+                if serde_json::to_vec(msg).unwrap() == first));
+
+            // A certificate for Y can arrive before its lock. X leaves the
+            // index while the voting number stays at zero. The old request
+            // cannot be sent or turned into a request for Y in the same view.
+            let k = p1.common.chain.as_mut().unwrap();
+            assert!(k.has(&block_x.header.root()));
+            assert_eq!(k.tip().root(), block_y.header.root());
+            k.certify(0, k.signed_digest(&block_y)).unwrap();
+            assert_eq!((k.voting(), k.done(), k.floor()), (Some(0), 1, 1));
+            assert!(!k.has(&block_x.header.root()) && k.has(&block_y.header.root()));
+            for _ in 0..2 {
+                p1.common.now_ms += wait;
+                let retry = seq1.call(&p1.common).expect("no retry of a superseded proposal");
+                assert!(retry.is_empty());
+                let turn = seq1.turn.as_ref().unwrap();
+                let previous = turn.asked.as_ref().unwrap();
+                assert_eq!((previous.number, previous.round, previous.block, previous.sent), (0, 2, block_x.header.root(), 1));
+                assert_eq!(turn.proof.as_ref().unwrap().signature_hex, proof.signature_hex);
+            }
+            // A first attempt to send a missing value still reports the error.
+            assert!(Sequencer::call_msg(&p1.common, 0, 2, &block_x.header.root(), None).is_err());
+            // The fixture retained only Y's header. An indexed block whose
+            // file is missing is different from a pruned proposal.
+            assert!(p1.common.chain.as_ref().unwrap().whole(&block_y.header.root()).is_none());
+            assert!(Sequencer::call_msg(&p1.common, 0, 2, &block_y.header.root(), None).is_err());
         }
 
         // Case 2: Exact idle-early-return gate (`next_seq == 0`, `outstanding == false`,
