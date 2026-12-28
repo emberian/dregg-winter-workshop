@@ -78,6 +78,32 @@ theorem StepAccepted.transcript {cs : List Word} {ret codePtr rounds gain0 gain1
   rw [pub 1 gain0 rfl, pub 2 gain1 rfl, h.settled.held.1, h.checked.challenges.2.1]
   exact h.checked.challenges
 
+/-- Select the enabled branch. The witnesses for the implementation opening,
+the prestate, the execution and the published words come from one move. -/
+theorem Took.step {cs : List Word} {ret : Word} (h : Took H Q mem sponge cs ret)
+    (kind : (B mem 1).d = 3#64) :
+    ∃ impl p rounds g0 g1 u v,
+      (ImplOpened H Q mem sponge (B mem 18).a impl p rounds ∧
+        OpensHeld H Q (dgAt cs 0) impl (B mem 0) (B mem 2) (B mem 1).a (B mem 1).b (B mem 1).c) ∧
+      Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11)
+        impl (B mem 15) (B mem 21) (B mem 1).a u v g0 g1 ∧
+      StepRan mem sponge (B mem 0) (B mem 1) (B mem 2) (B mem 4) (B mem 8) (B mem 9)
+        (B mem 10) (B mem 11) (B mem 15) (B mem 16) (B mem 17) (B mem 19) (B mem 20)
+        (B mem 21) impl p rounds (dgAt cs 0) g0 g1 u v := by
+  obtain ⟨impl, p, rounds, g0, g1, u, v, current, selected, ran⟩ := h.moved
+  exact ⟨impl, p, rounds, g0, g1, u, v, current (by rw [kind]; decide), selected.step kind, ran kind⟩
+
+/-- The code digest was read by region 13 at the first word of the implementation
+header. This is also the code pointer in the successful evaluator call. -/
+theorem StepAccepted.code_read {cs : List Word} {ret p rounds g0 g1 u v : Word} {impl : Dg}
+    (h : StepAccepted H Q mem sponge cs ret impl p rounds g0 g1 u v) :
+    let codePtr := (recAt mem (B mem 18).a).a
+    (∃ d, AstRead mem sponge codePtr d) ∧ StepEval mem sponge codePtr (B mem 19) := by
+  obtain ⟨header, _, code, _, _, _, _, _, _, read, _⟩ := h.opened
+  dsimp only
+  rw [← header]
+  exact ⟨⟨code, read⟩, h.checked.eval⟩
+
 /-- All queries, including both sides of a signature, are taken from this run. -/
 theorem agile_step {rec : SRec} (hsem : BookSem agileBook mem (SemSponge H) rec)
     (entry : rec.region = 19#64) (ok : rec.status = 0#64) (step : (B mem 1).d = 3#64) :
@@ -87,10 +113,9 @@ theorem agile_step {rec : SRec} (hsem : BookSem agileBook mem (SemSponge H) rec)
         StepAccepted H (· ∈ blocks) mem (ScopedSemSponge H (· ∈ blocks)) rec.carry rec.ret
           impl codePtr rounds gain0 gain1 box0 box1 := by
   obtain ⟨blocks, q, took⟩ := agile_took hsem entry ok
-  obtain ⟨impl, codePtr, rounds, g0, g1, u, v, current, selected, ran⟩ := took.moved
-  obtain ⟨opened, old⟩ := current (by rw [step]; decide)
-  exact ⟨blocks, q, took, impl, codePtr, rounds, g0, g1, u, v, opened, old, selected.step step,
-    (ran step).checked (Contract.isComp_scoped H _)⟩
+  obtain ⟨impl, codePtr, rounds, g0, g1, u, v, ⟨opened, old⟩, settled, ran⟩ := took.step step
+  exact ⟨blocks, q, took, impl, codePtr, rounds, g0, g1, u, v, opened, old, settled,
+    ran.checked (Contract.isComp_scoped H _)⟩
 
 /-- The challenge count on an accepted tape cannot be one. -/
 #tooth step_rejects_one_round : ∀ {rec : SRec}, rec.region = 19#64 →
@@ -128,7 +153,8 @@ Use the context in the returned leg and the salt of the actual record. -/
   obtain ⟨_, _, _, digit, _⟩ := accepted.context.2 need
   exact wrong digit
 
-#assert_std_axioms StepRan.checked StepAccepted.context StepAccepted.transcript agile_step
+#assert_std_axioms StepRan.checked StepAccepted.context StepAccepted.transcript
+  Took.step StepAccepted.code_read agile_step
   step_rejects_one_round step_rejects_long_header
   step_rejects_wrong_signature_sum
 
