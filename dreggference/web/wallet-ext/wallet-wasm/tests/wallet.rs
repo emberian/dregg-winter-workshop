@@ -600,8 +600,20 @@ fn an_account_is_taken_under_a_certified_header() {
     let held = |b: &[u8], n: &str| json!({ "owner": hex(&owner), "data": hex(b), "number": n });
     let s = shown(sol);
     assert_eq!(ask_(&s, &[0xc1; 32], held(&data, "4")).unwrap()["held"]["data"], "010203");
-    for bad in [held(&[1, 2, 4], "4"), held(&data, "5"), Value::Null] {
+    let born = held(&data, &u64::MAX.to_string());
+    for bad in [held(&[1, 2, 4], "4"), held(&data, "5"), born.clone(), Value::Null] {
         assert!(ask_(&s, &[0xc1; 32], bad).is_err());
+    }
+    let mut made = sol;
+    made[1] = short(&solana2_wallet::engine::account_digest(&owner, &data));
+    let made = shown(made);
+    let mut archived = born.clone();
+    archived["number"] = Value::Null;
+    let verified = ask_(&made, &[0xc1; 32], born).unwrap();
+    assert_eq!(verified["held"], archived);
+    assert_eq!(ask_(&made, &[0xc1; 32], archived).unwrap(), verified);
+    for bad in [held(&data, "4"), held(&data, &(u64::MAX - 1).to_string()), held(&[1, 2, 4], &u64::MAX.to_string())] {
+        assert!(ask_(&made, &[0xc1; 32], bad).is_err());
     }
 }
 

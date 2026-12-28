@@ -101,11 +101,16 @@ impl Account {
         match m[0] {
             1 if self.held.is_none() && x == EMPTY_DATA => Ok(Shown { plain: true, ..shown(m[1], NATIVE, 0) }),
             1..=3 => {
-                let held = self.held.as_ref().ok_or("The node does not show whose the account is.")?;
+                let mut held = self.held.clone().ok_or("The node does not show whose the account is.")?;
+                // A full node sends Held::BORN for a ledger-created account;
+                // the archive sends null. Neither is a crossing number.
+                if matches!(held.number, Some(Num(u64::MAX))) {
+                    held.number = None;
+                }
                 if held.digest() != x {
                     return Err("The account's bytes are not the ones the committee's header has.".into());
                 }
-                Ok(Shown { held: Some(held.clone()), ..if m[0] == 2 { shown(m[1], m[2], m[3]) } else { shown(m[1], NATIVE, 0) } })
+                Ok(Shown { held: Some(held), ..if m[0] == 2 { shown(m[1], m[2], m[3]) } else { shown(m[1], NATIVE, 0) } })
             }
             5 | 6 => {
                 let mine = me.is_some_and(|a| x == short(&KeyDesc::Signer { key: Hex(*a) }.digest())) || one_time.is_some_and(|k| x == dg(k));
