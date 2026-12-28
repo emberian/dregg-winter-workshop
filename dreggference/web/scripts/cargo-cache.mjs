@@ -58,16 +58,20 @@ function digest(file, chunk) {
 /** Make Cargo build in `target` what it would wrongly take from another tree than `sources`. Says whether there was any. */
 export function onlyFrom(target, sources) {
   const kept = join(target, "sources.json"), now = Object.create(null), names = new Set();
-  // Older snapshots either missed the nightly layout or omitted embedded data.
+  // Version 3 could record a changed hash while keeping a stale unit when
+  // equal timestamps rounded differently. Recheck those inputs once.
+  const version = 4;
   const snapshot = existsSync(kept) ? JSON.parse(readFileSync(kept, "utf8")) : {};
-  const before = snapshot.version === 3 ? snapshot.files : {};
+  const before = snapshot.version === version ? snapshot.files : {};
+  const changed = [];
   const chunk = Buffer.allocUnsafe(256 * 1024);
   for (const path of files(sources)) {
     const file = join(sources, path);
     const { dev, ino, ctimeNs, mtimeNs, size } = statSync(file, { bigint: true });
     const stamp = [dev, ino, ctimeNs, mtimeNs, size].join(":");
     const hash = before[path]?.stamp === stamp ? before[path].hash : digest(file, chunk);
-    now[path] = { stamp, hash, time: Number(mtimeNs) / 1e6 };
+    now[path] = { stamp, hash };
+    if (hash !== before[path]?.hash) changed.push([path, mtimeNs]);
     if (path.endsWith("Cargo.toml")) for (const m of readFileSync(file, "utf8").matchAll(/^name\s*=\s*"([^"]+)"/gm)) names.add(m[1]);
   }
   // The passkey uses the workspace's custom wasm profile.
@@ -75,13 +79,22 @@ export function onlyFrom(target, sources) {
   for (const platform of ["", ...list(target).filter(d => !OTHERS.has(d))]) {
     for (const profile of ["debug", "release", "wasm"]) units.push(...fingerprints(join(target, platform, profile), names));
   }
-  let last = 0;                 // the last build of a crate of ours here
-  for (const u of units) for (const f of readdirSync(u)) last = Math.max(last, statSync(join(u, f)).mtimeMs);
-  const missed = Object.keys(now).filter(p => now[p].time <= last && now[p].hash !== before[p]?.hash);
-  for (const p of Object.keys(before)) if (!(p in now)) missed.push(p);
+  // Cargo can miss an input at the very same instant as its fingerprint.
+  // Compare both stat results as integers, without going through milliseconds.
+  let last = 0n;
+  for (const u of units) for (const f of readdirSync(u)) {
+    const { mtimeNs } = statSync(join(u, f), { bigint: true });
+    if (mtimeNs > last) last = mtimeNs;
+  }
+  const missed = [];
+  for (const [path, time] of changed) if (time <= last) missed.push(path);
+  // During migration the old list still tells us about removed inputs,
+  // even when every surviving file is newer than the last fingerprint.
+  const previous = snapshot.version === 3 ? snapshot.files : before;
+  for (const p of Object.keys(previous)) if (!(p in now)) missed.push(p);
   if (missed.length) for (const u of units) rmSync(u, { recursive: true, force: true });
   mkdirSync(target, { recursive: true });
-  writeFileSync(kept + ".new", JSON.stringify({ version: 3, files: now }));
+  writeFileSync(kept + ".new", JSON.stringify({ version, files: now }));
   renameSync(kept + ".new", kept);
   if (missed.length && units.length) console.log(`${target}: ${missed.length} changed or removed inputs could be missed by Cargo (${missed.slice(0, 3).join(", ")}): our crates are built again`);
   return missed.length > 0 && units.length > 0;

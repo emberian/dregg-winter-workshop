@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -56,6 +56,10 @@ test("the first check after migration also rebuilds cached host and wasm units",
     mkdirSync(src);
     const manifest = join(src, "Cargo.toml");
     writeFileSync(manifest, '[package]\nname = "local-dep"\n');
+    // On Linux this instant gave 1700000000002.0002 via Number(ns)/1e6
+    // and 1700000000002 via mtimeMs. Equal times must invalidate.
+    const same = 1700000000.002;
+    utimesSync(manifest, same, same);
     const { size, mtimeMs } = statSync(manifest);
     const wasm = "wasm32-unknown-unknown/release";
     const nested = "build/local-dep/f48c67c3d9af3a2f";
@@ -63,6 +67,7 @@ test("the first check after migration also rebuilds cached host and wasm units",
       const at = join(target, path);
       mkdirSync(at, { recursive: true });
       writeFileSync(join(at, "stamp"), "");
+      utimesSync(join(at, "stamp"), same, same);
       return at;
     };
     const ours = [
@@ -84,11 +89,34 @@ test("the first check after migration also rebuilds cached host and wasm units",
     const restored = unit(join(wasm, nested, "fingerprint"));
     assert.equal(onlyFrom(target, src), false);
     assert.ok(existsSync(restored));
+    // A previous run could have recorded the current hash but left an
+    // older unit in place. Do not trust its hash until the first recheck.
+    const file = join(target, "sources.json");
+    const snapshot = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...snapshot, version: 3 }));
+    assert.equal(onlyFrom(target, src), true);
+    assert.ok(!existsSync(restored));
+    unit(join(wasm, nested, "fingerprint"));
+    assert.equal(onlyFrom(target, src), false);
+    // A subsequent same-time edit also needs rebuilding without migration.
+    writeFileSync(manifest, '[package]\nname = "local-dep"\n# changed\n');
+    utimesSync(manifest, same, same);
+    assert.equal(onlyFrom(target, src), true);
+    assert.ok(!existsSync(restored));
+    unit(join(wasm, nested, "fingerprint"));
     const input = join(src, "input.bin");
     writeFileSync(input, "data");
     onlyFrom(target, src);
     unit(join(wasm, nested, "fingerprint"));
+    const withInput = readFileSync(file, "utf8");
     rmSync(input);
+    assert.equal(onlyFrom(target, src), true);
+    assert.ok(!existsSync(restored));
+    // A migrating cache still knows which input disappeared. The one
+    // surviving file is newer, so it cannot trigger this invalidation.
+    unit(join(wasm, nested, "fingerprint"));
+    utimesSync(manifest, same + 10, same + 10);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(withInput), version: 3 }));
     assert.equal(onlyFrom(target, src), true);
     assert.ok(!existsSync(restored));
   } finally { rmSync(dir, { recursive: true, force: true }); }
