@@ -54,9 +54,9 @@ export function publicQuotes(
   return venues.map((v): PublicQuote => {
     const book = "slots" in v;
     const row = {
-      address: v.address, kind: quoteKind(v), venue: book ? "book" as const : "clmm" as const, takersOnly: v.takersOnly === true,
+      address: v.address, kind: quoteKind(v), venue: book ? "book" : "clmm", takersOnly: v.takersOnly === true,
       name: !book ? "Concentrated pool" : v.shared ? "Shared book" : v.house ? "House book" : "Maker book",
-    };
+    } as const;
     const skip = (reason: string) => ({ ...row, reason });
     if (!slot || slot !== m.slot) return skip("Waiting for a current market snapshot.");
     if (!/^[1-9]\d*$/.test(asset) || asset !== m.asset || ("asset" in v && v.asset !== asset)) return skip("Different or unknown asset.");

@@ -66,6 +66,7 @@ export function checkBook(view, book, owners, posted, swept, collected = []) {
 }
 
 export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop, lamportsOnSolana, solanaKey, base58, settle }) {
+  const { publicQuotes } = await import("../src/lib/public_quotes.ts");
   const { settledBatches, signedAction } = await import("./settled-action.mjs");
   const market = () => ask("/markets"), m = await market();
   assert.deepEqual([m.l1Proved, m.feeParts, m.clmm.proofMode, m.clmm.l1Proved, m.openSharedBook?.proofMode],
@@ -105,7 +106,7 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
     await w.page.reload();
     await until(w.who + " recovers " + sol(w.cash), () => w.holds(w.cash));
     assert.equal((await w.addresses()).solana, w.solana);
-    for (const { seq, delta, title } of w.receipts) {
+    for (const { seq, delta, title, excess } of w.receipts) {
       const item = w.page.locator(".activity > li").filter({
         has: w.page.getByRole("link", { name: "batch " + seq, exact: true }),
       }).filter({ has: w.page.getByText(title, { exact: true }) });
@@ -114,7 +115,10 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
         return await found.count() === 1 && await found.isVisible();
       });
       await item.getByText((delta < 0n ? "−" : "+") + sol(delta < 0n ? -delta : delta), { exact: true }).waitFor();
-      await item.getByText(/Fee of 0.000005 SOL/).waitFor();
+      await item.getByText("Fee of 0.000005 SOL", { exact: false }).waitFor();
+      if (excess !== undefined) {
+        await item.getByText("Received " + sol(excess) + " more than that quote.", { exact: false }).waitFor();
+      }
     }
     assert.equal(w.posts, before, "reopening must not place another order");
   }
@@ -157,7 +161,8 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
       assert.equal(tx, undefined);
       tx = bookTransfer(tape, signed, { book, asset: m.asset, position, cash, tokens });
       const title = action.act === "order" ? "Order to a book" : action.qty ? "Offer in an order book" : "Offer taken out";
-      w.receipts.push({ seq: head.seq, delta: cash - FEE, title });
+      w.receipts.push({ seq: head.seq, delta: cash - FEE, title,
+        excess: action.act === "order" ? cash - action.least : undefined });
       t.diagnostic(w.who + " settled in batch " + head.seq + " tx " + tx + " cash " + cash + " tokens " + tokens);
     }
     assert.ok(tx && !digests.has(tx), "missing or repeated settled transfer");
@@ -207,8 +212,21 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
   const review = seller.panel("Review public order");
   await review.getByText("3 offers", { exact: true }).waitFor();
   await review.getByText("0.005 SOL/tUSD", { exact: true }).waitFor();
+  // Deliberately loosen the percentage in this isolated run. Only the
+  // alternative can then explain the minimum carried by the signature.
+  await button(review, "0.5% less").click();
+  await review.locator(".slack label input").first().fill("30");
+  const live = await market();
+  assert.equal(live.clmm.address, m.clmm.address);
+  const [alternative] = publicQuotes(live, { sell: true, give: SOLD, tolerance: 3000n,
+    slot: live.slot, asset: live.asset, limit: undefined }, (_, v) => v.proofMode === "l1_proof");
+  const floor = alternative.fill?.pays;
+  assert.ok(floor > (PAID * 7n + 9n) / 10n && floor < PAID, "pool must improve the loose minimum and pay less than the book");
+  await button(review, /^Use Concentrated pool .* as minimum$/).click();
+  await review.getByText("Estimated extra receipt of " + sol(PAID - floor) + ".", { exact: true }).waitFor();
+  t.diagnostic("same " + SOLD + " atoms at slot " + live.slot + ", pool " + floor + ", shared " + PAID + ", fee " + FEE + " on either");
   await submit(seller, button(review, "Place the order"),
-    { act: "order", sell: true, amount: SOLD, limit: "5000000", least: LEAST }, [PAID, -SOLD]);
+    { act: "order", sell: true, amount: SOLD, limit: "5000000", least: floor }, [PAID, -SOLD]);
   checkBook(await market(), book, owners, 4, true);
   await reopen(seller);
 
