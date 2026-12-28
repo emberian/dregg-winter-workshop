@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A network of processes that runs a Solana program. Two users call the counter by the command that a user has, each with a message that Solana signs for in the
 //! vault's queue. The network's prover makes the proof of each run and the last proof, the vault takes it, and each counter is read back under the settled root.
-#![cfg(all(feature = "litesvm-backend", feature = "last-proof"))]
+#![cfg(feature = "litesvm-backend")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

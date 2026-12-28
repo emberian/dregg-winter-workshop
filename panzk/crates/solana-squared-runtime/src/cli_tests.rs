@@ -1856,10 +1856,7 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
     let pin_hex = "19".repeat(32);
     let (custody, exec) = custody_from_pins(Some(&pin_hex), None, base.clone()).unwrap();
     assert!(custody);
-    #[cfg(feature = "last-proof")]
     assert_eq!(exec, L1ExecutionKind::in_room(format!("custody:{pin_hex}")));
-    #[cfg(not(feature = "last-proof"))]
-    assert_eq!(exec, base);
 
     let tmp = tempfile::tempdir().unwrap();
     let batch_circuit = [0x19; 32];

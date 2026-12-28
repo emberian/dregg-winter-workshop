@@ -1,2 +1,2 @@
-ssq-programs	solana-squared-runtime	lib	last-proof	core::settlement_tests::executions:: core::executions:: message_cli::	light	-	--nocapture
-ssq-programs	solana-squared-node	test:programs_live	last-proof	two_users_count_and_the_vault_settles_it	heavy	GATE_GB=64 DSIG_PIN=0	--ignored --exact --nocapture
+ssq-programs	solana-squared-runtime	lib	-	core::settlement_tests::executions:: core::executions:: message_cli::	light	-	--nocapture
+ssq-programs	solana-squared-node	test:programs_live	-	two_users_count_and_the_vault_settles_it	heavy	GATE_GB=64 DSIG_PIN=0	--ignored --exact --nocapture

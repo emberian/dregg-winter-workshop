@@ -855,7 +855,6 @@ fn land_note_preserves_recipient_discovery() {
     assert_eq!(recipient.notes(&t, NATIVE)[0].note, note);
 }
 
-#[cfg(feature = "last-proof")]
 #[test]
 fn custody_refuses_a_leg_that_only_the_separate_claim_checker_takes() {
     use panzk_zkvm::solana_squared::step::account;
@@ -997,16 +996,15 @@ fn payment(n: u8) -> [u8; ADDRESS_BYTES] {
 /// The fees are drawn from [`DRAW_FROM`] on, where the vault's room has a draw slot (including custody vaults via `custody_room::ROOM` with `draws: 1`).
 #[test]
 fn a_vault_that_cannot_take_a_draw_is_sent_none() {
-    let mut cases = vec![
+    let cases = [
         (false, L1ExecutionKind::in_room(format!("{}:{}", mosaic::ROOM, hex::encode([0x77; 32]))), true),
         (false, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), true),
         (false, L1ExecutionKind::in_room(format!("small:{}", hex::encode([0x77; 32]))), false),
         (true, L1ExecutionKind::in_room(format!("{}:{}", mosaic::ROOM, hex::encode([0x77; 32]))), true),
         (true, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), true),
         (true, L1ExecutionKind::in_room(format!("small:{}", hex::encode([0x77; 32]))), false),
+        (true, L1ExecutionKind::in_room(format!("custody:{}", hex::encode([0x77; 32]))), true),
     ];
-    #[cfg(feature = "last-proof")]
-    cases.push((true, L1ExecutionKind::in_room(format!("custody:{}", hex::encode([0x77; 32]))), true));
     for (custody, execution, takes) in cases {
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions { max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0), pool: false, custody, execution: execution.clone(), ..KeygenOptions::new(dir.path().join("net")) };

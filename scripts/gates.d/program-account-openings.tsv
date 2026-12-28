@@ -1,1 +1,1 @@
-program-account-openings	solana-squared-node	test:custody_live_batch	last-proof	programs::a_program_account_opens_only_at_its_settled_root	light	-	--exact
+program-account-openings	solana-squared-node	test:custody_live_batch	-	programs::a_program_account_opens_only_at_its_settled_root	light	-	--exact

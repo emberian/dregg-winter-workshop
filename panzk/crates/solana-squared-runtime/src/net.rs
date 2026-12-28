@@ -561,7 +561,6 @@ fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
         L1Action::SettleExternal { frame, .. } => Some((frame.batch, frame.batch)),
         L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
-        #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { header, .. } => Some((header.seq, header.seq)),
         _ => None,
     }
@@ -716,7 +715,6 @@ fn name_of(a: &L1Action) -> &'static str {
         L1Action::Remeasure => "Remeasure",
         L1Action::PrepareTrustlessProof { .. } => "PrepareTrustlessProof",
         L1Action::SettleTrustlessProof { .. } => "SettleTrustlessProof",
-        #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { .. } => "SettleLastProof",
         L1Action::Tidy => "Tidy",
         L1Action::ClaimExit { .. } => "ClaimExit",
@@ -3099,7 +3097,6 @@ mod tests {
                 header, cert: cert(), between: vec![], vk_words: vec![], book_words: vec![], proof_words: vec![],
                 deposits: vec![], exits: vec![], shown: None, keep: false,
             },
-            #[cfg(feature = "last-proof")]
             SettleLastProof {
                 header, cert: cert(), deposits: vec![], exits: vec![],
                 proof: crate::l1::last_proof::LastProof { program: key, circuit: key, state: 0, bytes: vec![] },

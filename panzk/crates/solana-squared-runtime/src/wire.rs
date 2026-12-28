@@ -2891,7 +2891,6 @@ impl WireMsg {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProverJob {
     /// The advice of one approved custody batch. Only its prover writes to the external verifier.
-    #[cfg(feature = "last-proof")]
     Custody {
         job_id: u64,
         seq: u64,
@@ -2985,7 +2984,6 @@ pub enum ProverJob {
 impl ProverJob {
     pub fn id(&self) -> u64 {
         match self {
-            #[cfg(feature = "last-proof")]
             Self::Custody { job_id, .. } => *job_id,
             Self::OffchainStepBatch { job_id, .. } | Self::L1TransparentSpan { job_id, .. } | Self::PermissionlessDaFallback { job_id, .. } | Self::Child { job_id, .. } | Self::Fold { job_id, .. } | Self::Root { job_id, .. } => *job_id,
         }
@@ -3075,7 +3073,6 @@ pub fn decode_told(b: &[u8]) -> Option<Told> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProverOutput {
     /// Local to the prover. A peer can never supply a proof to be uploaded at our expense.
-    #[cfg(feature = "last-proof")]
     #[serde(skip)]
     Custody { job_id: u64, frame: crate::l1::clean::Frame, proof: crate::l1::last_proof::LastProof },
     OffchainStepBatch {

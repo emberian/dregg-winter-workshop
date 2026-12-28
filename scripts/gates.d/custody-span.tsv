@@ -1,3 +1,3 @@
 custody-span	panzk-ledger	lib	-	solana_squared::step::closed::custody_span::tests::	heavy	GATE_GB=32 DSIG_PIN=0 RAYON_NUM_THREADS=8	--nocapture --test-threads=1
-custody-span	solana-squared-runtime	lib	last-proof	l1::external::custody_span::tests::custody_span_artifact_pins	light	-	--exact --nocapture
-custody-span	solana-squared-runtime	lib	last-proof	l1::external::custody_span::tests::custody_span_settles_	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --nocapture --test-threads=1
+custody-span	solana-squared-runtime	lib	-	l1::external::custody_span::tests::custody_span_artifact_pins	light	-	--exact --nocapture
+custody-span	solana-squared-runtime	lib	-	l1::external::custody_span::tests::custody_span_settles_	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --nocapture --test-threads=1

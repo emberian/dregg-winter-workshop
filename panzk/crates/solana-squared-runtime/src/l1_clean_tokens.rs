@@ -845,14 +845,9 @@ fn secondary_verifier_stages_settles_and_refunds() {
         exits_root: panzk_zkvm::solana_squared::batch::exit_tree(&l.vault_address, head.batch, &[]).0,
         exits_total: 0, zoda: [0; 144], tip: Tip::GENESIS, trail: [0; 32],
     };
-    #[cfg(feature = "last-proof")]
-    {
-        let proof = LastProof { program, circuit: key.name, state: size, bytes };
-        let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &[]] });
-        l.settle(&header, &Warrant::Stake { block: [0; 32] }, work, false).unwrap();
-    }
-    #[cfg(not(feature = "last-proof"))]
-    l.settle_clean_header(&header, &[], Some((&bytes, size, pair))).unwrap();
+    let proof = LastProof { program, circuit: key.name, state: size, bytes };
+    let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &[]] });
+    l.settle(&header, &Warrant::Stake { block: [0; 32] }, work, false).unwrap();
     assert_eq!(l.head().unwrap().state, frame.statement.post_root);
     assert!(l.account(&receipt.into()).unwrap().is_none());
 }

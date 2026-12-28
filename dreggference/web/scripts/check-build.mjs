@@ -189,7 +189,7 @@ if (process.argv[2] === "--stage") {
       run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
       run("bash", ["wallet-ext/module.sh", "prover", stage]);
       execFileSync("cargo", ["build", "--locked", "--profile", "test", "-j", env.CARGO_BUILD_JOBS || "4",
-        "-p", "solana-squared-node", "--features", "last-proof", "--bin", "solana-squared"], { cwd: root, stdio: "inherit" });
+        "-p", "solana-squared-node", "--bin", "solana-squared"], { cwd: root, stdio: "inherit" });
       env.FLOW_TEST_DIR = stage;
       run(process.execPath, ["scripts/flow-owner-e2e.mjs", join(target, "debug/solana-squared"), stage]);
     } finally { rmSync(stage, { recursive: true, force: true }); }

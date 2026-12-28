@@ -28,10 +28,8 @@
 
 mod bodies;
 mod committee;
-#[cfg(feature = "last-proof")]
 mod custody;
 pub(crate) mod executions;
-#[cfg(feature = "last-proof")]
 mod joint;
 pub(crate) mod rounds;
 mod finals;
@@ -3260,7 +3258,6 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
 
 /// The step library shares the built-in room counts with recursive provers.
 pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
-    #[cfg(feature = "last-proof")]
     if name == "custody" {
         return custody::draft_room();
     }
@@ -3834,7 +3831,6 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
     if gpu && !cfg!(feature = "vulkan") {
         return Err("a device needs a build with the vulkan feature".into());
     }
-    #[cfg(feature = "last-proof")]
     if manifest.execution.custody_room() {
         return custody::check_prover(manifest, role, gpu);
     }
@@ -4014,7 +4010,6 @@ pub(crate) fn prove_child_l1(m: &NetworkManifest, batch: &Batch, seed: [u8; 32])
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
-        #[cfg(feature = "last-proof")]
         ProverJob::Custody { .. } => custody::prove(job, gpu),
         ProverJob::OffchainStepBatch {
             job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, beside_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..

@@ -639,7 +639,6 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 }
 
-#[cfg(feature = "last-proof")]
 #[path = "l1_external_custody_span.rs"]
 pub mod custody_span;
 

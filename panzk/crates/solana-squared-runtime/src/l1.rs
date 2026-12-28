@@ -517,7 +517,6 @@ pub enum L1Action {
         keep: bool,
     },
     /// Settle a batch by a last proof that says its proof's runs accept ([`last_proof`], and what it does not say).
-    #[cfg(feature = "last-proof")]
     SettleLastProof {
         header: Header,
         cert: Warrant,
@@ -2392,7 +2391,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 L1Action::WindOut => return self.wind_out(),
                 L1Action::Slash { .. } | L1Action::SettleTrustlessProof { .. }
                     | L1Action::SettleExternal { .. } | L1Action::SettleReceipt { .. } | L1Action::EscapeFrozen { .. } => {}
-                #[cfg(feature = "last-proof")]
                 L1Action::SettleLastProof { .. } => {}
                 _ => return Err("this action requires the legacy vault".into()),
             }
@@ -2437,7 +2435,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
                 self.settle(header, cert, Work::Check(Check { between, vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
             }
-            #[cfg(feature = "last-proof")]
             L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {
                 self.settle(header, cert, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }), false)
             }
@@ -2553,7 +2550,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 pub mod clean;
 #[path = "l1_external.rs"]
 mod external;
-#[cfg(feature = "last-proof")]
 pub use external::custody_span::CustodySpanProver;
 #[path = "l1_settle.rs"]
 mod settling;
@@ -2570,10 +2566,8 @@ pub use notes::NoteOut;
 #[path = "l1_way_out.rs"]
 pub mod way_out;
 
-#[cfg(feature = "last-proof")]
 #[path = "l1_last_proof.rs"]
 pub mod last_proof;
-#[cfg(feature = "last-proof")]
 use last_proof::LastProof;
 
 // --- A cluster over HTTP ---

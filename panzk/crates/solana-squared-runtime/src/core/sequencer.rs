@@ -999,11 +999,8 @@ pub(super) struct Sequencer {
     /// Where the vault takes proofs: which batches settle together.
     roots: Option<Roots>,
     /// The chain of the vault inbox through the last settled prefix. This differs from the ledger's deposit chain.
-    #[cfg(feature = "last-proof")]
     custody_prefix: (u64, [u8; 32]),
-    #[cfg(feature = "last-proof")]
     joint: Option<super::joint::Joint>,
-    #[cfg(feature = "last-proof")]
     span_limit: Option<(u64, u64)>,
     idle: idle::Idle,
     settlers: settlers::Settlers,
@@ -1318,11 +1315,8 @@ impl Sequencer {
             behind: BTreeMap::new(),
             idle: idle::Idle::new(place),
             settlers: settlers::Settlers::new(place),
-            #[cfg(feature = "last-proof")]
             custody_prefix: (0, [0; 32]),
-            #[cfg(feature = "last-proof")]
             joint: None,
-            #[cfg(feature = "last-proof")]
             span_limit: None,
             roots: (c.env.proved && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
@@ -4442,7 +4436,6 @@ impl Sequencer {
 
     /// Select once per vault prefix, after the previous proof lands. Keep
     /// an assigned job stable while newer batches arrive behind it.
-    #[cfg(feature = "last-proof")]
     fn gather(&mut self, c: &Common) -> Result<Effects, String> {
         use super::joint::Joint;
         let Some(l) = c.l1.as_ref().filter(|l| !l.frozen && c.manifest.execution.custody_room()) else { return Ok(vec![]) };
@@ -4500,7 +4493,6 @@ impl Sequencer {
         let (now, at) = (c.now_ms, self.at_l1(c));
         let mine = |q: &Sequenced| q.until_ms.is_none_or(|t| t <= now);
         let mut all: Vec<Task> = self.behind.iter().filter(|(_, q)| q.settled.is_none() && q.cert.is_none() && mine(q)).map(|b| Task::Committee(*b.0)).collect();
-        #[cfg(feature = "last-proof")]
         if c.manifest.execution.custody_room() {
             if let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen)
                 && self.behind.get(&l1.seq).is_some_and(|q| mine(q) && q.cert.is_some())
@@ -4591,7 +4583,6 @@ impl Sequencer {
         if !is_stranger(id) {
             self.provers.insert(id, now);
         }
-        #[cfg(feature = "last-proof")]
         let asks = self.gather(c)?;
         let tasks = self.tasks(c)?;
         let lease = self.leases(c);
@@ -4640,20 +4631,17 @@ impl Sequencer {
         };
         self.wanted = tasks;
         let mut out: Effects = self.roots.as_mut().and_then(|r| r.missed.take()).map(|m| alert("root_not_made", format!("nobody made the one proof of the batches {} to {} in {} s: they settle one by one", m.first, m.last, m.lost_ms / 1_000))).into_iter().collect();
-        #[cfg(feature = "last-proof")]
         out.extend(asks);
         let Some(t) = t else {
             out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
             return Ok(out);
         };
         let job = match t {
-            #[cfg(feature = "last-proof")]
             Task::Alone(seq) if c.manifest.execution.custody_room() => {
                 let q = self.behind.get(&seq).ok_or("no custody batch")?;
                 let signed = self.approval(c, seq).ok_or("no committee approval")?;
                 Some(super::custody::job(c, q.job.id() ^ 1, &[&q.a], signed, self.custody_prefix)?)
             }
-            #[cfg(feature = "last-proof")]
             Task::Span { first, last } if c.manifest.execution.custody_room() => {
                 let j = self.joint.as_ref().ok_or("no custody span")?;
                 let quorum = c.quorum_at(first)?.ok_or("no custody committee")?;
@@ -4828,7 +4816,6 @@ impl Sequencer {
                     }
                 }
             }
-            #[cfg(feature = "last-proof")]
             ProverOutput::Custody { .. } => Err("custody proofs go directly to the vault verifier".into()),
             ProverOutput::PermissionlessSettledOnL1 { .. } => Ok(vec![]),
         }
@@ -5189,7 +5176,6 @@ impl Sequencer {
         let mut out = self.settled(c, wal)?;
         // What L1 checked early for a batch that another has settled is of no more use, and its rent comes back.
         let left = self.ahead.sent.take_if(|s| *s < next || frozen).is_some_and(|s| submitted != Some(s)) || left;
-        #[cfg(feature = "last-proof")]
         if let Some(l) = c.l1.as_ref().filter(|l| l.inbox == l.deposits_total_count) {
             self.custody_prefix = (l.inbox, l.inbox_chain);
         }
@@ -5248,7 +5234,6 @@ impl Sequencer {
             let WalRecord::LedgerStep { beside: mut by, .. } = step else { unreachable!() };
             by.truncate(prefix);
             let (_, mut q) = self.behind.pop_first().expect("the first");
-            #[cfg(feature = "last-proof")]
             if let Some(s) = q.settles.filter(|_| q.a.header.inbox > q.a.inbox) {
                 self.custody_prefix = (s.statement.consumed_to, s.statement.consumed_inbox_chain);
             }
@@ -5364,7 +5349,6 @@ impl Sequencer {
                 out.extend(word.err().map(|e| alert("settlement_signature", e)));
                 Ok(out)
             }
-            #[cfg(feature = "last-proof")]
             WireMsg::SpanSigned { member, last, level, signature_hex } if from == PeerId::Committee(member) => {
                 let Some(j) = self.joint.as_mut().filter(|j| (j.last, j.level) == (last, level)) else { return Ok(vec![]) };
                 let quorum = c.quorum_at(j.first)?.ok_or("no committee of this span")?;

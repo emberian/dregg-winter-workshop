@@ -96,7 +96,7 @@ cores was not measured on a quiet machine.
 
 The Rust client can settle several consecutive batches with one LastProof.
 A network's ordinary prover does not select this path automatically. Use
-`solana-squared-runtime` with the `last-proof` feature and a vault that
+`solana-squared-runtime` and a vault that
 [registered the span verifier](monitoring.md) when it opened.
 
 ```sh
@@ -135,7 +135,7 @@ settlement, including any follow-up inbox closes. They exclude deposits
 and later claims. See [measured costs](monitoring.md#what-a-custody-span-costs).
 
 ```sh
-cargo test --locked -p solana-squared-runtime --lib --features last-proof -- \
+cargo test --locked -p solana-squared-runtime --lib -- \
   l1::external::custody_span::tests:: --include-ignored --nocapture --test-threads=1
 ```
 

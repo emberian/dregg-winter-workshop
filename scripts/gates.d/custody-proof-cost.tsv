@@ -1,1 +1,1 @@
-custody-proof-cost	solana-squared-runtime	lib	last-proof	l1::external::custody::settlement_cost_counts_transactions_once	light	-	--exact
+custody-proof-cost	solana-squared-runtime	lib	-	l1::external::custody::settlement_cost_counts_transactions_once	light	-	--exact

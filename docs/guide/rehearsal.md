@@ -110,7 +110,7 @@ For a proof network with an external verifier set `custody = true` in `[solana]`
 * `SOLANA_SQUARED_LAST_PROOF_SO` names the program that verifies it. The manifest calls its address `decider`. `decider.so` and `wired_decider.so`, whose circuits are for tests, are refused. A sample arithmetic circuit cannot certify a ledger transition.
 * The stake program and trampoline come from `solift/stake` and `solift/vault-trampoline`. To supply their paths set `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`. Leave program ID overrides unset so the rehearsal can deploy at fresh addresses.
 
-The validator deploys all of these programs. LiteSVM loads the same files. The nodes wait for a receipt for each batch. You need a prover that writes receipts for the vault's V3 settlement statement. `scripts/emit-all solift/last-proof-custody` emits a circuit for it, with its program and its name, for nodes built with `--features last-proof`: [what it has room for](../mainnet-evaluation/last-proof-settled-batch.md). Booting the processes alone tells you nothing about settlement. For the self-contained proof path use the plan above.
+The validator deploys all of these programs. LiteSVM loads the same files. The nodes wait for a receipt for each batch. You need a prover that writes receipts for the vault's V3 settlement statement. `scripts/emit-all solift/last-proof-custody` emits the circuit, its verifier and its name. Every node includes the prover. See [what the circuit has room for](../mainnet-evaluation/last-proof-settled-batch.md). Booting the processes alone tells you nothing about settlement. For the self-contained proof path use the plan above.
 
 ## Up and down
 

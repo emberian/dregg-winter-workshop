@@ -386,7 +386,6 @@ fn frozen_span_reader_stops_at_the_certified_state() {
 
 /// Only the manifest, a new fee payer, the bank and a surviving seat's rows
 /// remain after two proofs (one header, then eight). No node or shelf.
-#[cfg(feature = "last-proof")]
 #[test]
 #[ignore = "proves two custody spans and runs the emitted span and escape verifiers"]
 fn frozen_custody_span_from_certified_stripes() {

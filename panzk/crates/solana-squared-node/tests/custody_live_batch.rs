@@ -8,7 +8,7 @@
 //! committee approval + real `k = 18` `LastProof`, claims the exit on L1, and records every
 //! chain-reported `getTransaction` result into `live-batch-transactions.jsonl` and
 //! `live-batch-receipt.{json,md}`.
-#![cfg(all(feature = "litesvm-backend", feature = "last-proof"))]
+#![cfg(feature = "litesvm-backend")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1215,9 +1215,9 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
 SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so \
 LAST_PROOF_ROOM=$PWD/dsig-v2/crates/dsig-lastproof/artifacts \
 DSIG_PIN=0 \
-cargo test --profile measure --locked -p solana-squared-node --features {} \
+cargo test --profile measure --locked -p solana-squared-node{} \
 --test custody_live_batch {} -- --exact --ignored --nocapture",
-        if gpu { "last-proof,vulkan" } else { "last-proof" },
+        if gpu { " --features vulkan" } else { "" },
         test_name,
     );
 

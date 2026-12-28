@@ -115,7 +115,6 @@ impl Worker {
     fn rescue(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
         // A custody prover can resume its own verifier upload, but the public strip alone has no committee approval.
-        #[cfg(feature = "last-proof")]
         if c.manifest.execution.custody_room() {
             self.proved.take_if(|(seq, _)| *seq < c.custody_batch);
             if let Some((_, action)) = self.proved.as_ref().filter(|(seq, _)| *seq == c.custody_batch && !l1.frozen)
@@ -190,11 +189,9 @@ impl Worker {
 
     pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {
         let id = match &o {
-            #[cfg(feature = "last-proof")]
             ProverOutput::Custody { job_id, .. } => *job_id,
             ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } | ProverOutput::Folded { job_id, .. } => *job_id,
         };
-        #[cfg(feature = "last-proof")]
         if let ProverOutput::Custody { frame, proof, .. } = o {
             if self.busy.take_if(|b| b.0 == id).is_none() {
                 return Ok(vec![]);
@@ -251,7 +248,6 @@ impl Worker {
                     return Err("jobs are the sequencer's to give".into());
                 }
                 self.open.remove(&from);
-                #[cfg(feature = "last-proof")]
                 if let ProverJob::Custody { seq, verifier, circuit, .. } = &job {
                     super::custody::current(c, &super::custody::frame(&job)?, *verifier, *circuit)?;
                     if self.proved.as_ref().is_some_and(|p| p.0 == *seq) {
@@ -270,7 +266,6 @@ impl Worker {
                 if self.busy.is_some() {
                     return Ok(vec![]);
                 }
-                #[cfg(feature = "last-proof")]
                 let job = super::custody::local_job(&c.manifest, job)?;
                 (self.busy, self.said_ms, self.of) = (Some((id, c.now_ms)), c.now_ms, from);
                 Ok(vec![NodeEffect::RunProverJob(job)])

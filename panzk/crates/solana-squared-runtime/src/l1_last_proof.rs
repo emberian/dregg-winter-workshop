@@ -5,8 +5,8 @@
 //! The work is in three accounts at addresses that the payer and the vault determine: the statement and proof, the state of the other program, and the check.
 //! The transaction that makes the check closes the first two, so a settlement that stopped has either those or the check.
 //!
-//! This is behind the feature `last-proof`, here and in the vault's program. What an accepted last proof says depends on its circuit, which the
-//! vault's key names; that module has it.
+//! Every node can prove for the verifier beside the custody vault. The Rust vault's own instruction for taking a last proof
+//! requires its separate `last-proof` feature. The key pinned by the vault names the circuit that the verifier checks.
 
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::solana_squared::step::{

@@ -61,7 +61,6 @@ pub(super) const CLOSED_AT_ONCE: usize = 16;
 /// What L1 does before the vault settles.
 pub(super) enum Work<'a> {
     Check(Check<'a>),
-    #[cfg(feature = "last-proof")]
     Last(LastCheck<'a>),
 }
 
@@ -69,14 +68,12 @@ impl<'a> Work<'a> {
     fn check(&self) -> Option<Check<'a>> {
         match self {
             Self::Check(c) => Some(*c),
-            #[cfg(feature = "last-proof")]
             Self::Last(_) => None,
         }
     }
 }
 
 /// A last proof, and what its batch took in and paid.
-#[cfg(feature = "last-proof")]
 #[derive(Clone, Copy)]
 pub(super) struct LastCheck<'a> {
     pub proof: &'a LastProof,
@@ -424,7 +421,6 @@ impl<R: L1Rpc> VaultClient<R> {
         if self.clean.is_some() {
             let (exits, proof) = match work {
                 Work::Check(c) if c.between.is_empty() => (c.flows[1], None::<(&[u8], usize, vault::SettleKeyV3)>),
-                #[cfg(feature = "last-proof")]
                 Work::Last(c) => (c.flows[1], Some((c.proof.bytes.as_slice(), c.proof.state, (c.proof.program, c.proof.circuit)))),
                 _ => return Err("a proof vault requires one verified batch".into()),
             };
@@ -736,7 +732,6 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     fn ask(&mut self, op: SettlementOp) -> Result<bool, String> {
         let (l1, h) = (self.l1, self.h);
-        #[cfg(feature = "last-proof")]
         if let Work::Last(LastCheck { proof, .. }) = self.work {
             match op {
                 SettlementOp::Held => return Ok(self.last_held(proof)?.any()),
@@ -1153,7 +1148,6 @@ impl<R: L1Rpc> Settling<'_, R> {
                 let checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
                 (self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims, fresh)?, checks)
             }
-            #[cfg(feature = "last-proof")]
             Work::Last(c) => (self.tells(at, c.flows, &c.proof.key()?, None, fresh)?, Vec::new()),
         };
         let whole = |tells: &[Instruction]| -> Vec<Instruction> {

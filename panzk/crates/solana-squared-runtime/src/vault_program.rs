@@ -267,11 +267,8 @@ pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
         }
     }
     l.push(("the key that proofs are checked with", vec![w::OP_FREEZE_VK]));
-    if cfg!(feature = "last-proof") {
-        l.push(("the check of a last proof", vec![v::TAKE_DECIDER, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
-    } else {
-        l.push(("the check of a proof", vec![v::CHECK_OPEN, v::CHECK_AGAIN, v::CHECK_WRITE, v::CHECK_CRANK, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
-    }
+    // Without a verifier beside it, the network asks the vault to check the proof itself.
+    l.push(("the check of a proof", vec![v::CHECK_OPEN, v::CHECK_AGAIN, v::CHECK_WRITE, v::CHECK_CRANK, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
     l.push(("what a proof leaves to L1", [&(v::CLAIMS_OPEN..=v::CLAIMS_PROGRAM).collect::<Vec<_>>()[..], &[v::CLAIMS_ADMITTED, v::CLAIMS_NUMBER, v::CLAIMS_STUCK, v::CLAIMS_OPENED, v::CLAIMS_PROVED]].concat()));
     if !m.programs.is_empty() {
         l.push(("children settled by proof", vec![v::CLAIMS_STEP]));
@@ -545,6 +542,7 @@ mod tests {
             assert!(m.custody.is_none());
             let asked: Vec<u8> = asks(m).into_iter().flat_map(|(_, ops)| ops).collect();
             assert!(asked.contains(&v::CHECK_SETTLE) && asked.contains(&w::OP_FREEZE_VK) && crossing.iter().all(|op| asked.contains(op)) == crosses(m), "{asked:?}");
+            assert!(asked.contains(&v::CHECK_OPEN) && asked.contains(&v::CHECK_CRANK) && !asked.contains(&v::TAKE_DECIDER));
             let said = note(m).unwrap();
             assert!(said.contains("solana_squared_sbf.so") && said.contains("the check of a") && !said.contains("crossing program"), "{said}");
             assert!(of(m, None).unwrap_err().contains("--program"));

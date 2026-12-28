@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Run from web after emitting solift/last-proof-custody and building wallet.wasm, prover.wasm and solana-squared --features last-proof.
+// Run from web after emitting solift/last-proof-custody and building wallet.wasm, prover.wasm and solana-squared.
 // SOLANA_SQUARED_SBF_SO=... node scripts/flow-owner-e2e.mjs /path/to/solana-squared
 // Two independent web wallets, the same WASM as the page, a real localnet and no browser UI.
 // All HTTP writes between funding and collection are inspected before reaching the light client.

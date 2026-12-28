@@ -1770,7 +1770,6 @@ fn a_batch_of_each_room_by_either_program() {
 
 /// Batches settled by a last proof. They need `solana_squared_sbf.so` built with its feature `last-proof` (`SOLANA_SQUARED_SBF_LAST_PROOF_SO`, or the program
 /// crate's `target/last-proof`) and the artifacts of `scripts/emit-all solift/last-proof`.
-#[cfg(feature = "last-proof")]
 mod by_last_proof {
     use super::*;
     use crate::l1::last_proof::LastProver;

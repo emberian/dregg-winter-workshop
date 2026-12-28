@@ -1,2 +1,2 @@
 cold-span	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::frozen_span_reader_stops_at_the_certified_state	light	-	--exact --nocapture
-cold-span	solana-squared-runtime	lib	last-proof	l1::way_out::recovered::tests::frozen_custody_span_from_certified_stripes	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --exact --nocapture --test-threads=1
+cold-span	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::frozen_custody_span_from_certified_stripes	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --exact --nocapture --test-threads=1

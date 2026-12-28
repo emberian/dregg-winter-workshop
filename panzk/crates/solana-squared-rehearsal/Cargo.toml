@@ -14,7 +14,6 @@ dsig-agg = { workspace = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
-dsig-lastproof = { path = "../../../dsig-v2/crates/dsig-lastproof", optional = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dregg-onion = { workspace = true }
@@ -90,9 +89,6 @@ litesvm-backend = [
     "dep:solana-clock",
     "panzk-zkvm/devnet",
 ]
-vulkan = ["solana-squared-runtime/vulkan", "panzk-zkvm/vulkan", "dsig-slab/vulkan", "dsig-lastproof?/vulkan"]
-# Settling by a last proof (`l1::last_proof`), whose circuit the vault's key names: of a room's whole circuit it says that the batch's proof is good, of another's nothing.
-# Its vault program is built with the same feature, and the one that is deployed is not.
-last-proof = ["solana-squared-runtime/last-proof", "dep:dsig-lastproof"]
+vulkan = ["solana-squared-runtime/vulkan", "panzk-zkvm/vulkan", "dsig-slab/vulkan"]
 # A node that lies, for a rehearsal with one (`liar`). No release is built with it, and a build that is says so in its version.
 liars = ["solana-squared-runtime/liars"]

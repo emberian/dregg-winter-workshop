@@ -340,7 +340,7 @@ statement a proof may not choose. Then the batch's flows are told and the vault 
 whoever opened it named that key; nothing about the state account has to be trusted, for another program's makes a check under a key nobody
 named. Only the opener of the state may take it, since who carries a check is paid for it.
 
-**It is behind the feature `last-proof`, in the program and in the node, and the program that is deployed does not have it.** What an accepted last proof
+Every node includes the prover. The Rust vault needs its own `last-proof` feature for this instruction. The deployed Rust vault lacks that instruction. What an accepted last proof
 says depends on its circuit, and the key that a vault names has the circuit's name in it. A vault that names the key of a room's whole circuit has the
 theorem above (`accepted_verifier`): the batch's proof is one that its verifier accepts. A vault that names another circuit's has its committee's word and no
 more. The gate of the whole path settles a batch by a circuit of 400 rows that knows nothing of batches; a real batch by its room's whole circuit was
@@ -744,7 +744,7 @@ program list.
 2. **What is taken, not proved.** `accepted_verifier`: an accepted last proof is of a binary proof that `binPcsVerifyAt` over `GF(2^192)` accepts,
    query phase included, or the coins fell in a counted case. It takes the last proof's own opening as true of the table (WHIR over a prime field),
    that the program computes the checks, and that the commitment a program holds is that of the rows Lean wrote.
-3. **The feature.** Settlement by it is built, for vaults that ask for it, behind the feature `last-proof` (above). It stays there until 1 is done.
+3. **The Rust vault.** Its `last-proof` feature controls the instruction that takes a checked proof. The vault beside a verifier uses receipts.
 4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*).
    The runs' transcript is the largest part of the hashing (1,646 of `large`'s 1,774 calls), so a shorter transcript is rows twice.
 5. **The prover.** At `2^28` cells the plan in the tree is 26 s of one core, half of it the first code, and near what the processor can do (`prover-ceiling.md`). The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
@@ -776,8 +776,8 @@ for shape in micro small custody; do
     dir="$root/sem_vm/last_proof/$shape"
     panzk/lean/.lake/build/bin/ssq-lastproof-emit "$dir" custody
     solana-lift/lean/.lake/build/bin/solana-lift-last-proof network "$dir/lastproof.rows" "$dir"
-    CUSTODY_ROOM="${shape/custody/large}" CUSTODY_DIR="$dir" cargo test --locked -p solana-squared-node \
-        --features last-proof --lib one_payment_in_a_custody_room -- --ignored --nocapture
+    CUSTODY_ROOM="${shape/custody/large}" CUSTODY_DIR="$dir" cargo test --locked -p solana-squared-runtime \
+        --lib one_payment_in_a_custody_room -- --ignored --nocapture
 done
 ```
 

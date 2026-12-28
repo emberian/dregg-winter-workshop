@@ -19,10 +19,10 @@
 //! says 8 where the program wrote 7, the last proof with 8 in place of 7, the last proof before the force window has passed,
 //! the last proof in another vault, a proof and a receipt of the test circuit `k10.rows`, and the last proof once more.
 //!
-//!   cargo test --locked -p solana-squared-node --features last-proof \
+//!   cargo test --locked -p solana-squared-node \
 //!     --test emberdancer_proved_counter_vault_settle -- --nocapture
 
-#![cfg(all(feature = "litesvm-backend", feature = "last-proof"))]
+#![cfg(feature = "litesvm-backend")]
 
 use dsig_binfield::BinZkProfile;
 use dsig_slab::sbpf_cfg::trjitt_batch::{

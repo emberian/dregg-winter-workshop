@@ -1,1 +1,1 @@
-ssq-execution	solana-squared-node	test:emberdancer_proved_counter_vault_settle	last-proof	emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--nocapture --test-threads=1
+ssq-execution	solana-squared-node	test:emberdancer_proved_counter_vault_settle	-	emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=8	--nocapture --test-threads=1

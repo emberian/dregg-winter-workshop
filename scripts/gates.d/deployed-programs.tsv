@@ -1,3 +1,3 @@
 deployed-programs	panzk-ledger	lib	sbpf-loader	solana_squared::deployed::	light	-	-
 deployed-programs	solana-squared-runtime	lib	-	book::tests::deployment_tests:: solana_program_cli::	heavy	-	-
-deployed-programs	solana-squared-node	test:custody_live_batch	last-proof	programs::a_stranger_deploys_a_program_on_a_running_network	heavy	GATE_GB=48 DSIG_PIN=0	--ignored --exact --nocapture
+deployed-programs	solana-squared-node	test:custody_live_batch	-	programs::a_stranger_deploys_a_program_on_a_running_network	heavy	GATE_GB=48 DSIG_PIN=0	--ignored --exact --nocapture

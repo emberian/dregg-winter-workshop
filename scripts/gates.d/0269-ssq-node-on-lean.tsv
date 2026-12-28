@@ -1,2 +1,2 @@
 ssq-node-on-lean	solana-squared-runtime	lib	-	l1::slab::only_a_packet_refusal_retries_the_proof_at_legacy_size	light	-	--exact
-ssq-node-on-lean	solana-squared-runtime	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture
+ssq-node-on-lean	solana-squared-runtime	lib	-	vault_program:: l1::clean:: l1::external::	light	-	--nocapture --skip l1::external::custody_span::tests::custody_span_artifact_pins

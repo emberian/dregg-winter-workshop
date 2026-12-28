@@ -148,7 +148,7 @@ target/release/solana-squared localnet down --dir net
 
 ## Bring an SPL token in and take it out
 
-A fresh localnet with `--bridge-mint <base58-mint>:<decimals>` opens the V3 custody vault. The mint must exist on the local Solana cluster before you deposit. Use a node built with `--features last-proof` and its matching batch circuit, as below. You can repeat the option for more mints. The public account holds SOL and one other asset at a time. The recipient of a withdrawal needs the associated token account for that mint.
+A fresh localnet with `--bridge-mint <base58-mint>:<decimals>` opens the V3 custody vault. The mint must exist on the local Solana cluster before you deposit. Pin the matching batch circuit and verifier as shown below. You can repeat the option for more mints. The public account holds SOL and one other asset at a time. The recipient of a withdrawal needs the associated token account for that mint.
 
 On the **You** page, open **Move SOL** and find the mint under **SPL tokens**. You can deposit tokens from your Solana wallet, send some by a link, or withdraw to a Solana account owner. A link includes 0.000005 SOL for the receiver's withdrawal fee. Keep the link private until it is taken.
 
@@ -156,7 +156,7 @@ To run the two-wallet Chromium journey on a machine with Playwright, build the a
 
 ```sh
 scripts/emit-all solift/last-proof-custody solift/vault-node solift/stake solift/vault-trampoline solift/escape-item
-cargo build --locked --release -p solana-squared-node --features last-proof
+cargo build --locked --release -p solana-squared-node
 export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
 export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"
 export LAST_PROOF_ROOM="$PWD/dsig-v2/crates/dsig-lastproof/artifacts"
@@ -236,7 +236,7 @@ $S stake  --manifest $N --staker-key staker.json                  # puts up a st
 
 ### A vault beside a verifier
 
-First make the verifier of the batch circuit: `scripts/emit-all solift/last-proof-custody` writes `last_proof.so` and `last_proof.name` into `dsig-v2/crates/dsig-lastproof/artifacts`, and the nodes have to be built with `--features last-proof` to prove for it. [What that circuit has room for](../mainnet-evaluation/last-proof-settled-batch.md). Set `SOLANA_SQUARED_LAST_PROOF_SO` to the program, that one or your own circuit's. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
+First make the verifier of the batch circuit: `scripts/emit-all solift/last-proof-custody` writes `last_proof.so` and `last_proof.name` into `dsig-v2/crates/dsig-lastproof/artifacts`. Every node includes the CPU prover. [What that circuit has room for](../mainnet-evaluation/last-proof-settled-batch.md). Set `SOLANA_SQUARED_LAST_PROOF_SO` to the program, that one or your own circuit's. Export its 32-byte name in hex as `SOLANA_SQUARED_BATCH_CIRCUIT`. The name is the value the verifier writes at receipt offset 8. For the way out of a frozen vault `keygen` pins `escape_item.so` (`scripts/emit-all solift/escape-item`), under a name made of your network's ledger, and `solana-squared escape` uses it. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only if your verifier writes those receipts too, under another circuit. The sample circuits in `solift/last-proof` check arithmetic and cannot establish the validity of a ledger batch.
 
 ### Testing SSQBDEC1 in LiteSVM
 
@@ -254,7 +254,7 @@ For a persistent validator, deploy all five before bootstrap. In the shell of [t
 
 ```sh
 scripts/emit-all solift/last-proof-custody solift/escape-item
-SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node --features last-proof
+SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node
 export SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so
 export SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name)
 unset SOLANA_SQUARED_SBF_SO

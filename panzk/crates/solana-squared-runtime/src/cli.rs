@@ -1206,20 +1206,11 @@ pub(crate) fn custody_from_pins(
     escape_circuit: Option<&str>,
     execution: L1ExecutionKind,
 ) -> Result<(bool, L1ExecutionKind), String> {
-    let custody = match (batch_circuit.is_some(), escape_circuit.is_some()) {
-        (true, _) => true,
-        (false, false) => false,
-        (false, true) => {
-            return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into());
-        }
-    };
-    #[cfg(feature = "last-proof")]
-    let execution = if let Some(pin) = batch_circuit {
-        L1ExecutionKind::in_room(format!("custody:{pin}"))
-    } else {
-        execution
-    };
-    Ok((custody, execution))
+    match (batch_circuit, escape_circuit) {
+        (Some(pin), _) => Ok((true, L1ExecutionKind::in_room(format!("custody:{pin}")))),
+        (None, None) => Ok((false, execution)),
+        (None, Some(_)) => Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into()),
+    }
 }
 
 /// Have the system's allocator make one heap beside the main one, for all threads. By itself it makes one for each, up to eight a core, and each keeps what it had once: `dsig_field::huge_alloc` tells it to, for
@@ -2912,9 +2903,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         let execution = execution.with_programs(!programs.is_empty())?;
         let made = KeygenOptions::new(&dir);
         // An amount of a token crosses by the custody vault's queue, and a custody vault is pinned by its circuit.
-        if !o.bridged_mints.is_empty() {
-            if !cfg!(feature = "last-proof") { return Err("--bridge-mint requires a node built with --features last-proof".into()); }
-            if !custody { return Err("--bridge-mint needs SOLANA_SQUARED_BATCH_CIRCUIT".into()); }
+        if !o.bridged_mints.is_empty() && !custody {
+            return Err("--bridge-mint needs SOLANA_SQUARED_BATCH_CIRCUIT".into());
         }
         generate_cluster_configs(&KeygenOptions {
             custody,

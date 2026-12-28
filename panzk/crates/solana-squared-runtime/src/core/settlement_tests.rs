@@ -101,7 +101,6 @@ impl Bus {
                     let all: Vec<_> = self.nodes.keys().copied().filter(|q| *q != p && to(q)).collect();
                     all.into_iter().for_each(|q| self.send(p, q, msg.clone()));
                 }
-                #[cfg(feature = "last-proof")]
                 NodeEffect::RunProverJob(job @ ProverJob::Custody { .. }) => {
                     assert_eq!(p, PeerId::Prover(0));
                     self.custody.push(job);
@@ -330,11 +329,9 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
 #[path = "forced_tests.rs"]
 mod forced_tests;
 
-#[cfg(feature = "last-proof")]
 #[path = "executions_tests.rs"]
 mod executions;
 
-#[cfg(feature = "last-proof")]
 mod custody {
     use super::*;
     use crate::l1::L1Action;

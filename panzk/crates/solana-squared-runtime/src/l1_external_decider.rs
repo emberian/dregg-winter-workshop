@@ -417,19 +417,14 @@ fn noncurrent_header(l: &InMemoryLiteSvmL1, circuit: &Circuit) {
             trail: [0; 32],
         };
         let retry = |h: &Header| {
-            #[cfg(feature = "last-proof")]
-            {
-                let proof = LastProof {
-                    program: verifier.to_bytes(),
-                    circuit: l.settings().unwrap().programs.batch_circuit,
-                    state: DECIDER_STATE,
-                    bytes: bytes.clone(),
-                };
-                let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &crossings] });
-                l.settle(h, &Warrant::Stake { block: [0; 32] }, work, false)
-            }
-            #[cfg(not(feature = "last-proof"))]
-            l.settle_clean_header(h, &crossings, Some((&bytes, DECIDER_STATE, (verifier.to_bytes(), l.settings().unwrap().programs.batch_circuit))))
+            let proof = LastProof {
+                program: verifier.to_bytes(),
+                circuit: l.settings().unwrap().programs.batch_circuit,
+                state: DECIDER_STATE,
+                bytes: bytes.clone(),
+            };
+            let work = Work::Last(settling::LastCheck { proof: &proof, flows: [&[], &crossings] });
+            l.settle(h, &Warrant::Stake { block: [0; 32] }, work, false)
         };
 
         // The wrong header must not close a different proof's accounts.

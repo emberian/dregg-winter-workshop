@@ -82,7 +82,6 @@ pub(super) fn entry(c: &Common, entry: u64) -> Result<Value, String> {
 }
 
 /// The execution that shows `claim`, or that it is another than the claim's.
-#[cfg(any(feature = "last-proof", test))]
 fn shows(chain: &Chain, claim: &Claim, p: &SolanaProof) -> Result<PostedRun, String> {
     let Claim::Evidence { slot, .. } = claim else { return Err("an execution for a claim that is none".into()) };
     let run = run_again(chain, p)?;
@@ -92,12 +91,9 @@ fn shows(chain: &Chain, claim: &Claim, p: &SolanaProof) -> Result<PostedRun, Str
     Ok(run)
 }
 
-#[cfg(feature = "last-proof")]
 pub use span::Span;
-#[cfg(feature = "last-proof")]
 pub(super) use span::{check_prover, job, prove};
 
-#[cfg(feature = "last-proof")]
 mod span {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};

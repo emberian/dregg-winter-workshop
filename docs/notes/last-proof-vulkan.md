@@ -17,7 +17,7 @@ a network may have provers of both kinds and the vault cannot tell them apart.
 
 `core::check_keys(manifest, role, gpu)` runs when a prover or a sequencer
 starts, and `core::proves_for(manifest, gpu)` in `ops check`. With the
-setting, the node needs `last-proof` and `vulkan` in its build and a device
+setting, the node needs `--features vulkan` and a device
 that opens: it makes the circuit's key and opens the device once, or ends
 there with `opening last-proof GPU: ...` (no device or driver) or `a device
 needs a build with the vulkan feature`. Without the setting, a node opens no
@@ -60,13 +60,13 @@ second first starts that prover with a Vulkan driver that cannot be loaded
 and requires it to end with the device's error.
 
 ```sh
-cargo test --locked -p solana-squared-runtime --features last-proof --lib core::custody:: -- --nocapture
-cargo test --locked -p solana-squared-runtime --features last-proof,vulkan --lib core::custody:: -- --nocapture
+cargo test --locked -p solana-squared-runtime --lib core::custody:: -- --nocapture
+cargo test --locked -p solana-squared-runtime --features vulkan --lib core::custody:: -- --nocapture
 SOLANA_SQUARED_BATCH_CIRCUIT=$(cat dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name) \
 SOLANA_SQUARED_LAST_PROOF_SO=$PWD/dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so \
 LAST_PROOF_ROOM=$PWD/dsig-v2/crates/dsig-lastproof/artifacts \
 DSIG_PIN=0 \
-cargo test --locked -p solana-squared-node --features last-proof,vulkan \
+cargo test --locked -p solana-squared-node --features vulkan \
   --test custody_live_batch live_multiprocess_custody_batch_settles_with_vulkan_last_proof \
   -- --exact --ignored --nocapture
 ```

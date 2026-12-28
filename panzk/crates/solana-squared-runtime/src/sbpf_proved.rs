@@ -11,7 +11,7 @@ pub use svmrun::Run;
 mod execwit;
 #[cfg(test)]
 mod tests_runtime;
-#[cfg(all(test, feature = "litesvm-backend", feature = "last-proof"))]
+#[cfg(all(test, feature = "litesvm-backend"))]
 mod tests_settle;
 pub use execwit::{Block, ExecutedTx, PostedExecution};
 

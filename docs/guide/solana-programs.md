@@ -104,7 +104,7 @@ solana-squared keygen --out-dir net --no-pool --tickets 0 --ticket-bits 0 --rela
 solana-squared localnet up --dir net --program vault_node.so
 ```
 
-The nodes are built with the feature `last-proof`. `--program-account` puts an account of a program into the ledger's first state, with the bytes of a file and without lamports: deposit what it needs.
+`--program-account` puts an account of a program into the ledger's first state, with the bytes of a file and without lamports: deposit what it needs.
 
 **Send a message.** It goes into the vault's queue, in a transaction that its signer signs on Solana. The nodes take no signed message by HTTP (`POST /submit` with `message` is refused there).
 
@@ -164,7 +164,7 @@ What it took on 27 December 2026, with eight threads of a shared 48-core machine
 
 ```sh
 scripts/emit-all solift/last-proof-custody-span solift/wired-decider solift/wired-rows
-cargo test --locked -p solana-squared-node --features last-proof \
+cargo test --locked -p solana-squared-node \
   --test emberdancer_proved_counter_vault_settle -- --nocapture
 ```
 
