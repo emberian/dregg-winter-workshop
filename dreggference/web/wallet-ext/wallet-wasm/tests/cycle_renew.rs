@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The D12 Renew input to a verified Cycle leaf. Run the wallet, Machine
-//! verifier and the successor program on the same 41 words. Checking the
-//! trace does not establish the Base proof or decide a Cycle receipt.
+//! One D12 wallet Renew through native Machine verification, a registered
+//! Cycle Base subcomputation, one consumption Step and a mandatory decision.
+//! This experiment neither authorizes a ledger update nor settles on L1.
 
 #[path = "cycle_renew/step.rs"]
 mod step;
@@ -16,6 +16,10 @@ use solana2_prover::shielded_spend::{Proven, Spend, spend_circuit};
 use solana2_wallet::{call, json::hex, open, take_job};
 use zeroize::Zeroizing;
 
+// Pin the history digest of this specific wallet start and consumption.
+const EXPECTED_DIGEST: [u64; 4] = [
+    646385184754044445, 14003601025281475244, 4500568026525260977, 6185879372778057384,
+];
 const INSTANCE: [u8; 32] = [10; 32];
 const ACCOUNT: [u8; 32] = [0xc5; 32];
 
@@ -42,8 +46,8 @@ struct Renew {
 impl Renew {
     // Opt-in interchange with the separate runtime test workspace. Only
     // public wire data and expected results cross the process boundary.
-    fn export(&self, expected: &dsig_sheetpan::transition::prefix::Accepted) {
-        let Some(path) = std::env::var_os("SSQ_RENEW_FIXTURE") else { return };
+    fn export(&self, variable: &str, expected: &dsig_sheetpan::transition::prefix::Accepted) {
+        let Some(path) = std::env::var_os(variable) else { return };
         let records: Vec<_> = self.records.iter().enumerate().map(|(i, r)| json!({
             "leaf_index": i, "commitment_hex": r["commitment"],
             "ciphertext_hex": r["ciphertext"], "body_hex": r["body"], "sealed_hex": r["sealed"],
@@ -207,35 +211,120 @@ fn d12_wallet_renew() {
     assert_eq!(expected.state[..37], renew.public);
     assert_eq!(expected.state[37..], [0; 4]);
     assert_eq!(expected.public, words(&renew.context));
-    // Pin this wallet's exact start and one consumption, independently of
-    // receipt bytes. A change in the circuit or the wallet needs review.
-    assert_eq!(expected.digest, [
-        646385184754044445, 14003601025281475244, 4500568026525260977, 6185879372778057384,
-    ]);
+    assert_eq!(expected.digest, EXPECTED_DIGEST);
     assert!(step.check(&expected.state, &witness).is_err());
     eprintln!("D12 state={start:?}");
     eprintln!("Renew step={:?} join={:?} digest={:?}", step.capacity(), join.capacity(), expected.digest);
     eprintln!("Machine192 record={elapsed:?} proof={} header={} public_at={at} lanes={} blocks={} absorbed={} draws={} calls={}",
         proof.to_bytes().len(), rec.header_words, rec.lanes, rec.blocks, rec.tap.absorbed.len(),
         rec.tap.squeezed.len(), rec.tap.calls.len());
-    // Run-length encode the actual duplex schedule, including every squeeze.
-    let mut schedule = Vec::new();
-    for call in &rec.tap.calls {
-        let event = (call.blk_len, call.is_squeeze);
-        if let Some((last, count)) = schedule.last_mut() {
-            if *last == event {
-                *count += 1;
-                continue;
-            }
-        }
-        schedule.push((event, 1usize));
+    if dsig_slab::slab::trace_enabled() {
+        // Last three blocks hold the grinding word and the 45 query draws.
+        let first = rec.blocks + 1 + rec.params.word_vars;
+        eprintln!("D12 draw blocks {:?}", &rec.tap.squeezed[first..]);
     }
-    eprintln!("Machine192 schedule={schedule:?}");
     for i in [0, 4, 8, 12, 16, 20, 24, 28, 32, 33, 37] {
         let mut bad = start;
         bad[i] ^= 1;
         let context: Vec<_> = bad[37..].iter().flat_map(|w| w.to_le_bytes()).collect();
         assert!(machine::record(c, &bad[..37], &context, proof).is_err(), "accepted word {i}");
     }
-    renew.export(&expected);
+    renew.export("SSQ_RENEW_FIXTURE", &expected);
+}
+
+fn measured<T>(name: &str, check: impl FnOnce() -> T) -> T {
+    if !dsig_slab::slab::trace_enabled() {
+        return check();
+    }
+    let before = dsig_field::traffic::snapshot();
+    let (result, tap) = dsig_field::duplex::with_duplex_tap(check);
+    let work = dsig_field::traffic::snapshot().since(before);
+    eprintln!("D12 {name} duplex={} absorbed={} {work}", tap.calls.len(), tap.absorbed.len());
+    result
+}
+
+// This is an experiment in composition, not a spend authorization. The
+// registered Base checks the Machine transcript and ring-switch relation.
+// The full hiding proof is checked natively by the fixture producer.
+#[test]
+fn d12_verified_base_and_one_step() {
+    use dsig_sheetpan::machine_leaf::Registration;
+
+    let renew = authorized_renew();
+    let start = renew.start();
+    let Proven::Machine(proof) = &renew.spend.proof else { panic!("expected Machine") };
+    let (step, join, trace, expected) = step::renew_step(&start);
+    assert_eq!(expected.digest, EXPECTED_DIGEST);
+    let registration = Registration::new(spend_circuit()).unwrap();
+    let t = Instant::now();
+    let leaf = registration.record(&renew.public, &renew.context, proof).unwrap();
+    assert_eq!(leaf.state, start);
+    eprintln!("D12 Machine to Base inputs {:?} {:?}", t.elapsed(), leaf.capacity);
+    // Change the public binding and context together. They still agree
+    // with each other, but the original Machine proof cannot be reused.
+    let mut changed = renew.public;
+    changed[33] ^= 1;
+    let mut context = renew.context;
+    context[0] ^= 1;
+    assert!(registration.record(&changed, &context, proof).is_err());
+    let t = Instant::now();
+    let tree = registration.tree(step, join).unwrap();
+    eprintln!("Cycle registration {:?} dimensions={:?} links={:?} lift={}",
+              t.elapsed(), tree.dimensions(), tree.link_dimensions(), tree.transcript_powers());
+    let [base_key, step_key] = tree.key_digests();
+    let keys = [base_key, step_key, tree.join_key_digest().unwrap(), tree.shared_key_digest().unwrap()];
+    for (kind, key) in keys.iter().enumerate() {
+        let [total, paths, transcript, program] = tree.hash_rows(kind as u64).unwrap();
+        eprintln!("Cycle kind={kind} key={} hash rows={total} paths={paths} transcript={transcript} program={program} tape={:?}",
+                  hex(key), tree.key_weight_work(kind).unwrap());
+        assert!(paths + transcript + program <= total);
+    }
+    // With two tree selectors and three power ladders the deferred map
+    // selector sits at 198 - lift. Both queries must end before it.
+    let z = 198 - tree.transcript_powers();
+    assert!(leaf.capacity.carry_coordinates <= z);
+    assert!(tree.dimensions().2 <= z);
+    let calls = || -> [usize; 4] { std::array::from_fn(|k| tree.key_weight_work(k).unwrap()[3]) };
+    let t = Instant::now();
+    let held = tree.leaf_verified_held(&start, &leaf.values, [31; 32]).unwrap();
+    let base = tree.close(held).unwrap();
+    eprintln!("D12 verified Base issued {:?} bytes={}", t.elapsed(), base.len());
+    let before = calls();
+    let t = Instant::now();
+    let receipt = tree.advance([0; 5], &base, &trace, [32; 32]).unwrap();
+    let issued = calls();
+    eprintln!("D12 Step issued {:?} bytes={} calls={before:?}->{issued:?}", t.elapsed(), receipt.len());
+    let t = Instant::now();
+    let got = measured("Step", || tree.verify_one_step(&receipt, &expected)).unwrap();
+    let decided = calls();
+    eprintln!("D12 Step decision {:?} calls={issued:?}->{decided:?}", t.elapsed());
+    assert_eq!(got, expected);
+    assert_eq!(std::array::from_fn(|i| issued[i] - before[i]), [83, 0, 0, 0]);
+    assert_eq!(std::array::from_fn(|i| decided[i] - issued[i]), [1, 0, 0, 0]);
+
+    // Separate diagnostic, not an input to advance or the final decision.
+    let base_statement = measured("Base", || tree.verify([0; 5], &base)).unwrap();
+    assert_eq!(base_statement.state, start);
+    assert_eq!(base_statement.digest, tree.program().leaf_digest(&start).unwrap());
+    assert_eq!(tree.program().digest(base_statement.digest, &got.public, &got.state).unwrap(), got.digest);
+    assert!(tree.verify_one_step(&base, &expected).is_err());
+    for field in 0..3 {
+        let mut wrong = expected.clone();
+        match field {
+            0 => wrong.state[16] ^= 1, // payout
+            1 => wrong.public[0] ^= 1, // renewal context
+            _ => wrong.digest[0] ^= 1,
+        }
+        assert!(tree.verify_one_step(&receipt, &wrong).is_err());
+    }
+    // SCYC: tag, count[5], kind, statement, then 224 five-limb carry fields.
+    let carry = 8 * (7 + tree.program().statement_words());
+    for byte in [8, 48, carry + 223 * 40, receipt.len() - 17] {
+        let mut bad = receipt.clone();
+        bad[byte] ^= 1;
+        assert!(tree.verify_one_step(&bad, &expected).is_err(), "accepted byte {byte}");
+    }
+    // Give the paired runtime test the same wire whose statement led to
+    // this decision. No Cycle receipt is passed as a ledger proof.
+    renew.export("SSQ_RENEW_CYCLE_FIXTURE", &got);
 }

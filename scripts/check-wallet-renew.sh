@@ -7,9 +7,11 @@ mkdir -p target
 work=$(mktemp -d "$PWD/target/wallet-renew.XXXXXXXX")
 trap 'rm -f "$work/renew.json" "$work/runtime.log"; rmdir "$work"' EXIT
 export DSIG_THREADS="${DSIG_THREADS:-4}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-4}"
-SSQ_RENEW_FIXTURE="$work/renew.json" cargo test --locked \
+# Decide the recursive subcomputation first. The ledger still receives
+# and verifies the full native spend from this same invocation.
+SSQ_RENEW_CYCLE_FIXTURE="$work/renew.json" cargo test --locked \
     --manifest-path dreggference/web/wallet-ext/wallet-wasm/Cargo.toml \
-    --test cycle_renew -- d12_wallet_renew --exact --nocapture --test-threads=1
+    --test cycle_renew -- d12_verified_base_and_one_step --exact --nocapture --test-threads=1
 test -s "$work/renew.json"
 SSQ_RENEW_INPUT="$work/renew.json" cargo test --locked \
     -p solana-squared-runtime --lib -- book::private_notes::tests::masp_renewal_binds_place_and_archive \
