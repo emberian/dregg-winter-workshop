@@ -2722,7 +2722,7 @@ function venueHistory(t, bid, book) {
     return delegated(url, init);
   };
   const reopen = () => new Ledger(wallet, new Names(async () => { throw Error("no names"); }));
-  if (book) return { net, store, wallet, reopen, asset, venue, run: () => book.paid
+  if (book) return { ledger, net, store, wallet, reopen, asset, venue, run: () => book.paid
     ? ledger.trade(venue, book.sell, book.give, 1n, 5000000n, { anchor: network.anchor, commitment: "s", slot: "9",
         asset, feeParts: "10", address: venue, kind: "shared", sell: book.sell, give: book.give, pays: book.paid })
     : ledger.rest(book.ask, book.collect ? 0n : 4000001n, book.collect ? 0n : 25000001n, undefined,
@@ -2813,6 +2813,84 @@ test("an acknowledged but absent bid waits for verified expiry instead of taking
 
 const partial = { collect: true, ask: true, cost: -62_499_995n, amount: -12_500_001n };
 const sale = { sell: true, give: 1_000_000n, paid: 4_995_000n, cost: -4_995_000n, amount: 1_000_000n };
+
+for (const book of [sale, partial]) {
+  test("shared book " + (book.paid ? "sale" : "collection") + " reads both snapshots together and refuses a mismatch", async t => {
+    const { run, net } = venueHistory(t, false, book);
+    const read = globalThis.fetch, starts = [];
+    let concurrent;
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path === "/markets" || path === "/state") {
+        starts.push(path);
+        if (starts.length === 1) {
+          await new Promise(resolve => setImmediate(resolve));
+          concurrent = starts.slice();
+        }
+      }
+      return read(url, init);
+    };
+    net.state = { commitment: "another header" };
+    await assert.rejects(run(), /snapshot changed/);
+    assert.deepEqual(concurrent.sort(), ["/markets", "/state"]);
+    assert.deepEqual([net.signs, net.posts], [0, 0]);
+  });
+}
+
+test("shared book records the signed sale and visible order in one write before POST", async t => {
+  const { run, wallet, net, venue, asset } = venueHistory(t, false, sale);
+  const lists = wallet.lists(), signed = [];
+  wallet.lists = () => ({ ...lists, async set(k, v) {
+    if (k === "activity" && v[0]?.status === "working" && v[0].venuePayment)
+      signed.push({ entry: structuredClone(v[0]), posts: net.posts });
+    await lists.set(k, v);
+  } });
+  net.lost = true;
+  await assert.rejects(run(), /unconfirmed/);
+  assert.equal(signed.length, 1);
+  assert.equal(signed[0].posts, 0);
+  assert.deepEqual(signed[0].entry.venuePayment, net.beforePost);
+  assert.deepEqual(signed[0].entry.publicOrder, { venue: "book", address: venue, asset, sell: true, amount: String(sale.give) });
+  assert.deepEqual([net.signs, net.posts], [1, 1]);
+});
+
+test("shared book waits for durable order storage before sending", async t => {
+  const { run, wallet, net } = venueHistory(t, false, sale);
+  const lists = wallet.lists();
+  wallet.lists = () => ({ ...lists, async set(k, v) {
+    if (k === "activity" && v[0]?.venuePayment) throw Error("journal full");
+    await lists.set(k, v);
+  } });
+  await assert.rejects(run(), /journal full/);
+  assert.deepEqual([net.signs, net.posts], [1, 0]);
+  assert.equal((await lists.get("activity"))[0].publicOrder, undefined);
+});
+
+test("shared book skips an unusable finality read during POST and checks the exact digest after restart", async t => {
+  const { run, ledger, net, reopen } = venueHistory(t, false, sale);
+  const read = globalThis.fetch;
+  let during;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/market") {
+      const [entry] = (await ledger.overview()).activity;
+      during = [entry.status, entry.venuePayment.tx, net.finalReads ?? 0];
+    }
+    return read(url, init);
+  };
+  net.lost = true;
+  await assert.rejects(run(), /unconfirmed/);
+  assert.deepEqual(during, ["working", net.beforePost.tx, 0]);
+  net.final = true;
+  net.gap = "4";
+  const view = async () => (await reopen().overview()).activity[0];
+  assert.equal((await view()).venuePayment.settled, false);
+  delete net.gap;
+  const settled = await view();
+  assert.deepEqual([settled.seq, settled.venuePayment.settled, net.finalReads], ["4", true, 2]);
+  await view();
+  assert.deepEqual([net.finalReads, net.signs, net.posts], [2, 1, 1]);
+});
+
 for (const book of [
   { open: true, ask: false, cost: 100_000_030n, amount: 0n },
   { ask: true, cost: 0n, amount: 25_000_001n },
