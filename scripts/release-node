@@ -27,13 +27,18 @@ mkdir -p "$WORK/src" "$out"
 git archive "$rev" | tar -xf - -C "$WORK/src"
 echo "$rev" > "$WORK/commit"
 ( cd "$WORK/src" && bash scripts/emit-all --run solana-squared-node )
-docker build -q -t solana-squared-release - <<'D' > /dev/null
+# The program proves on a graphics card it finds (`vulkan`), with shaders compiled by the glslang release that dsig-vulkan pins: its tag, built in the image, for the boxes' binaries want a newer glibc.
+glslang=$(sed -n 's/^Glslang Version: [0-9]*://p' "$WORK/src/dsig-v2/crates/dsig-vulkan/shaders/GLSLANG_VERSION")
+[ -n "$glslang" ] || { echo "no glslang release in dsig-vulkan/shaders/GLSLANG_VERSION" >&2; exit 1; }
+docker build -q -t "solana-squared-release:glslang-$glslang" --build-arg GLSLANG="$glslang" - <<'D' > /dev/null
 FROM debian:12
+ARG GLSLANG
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config ca-certificates git python3 cmake
+RUN git clone -q --depth 1 --branch "$GLSLANG" https://github.com/KhronosGroup/glslang /opt/glslang && cmake -S /opt/glslang -B /opt/glslang/build -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF > /dev/null && cmake --build /opt/glslang/build -j 8 --target glslang-standalone > /dev/null
 D
-docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/usr/bin:/bin" -e CARGO_TARGET_DIR="$WORK/target" -e SSQ_COMMIT="$rev" \
-  -v "$HOME/.cargo:$HOME/.cargo" -v "$HOME/.rustup:$HOME/.rustup:ro" -v "$HOME/.elan:$HOME/.elan:ro" -v "$WORK:$WORK" -w "$WORK/src" solana-squared-release \
-  cargo build --release --locked -j "${JOBS:-8}" -p solana-squared-node --bin solana-squared
+docker run --rm --user "$(id -u):$(id -g)" -e HOME="$HOME" -e PATH="$HOME/.elan/bin:$HOME/.cargo/bin:/usr/bin:/bin" -e CARGO_TARGET_DIR="$WORK/target" -e SSQ_COMMIT="$rev" -e GLSLANG=/opt/glslang/build/StandAlone/glslang \
+  -v "$HOME/.cargo:$HOME/.cargo" -v "$HOME/.rustup:$HOME/.rustup:ro" -v "$HOME/.elan:$HOME/.elan:ro" -v "$WORK:$WORK" -w "$WORK/src" "solana-squared-release:glslang-$glslang" \
+  cargo build --release --locked -j "${JOBS:-8}" -p solana-squared-node --bin solana-squared --features vulkan
 name=solana-squared-${rev:0:9}-linux-x86_64
 rm -rf "${WORK:?}/$name" && mkdir -p "$WORK/$name/rooms"
 cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
@@ -64,6 +69,10 @@ For a prover or sequencer, keep all the files together and run this first
 from the directory containing the program.
 
     export SSQ_L1_DIR="\$PWD/rooms"
+
+A prover proves on a graphics card of its own (not an integrated one) that
+the system's Vulkan loader (libvulkan.so.1) and the card's driver open, and
+on the processor where there is none. SOLANA_SQUARED_GPU=0 keeps it off.
 
 The custody: and custody-span: pins in network.toml select different
 circuits under rooms/custody. Keep the span book beside rooms. The prover
