@@ -709,7 +709,7 @@ class Crowded(unittest.TestCase):
             self.assertFalse(check.crowded(5, load=200, cpus=48))
 
 
-class SparePool(unittest.TestCase):
+class Order(unittest.TestCase):
     def make(self, key, kind="heavy", age=None, crate="c", feature="-", env="-", target="lib"):
         j = I.row(f"{key}\t{crate}\t{target}\t{feature}\texample\t{kind}\t{env}\t--exact", key)
         j.update(exes=["exe"], sha="sha", dir=".", name=crate, own=key + "-one", tree="tree", commit="c", batch="b")
@@ -718,106 +718,20 @@ class SparePool(unittest.TestCase):
             x.update(ranat=age, status="green")
         return x
 
-    def test_first_never_run_then_oldest_not_already_taken(self):
-        gates = dict(new=self.make("new", age=20), old=self.make("old", "light", 10), first=self.make("first"))
-        with patch.dict(I.S, gates=gates, need={}), patch.object(I, "RUNNING", set()):
-            self.assertEqual(I.spare_pick({}, 100)["id"], "first")
-            I.RUNNING.add("first-other")
-            self.assertEqual(I.spare_pick({}, 100)["id"], "old")
-            self.assertEqual(I.spare_pick({"old": 101}, 100)["id"], "new")
-            self.assertEqual(I.spare_pick({"old": 99}, 100)["id"], "old")
-
     def test_stale_red_first_in_each_queue_and_no_pointless_repeat(self):
         fail = self.make("fail", age=50) | dict(status="red", commit="previous", exe="sha")
         new = self.make("new")
         old = self.make("old", age=2)
         jobs = [old, new, fail]
         gates = {x["queued"]["id"]: x for x in jobs}
-        with patch.dict(I.S, gates=gates, need={}), patch.object(I, "RUNNING", set()):
-            self.assertEqual(I.spare_pick({}, 100)["id"], "fail")
+        with patch.dict(I.S, gates=gates, need={}):
             self.assertEqual(sorted(jobs, key=I.slow_order), [fail, new, old])
             self.assertEqual(sorted(jobs, key=lambda x: I.light_order([x["queued"]], "c")), [fail, new, old])
             self.assertTrue(I.needs_run(fail["queued"], fail, "c"))
             fail["commit"] = "c"
             self.assertFalse(I.needs_run(fail["queued"], fail, "c"))
             self.assertTrue(I.needs_run(fail["queued"] | dict(sha="changed"), fail, "c"))
-            self.assertEqual(I.spare_pick({}, 100)["id"], "new")
             self.assertEqual(sorted(jobs, key=I.slow_order), [new, old, fail])
-
-    def test_large_lease_only_for_portable_gates_within_budget(self):
-        for gb in (48, 60, 100, 160):
-            gate = self.make("large", env=f"GATE_GB={gb}")
-            self.assertFalse(I.spare_candidate(gate, 0))
-            self.assertTrue(I.spare_candidate(gate, 0, 160))
-            self.assertFalse(I.spare_candidate(gate, 160 * 1024 + 1, 160))
-        gate = self.make("image", env="X=/home/hbox/lanes/dww-integ/sbf/current/test.so GATE_GB=48")
-        self.assertTrue(I.spare_candidate(gate, 0, 160))
-        for path in ("/tank/tool", "/home/hbox/lanes/dww-integ/sbf/current/../test.so"):
-            self.assertFalse(I.spare_candidate(self.make("external", env=f"X={path}"), 0, 160))
-
-    def test_large_worker_has_one_writer_and_prefers_the_heavy_queue(self):
-        import integrator_spare as W
-        import io
-        import sys
-        for root in W.ROOTS.values():
-            self.assertTrue(W.accepts("dregg-burst-7", root))
-        self.assertFalse(W.accepts("dregg-burst-7", "/other"))
-        self.assertFalse(W.accepts("dregg-burst-3", W.ROOTS["dregg-burst-1"]))
-        with tempfile.TemporaryDirectory() as d, patch.object(W, "BASE", Path(d)), \
-                patch.object(sys, "stdin"), patch.object(sys, "stdout", new_callable=io.StringIO) as out:
-            with (Path(d) / "writer").open("a") as lock:
-                W.fcntl.flock(lock, W.fcntl.LOCK_EX)
-                W.claim(True)
-            W.claim(False)
-            self.assertFalse(out.getvalue())
-            W.claim(True)
-            self.assertEqual(out.getvalue(), "ready\n")
-            with patch.object(W.time, "time", return_value=time.time() + 30):
-                W.claim(False)
-            self.assertEqual(out.getvalue(), "ready\nready\n")
-
-    def test_machine_specific_and_command_gates_stay_home(self):
-        for k in [dict(crate="path:a"), dict(crate="tree:a"), dict(crate="dark-fhe-active"),
-                  dict(feature="vulkan"), dict(env="X=/tmp/foo"), dict(env="GATE_GB=33"),
-                  dict(env="DSIG_VULKAN_REQUIRE_GPU=1"), dict(target="browser")]:
-            self.assertFalse(I.spare_candidate(self.make("a", **k), 0), k)
-        self.assertFalse(I.spare_candidate(self.make("directory-l1-proof"), 0))
-        x = self.make("a")
-        self.assertFalse(I.spare_candidate(x, 33000))
-        x["queued"]["cmd"] = "cargo test"
-        self.assertFalse(I.spare_candidate(x, 0))
-
-    def test_both_queues_and_running_load_limit(self):
-        import integrator_spare as W
-        with tempfile.TemporaryDirectory() as d, patch.object(W, "SLOTS", Path(d)), \
-                patch.object(W.os, "getloadavg", return_value=(45, 1, 1)):
-            for q in ("q", "qk"):
-                (Path(d) / q).mkdir()
-            self.assertEqual(W.pressure(True), "load")
-            for q in ("q", "qk"):
-                p = Path(d) / q / "ticket"
-                p.touch()
-                self.assertEqual(W.pressure(True), "pool queue")
-                p.unlink()
-
-    def test_interrupt_releases_job_without_publishing_a_failure(self):
-        x = self.make("first")
-        with tempfile.TemporaryDirectory() as d, patch.dict(I.S, gates={"first": x}, runs={}, need={}), \
-                patch.multiple(I, LOOP=Path(d), NEXT=Path(d) / "next", RUNNING={"other"}, AWAY_OWN={}), \
-                patch.object(I, "save"), patch.object(I, "log"), patch.object(I, "doing"), \
-                patch.object(I.Spare, "call", return_value=({"tree": "tree"}, b"")), patch.object(I.Spare, "send"), \
-                patch.object(I, "file_sha", return_value="file"), patch.object(I.time, "sleep", side_effect=StopIteration), \
-                patch.object(I, "run_gate", side_effect=I.Lost("pool queue")) as run:
-            x["queued"]["sha"] = I.sha("file")
-            (Path(d) / "spare.json").write_text(json.dumps(dict(ssh="worker", until=time.time() + 100)))
-            with self.assertRaises(StopIteration):
-                I.spare_loop()
-            run.assert_called_once()
-            self.assertEqual(I.RUNNING, {"other"})
-            self.assertEqual(I.AWAY_OWN, {})
-            self.assertNotIn("now", I.S["runs"]["first"])
-            self.assertTrue(x["queued"])
-            self.assertEqual(x["status"], "never-run")
 
 
 class Shares(unittest.TestCase):

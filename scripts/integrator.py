@@ -94,7 +94,7 @@ HEAVY_BINS = ROOT / "heavy-bins"
 TREES = ROOT / "trees"                               # a batch's tree for each batch that a queued gate is of
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
-LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 11 if LIGHT_BOX else 4, 300, 240 if LIGHT_PART else 1500      # one gate's limit; of one executable for all its gates
+LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 8 if LIGHT_BOX else 4, 300, 240 if LIGHT_PART else 1500      # one gate's limit; of one executable for all its gates
 LIGHT_CAP_GB, GPU_CAP_GB = 16, 48
 MEM_SUM = 5 if FORGE else LIGHT_CAP_GB if LIGHT_BOX else 100 if BOX else GPU_CAP_GB                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
 ASKED_GB = 10                                        # and a lane's request, which nothing else can run
@@ -109,7 +109,7 @@ FORGE_HAS_GB = 13                                    # what it has when nothing 
                                                      # and until 2026-12-24 every one that had passed 3 GB did: it stood in line until its batch was over
 LAG_S = 9000                 # an emission takes 50 minutes when all of it is made anew. At 2,700 s its artifacts were given up on just before they came: 534 gates red for files that nobody had made yet (2026-12-28)
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
-BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 24) if LIGHT_BOX else ("64G", 20) if BOX else ("48G", 14)
+BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 16) if LIGHT_BOX else ("64G", 16) if BOX else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
 HEAVY_GUESS, HEAVY_S = 9000, 90 * 60                 # MiB of a heavy gate that has not run
 WIDE_S = 1200 if BOX else 3600                                    # hbox starts a batch this often while heavy gates wait
@@ -1840,7 +1840,7 @@ def to_away(*a):
         raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
 
 
-def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None, tree=None, spare=None):
+def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None, tree=None):
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
            "CARGO_TARGET_DIR": str(GATE / "target")} | sbf_env(sbf)
@@ -1860,9 +1860,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         cmd = view.inside(cmd, src / g["dir"], shared)
     if tree and not on:
         cmd = enter(tree, cmd, src / g["dir"], shared)
-    if spare:
-        rc, s, pk, oom = spare.execute(g, env, cmd, limit, lg)
-    elif on:                                         # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
+    if on:                                           # a directory of AWAY_AT/run with the executables and Solana programs. A mount shows all at the paths of this machine
         # Each has a network of its own, loopback alone: two gates of the node's process tests took one port, and one was red for that.
         alias = f"--bind {AWAY_AT}/trees/{tree.name}/src /w/dww " if shared else ""
         go = (f"exec bwrap --unshare-pid --unshare-net --dev-bind / / --proc /proc --tmpfs /home --bind /home/ember /home/ember --dir {GATE} {alias}--bind {AWAY_AT}/trees/{tree.name}/src {GATE}/src --bind {AWAY_AT}/trees/{tree.name}/debug {GATE}/target/debug --bind {AWAY_AT}/run {HEAVY_BINS} "
@@ -3028,167 +3026,6 @@ def says(line, guess):
     return int(m[1]) * 1024 if m else guess
 
 
-# Temporary workers. The extra lease on the large worker is shared by both roles.
-def spare_candidate(x, need, cap=32):
-    j = x.get("queued")
-    if not j or not j.get("exes") or j.get("cmd") or j.get("request") or every_batch(j):
-        return False
-    g = row(j["line"], j["id"])
-    # run_gate rewrites these to the snapshot in job/sbf. All other absolute paths stay home.
-    g["env"] = re.sub(r"=/home/(?:ember/mdpool|hbox/lanes)/dww-integ/sbf/current/[-.\w]+\.so(?=\s|$)", "=snapshot", g["env"])
-    return (g["class"] in ("heavy", "light") and plain_heavy(g | {"class": "heavy"})
-            and g["crate"] not in NEEDS_A_USER and "/tank/" not in g["line"]
-            and max(need, x.get("peak") or 0, says(g["env"], 0)) <= cap * 1024)
-
-
-def spare_pick(retry, now, cap=32):
-    """Called under LOCK. A job whose older executable is in use stays put."""
-    ready = [(*slow_order(x), k)
-             for k, x in S["gates"].items() if x.get("queued") and retry.get(k, 0) <= now
-             and not any(r.startswith(k + "-") for r in RUNNING) and spare_candidate(x, S["need"].get(k, 0), cap)]
-    return S["gates"][min(ready)[-1]]["queued"] if ready else None
-
-
-class Spare:
-    def __init__(self, box, host):
-        self.name = f"dregg-burst-{box}"
-        self.at = f"/srv/ws/dww/lanes/integ-spare-{box}/.lb/spare"
-        self.host = host
-        self.shared = box == 7
-        self.cap = 160 if self.shared else 32
-        self.ssh = (["sudo", "-n"] if BOX else []) + [
-            "ssh", "-i", "/root/.ssh/pool", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-            "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
-
-        if self.shared and (LOOP / "spare7.hosts").is_file():
-            self.ssh += ["-o", f"UserKnownHostsFile={LOOP / 'spare7.hosts'}"]
-
-    @contextlib.contextmanager
-    def claim(self):
-        """One SSH session holds the writer lock across probe, transfers and execution."""
-        if not self.shared:
-            yield
-            return
-        role = "primary" if BOX else "fallback"
-        with subprocess.Popen([*self.ssh, self.host, "python3", "-I", f"{self.at}/worker.py", role],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as writer:
-            try:
-                if writer.stdout.readline() != b"ready\n":
-                    raise Lost("worker reserved or unavailable")
-                yield
-            finally:
-                writer.stdin.close()
-
-    def call(self, data, timeout=20):
-        r = subprocess.run([*self.ssh, self.host, "python3", "-I", f"{self.at}/worker.py", "relay"],
-                           input=json.dumps(data).encode(), capture_output=True, timeout=timeout)
-        head, sep, out = r.stdout.partition(b"\n")
-        if r.returncode or not sep:
-            raise Lost(f"no reply from {self.name} {r.stderr[-200:]!r}")
-        answer = json.loads(head)
-        if answer.get("retry"):
-            raise Lost(answer["retry"])
-        return answer, out
-
-    def send(self, tree, j, previous):
-        # The mirror is private to this worker. --delete keeps the files
-        # visible to a gate exactly those in the batch, including removals.
-        def sync(args, target):
-            r = subprocess.run(["rsync", "-azc", "--no-owner", "--no-group", "--timeout=90",
-                                "--compress-choice=zstd", "--compress-level=1", "-e", shlex.join(self.ssh),
-                                *args, f"{self.host}:{self.at}/{target}"], capture_output=True, timeout=600)
-            if r.returncode:
-                raise Lost(f"snapshot transfer failed {r.returncode}: {r.stderr[-180:]!r}")
-
-        if previous != tree.name:
-            for part in ("src", "debug"):
-                sync(["--delete", f"{tree / part}/"], f"{part}/")
-            sync(["--update", ROOT / "admissions"], "")
-        sync(["--delete", f"{HEAVY_BINS / j['own']}/"], "job/")
-
-    def execute(self, j, env, cmd, limit, lg):
-        answer, out = self.call(dict(root=str(ROOT), own=j["own"], tree=j["tree"], shared=j.get("shared_rust"),
-                                     exes=[Path(x).name for x in j["exes"]], bins=j.get("bins") or j["sha"],
-                                     env=env, cmd=cmd, limit=limit), timeout=limit + 60)
-        lg.write_bytes(out)
-        if answer["rc"] == 0 and not re.search(rb"^test result: ok\. [1-9]\d* passed", out, re.M):
-            raise Lost("missing test summary")
-        return answer["rc"], answer["secs"], answer["peak"], False
-
-
-def spare_loop(shared=False):
-    who = "spare7" if shared else "spare"
-    config = LOOP / f"{who}.json"
-    if not config.is_file():
-        return
-    opts = json.loads(config.read_text())
-    dest = Spare(7 if shared else 3 if BOX else 1, opts["ssh"])
-    retry = {}
-    while config.exists() and time.time() < opts["until"] and not NEXT.exists():
-        taken = None
-        pause = 10
-        lease = contextlib.ExitStack()
-        try:
-            with LOCK:
-                j = spare_pick(retry, time.time(), dest.cap)
-            if not j:
-                doing(who, f"{dest.name} idle")
-                time.sleep(20)
-                continue
-            lease.enter_context(dest.claim())
-            gid = j["id"]
-            need = max(S["need"].get(gid, 0), says(j["line"], 0), S["gates"].get(gid, {}).get("peak") or 0)
-            info, _ = dest.call({"probe": j["tree"], "root": str(ROOT), "need": need})
-            with LOCK:
-                if NEXT.exists() or j is not S["gates"].get(gid, {}).get("queued") or any(r.startswith(gid + "-") for r in RUNNING):
-                    continue
-                taken = j["own"]
-                RUNNING.add(taken)
-                AWAY_OWN[taken] = 0
-            here = HEAVY_BINS / taken
-            exes = [str(here / Path(x).name) for x in j["exes"]]
-            if sha("".join(map(file_sha, exes))) != (j.get("bins") or j["sha"]):
-                raise Lost("local binary changed")
-            doing(who, f"to {dest.name} {j['batch']} {j['line'].replace(chr(9), ' ')[:120]}")
-            dest.send(TREES / j["tree"], j, info["tree"])
-            if NEXT.exists() or not config.exists() or time.time() >= opts["until"]:
-                return
-            lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}-{dest.name}.log"
-            heavy = j["line"].split("\t")[5] == "heavy"
-            begins(gid, j["commit"], f"{dest.cap}G on {dest.name}")
-            log(f"spare start {dest.name} {gid} {j['tree']} {j['lane']} {j['crate']} {j['filters'][:100]}")
-            save()
-            res = run_gate(GATE / "src", j, exes, f"{dest.cap}G", HEAVY_S if heavy else HEAVY_S // 2, lg, who,
-                           8 if heavy else 4, here / "sbf", spare=dest)
-            # A machine-specific failure must be reproduced at home.
-            if res["status"] != "green":
-                raise Lost(f"{res['status']} on spare, retry at home {lg}")
-            with LOCK:
-                settled(gid, j, res | {"on": dest.name})
-                AWAY_OWN.pop(taken, None)
-                taken = None
-            log(f"spare green {dest.name} {gid} {j['tree']} {j['lane']} {j['crate']} {res['secs']}s {lg}")
-            pause = 0
-        except Exception as exc:
-            if taken:
-                retry[gid] = time.time() + (180 if str(exc) in ("pool queue", "load") else 3600)
-                log(f"spare retry {dest.name} {gid} {str(exc)[:300]}")
-            doing(who, f"{dest.name} waiting: {str(exc)[:120]}")
-        finally:
-            lease.close()
-            if taken:
-                with LOCK:
-                    AWAY_OWN.pop(taken, None)
-                    if taken in RUNNING:
-                        RUNNING.remove(taken)
-                        run = S["runs"].get(gid, {})
-                        attempt = run.pop("now", None)
-                        if attempt:
-                            run["cut"] = (run["cut"] + [[*attempt[:2], "returned from spare worker"]])[-20:]
-        time.sleep(pause)
-    doing(who, f"{dest.name} lease ended")
-
-
 def for_away(gid):
     """A slow gate that another machine can run: without the GPU and without data of hbox's /tank, of crates whose tests start no program but the
     workspace's own, which go there with the tree. Where the other machine is no larger than persvati, only what is of class heavy."""
@@ -3846,7 +3683,7 @@ def run():
         subprocess.run(["systemctl", "stop", SLICE], check=True)      # what the last loop left in it; this process is not in it
         # No MemoryHigh: over it, and without swap, the steps stand still with all they hold, and none of them ends (guard's comment). On
         # 2026-12-26 a build of 63 crates and two slow gates held 13.1 GB of 12 for an hour. The cap ends one, which then runs again with more.
-        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={'14G' if FORGE else '120G'}", "MemoryHigh=infinity", "MemorySwapMax=0", *(["CPUWeight=400"] if LIGHT_BOX else [])], check=True)
+        subprocess.run(["systemctl", "set-property", "--runtime", SLICE, f"MemoryMax={'14G' if FORGE else '96G'}", "MemoryHigh=infinity", "MemorySwapMax=0", *(["CPUWeight=400"] if LIGHT_BOX else [])], check=True)
     threading.Thread(target=tools, daemon=True).start()
     os.environ["PATH"] = f"{ROOT}/tools:" + ":".join(f"{os.environ['HOME']}/{p}" for p in (".cargo/bin", ".elan/bin", ".local/bin", ".foundry/bin",
                                   ".local/share/solana/install/active_release/bin")) + ":" + os.environ["PATH"]
@@ -3872,8 +3709,6 @@ def run():
         subprocess.run(["sudo", "-n", "choom", "-n", "-800", "-p", str(os.getpid())], capture_output=True)
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
-    if LIGHT_BOX or BOX:
-        loops.extend([(spare_loop, ()), (spare_loop, (True,))])
     if LIGHT_PART:
         threading.Thread(target=guard, daemon=True).start()
     for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] + [(slow_loop, (w, True)) for w in (("heavy", "heavy2") if LIGHT_BOX else ())] if LIGHT_PART else loops + [(slow_loop, (w, True)) for w in ("heavy", "heavy2")] if GPU \

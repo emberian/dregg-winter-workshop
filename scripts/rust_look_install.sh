@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 host=${1:?give one lb host}
-case "$host" in dregg-burst-[12357]) ;; *) echo "expected an lb pool host" >&2; exit 2;; esac
+case "$host" in dregg-burst-[12]) ;; *) echo "expected an lb pool host" >&2; exit 2;; esac
 COPYFILE_DISABLE=1 tar -cf - rust_look{,_pool}.py | ssh -o BatchMode=yes "$host" '
   set -eu
   export HOME=/root PATH=/root/.cargo/bin:$PATH
