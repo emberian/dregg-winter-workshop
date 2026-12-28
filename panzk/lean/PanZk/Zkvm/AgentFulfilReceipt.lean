@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.AgentFulfilPost
 import PanZk.Zkvm.AgentFulfilSigned
-import PanZk.Zkvm.AgentFulfilHttp
+import PanZk.Zkvm.AgentFulfilJson
 
 /-! # The paid call and its signers
 
@@ -9,8 +9,10 @@ The payout, deleted obligation and verified message all belong to one
 execution. The statement below hides its heap. The pins, server and
 template are those in the unique opened request. The session ID and both
 commitments are in the very message that the majority signed. The records
-open to an HTTP 200 response. Selecting a JSON answer is separate. The final implication identifies the post-state
-when an answer and its word commitment are supplied.
+open to an HTTP 200 response. Its body contains the bytes hashed into the
+letter, including the length prefix and the quota from the agent's terms.
+The scanner interval alone does not characterize lookup at the request's
+JSON path. The final implication uses a matching host answer.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
@@ -31,7 +33,7 @@ set_option maxHeartbeats 1800000
 
 /-- All signers verify the same bytes. Both the message and the ordered set
 of seats give the seat commitment in the paid request. -/
-def attestedFields (n t : Nat) (pins server template : Dg) : Prop :=
+def attestedFields (H : Comp) (Q : Asked) (room : Nat) (wordRoot : Dg) (n t : Nat) (pins server template : Dg) : Prop :=
   1 ≤ t ∧ t ≤ n ∧ n ≤ 4 ∧ n < 2 * t ∧
   ∃ (msg : List UInt8) (seat : Nat → List UInt8) (signers : List Nat),
     msg.length = 408 ∧ (∀ i < n, (seat i).length = 32) ∧
@@ -51,11 +53,12 @@ def attestedFields (n t : Nat) (pins server template : Dg) : Prop :=
       commitment responseDomain ((msg.drop 39).take 32) (records.map toU8) =
         some ((msg.drop 376).take 32) ∧
       appStream realPrimitives true secret 0 records = some plain ∧
-      readResponse plain = some resp ∧ resp.status = 200
+      readResponse plain = some resp ∧ resp.status = 200 ∧
+      LetterInterval H Q room wordRoot resp.body
 
-/-- The public receipt of the fulfilment leg. The selected answer is
-represented by its commitment. Recovering an actual step needs an answer
-from the host with that commitment. -/
+/-- The public receipt of the fulfilment leg. The captured interval opens
+the word commitment. Recovering an actual step needs the host to
+recognize the request and return words with that commitment. -/
 def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
     (post tx key : Dg) (gain amount slot : Word) : Prop :=
     ∃ (i : Nat) (d : Due) (ask : Ask) (header pins server template metadata path keeper salt wordRoot : Dg)
@@ -66,7 +69,7 @@ def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
       (∀ xs, ChainIn H Q Dg.zero xs → chain H xs = nar d.to → xs = blocks) ∧
       header.a = 0x2f5447412f515353#64 ∧ header.b = 9#64 ∧
       metadata.b = 1#64 ∧ 1 ≤ metadata.c.toNat ∧ metadata.c.toNat ≤ 8 ∧ metadata.d = 0#64 ∧
-      attestedFields header.c.toNat header.d.toNat pins server template ∧
+      attestedFields H Q T.words wordRoot header.c.toNat header.d.toNat pins server template ∧
       gain = BitVec.ofInt 64 (-((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
       amount = 0#64 ∧ key ≠ keeper ∧ tx = chain H [H salt Dg.zero, key, keeper] ∧
       ChainIn H Q Dg.zero old ∧ chain H old = s.dg H ∧
@@ -94,7 +97,7 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
   obtain ⟨d, ask, req, atDue, way, request, narrow, gainEq, zero, txEq, me,
     diff, _, _, slotEq, knownPost, postEq, removed⟩ := closing_of_run nb kt ft ks fit good hs hd he ok g where_
   obtain ⟨before, after, terms, _⟩ := statement_fields g where_
-  obtain ⟨_, _, knownOld, oldEq, _⟩ := prefix_of_run hs hd he ok
+  obtain ⟨askedT, termsEq, knownOld, oldEq, _⟩ := prefix_of_run hs hd he ok
   obtain ⟨_, letterIn, linked, appended⟩ := inbox_of_run hs hd he ok
   obtain ⟨lo, le, hi, maj, distinct, ⟨signers, nodup, count, signed⟩, pins, server, template⟩ :=
     entry_majority hp hs hd he ok
@@ -114,9 +117,16 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
     refine ⟨lo, le, hi, maj, arrBytes arena 128#64 408,
       fun i => arrBytes arena (154#64 + w64 (2 * i)) 32, signers, arrBytes_length ..,
       fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, field, server, template,
-      secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status⟩
+      secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status, ?_⟩
     · rw [len]; exact bounds.1
     · rw [len]; exact bounds.2
+    · have ht := chain_eq nb kt.whole askedT (terms.symm.trans termsEq.symm)
+      have installed : IsTerms H (termD mem) T := isTerms_of (List.cons.inj ht).2.symm
+      have size : (cellD mem (cT 1)).c.toNat = T.words := by
+        change (termD mem 1).c.toNat = T.words
+        rw [installed.b1, numD_c (by have := ft.words; omega)]
+      rw [← size]
+      exact entry_interval hs hd he ok resp parsed
   · rw [me, txEq, req.transaction]
   · have reqEq : nar d.to = cellD mem (cX 1) := request.trans req.digest
     rw [reqEq]
