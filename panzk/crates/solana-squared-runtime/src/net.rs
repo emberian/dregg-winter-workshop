@@ -2026,6 +2026,12 @@ impl Server {
                     Err(e) => bad(e),
                 };
             }
+            if let Some(n) = path.strip_prefix("/messages/") {
+                return match n.parse() {
+                    Ok(entry) => self.asked(RpcRequest::GetMessage { entry }).await,
+                    Err(_) => bad("an entry's number".into()),
+                };
+            }
             if let Some(key) = path.strip_prefix("/light/account/") {
                 return match root_of_hex(key) {
                     Ok(account_key) => self.asked(RpcRequest::GetAccountLightProof { account_key }).await,
@@ -2153,6 +2159,14 @@ impl Server {
         }
         match path {
             "/rpc" => self.rpc(body).await,
+            "/messages/check" => {
+                #[derive(serde::Deserialize)]
+                struct Asks { message_hex: String, #[serde(default)] lamports: u64 }
+                match serde_json::from_slice::<Asks>(&body) {
+                    Ok(a) => self.asked(RpcRequest::CheckMessage { message_hex: a.message_hex, lamports: a.lamports }).await,
+                    Err(e) => bad(e.to_string()),
+                }
+            }
             "/custody" => self.act(path, body, |b| Ok(MempoolAction::WalletAuthority { turn_hex: hex::encode(b) })).await,
             "/custody/port" | "/custody/port/prove" if !self.program_calls => bad("a wallet's port requires an L1 proof network with recursive roots".into()),
             "/praod/prepare" if !self.program_calls => bad("a payment floor requires an L1 proof network with recursive roots".into()),

@@ -719,6 +719,26 @@ impl Stretch {
         runs: &[PostedRun],
         claims: &[Claim],
     ) -> Result<Self, StepError> {
+        let roots = [first.acc.root(), first.done.root(), first.registry.root()];
+        let counters = [first.vault, first.fees, first.inbox, first.slot, first.bond_pool];
+        Self::build(chain, first.root(), roots, counters, |k| Some((first.get(k)?, first.open(k))), before, runs, claims)
+    }
+
+    /// The same advice on a worker that has only the initial state header
+    /// and the checked records for this batch. One stretch can use a subset.
+    #[cfg(feature = "sbpf-loader")]
+    pub fn from_programs(
+        first: &super::program_witness::Programs, before: Root, runs: &[PostedRun], claims: &[Claim],
+    ) -> Result<Self, StepError> {
+        Self::build(first.chain(), first.root(), first.roots(), first.counters(),
+            |k| first.get(k).map(|(a, path)| (a, path.clone())), before, runs, claims)
+    }
+
+    fn build<'a>(
+        chain: &Chain, first: Root, [acc, done, registry]: [Root; 3], [vault, fees, inbox, slot, bond]: [u64; 5],
+        lookup: impl Fn(&Root) -> Option<(&'a Kept, super::settle::Opening)>,
+        before: Root, runs: &[PostedRun], claims: &[Claim],
+    ) -> Result<Self, StepError> {
         if !(1..=64).contains(&runs.len()) || claims.len() != runs.len() {
             return Err(StepError::Shape("need 1..64 runs and one claim per run"));
         }
@@ -732,9 +752,9 @@ impl Stretch {
         arena.extend(words(step_book().book_digest()));
         assert_eq!(arena.len(), 22);
         arena.resize(32, 0);
-        arena.extend([first.root(), first.done.root(), first.registry.root()].as_flattened());
-        arena.extend([first.fees, first.inbox, first.vault, first.slot, first.bond_pool, 0]);
-        arena.extend(first.acc.root());
+        arena.extend([first, done, registry].as_flattened());
+        arena.extend([fees, inbox, vault, slot, bond, 0]);
+        arena.extend(acc);
         arena.extend([runs[0].region(), 0]);
         let image = |(key, program): &(Address, Program)| {
             let e = ProgramEntry::of(program);
@@ -751,17 +771,17 @@ impl Stretch {
         let mut table = Vec::new();
         for k in &later {
             let program = chain.programs.deployed.iter().find(|p| dg(&p.0) == *k).ok_or(StepError::Shape("a deployed program that the chain has not"))?;
-            let Some(Kept::Vk(v)) = first.get(k) else {
+            let Some((a @ Kept::Vk(v), path)) = lookup(k) else {
                 return Err(StepError::Shape("a program that was not deployed when the batch began"));
             };
             if short(&v.vk) != dsig_solana_wire::deployed::vk() || v.floor.is_some() || short(&v.commitment) != short(&ProgramEntry::of(&program.1).digest(&[0; 32])) {
                 return Err(StepError::Shape("the ledger has another program at that address"));
             }
-            let record = record(k, &Kept::Vk(v.clone())).ok_or(StepError::Shape("an account"))?;
-            let way = first.acc.way(k);
-            let sibs = put(&mut arena, way.trees.iter().rev().flat_map(|t| t.as_flattened().iter().copied()).collect::<Vec<_>>());
+            let record = record(k, a).ok_or(StepError::Shape("an account"))?;
+            // Ledger::open already stores the last tree first.
+            let sibs = put(&mut arena, path.siblings.iter().flat_map(|t| t.as_flattened().iter().copied()).collect::<Vec<_>>());
             let at = put(&mut arena, image(program));
-            table.extend([at, sibs, record[2][1], way.trees.len() as u64]);
+            table.extend([at, sibs, record[2][1], path.siblings.len() as u64]);
             table.extend(record[5]);
         }
         let table = put(&mut arena, table);
@@ -809,7 +829,7 @@ impl Stretch {
         arena.resize(arena.len() + 40, 0);
         Ok(Self {
             instance,
-            first: first.root(),
+            first,
             before,
             after,
             count,

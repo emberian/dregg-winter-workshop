@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Proofs of the Solana programs that a batch ran.
+//!
+//! A message for the ledger is an entry of the vault's inbox, whose signer Solana checked. A node that
+//! makes a batch runs it, and asks first whether the run has a proof ([`provable`]): a batch with a run
+//! that nobody can prove would never settle, and no batch after it.
+//!
+//! The prover gets the message and the accounts as they were ([`Span`]). It has the programs from its own
+//! manifest and checked openings at each batch boundary. It runs each message again, and stops where the run is not the claim of the batch. Then it
+//! proves the batch, the runs, and that the batch's claims are those runs, and makes the last proof of it.
+
+use std::sync::OnceLock;
+
+use dsig_solana_wire::bridge_vault::message_signers;
+use panzk_zkvm::sem_vm::SemTileCounts;
+use panzk_zkvm::solana_slot::account_proof::AccountInfoSnapshot;
+use panzk_zkvm::solana_slot::partial_zk::SYSTEM_PROGRAM_ID;
+use panzk_zkvm::solana_squared::evidence::{Aside, Chain, SolanaProof, ledger_accounts};
+use panzk_zkvm::solana_squared::step::{Ledger, claims::Claim};
+use panzk_zkvm::solana_squared::step::sbpf_closing::mixed::Evidence;
+use panzk_zkvm::solana_squared::step::sbpf_evidence_book::{self, PostedRun};
+
+use serde_json::{Value, json};
+
+use super::{Common, why};
+
+fn evidence<'a>(chain: &'a Chain, first: &'a Ledger) -> Evidence<'a> {
+    static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
+    Evidence { chain, first, program: sbpf_evidence_book::sbpf_evidence_book(), room: ROOM.get_or_init(sbpf_evidence_book::room) }
+}
+
+/// Run the message of `p` again as its proof will have it.
+fn run_again(chain: &Chain, p: &SolanaProof) -> Result<PostedRun, String> {
+    if !p.signatures.is_empty() {
+        return Err("a message with signatures of its own: it goes through the vault's inbox, where Solana checks who signs".into());
+    }
+    PostedRun::reexecute(chain, &p.message, &p.before, &p.aside)
+}
+
+/// Whether the run that `p` is of has a proof that the vault takes.
+pub(crate) fn provable(chain: &Chain, first: &Ledger, p: &SolanaProof, slot: u64) -> Result<(), String> {
+    evidence(chain, first).provable(&run_again(chain, p)?, slot).map_err(why)
+}
+
+/// What the message would do with `lamports` that come with it, if it were the next entry of the queue. Whoever is about to send one asks this first: one that has
+/// no proof is not taken in, and those behind it wait.
+pub(super) fn checked(c: &Common, message: &[u8], lamports: u64) -> Result<Value, String> {
+    if !c.env.proves_claims() {
+        return Err("this network runs no Solana programs".into());
+    }
+    let (chain, s) = (c.env.solana.as_ref().ok_or("no Solana configuration")?, c.state());
+    let Some([payer]) = message_signers(message) else { return Err("a message is of one signer, who pays for it".into()) };
+    let (mut before, mut aside) = (Vec::new(), Aside::default());
+    for k in ledger_accounts(chain, message, &[])? {
+        let mut a = s.image(&s.ledger, &k)?;
+        if k == *payer {
+            let a = a.get_or_insert(AccountInfoSnapshot { pubkey: k, lamports: 0, owner: SYSTEM_PROGRAM_ID, executable: false, data: vec![] });
+            a.lamports = a.lamports.checked_add(lamports).ok_or("an amount")?;
+        }
+        before.extend(a);
+        aside.marks.extend(s.svm.get(&k).map(|h| (k, h.mark)));
+    }
+    let run = PostedRun::reexecute(chain, message, &before, &aside)?;
+    if s.ledger.is_done(&run.transaction().digest()) {
+        return Err("this message has run already: another number in it makes another".into());
+    }
+    evidence(chain, &s.ledger).provable(&run, s.ledger.slot + 1).map_err(|e| format!("nobody can prove this run: {e:?}"))?;
+    let after = |a: &AccountInfoSnapshot| json!({ "address": hex::encode(a.pubkey), "owner": hex::encode(a.owner), "lamports": a.lamports, "data_hex": hex::encode(&a.data) });
+    Ok(json!({ "units": run.io().map_or(dsig_solana_wire::crossing::SYSTEM_UNITS, |io| io.cu_used), "fee": run.transaction().fee, "accounts": run.after().iter().map(after).collect::<Vec<_>>() }))
+}
+
+/// Where entry number `entry` of the vault's queue is.
+pub(super) fn entry(c: &Common, entry: u64) -> Result<Value, String> {
+    let l = c.l1.as_ref().ok_or("this node has not seen L1 yet")?;
+    if entry >= l.deposits_total_count {
+        return Err(format!("the vault's queue has no entry {entry} yet"));
+    }
+    let taken = c.state().ledger.inbox;
+    // A batch that Solana has settled is settled, whatever this node has of it.
+    let status = if entry < l.inbox { "settled" } else if entry < taken { "in a batch" } else { "waiting" };
+    Ok(json!({ "entry": entry, "status": status, "settled_through": l.inbox, "taken_through": taken.max(l.inbox), "frozen": l.frozen }))
+}
+
+/// The execution that shows `claim`, or that it is another than the claim's.
+#[cfg(any(feature = "last-proof", test))]
+fn shows(chain: &Chain, claim: &Claim, p: &SolanaProof) -> Result<PostedRun, String> {
+    let Claim::Evidence { slot, .. } = claim else { return Err("an execution for a claim that is none".into()) };
+    let run = run_again(chain, p)?;
+    if run.claim(*slot) != *claim {
+        return Err("the program does not do what the batch says it did".into());
+    }
+    Ok(run)
+}
+
+#[cfg(feature = "last-proof")]
+pub use span::Span;
+#[cfg(feature = "last-proof")]
+pub(super) use span::{check_prover, job, prove};
+
+#[cfg(feature = "last-proof")]
+mod span {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use panzk_zkvm::solana_squared::evidence::Proof;
+    use panzk_zkvm::solana_squared::solana_key;
+    use panzk_zkvm::solana_squared::step::approval::Approval;
+    use panzk_zkvm::solana_squared::step::closed::Opening;
+    use panzk_zkvm::solana_squared::step::closed::custody_span::{CustodySpan, SPAN_OPENING, custody_span_room, fold_children};
+    use panzk_zkvm::solana_squared::step::fold::Child;
+    use panzk_zkvm::solana_squared::step::sbpf_closing::mixed::close_checked;
+    use panzk_zkvm::solana_squared::step::program_witness::{self, Programs, Witness};
+    use panzk_zkvm::solana_squared::step::{ProvingTape, Root, Signature};
+    use serde::{Deserialize, Serialize};
+
+    use super::super::{SPAN_ROOM, prove_span, sem_vm_dir, tree_keys};
+    use super::*;
+    use crate::book::{Assembled, DeskState, deployments::Deployments};
+    use crate::config::NetworkManifest;
+    use crate::l1::L1DepositWire;
+    use crate::l1::clean::Frame;
+    use crate::l1::CustodySpanProver;
+    use crate::l1::last_proof::LastProof;
+    use crate::quorum_seat::Settlement;
+    use crate::wire;
+
+    /// A batch of a span: its tape, and for each claim, in order, the message that ran and what it ran on.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Part {
+        tape_hex: String,
+        runs_hex: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        programs: Vec<Program>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Program {
+        key: Root,
+        account_hex: String,
+        opening_hex: String,
+        elf_hex: String,
+    }
+
+    impl Program {
+        fn decode(&self) -> Result<Witness, String> {
+            if self.elf_hex.len() > 2 * panzk_zkvm::solana_squared::deployed::MOST_ELF {
+                return Err("oversized deployed program".into());
+            }
+            Ok(Witness {
+                key: self.key,
+                account: hex::decode(&self.account_hex).map_err(why)?,
+                opening: hex::decode(&self.opening_hex).map_err(why)?,
+                elf: hex::decode(&self.elf_hex).map_err(why)?,
+            })
+        }
+    }
+
+    impl Part {
+        fn new(genesis: &Chain, ledger: &Ledger, files: &Deployments, tape: &ProvingTape, proofs: &[Proof]) -> Result<Self, String> {
+            let programs = program_witness::collect(genesis, ledger, tape, proofs, |k| files.get(k).map(|p| p.elf.as_slice()))?;
+            let runs_hex = proofs.iter().map(|p| wire::encode_claim_proof(p).map(hex::encode)).collect::<Result<_, _>>()?;
+            Ok(Self {
+                tape_hex: hex::encode(wire::encode_proving_tape(tape)),
+                runs_hex,
+                programs: programs.into_iter().map(|w| Program {
+                    key: w.key, account_hex: hex::encode(w.account), opening_hex: hex::encode(w.opening), elf_hex: hex::encode(w.elf),
+                }).collect(),
+            })
+        }
+    }
+
+    /// One place of the committee that signed, or did not.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Seat {
+        key: Root,
+        signature_hex: Option<String>,
+    }
+
+    /// What a prover needs for the last proof of consecutive batches, beside the statement. Nothing of it is
+    /// believed. Programs come from the local manifest or open under that batch's initial
+    /// root. The runs are made again, and the statement
+    /// that comes of all this is compared with the one to be settled.
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct Span {
+        batches: Vec<Part>,
+        entries: Vec<L1DepositWire>,
+        /// The inbox's chain before the first entry.
+        before: [u8; 32],
+        reference_slot: u64,
+        rotation: [u8; 32],
+        data: [u8; 32],
+        threshold: u64,
+        nonce: u64,
+        seats: Vec<Seat>,
+        /// Set from the prover's own manifest when it takes the job.
+        #[serde(skip)]
+        chain: Option<Chain>,
+    }
+
+    pub(in crate::core) fn job(genesis: &Chain, first: &DeskState, batches: &[&Assembled], entries: &[L1DepositWire], before: [u8; 32], (s, approval): (&Settlement, Approval)) -> Result<Span, String> {
+        // A program installed by a batch can first be opened by the next one.
+        let starts = std::iter::once(first).chain(batches.iter().map(|a| &a.after));
+        let parts = batches.iter().zip(starts).map(|(a, s)| Part::new(genesis, &s.ledger, &s.programs, &a.tape, &a.proofs));
+        Ok(Span {
+            batches: parts.collect::<Result<_, _>>()?,
+            entries: entries.to_vec(),
+            before,
+            reference_slot: s.statement.l1_ref_slot,
+            rotation: s.statement.next_committee_or_enc_update,
+            data: s.data,
+            threshold: approval.threshold,
+            nonce: approval.nonce,
+            seats: approval.members.iter().map(|(key, by)| Seat { key: *key, signature_hex: by.as_ref().map(|s| hex::encode(s.to_bytes())) }).collect(),
+            chain: None,
+        })
+    }
+
+    impl Span {
+        /// Keep the local genesis manifest unchanged across all parts.
+        pub(in crate::core) fn at(&mut self, m: &NetworkManifest) -> Result<(), String> {
+            self.chain = Some(m.solana_chain()?.ok_or("this network's ledger has no Solana configuration")?);
+            Ok(())
+        }
+
+        fn chain(&self) -> Result<&Chain, String> {
+            self.chain.as_ref().ok_or_else(|| "a job without this node's own programs".into())
+        }
+
+        fn approval(&self) -> Result<Approval, String> {
+            let seat = |s: &Seat| {
+                let by = s.signature_hex.as_ref().map(|h| Signature::from_bytes(&hex::decode(h).map_err(why)?).ok_or_else(|| "not a one-time signature".to_string())).transpose()?;
+                Ok((s.key, by))
+            };
+            Ok(Approval { threshold: self.threshold, members: self.seats.iter().map(seat).collect::<Result<_, String>>()?, nonce: self.nonce })
+        }
+
+        /// The batches, and all their runs made again.
+        pub(in crate::core) fn again(&self, inst: &Root) -> Result<Vec<(ProvingTape, Programs, Vec<(usize, PostedRun)>)>, String> {
+            self.batches.iter().map(|p| {
+                let tape = wire::decode_proving_tape(&hex::decode(&p.tape_hex).map_err(why)?).ok_or("not a tape")?;
+                let (programs, runs) = Self::runs(self.chain()?, &tape, p, inst)?;
+                Ok((tape, programs, runs))
+            }).collect()
+        }
+
+        /// Make the runs of one batch again, each for the claim at its place.
+        fn runs(genesis: &Chain, tape: &ProvingTape, part: &Part, inst: &Root) -> Result<(Programs, Vec<(usize, PostedRun)>), String> {
+            if tape.inst != *inst || part.runs_hex.len() != tape.claims.len() {
+                return Err("a batch of another ledger, or a claim that nothing shows".into());
+            }
+            let proofs = part.runs_hex.iter().map(|p| {
+                wire::decode_claim_proof(&hex::decode(p).map_err(why)?).ok_or_else(|| "not what shows a claim".to_string())
+            }).collect::<Result<Vec<_>, String>>()?;
+            let witnesses = part.programs.iter().map(Program::decode).collect::<Result<Vec<_>, _>>()?;
+            let programs = program_witness::check(genesis, tape, &proofs, &witnesses)?;
+            let runs = tape.claims.iter().zip(&proofs).enumerate().map(|(i, (claim, p))| {
+                let Proof::Solana(p) = p else { return Err(format!("claim {i}: no execution of a program shows it")) };
+                Ok((i, shows(programs.chain(), claim, p).map_err(|e| format!("claim {i}: {e}"))?))
+            }).collect::<Result<_, String>>()?;
+            Ok((programs, runs))
+        }
+
+        /// The proof of one batch, with none of its claims left.
+        fn child(tape: &ProvingTape, part: &Part, programs: &Programs, runs: &[(usize, PostedRun)], inst: &Root, gpu: bool) -> Result<Child, String> {
+            let step = prove_span(tape, SPAN_ROOM, &[], gpu)?;
+            if runs.is_empty() {
+                return Ok(step);
+            }
+            // These proofs hide nothing: the seed is of what they prove, so that a prover that lost them makes the same again.
+            let of = blake3::hash(part.tape_hex.as_bytes());
+            let mut n = 0u64;
+            let entropy = || {
+                n += 1;
+                *blake3::Hasher::new_derive_key("solana-squared-node execution proof seed v1").update(of.as_bytes()).update(&n.to_le_bytes()).finalize().as_bytes()
+            };
+            let (child, left) = close_checked(&*tree_keys()?, programs, inst, &tape.claims, step, runs, entropy).map_err(why)?;
+            if !left.is_empty() {
+                return Err("claims of the batch that no proof takes in".into());
+            }
+            child.holds()?;
+            Ok(child)
+        }
+    }
+
+    #[cfg(test)]
+    mod program_tests {
+        use super::*;
+        use crate::book::deployments::Deployed;
+        use dsig_solana_wire::{claim_run::dg, ledger_run::bytes};
+        use panzk_zkvm::solana_squared::{deployed, evidence::{self, Instruction}, step::{Batch, sbpf_evidence_book::Stretch}};
+
+        fn counter() -> (Chain, Ledger, Part) {
+            let base = crate::config::deployed_chain([0x42; 50], dsig_binfield::BinZkProfile::Common128, &[]).unwrap().unwrap();
+            let elf = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../solana-lift/programs/crossing_counter.elf")).to_vec();
+            let checked = deployed::check(&elf).unwrap();
+            let inst = sbpf_evidence_book::opening(&base).unwrap().instance();
+            let payer = ed25519_dalek::SigningKey::from_bytes(&[0x62; 32]).verifying_key().to_bytes();
+            let address = bytes(&deployed::home(&checked.name, 0));
+            let mut counter = AccountInfoSnapshot {
+                pubkey: [0xc1; 32], owner: address, lamports: 0, data: [&payer[..], &3u64.to_le_bytes()].concat(), executable: false,
+            };
+            let at = dg(&counter.pubkey);
+            let initial = Ledger::genesis(vec![(at, evidence::step_account(&counter).unwrap())], &[]).unwrap();
+            let mut seed = Batch::new(inst, &initial);
+            counter.lamports = 5_000_000;
+            seed.deposit(at, counter.lamports).unwrap();
+            seed.register(deployed::vk()).unwrap();
+            let key = seed.create(deployed::vk(), None, checked.name, 0).unwrap();
+            assert_eq!(address, bytes(&key));
+            let live = base.with_deployed([(address, checked.program.clone())].into_iter());
+            let files = Arc::new(std::collections::BTreeMap::from([(address, Arc::new(Deployed { elf, checked }))]));
+            let ix = Instruction { program: address, accounts: vec![(counter.pubkey, false, true), (payer, true, false)], data: vec![7] };
+            let message = evidence::message(&live, 1, &payer, &[ix]);
+            let before = vec![AccountInfoSnapshot { pubkey: payer, owner: SYSTEM_PROGRAM_ID, lamports: 5_000_000, data: vec![], executable: false }, counter];
+            let p = SolanaProof { message, before, aside: Aside::default(), signatures: vec![], runs: Default::default(), steps: None };
+            let run = run_again(&live, &p).unwrap();
+            let mut calls = Batch::new(inst, seed.ledger());
+            let at = dsig_solana_wire::claim_run::dg(&payer);
+            calls.call(at, 5_000_000, at, run.transaction()).unwrap();
+            let part = Part::new(&base, seed.ledger(), &files, &calls.proving_tape(), &[Proof::Solana(Box::new(p))]).unwrap();
+            (base, seed.ledger().clone(), serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap())
+        }
+
+        #[test]
+        fn deployed_counter_round_trips_through_a_stateless_part() {
+            let (base, first, part) = counter();
+            let tape = wire::decode_proving_tape(&hex::decode(&part.tape_hex).unwrap()).unwrap();
+            let replay = |p: &Part| Span::runs(&base, &tape, p, &tape.inst);
+            let (programs, runs) = replay(&part).unwrap();
+            assert_eq!(runs[0].1.after()[1].data[32..], 10u64.to_le_bytes());
+            assert_eq!(programs.root(), first.root());
+            assert_eq!(programs.chain().digest(), base.digest());
+            assert!(base.programs.reserved.native.is_empty());
+            let mut bad = part.clone();
+            bad.programs.clear();
+            assert!(replay(&bad).is_err());
+            bad = part.clone();
+            bad.programs.push(part.programs[0].clone());
+            assert!(replay(&bad).is_err());
+            bad = part.clone();
+            let mut stale = first;
+            stale.slot += 1;
+            bad.programs[0].opening_hex = hex::encode(stale.open(&part.programs[0].key).to_bytes());
+            assert!(replay(&bad).is_err());
+            bad = part.clone();
+            bad.programs[0].elf_hex.clear();
+            assert!(replay(&bad).is_err());
+        }
+
+        #[test]
+        fn admission_and_the_worker_need_the_program_at_the_start() {
+            let (base, first, part) = counter();
+            let tape = wire::decode_proving_tape(&hex::decode(&part.tape_hex).unwrap()).unwrap();
+            let (programs, runs) = Span::runs(&base, &tape, &part, &tape.inst).unwrap();
+            let Proof::Solana(p) = wire::decode_claim_proof(&hex::decode(&part.runs_hex[0]).unwrap()).unwrap() else { unreachable!() };
+            provable(programs.chain(), &first, &p, first.slot).unwrap();
+            assert!(provable(programs.chain(), &Ledger::default(), &p, first.slot).is_err());
+            assert!(provable(&base, &first, &p, first.slot).is_err());
+            let run = std::slice::from_ref(&runs[0].1);
+            let full = Stretch::new(programs.chain(), &first, [0; 4], run, &tape.claims).unwrap();
+            let compact = Stretch::from_programs(&programs, [0; 4], run, &tape.claims).unwrap();
+            let exec = |s: Stretch| s.execute(sbpf_evidence_book::sbpf_evidence_book()).unwrap();
+            let (a, b) = (exec(full), exec(compact));
+            assert_eq!(a.statement, b.statement);
+            assert_eq!(a.arena_words, b.arena_words);
+        }
+    }
+
+    /// The book, the keys and the circuit of the last proof, of which the vault's key names the circuit.
+    fn prover(dir: &Path, (verifier, circuit): ([u8; 32], [u8; 32])) -> Result<Arc<CustodySpanProver>, String> {
+        // Making the circuit's key takes longer than a proof under it, so one is kept for as long as the node runs.
+        static KEPT: Mutex<Option<(PathBuf, Arc<CustodySpanProver>)>> = Mutex::new(None);
+        let mut kept = KEPT.lock().map_err(why)?;
+        let p = match kept.as_ref().filter(|k| k.0 == dir) {
+            Some((_, p)) => p.clone(),
+            None => kept.insert((dir.to_owned(), Arc::new(CustodySpanProver::read(&sem_vm_dir()?, dir, verifier)?))).1.clone(),
+        };
+        if p.last.circuit_name() != circuit {
+            return Err("the rows of the span proof are of another circuit than the vault's".into());
+        }
+        Ok(p)
+    }
+
+    pub(in crate::core) fn check_prover(m: &NetworkManifest, dir: &Path, pair: ([u8; 32], [u8; 32]), gpu: bool) -> Result<(), String> {
+        if m.execution.tree()? != Some(tree_keys()?.digest()) {
+            return Err("this program closes batches under other keys than the network's: prove with a build of the network's own commit".into());
+        }
+        prover(dir, pair)?.last.with(pair.0, gpu)?.device_opens()
+    }
+
+    /// The last proof that `frame` settles, of the batches in `span`.
+    pub(in crate::core) fn prove(span: &Span, frame: &Frame, dir: &Path, pair: ([u8; 32], [u8; 32]), gpu: bool) -> Result<LastProof, String> {
+        let chain = span.chain()?;
+        let vault = frame.statement.instance_id;
+        let names = Opening { id: solana_key(&vault), chain: chain.digest() };
+        if chain.id != names.id {
+            return Err("a job of another vault".into());
+        }
+        // What this node cannot finish it says before it begins, and the runs are made before anything is proved: a false one costs seconds.
+        let made = prover(dir, pair)?;
+        let (book, keys, last) = (made.book, &made.keys, made.last.with(pair.0, gpu)?);
+        let inst = names.instance();
+        let batches = span.again(&inst)?;
+        // A tape begins with the ledger before it: the roots of its accounts, of what is done and of its registry, and its counters.
+        let (_, first, _) = batches.first().ok_or("no batch")?;
+        let (roots, counters) = (first.roots(), first.counters());
+        let children = batches.iter().zip(&span.batches).map(|((t, programs, runs), p)| Span::child(t, p, programs, runs, &inst, gpu)).collect::<Result<Vec<_>, _>>()?;
+        let child = fold_children(&inst, keys, children, 0x5e).map_err(why)?;
+        let records = span.entries.iter().map(L1DepositWire::custody_record).collect::<Result<_, _>>()?;
+        let whole = CustodySpan::opened(child, vault, names, roots, counters, records, span.before, span.reference_slot)?
+            .approved(span.rotation, span.data, span.approval()?)?;
+        if whole.statement() != frame.statement {
+            return Err("the batches do something else than what is to be settled".into());
+        }
+        let entropy = panzk_zkvm::fresh_zk_seed(b"solana-squared/custody-span/v1", pair.1).map_err(why)?;
+        let wire = book.prove_last_wire(keys, &whole, SPAN_OPENING, &custody_span_room(), entropy).map_err(why)?;
+        let streams = wire.streams().map_err(why)?;
+        drop(wire);
+        last.prove(&streams)
+    }
+}

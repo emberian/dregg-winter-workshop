@@ -201,6 +201,14 @@ impl Ledger {
         Ok(l)
     }
 
+    /// Have the ledger begin with one account more, which holds nothing. Before the first batch alone: its root is what the vault is opened with.
+    pub fn begin_with(&mut self, k: Root, a: Account) -> Result<(), StepError> {
+        if self.slot != 0 || self.inbox != 0 || self.get(&k).is_some() || a.holds().iter().any(|(_, n)| *n != 0) {
+            return Err(StepError::Shape("not an empty account of a ledger that has not begun"));
+        }
+        self.put(k, a).map(drop)
+    }
+
     /// Lean `rootOf`.
     pub fn root(&self) -> Root {
         let a = chain(&[self.acc.root(), self.done.root(), [self.fees, self.inbox, 0, 0]]);

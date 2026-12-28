@@ -571,6 +571,14 @@ pub struct Record {
 }
 
 impl Record {
+    /// As the ledger takes it in. In a vault that `runs` messages a public one without a mint is a call, and everywhere else its lamports are a deposit
+    /// (Lean `spanCrossing`, `custodyCrossing`).
+    pub fn wire_in(self, runs: bool) -> L1DepositWire {
+        let call = runs && self.kind == Kind::Public && self.mint == [0; 32];
+        let w = self.wire();
+        if call { L1DepositWire { kind: ledger_run::CALL, ..w } } else { w }
+    }
+
     pub fn wire(self) -> L1DepositWire {
         use panzk_zkvm::solana_squared::{solana_key, step::l1_asset};
         let asset = if self.mint == [0; 32] { NATIVE } else { l1_asset(&dsig_solana_wire::claim_run::dg(&self.mint), self.decimals) };
@@ -2029,7 +2037,7 @@ impl<R: L1Rpc> VaultClient<R> {
                 }
                 let a = account.filter(|a| a.owner == self.program_id).ok_or("missing pending inbox entry")?;
                 let r = Record::read(seq, &a.data)?;
-                waiting.push(r.wire());
+                waiting.push(r.wire_in(h.allow_forced_public_tx));
             }
         }
         Ok(waiting)

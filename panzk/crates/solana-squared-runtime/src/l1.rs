@@ -205,6 +205,7 @@ impl L1DepositWire {
             back: self.back_pubkey,
             what: match self.kind {
                 _ if self.is_token() => dsig_solana_wire::claim_run::dg(&self.mint),
+                ledger_run::CALL if self.custody_kind.is_some() => dsig_solana_wire::claim_run::dg(&vault::inbox_payload_hash_v3(&HostKeccak256, &brings)),
                 ledger_run::CALL => vault::message_salt(&brings),
                 ledger_run::ACCOUNT => {
                     let (owner, data) = brings.split_first_chunk().ok_or("an account without its owner")?;

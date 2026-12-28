@@ -30,6 +30,7 @@ mod bodies;
 mod committee;
 #[cfg(feature = "last-proof")]
 mod custody;
+pub(crate) mod executions;
 #[cfg(feature = "last-proof")]
 mod joint;
 pub(crate) mod rounds;
@@ -3022,7 +3023,7 @@ impl NodeCore {
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
-            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. }
+            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. } | RpcRequest::CheckMessage { .. } | RpcRequest::GetMessage { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
@@ -3054,6 +3055,8 @@ impl NodeCore {
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetProgram { account_key, tx } => c.settled_program(&account_key, tx),
+            RpcRequest::CheckMessage { message_hex, lamports } => unhex("a message", &message_hex).and_then(|m| executions::checked(c, &m, lamports)),
+            RpcRequest::GetMessage { entry } => executions::entry(c, entry),
             RpcRequest::GetChild { child } => c.child(child),
             RpcRequest::GetLedger { path } => c.ledger(&path),
             RpcRequest::GetBatch { seq } => match &self.of {
@@ -3261,6 +3264,8 @@ pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
     if name == "custody" {
         return custody::draft_room();
     }
+    // A batch of a span is proved in the room of folds, whatever the last proof is.
+    let name = if name == "custody-span" { SPAN_ROOM } else { name };
     if name == mosaic::ROOM {
         return mosaic::counts().map_err(why);
     }

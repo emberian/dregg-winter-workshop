@@ -50,12 +50,16 @@ type Pair = (Address, Address);
 /// The sequencer names the network's full room. Optional smaller rooms come only
 /// from the proving node's own configuration, never from the serialized job.
 pub(super) fn local_job(m: &NetworkManifest, mut job: ProverJob) -> Result<ProverJob, String> {
-    if let ProverJob::Custody { circuit, verifier, local_verifiers, .. } = &mut job {
+    if let ProverJob::Custody { circuit, verifier, local_verifiers, span, .. } = &mut job {
         let p = m.proof_programs().ok_or("no custody vault")?;
         p.validate_batch_keys()?;
         if (*verifier, *circuit) != (p.decider, p.batch_circuit) {
             return Err("the assignment must name the network's custody room".into());
         }
+        if span.is_some() != m.execution.custody_span() {
+            return Err("a custody job of another kind of network".into());
+        }
+        span.as_mut().map(|s| s.at(m)).transpose()?;
         local_verifiers.clone_from(&p.batch_verifiers);
     }
     Ok(job)
@@ -125,6 +129,9 @@ pub(super) fn check_prover(m: &NetworkManifest, role: RoleKind, gpu: bool) -> Re
     let p = m.proof_programs().ok_or("no custody vault")?;
     p.validate_batch_keys()?;
     let (dir, pair) = (artifacts(), (p.decider, p.batch_circuit));
+    if m.execution.custody_span() {
+        return super::executions::check_prover(m, &dir, pair, gpu);
+    }
     let ours = if role == RoleKind::Prover { prover(&dir, &dir, pair, gpu)? } else { of_circuit(made(&dir, &dir, pair.0, gpu)?, pair.1)? };
     ours.device_opens()
 }
@@ -138,7 +145,13 @@ fn whole<'a>(mut batches: impl Iterator<Item = &'a Batch>) -> Result<Batch, Stri
     Ok(span.into_whole())
 }
 
-pub(super) fn fits<'a>(batches: impl Iterator<Item = &'a Batch>) -> bool {
+pub(super) fn fits<'a>(m: &NetworkManifest, batches: impl Iterator<Item = &'a Batch>) -> bool {
+    if m.execution.custody_span() {
+        // Each batch has a proof of its own. What the last one walks is the entries and the exits.
+        use panzk_zkvm::solana_squared::step::closed::custody_span::{MAX_RECORDS, MAX_SPAN_EXITS};
+        let (entries, exits) = batches.fold((0, 0), |(d, x), b| (d + b.deposits().len(), x + b.exits().len()));
+        return entries <= MAX_RECORDS && exits <= MAX_SPAN_EXITS;
+    }
     let Ok(mut batch) = whole(batches) else { return false };
     let Ok(room) = draft_room() else { return false };
     batch.tile_counts().is_ok_and(|used| used.fits(&room))
@@ -168,6 +181,14 @@ pub(super) fn job(
         return Err("the preceding custody inbox chain is unavailable".into());
     }
     let entries = l.pending_deposits.get(..n).ok_or("the vault lacks the batch's entries")?;
+    if c.manifest.execution.custody_span() {
+        let p = c.manifest.proof_programs().ok_or("no custody verifier")?;
+        let statement = s.statement.to_bytes().to_vec();
+        let first = c.state_before(seq).ok_or("missing initial state of the custody span")?;
+        let genesis = c.env.solana.as_ref().ok_or("no Solana configuration")?;
+        let span = super::executions::job(genesis, &first, batches, entries, prefix.1, (&s, approval))?;
+        return Ok(ProverJob::Custody { job_id, seq: c.custody_batch, circuit: p.batch_circuit, verifier: p.decider, local_verifiers: Vec::new(), rotation, statement, arena: vec![], span: Some(span) });
+    }
     let records = entries.iter().map(L1DepositWire::custody_record).collect::<Result<_, _>>()?;
     let names = Opening::of(&c.env.of).ok_or("the ledger does not open as a custody instance")?;
     // Closed::new rejects every unshown claim. No caller-supplied substitute for the batch's real tape.
@@ -185,7 +206,7 @@ pub(super) fn job(
     let p = c.manifest.proof_programs().ok_or("no custody verifier")?;
     Ok(ProverJob::Custody {
         job_id, seq: c.custody_batch, circuit: p.batch_circuit, verifier: p.decider, local_verifiers: Vec::new(), rotation,
-        statement: s.statement.to_bytes().to_vec(), arena: custody.arena(),
+        statement: s.statement.to_bytes().to_vec(), arena: custody.arena(), span: None,
     })
 }
 
@@ -220,7 +241,14 @@ pub(super) fn current(c: &Common, frame: &Frame, verifier: Address, circuit: Add
 
 pub(super) fn prove(job: &ProverJob, gpu: bool) -> Result<ProverOutput, String> {
     let frame = frame(job)?;
-    let ProverJob::Custody { job_id, circuit, verifier, local_verifiers, arena, .. } = job else { unreachable!() };
+    let ProverJob::Custody { job_id, circuit, verifier, local_verifiers, arena, span, .. } = job else { unreachable!() };
+    if let Some(span) = span {
+        let proof = super::executions::prove(span, &frame, &artifacts(), (*verifier, *circuit), gpu)?;
+        if !proof.bytes.starts_with(&frame.bytes()) {
+            return Err("the last proof says another settlement".into());
+        }
+        return Ok(ProverOutput::Custody { job_id: *job_id, frame, proof });
+    }
     let exec = Custody::run_input(&frame.statement, arena.clone()).map_err(why)?;
     let dir = artifacts();
     let (sub, room, pair) = choose(&dir, (*verifier, *circuit), local_verifiers, &SemTileCounts::of(&exec))?;

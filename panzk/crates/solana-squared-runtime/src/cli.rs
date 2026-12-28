@@ -32,7 +32,7 @@ use crate::config::{
     ledger_code,
     load_secret_32,
     write_private,
-    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramEntry, ProvedPoolConfig, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
+    ClusterManifest, ClusterNodeSpec, GenesisPoolConfig, L1ExecutionKind, MemberManifestEntry, NetworkManifest, ProgramAccount, ProgramEntry, ProvedPoolConfig, RelayHost, RelayHosts, RoleConfig, RoleKind, write_secret_0600,
 };
 use crate::core::{ProducerEntry, ProducersConfig, vrf_pubkey_hex, vrf_secret};
 use crate::deploy::role_config;
@@ -108,6 +108,11 @@ pub enum Commands {
         #[arg(long)]
         legacy: Option<PathBuf>,
     },
+    /// Call the Solana programs of the ledger, by messages in the queue of its vault.
+    Message {
+        #[command(subcommand)]
+        what: crate::message_cli::Operation,
+    },
     /// Agents that nobody has the key of: make one, write to it, and run its episodes.
     Agent {
         #[command(subcommand)]
@@ -136,6 +141,9 @@ pub enum Commands {
         /// for each.
         #[arg(long = "solana-program", value_parser = program_entry)]
         programs: Vec<ProgramEntry>,
+        /// An account of such a program that the ledger begins with, without lamports, as `<its address>=<the program>:<file of its data>`. Once for each.
+        #[arg(long = "program-account", value_parser = program_account, requires = "programs")]
+        program_accounts: Vec<ProgramAccount>,
         /// Where the vault program is on L1, if it is there already. Otherwise a key is made for it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
@@ -769,6 +777,14 @@ fn bridge_mint(s: &str) -> Result<crate::config::BridgedMint, String> {
     Ok(crate::config::BridgedMint::of(&l1_address(mint)?.to_bytes(), decimals.parse().map_err(|_| "invalid mint decimals")?))
 }
 
+/// `<address>=<owner>:<file of its data>`.
+fn program_account(s: &str) -> Result<ProgramAccount, String> {
+    let (address, rest) = s.split_once('=').ok_or("write <address>=<owner>:<file of its data>")?;
+    let (owner, path) = rest.split_once(':').ok_or("write <address>=<owner>:<file of its data>")?;
+    let data = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(ProgramAccount { address_hex: hex::encode(l1_address(address)?), owner_hex: hex::encode(l1_address(owner)?), data_hex: hex::encode(data) })
+}
+
 fn program_entry(s: &str) -> Result<ProgramEntry, String> {
     let (address, path) = s.split_once('=').ok_or("write <address>=<path of the .so>")?;
     let elf = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
@@ -894,7 +910,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, solana_anchors_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_accounts, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -917,6 +933,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 },
                 None => crate::l1::first_slot(),
             };
+        let execution = execution.with_programs(!programs.is_empty())?;
             let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,
@@ -928,6 +945,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 gpu,
                 execution,
                 programs,
+                genesis_accounts: program_accounts,
                 program_id: program_id.map(|k| k.to_bytes()),
                 trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
                 exit_verifier: exit_verifier.map(|k| k.to_bytes()),
@@ -1158,6 +1176,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             Ok(())
         }
         Commands::Rehearse { what } => rehearse(what),
+        Commands::Message { what } => crate::message_cli::run(what),
         Commands::Agent { what } => crate::agent::run(what),
         Commands::Credentials { what } => crate::credentials::run(what),
         Commands::Seat { what } => crate::seats::run(what),
@@ -1300,6 +1319,8 @@ pub struct KeygenOptions {
     pub max_rounds: u8,
     /// The Solana programs that the ledger runs.
     pub programs: Vec<ProgramEntry>,
+    /// Accounts of theirs that it begins with.
+    pub genesis_accounts: Vec<ProgramAccount>,
     /// Where the vault program is on L1. `None`: a key is made for it.
     pub program_id: Option<[u8; 32]>,
     /// Where stateless `trampoline.so` (`SSQTRAMP`) is on L1. `None`: a key is made for it.
@@ -1399,6 +1420,7 @@ impl KeygenOptions {
             gpu: false,
             execution: L1ExecutionKind::in_room(ROOM),
             custody: false,
+            genesis_accounts: vec![],
             batch_circuit: None,
             escape_circuit: None,
             max_seqs: MAX_SEQS,
@@ -1453,6 +1475,28 @@ impl KeygenOptions {
     pub fn effective_lattice_tibe(&self) -> bool {
         !self.no_lattice_tibe
     }
+}
+
+/// Have the ledger of `m` begin with these accounts of its programs too.
+pub fn begin_with(m: &mut NetworkManifest, accounts: Vec<ProgramAccount>) -> Result<(), String> {
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    if m.programs.is_empty() {
+        return Err("accounts of programs, in a ledger that runs none".into());
+    }
+    m.genesis_accounts.extend(accounts);
+    let mut ledger = m.genesis_ledger()?;
+    for (k, h) in crate::config::held(&m.genesis_accounts)? {
+        let new = Account::Svm { lamports: 0, token: None, data: wide(&h.digest()) };
+        match ledger.get(&key_of(&k)) {
+            None => ledger.begin_with(key_of(&k), new).map_err(|e| format!("{}: {e:?}", hex::encode(k)))?,
+            Some(there) if *there == new => {}
+            Some(_) => return Err(format!("the ledger begins with another account at {}", hex::encode(k))),
+        }
+    }
+    m.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
+    Ok(())
 }
 
 /// The lease on a Solana of one's own.
@@ -1961,6 +2005,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         directory_lease: directory.as_ref().map(|d| d.lease.clone()),
         directory_receipt_roster_hex: directory.as_ref().map(|d| hex::encode(d.receipt_roster)),
         genesis_ledger_hex: String::new(),
+        genesis_accounts: vec![],
         programs: o.programs.clone(),
         slot_keys,
         tibe_master_pk,
@@ -2123,6 +2168,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let bridged = o.bridged_mints.iter().map(|m| Ok((m.root()?, m.decimals))).collect::<Result<Vec<_>, String>>()?;
     let genesis = Ledger::genesis_of(accounts, &registry, &[], &bridged).map_err(|e| format!("the genesis ledger: {e:?}"))?;
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
+    if !o.programs.is_empty() && o.l1_rpc_url.as_ref().is_some_and(|u| !crate::l1::is_local(u)) {
+        return Err("programs on a public cluster: a message that does not run cannot be given back under a proof yet, and anybody can send one, which stops the vault's queue. Run them on a Solana of your own".into());
+    }
+    begin_with(&mut manifest, o.genesis_accounts.clone())?;
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;
     let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution;
@@ -2210,7 +2259,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             seal_window_log2: 0,
             crossing: if manifest.programs.is_empty() { None } else { Some(program("SOLANA_SQUARED_CROSSING_PROGRAM_ID", "crossing.key")?) },
             escape_verifier,
-            allow_forced_public_tx: false,
+            // A vault takes messages where its proof shows what they did, and nowhere else.
+            allow_forced_public_tx: o.execution.custody_span() && !o.programs.is_empty(),
         };
         if !programs.batch_verifiers.is_empty() { programs.validate_batch_keys()?; }
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
@@ -2859,6 +2909,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             None => (o.programs.clone(), o.program_id, o.execution.clone()),
         };
         let (custody, execution) = custody_from_env(execution)?;
+        let execution = execution.with_programs(!programs.is_empty())?;
         let made = KeygenOptions::new(&dir);
         // An amount of a token crosses by the custody vault's queue, and a custody vault is pinned by its circuit.
         if !o.bridged_mints.is_empty() {

@@ -108,7 +108,7 @@ impl Settled {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening {
     /// Of each tree that the key is in, the last first ([`dsig_solana_wire::places::found`]).
-    siblings: Vec<Vec<Root>>,
+    pub(super) siblings: Vec<Vec<Root>>,
     done: Root,
     registry: Root,
     fees: u64,

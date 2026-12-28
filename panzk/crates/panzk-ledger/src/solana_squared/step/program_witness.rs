@@ -6,6 +6,9 @@ use dsig_solana_wire::ledger_run::bytes;
 use super::super::{Account, deployed};
 use super::{Root, settle::Opening, wide};
 
+mod batch;
+pub use batch::{Programs, Witness, check, collect};
+
 /// Check the file against the record at this particular address in the given state.
 /// The caller supplies the expected root independently of the opening. The commitment
 /// identifies the loaded program image, not a byte-for-byte hash of the ELF container.

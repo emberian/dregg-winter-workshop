@@ -2,6 +2,7 @@
 //! Clean TOML configuration schemas (`network.toml`, per-role `*.toml`, bare-metal `cluster.toml`),
 //! `0600` keypair/secret file I/O, and `Solana² Cipherclerk` `/network` JSON projection.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -67,7 +68,29 @@ pub enum L1ExecutionKind {
 impl L1ExecutionKind {
     /// A new custody network names its last-proof circuit before the seats make their keys.
     pub(crate) fn custody_room(&self) -> bool {
-        matches!(self, Self::L1ZkProof { room, root: None, tree: None } if room.starts_with("custody:"))
+        matches!(self, Self::L1ZkProof { room, root: None, tree: None } if room.starts_with("custody:")) || self.custody_span()
+    }
+
+    /// Of a custody network whose last proof takes in one closed proof of its batches, under the keys that `tree` names.
+    /// Only there the runs of Solana programs are proved to the vault.
+    pub(crate) fn custody_span(&self) -> bool {
+        matches!(self, Self::L1ZkProof { room, root: None, tree: Some(_) } if room.starts_with("custody-span:"))
+    }
+
+    /// Of a custody network that runs programs: their runs are proved to the vault by the span proof, whose circuit is another.
+    pub(crate) fn with_programs(self, any: bool) -> Result<Self, String> {
+        let Self::L1ZkProof { room, .. } = &self;
+        match room.strip_prefix("custody:") {
+            Some(pin) if any => Self::custody_span_of(pin),
+            _ => Ok(self),
+        }
+    }
+
+    /// Of a custody vault that takes the span proof of the circuit `pin`, in hex, over the proofs that this program makes.
+    pub fn custody_span_of(pin: &str) -> Result<Self, String> {
+        let pin = decode_hex_exact::<32>("the span proof's circuit", pin)?;
+        let tree = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
+        Ok(Self::L1ZkProof { room: format!("custody-span:{}", hex::encode(pin)), root: None, tree: Some(tree) })
     }
 
     /// Of a vault that takes proofs in the room `room` alone.
@@ -354,6 +377,9 @@ pub struct NetworkManifest {
     pub agent_shape_hex: String,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
+    /// Accounts of those programs that the ledger begins with, without lamports: whoever starts the network deposits what they are to have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub genesis_accounts: Vec<ProgramAccount>,
     /// The Solana programs the ledger runs. They are in its name: another list is another instance.
     #[serde(default)]
     pub programs: Vec<ProgramEntry>,
@@ -425,16 +451,26 @@ pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: 
 pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
     if programs.is_empty() {
         // Even a program-free custody book opens the Solana configuration.
-        return if execution.custody_room() { deployed_chain(id, profile, programs) } else { Ok(None) };
+        return if execution.custody_room() { named_chain(id, execution, profile, programs).map(Some) } else { Ok(None) };
     }
     let L1ExecutionKind::L1ZkProof { root, .. } = execution;
     let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
     let keys = crate::core::tree_keys()?;
-    if root.is_none() || keys.digest() != expected || !step::sbpf_closing::supports(&keys, step::sbpf_closing::Engine::Sparse) {
+    if root.is_none() && !execution.custody_span() || keys.digest() != expected || !step::sbpf_closing::supports(&keys, step::sbpf_closing::Engine::Sparse) {
         return Err("the proof vault needs its registered sBPF evidence key".into());
     }
     crate::core::folding()?;
-    deployed_chain(id, profile, programs)
+    named_chain(id, execution, profile, programs).map(Some)
+}
+
+/// [`deployed_chain`] with the rent that programs are told where the vault is of the kind `execution`. The evidence book has one rent in it, and the accounts of a custody
+/// vault's ledger do not cross. The rent is in the chain's name, so whoever writes a message asks here too.
+fn named_chain(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Chain, String> {
+    let mut chain = deployed_chain(id, profile, programs)?.ok_or("no Solana configuration")?;
+    if execution.custody_room() {
+        chain.programs.rent = RENT;
+    }
+    Ok(chain)
 }
 
 pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
@@ -456,6 +492,28 @@ pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[Pr
     let rent = if deployed.is_empty() { RENT } else { CROSSING_RENT };
     let programs = Programs { deployed, token: SPL_TOKEN_PROGRAM_ID, reserved: Reserved::runtime(), rent };
     Ok(Some(Chain { id, assets: Default::default(), bridged: Default::default(), programs, profile }))
+}
+
+/// An account of a Solana program in the first state of a ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramAccount {
+    pub address_hex: String,
+    pub owner_hex: String,
+    pub data_hex: String,
+}
+
+impl ProgramAccount {
+    /// Its address, and what the ledger keeps of it under the number `mark`.
+    pub(crate) fn held(&self, mark: u64) -> Result<([u8; 32], crate::book::Held), String> {
+        let (address, owner) = (decode_hex_exact("genesis_accounts.address_hex", &self.address_hex)?, decode_hex_exact("genesis_accounts.owner_hex", &self.owner_hex)?);
+        Ok((address, crate::book::Held { owner, data: hex::decode(self.data_hex.trim()).map_err(|e| format!("genesis_accounts.data_hex: {e}"))?, mark }))
+    }
+}
+
+/// The accounts `of` by address, numbered from one on.
+pub(crate) fn held(of: &[ProgramAccount]) -> Result<BTreeMap<[u8; 32], crate::book::Held>, String> {
+    let all: BTreeMap<_, _> = (1..).zip(of).map(|(n, a)| a.held(n)).collect::<Result<_, _>>()?;
+    if all.len() == of.len() { Ok(all) } else { Err("an account that the ledger begins with twice".into()) }
 }
 
 impl ProgramEntry {
@@ -799,6 +857,14 @@ impl NetworkManifest {
     /// `chain_digest_hex` and `step_instance_hex` of `chain`.
     fn names_of(chain: &StepChain) -> [String; 2] {
         [hex::encode(chain.digest()), hex::encode(&wide(&chain.instance())[..32])]
+    }
+
+    /// The same for whoever writes a message, who needs the ledger's name and none of the keys that its proofs are made with.
+    pub fn programs_chain(&self) -> Result<Chain, String> {
+        if self.programs.is_empty() {
+            return Err("this network runs no Solana programs".into());
+        }
+        named_chain(solana_key(&self.vault_address()?), &self.execution, self.bin_profile(), &self.programs)
     }
 
     /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.

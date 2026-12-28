@@ -61,6 +61,39 @@ pub fn close_runs(
     evidence: &Evidence<'_>,
     inst: &Root,
     claims: &[Claim],
+    child: Child,
+    runs: &[(usize, PostedRun)],
+    entropy: impl FnMut() -> [u8; 32],
+) -> Result<(Child, Vec<usize>), StepError> {
+    close_with(keys, evidence.program, evidence.room, |b, r, c| evidence.run(b, r, c), inst, claims, child, runs, entropy)
+}
+
+/// The same closing over the stateless worker's checked batch input.
+#[cfg(feature = "sbpf-loader")]
+pub fn close_checked(
+    keys: &Keys,
+    first: &super::super::program_witness::Programs,
+    inst: &Root,
+    claims: &[Claim],
+    child: Child,
+    runs: &[(usize, PostedRun)],
+    entropy: impl FnMut() -> [u8; 32],
+) -> Result<(Child, Vec<usize>), StepError> {
+    use super::super::sbpf_evidence_book::{room, sbpf_evidence_book};
+    let (program, room) = (sbpf_evidence_book(), room());
+    close_with(keys, program, &room, |before, r, c| {
+        let exec = Stretch::from_programs(first, before, r, c)?.execute(program)?;
+        Ok(SemTileCounts::of(&exec).fits(&room).then_some(exec))
+    }, inst, claims, child, runs, entropy)
+}
+
+fn close_with(
+    keys: &Keys,
+    program: &'static SemVmProgram,
+    room: &SemTileCounts,
+    run: impl Fn(Root, &[PostedRun], &[Claim]) -> Result<Option<SemExecution>, StepError>,
+    inst: &Root,
+    claims: &[Claim],
     mut child: Child,
     runs: &[(usize, PostedRun)],
     mut entropy: impl FnMut() -> [u8; 32],
@@ -80,13 +113,13 @@ pub fn close_runs(
         let (exec, of) = loop {
             let some: Vec<PostedRun> = rest[..n].iter().map(|r| r.1.clone()).collect();
             let of = &claims[*first..first + n];
-            match evidence.run(before, &some, of)? {
+            match run(before, &some, of)? {
                 Some(exec) => break (exec, of),
                 None if n == 1 => return Err(StepError::Shape("an execution larger than the room of its proof")),
                 None => n = n.div_ceil(2),
             }
         };
-        let proof = LastWireProof::of(evidence.program, exec, LastOpening::ROOM, evidence.room, entropy())?;
+        let proof = LastWireProof::of(program, exec, LastOpening::ROOM, room, entropy())?;
         let by = Executed::new(Engine::Sparse, *inst, before, of, proof)?;
         let mut shown = vec![Shown::Left; left.len() + 1 - n];
         shown[at] = Shown::Executed(&by);
