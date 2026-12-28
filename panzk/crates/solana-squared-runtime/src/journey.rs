@@ -88,9 +88,25 @@ fn patiently<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
     }
 }
 
+/// Size the shielded note and build the orders from the same local terms.
+/// A server can advertise a deal but cannot select a different price or key.
+pub(crate) fn pinned_flow_terms<'a>(pool: &'a PoolEnv, network: &Value) -> Result<(&'a FlowEpochKey, FlowLadder), String> {
+    let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
+    let key = pool.flow_key.as_ref().ok_or("no installed Flow key")?;
+    let offered = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
+    if key != &offered {
+        return Err("/network flow.epochKey does not match the installed Flow key".into());
+    }
+    let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
+    if ladder != pool.ladder {
+        return Err("/network prices or lot size differ from the installed Flow ladder".into());
+    }
+    Ok((key, pool.ladder))
+}
+
 /// Check the same logical sequence as admission, before constructing a
 /// new order. A slot number or a count of L1 settlements is not that index.
-fn fresh_flow_offer(pool: &PoolEnv, next: u64) -> Result<(), String> {
+pub(crate) fn fresh_flow_offer(pool: &PoolEnv, next: u64) -> Result<(), String> {
     if crate::inputs::pool_opens_sums_at(pool, next) {
         return Ok(());
     }
@@ -765,12 +781,7 @@ impl Journey {
         network: &Value,
     ) -> Result<FlowReport, String> {
         let scope = amm::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
-        let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
-        let flow_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
-        if pool_env.flow_key.as_ref() != Some(&flow_key) {
-            return Err("/network flow.epochKey does not match manifest genesis_pool.flow_epoch_key_hex".into());
-        }
-        let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
+        let (flow_key, ladder) = pinned_flow_terms(pool_env, network)?;
         let [buyer_gives, seller_gives] = least_offers(&ladder).ok_or("flow ladder collateral")?;
 
         // Do not request funds for an order this deal can never open.
@@ -857,8 +868,8 @@ impl Journey {
             if made_new {
                 return Ok(None);
             }
-            let buy = buy_owned.map(|input| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, input, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
-            let sell = sell_owned.map(|input| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, input, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
+            let buy = buy_owned.map(|input| self.build_flow_order(pool_env, flow_key, &ladder, buyer, input, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
+            let sell = sell_owned.map(|input| self.build_flow_order(pool_env, flow_key, &ladder, &mut seller, input, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
                 went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
             }
@@ -1001,8 +1012,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         // Size the shielded note so it covers 1 Buy lot + change when FlowCurve is active.
         let flow_active = !network["flow"].is_null() && pool_env.flow_key.is_some();
         let shield_amt = if flow_active {
-            let flow = &network["flow"];
-            let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
+            let (_, ladder) = pinned_flow_terms(&pool_env, &network)?;
             least_offers(&ladder).ok_or("flow ladder collateral")?[0].saturating_add(SHIELD_CHANGE_LAMPORTS)
         } else {
             DEFAULT_SHIELD_LAMPORTS
@@ -1123,8 +1133,20 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         manifest.light_client_url = format!("http://{}", listener.local_addr().unwrap());
         manifest.save(&made.network).unwrap();
-        // An advertised longer interval cannot extend the pinned keys.
         let mut network = manifest.as_named().unwrap();
+        let (key, prices) = pinned_flow_terms(&pool, &network).unwrap();
+        assert_eq!(Some(key), pool.flow_key.as_ref());
+        assert_eq!(prices, pool.ladder);
+        for field in ["base", "step", "size"] {
+            let mut changed = network.clone();
+            let old = num(&changed["flow"][field]).unwrap();
+            changed["flow"][field] = json!((old ^ 1).to_string());
+            assert!(matches!(pinned_flow_terms(&pool, &changed), Err(e) if e.contains("ladder")));
+        }
+        let mut wrong = pool.clone();
+        wrong.flow_key.as_mut().unwrap().matrix_seed[0] ^= 1;
+        assert!(matches!(pinned_flow_terms(&wrong, &network), Err(e) if e.contains("epochKey")));
+        // An advertised longer interval cannot extend the pinned keys.
         network["flow"]["proofWindow"]["endExclusive"] = json!("512");
         let client = Journey::open(&made.network, &made.keys_dir.join("payer.key"), Duration::from_secs(3)).unwrap();
         let mut buyer = ShieldedWallet::open(dir.path(), "shielded-buyer").unwrap();
