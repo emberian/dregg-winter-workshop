@@ -871,9 +871,20 @@ fn a_batch_in_flight_from_before_its_chain_began_holds_up_nobody() {
 fn weighted_flow_retry_at_the_end_of_the_proof_window() {
     use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow;
     const END: u64 = 8;
-    let mut s = Sim::staked(&PUBLIC, END, None, 16);
+    // A lottery winner may already have made an empty block for the
+    // next number when the locked heads agree. Use the CLI's on-demand
+    // producers and let each deposit settle before submitting more work.
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        two_gear: true, drawn: Some([51; 32]), lease_slots: 3_000,
+        ..options(&PUBLIC, END, 16, dir.path())
+    };
+    let mut s = Sim::configured(dir, o, None);
+    s.fixed_link_ms = Some(50);
+    s.l1_slot_ms = 400;
+    let caught_up = |s: &Sim| s.agree() && s.settled() == s.producer(0).head().unwrap().seq;
     let p = PeerId::Producer(0);
-    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && caught_up(s));
     let (mut buyer, mut seller, mut other) = (Trader::new(1), Trader::new(2), Trader::new(3));
     for id in [&mut buyer, &mut seller, &mut other].map(|t| {
         s.act(p, MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) })
@@ -884,18 +895,20 @@ fn weighted_flow_retry_at_the_end_of_the_proof_window() {
     let (buy, _, _) = buyer.offer_of_with(s.producer(0), FlowSide::Buy, &buyer.largest(NATIVE), SOL, 62, 1_000, TradeNow);
     let first = s.act(p, buy);
     assert_eq!(s.told(first).unwrap()["waits"], true);
-    s.until("the resting bid", 60_000, Sim::agree);
+    s.until("the resting bid", 60_000, caught_up);
     // Empty sums consume proof numbers too. Bring all producers to the
     // last one before allowing the crossing offer onto the network.
     while s.producer(0).head().unwrap().seq < END - 1 {
         let before = s.producer(0).head().unwrap().seq;
         s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
-        s.until("one more batch", 240_000, |s| s.producer(0).head().unwrap().seq > before && s.agree());
+        s.until("one more batch", 240_000, |s| s.producer(0).head().unwrap().seq > before && caught_up(s));
     }
     assert_eq!(s.producer(0).head().unwrap().seq, END - 1);
     let at = s.producer(0).status();
     assert_eq!(at["flow_window"]["end_exclusive"], END.to_string());
+    assert_eq!(at["flow_window"]["next_seq"], (END - 1).to_string());
     assert_eq!(at["flow_window"]["covered"], true);
+    assert!(at["flow_window"]["refused"].is_null(), "{at}");
     let (sell, _, _) = seller.offer_of_with(s.producer(0), FlowSide::Sell, &seller.largest(usd(s.producer(0))), 100_000_000, 32, 1_000, TradeNow);
     let (fresh, _, _) = other.offer_of_with(s.producer(0), FlowSide::Buy, &other.largest(NATIVE), SOL, 62, 1_000, TradeNow);
     let id = s.act(p, sell.clone());
@@ -906,6 +919,7 @@ fn weighted_flow_retry_at_the_end_of_the_proof_window() {
     assert_eq!(head.seq, END);
     assert!(head.cleared.as_ref().is_some_and(|c| c.seq == END - 1 && c.filled == 2));
     let spent = head.spent.len();
+    let post = head.ledger.commitment();
     let retry = s.act(p, sell.clone());
     assert_eq!(s.told(retry).unwrap(), lost);
     s.until("producer recorded the settled step", 240_000, |s| {
@@ -923,5 +937,8 @@ fn weighted_flow_retry_at_the_end_of_the_proof_window() {
     let refused = s.told(id).unwrap_err();
     assert!(refused.contains("no private order"), "{refused}");
     assert_eq!(s.producer(0).status()["flow_window"]["covered"], false);
-    assert_eq!(s.producer(0).head().unwrap().spent.len(), spent);
+    let after = s.producer(0).head().unwrap();
+    assert_eq!(after.seq, END);
+    assert_eq!(after.spent.len(), spent);
+    assert_eq!(after.ledger.commitment(), post);
 }
