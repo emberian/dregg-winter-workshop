@@ -174,7 +174,7 @@ private theorem without_conflict {k : ByteArray} (v : OracleView.View p k I) (cl
     · exact hit
   · exact fun hit => .inr ⟨clear, hit⟩
 
-attribute [local irreducible] Draw
+attribute [local irreducible] Draw circuitName Cap.capBytes OracleView.transcript collisionAt oracle
 
 include r in
 /-- Every update to the weight accumulator matches the reference schedule,
@@ -201,6 +201,44 @@ theorem fault_of_rejection (clear : ¬ collisionAt p (cap R p) I)
     rejected ((multi_decoded_iff r.image.plan bounds aligned loaded ok facts clear).mpr same)
   exact ⟨clear, mismatch, Weight.different_of_mismatch r.image.plan bounds aligned ok facts mismatch⟩
 
+private noncomputable def buildView (S : List Ext) (ms : Nat → Nat)
+    (sound : Opening.OpeningSound p S OracleView.roots ms False) : OracleView.View p (cap R p) I := by
+  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
+  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
+  have ok := r.known _ rfl
+  have loaded := (r.runs.accepts_installed r.load ok).1
+  exact ⟨S, ms, listed_of_multi r.image.plan, bounds, aligned, loaded, ok, fun _ => sound id⟩
+
+private noncomputable def asView := r.buildView Opening.alphabet (Opening.msOf p) r.sound
+
+private noncomputable def asExecution : MultiExecution R c p I state base :=
+  ⟨r.size, r.cols, r.asView.bounds, r.image, r.calls, r.runs, r.load,
+      r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
+      fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
+      r.challenges, r.messages, r.asView⟩
+
+/-- Identify the two choice predicates before supplying the enumerated
+alphabet. Both choices may use any proof of the same existence statement. -/
+private theorem buildView_bad (S : List Ext) (ms : Nat → Nat)
+    (sound : Opening.OpeningSound p S OracleView.roots ms False)
+    (clear : ¬ (r.buildView S ms sound).collision) :
+    (r.buildView S ms sound).bad clear =
+      Classical.choose (sound id (oracle p I 0) (OracleView.weight p (circuitName p (cap R p)) I)
+        (OracleView.value p (circuitName p (cap R p)) I)) := by
+  unfold OracleView.View.bad OracleView.View.words
+  rfl
+
+private theorem view_bad_eq (clear : ¬ r.asView.collision) :
+    r.asView.bad clear = r.bad := by
+  unfold asView bad
+  exact buildView_bad r _ _ r.sound clear
+
+private theorem view_hit (clear : ¬ r.asView.collision) :
+    r.asView.Broke ↔ r.Hit := by
+  rw [without_conflict r.asView clear, view_bad_eq]
+  unfold Hit trOf OracleView.View.words
+  exact Iff.rfl
+
 /-- Use the recorded success to recover the actual final comparison.
 Since `Weight.weight_actual_eq_expected` rules out any weight mismatch,
 no arithmetic-fault disjunct remains. -/
@@ -211,22 +249,7 @@ theorem execution :
   by_cases clash : collisionAt p (cap R p) I
   · exact .inl clash
   right
-  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
-  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
-  have ok := r.known _ rfl
-  obtain ⟨loaded, _⟩ := r.runs.accepts_installed r.load ok
-  let view : OracleView.View p (cap R p) I :=
-    ⟨Opening.alphabet, Opening.msOf p, listed_of_multi r.image.plan, bounds, aligned, loaded, ok,
-      fun _ => r.sound id⟩
-  let e : MultiExecution R c p I state base :=
-    ⟨r.size, r.cols, bounds, r.image, r.calls, r.runs, r.load,
-      r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
-      fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
-      r.challenges, r.messages, view⟩
-  refine ⟨e, rfl, rfl, ?_⟩
-  change view.Broke ↔ r.Hit
-  rw [without_conflict view clash]
-  exact Iff.rfl
+  exact ⟨r.asExecution, rfl, rfl, view_hit r clash⟩
 
 /-- Use the receipt consumer itself. Identification of a candidate table
 and any assumption about the fixed cells are unnecessary at this stage. -/
@@ -271,7 +294,14 @@ theorem settled_run {program vault receipt : Dg} {tx : Past_} {book : List (BitV
   rw [← broke]
   exact .inr (e.settled_run room same s)
 
-#assert_std_axioms from_rows known no_arithmetic_fault columns installed bounded fault_of_rejection execution accepted evidence settled_run
+/-- Removing every recorded call also removes the final verifier call. -/
+#tooth no_empty_calls : ∀ (x : RecordedOpening R c p I state base), x.calls ≠ [] := by
+  intro x empty
+  have len := x.installed.1
+  rw [empty, List.length_nil] at len
+  cases len
+
+#assert_std_axioms no_empty_calls from_rows known no_arithmetic_fault columns installed bounded fault_of_rejection execution accepted evidence settled_run
 
 end RecordedOpening
 end SolanaLift.SolanaSquared.Whole
