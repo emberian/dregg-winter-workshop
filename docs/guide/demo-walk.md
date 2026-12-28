@@ -119,3 +119,31 @@ End the two processes with Ctrl-C, then:
 ```sh
 solana-squared localnet down --dir net
 ```
+
+## Check a public trade between two wallets
+
+This separate walk starts and stops its own local network. One browser makes an offer, another fills part of it, and the maker collects the proceeds and the unsold tokens. The walk drops the reply to a paid name registration and reloads the wallet. It also withholds one withdrawal proof and damages another. Each recipient must get zero until a good proof arrives, then the exact amount.
+
+Use the node, both programs and the web build from the same revision. Run from the repository root with Playwright and Chromium available as above. Choose an unused path for the report. A directory proof can take several minutes.
+
+```sh
+(
+  set -e
+  export SOURCE_COMMIT="$(git rev-parse HEAD)"
+  export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
+  export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"
+  export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
+  unset WALK_SHOTS WALK_ALLOWS_UNPROVED
+  export WALK_REPORT="$HOME/public-trade.json"
+  test ! -e "$WALK_REPORT"
+  cd dreggference/web
+  DEMO_PATIENCE_MS=1800000 node ../../scripts/browser-network.mjs --markets --faulty-l1 \
+    node scripts/stranger-proof-trade-walk.mjs
+)
+```
+
+Look for `walk pass 6` in the terminal and `"checkedWallets": 2` in the JSON report. The file records the public addresses and handle used in the test. It leaves out the browser recording. Here is how to read it.
+
+* `payments` gives the final header, both balances in lamports and the three personal book transaction IDs. The walk checks the price, fee, fill and collection against the signed requests and both account openings at that header. For the pool it checks the account movements. The pool tape alone cannot identify the exact signed minimum or deadline.
+* `approvals` pairs the settlement instructions with their proof approvals and lists the header digests they cover. One approval can cover several batches. The walk checks these against the history in the finalized direct vault. The saved report summarizes checks performed while the network was running. Independent verification requires the original evidence.
+* The name step in `walked` has `observed` times in seconds from the start of the walk. Compare `accepted`, `proof`, `treasury`, `reloaded`, `receipt` and `found` to separate node acceptance, proof visibility, payment, wallet recovery and lookup by a fresh browser.

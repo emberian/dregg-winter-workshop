@@ -4,11 +4,12 @@
 // anything. Then the proof of a withdrawal is kept from Solana, and of another it gets a damaged one: it pays neither until it has a good proof.
 //   node scripts/browser-network.mjs --markets --faulty-l1 node scripts/stranger-proof-trade-walk.mjs     (from a built page, see browser-gate.sh)
 //   DEMO_SITE=... DEMO_NODE=... node scripts/stranger-proof-trade-walk.mjs                                 (a network that runs; no control)
+// WALK_REPORT=<new file> saves only the public summary, without browser recordings.
 // WALK_SHOTS=<dir> keeps pictures, a video and a trace. An act that the network does not prove is not done another way: it is not walked.
 // WALK_ALLOWS_UNPROVED=name,rest lets the walk end green without these two; one that is named there and is proved is red, so the list only shrinks.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,6 +25,10 @@ import { base58 as name58, unbase58 } from "./l1-fault.mjs";
 
 const env = process.env, { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const SITE = env.DEMO_SITE?.replace(/\/+$/, ""), T = Number(env.DEMO_PATIENCE_MS ?? 300_000), shots = env.WALK_SHOTS;
+if (env.WALK_REPORT) {
+  assert.ok(!shots, "choose either WALK_REPORT or WALK_SHOTS");
+  assert.ok(!existsSync(env.WALK_REPORT), "choose a new WALK_REPORT path");
+}
 assert.ok(SITE, "DEMO_SITE names the network's front");
 const NODE = await readyNode(SITE, env.DEMO_NODE, T), FAULT = env.DEMO_L1_FAULT;
 if (shots) mkdirSync(shots, { recursive: true });
@@ -227,6 +232,9 @@ try {
         return new Promise(() => {});
       };
     });
+    // Seconds from the same origin as each step. The explorer may see
+    // the settlement before the owner has recovered the wallet entry.
+    const observed = { submit: seconds() };
     await stranger.press(register, interrupt ? "the node accepted the registration" : "the name is registered", async () => {
       if (interrupt) return page.evaluate(() => window.leaseAccepted === true);
       const now = await says.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim() }));
@@ -234,13 +242,18 @@ try {
       return now.is === "done";
     });
     const { waited } = stranger;
+    observed.accepted = seconds();
     await settled();
+    observed.proof = seconds();
     await until("Solana pays the lease to the directory's treasury", async () => await lamports(treasury) === had + price);
+    observed.treasury = seconds();
     if (interrupt) {
       assert.equal(await stranger.panel("Your name").count(), 0, "the first wallet never received its reply");
       await page.reload();
+      observed.reloaded = seconds();
       const row = stranger.panel("Your name").locator("li").filter({ hasText: "@" + name });
       await row.getByText(/^Lease payment of .* in batch [0-9]+\.$/).waitFor({ timeout: T });
+      observed.receipt = seconds();
       assert.equal(await row.locator("strong").innerText(), "@" + name);
       assert.equal(await page.getByRole("button", { name: "Use the Solana inbox for @" + name }).count(), 0);
       assert.equal(posts, 1, "reopening the wallet must not submit the lease again");
@@ -249,11 +262,13 @@ try {
     const reader = await person("reader"), look = reader.panel("Look somebody up");
     await reader.go("apps/names");
     await look.locator("input:not([type=checkbox])").first().fill("@" + name);
+    observed.lookup = seconds();
     await look.getByRole("button", { name: "Look it up", exact: true }).click();
     await reader.page.locator(`button[title="${stranger.solana}"]`).first().waitFor({ timeout: T });
+    observed.found = seconds();
     await stranger.shot("3-name");
     await reader.shot("3-name-found");
-    step("name", { waited, handle: name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
+    step("name", { waited, observed, handle: name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
   }
 
   const house = first.books.find(b => b.house);
@@ -369,10 +384,11 @@ try {
   step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
   const approvals = chain.links.map(({ first, seq, ...link }) => ({ ...link, first: String(first), seq: String(seq) }));
   const report = { payments, approvals, checkedWallets: payments ? 2 : 0, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
-  if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
   const six = ["account", "deposit", "name", "swap", "rest", "withdraw"], done = six.filter(n => walked.some(w => w.name === n));
   assert.deepEqual([...done, ...Object.keys(unwalked)].sort(), [...six].sort(), "each of the six steps is walked, or named as not walked");
   if (done.length < six.length) console.log("NOT the whole walk. Not walked: " + Object.keys(unwalked).join(", "));
+  if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
+  if (env.WALK_REPORT) writeFileSync(env.WALK_REPORT, JSON.stringify(report, null, 1) + "\n", { flag: "wx", mode: 0o600 });
   // The line that `scripts/integrator.py` counts.
   console.log("walk pass " + done.length);
 } catch (e) {
