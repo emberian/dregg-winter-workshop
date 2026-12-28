@@ -842,6 +842,14 @@ theorem at'_snoc (a : List Lin) (v : Lin) (j : Nat) :
     · rw [if_neg h2, List.getElem?_eq_none (by simp; omega)]; rfl
 
 omit hd in
+theorem getD_snoc_lt {α : Type} (l : List α) (x y : α) (i : Nat) (h : i < l.length) : (l ++ [x]).getD i y = l.getD i y := by
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+
+omit hd in
+theorem getD_snoc_len {α : Type} (l : List α) (x y : α) : (l ++ [x]).getD l.length y = x := by
+  rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (Nat.le_refl _), Nat.sub_self]; rfl
+
+omit hd in
 theorem Own.frob {a : Lin} (h : Own a) (k : Nat) : Own (frob k a) := Own.canon fun t ht => by
   obtain ⟨t0, h0, rfl⟩ := List.mem_map.1 ht
   exact h t0 h0
@@ -954,7 +962,140 @@ theorem embed_val (pw : List Lin) (s : Lin) (h0 : at' pw 0 = unit)
     · exact hp c (by omega) hc l hl
   · rw [if_neg e, if_neg e]
 
+/-! ## The weights at the round constant's bits -/
+
+/-- `eq(X)` on bit `z`, from the `KA` lane of the layer. -/
+def B6 (d : Decode F) (w : Seg) (wr : Wiring) (l z : Nat) : F :=
+  E d w l (shift (-(kbLane0 : Int)) (at' wr.lo (z % 8))) * E d w l (shift (-(kbLane0 : Int)) (at' wr.hi (z / 8)))
+/-- The batched `eq(X)` weight of lane `b`, from the `KA` lane of the layer. -/
+def Wt (d : Decode F) (w : Seg) (wr : Wiring) (l b : Nat) : F := E d w l (shift (-(kbLane0 : Int)) (at' wr.lanes b))
+
+/-- Every stored product has the value of its key. -/
+def SeenOk (d : Decode F) (w : Seg) (lane : Nat) (wr : Wiring) (c : Seen) : Prop :=
+  (∀ z e, c.bits.lookup z = some e → Own e ∧ ∀ l, On lane l → E d w l e = B6 d w wr l z) ∧
+  ∀ q v, c.prods.lookup q = some v → Own v ∧ ∀ l, On lane l → E d w l v = Wt d w wr l q.1 * B6 d w wr l q.2
+
+omit hd in
+theorem lookup_cons {α : Type} [BEq α] [LawfulBEq α] {β : Type} (k a : α) (b : β) (l : List (α × β)) :
+    ((a, b) :: l).lookup k = if k == a then some b else l.lookup k := by
+  simp only [List.lookup]
+  cases k == a <;> rfl
+
+theorem readBit_spec (wr : Wiring) (c : Seen) (q : Nat × Nat) :
+    Spec d w lane (readBit wr c q) fun r => SeenOk d w lane wr c → SeenOk d w lane wr r.2 ∧ Own r.1 ∧
+      ∀ l, On lane l → E d w l r.1 = Wt d w wr l q.1 * B6 d w wr l q.2 := by
+  unfold readBit
+  dsimp only
+  split
+  · next v hv => exact .pure fun hS => ⟨hS, hS.2 q v hv⟩
+  · next hq =>
+    have fin : ∀ (e : Lin) (c' : Seen) (H : Prop), (H → SeenOk d w lane wr c → SeenOk d w lane wr c' ∧ c'.prods = c.prods ∧
+        Own e ∧ ∀ l, On lane l → E d w l e = B6 d w wr l q.2) →
+        Spec d w lane (mul (shift (-(kbLane0 : Int)) (at' wr.lanes q.1)) e >>= fun v =>
+            pure (v, ({ bits := c'.bits, prods := (q, v) :: c'.prods } : Seen)))
+          fun r => H → SeenOk d w lane wr c → SeenOk d w lane wr r.2 ∧ Own r.1 ∧
+            ∀ l, On lane l → E d w l r.1 = Wt d w wr l q.1 * B6 d w wr l q.2 := by
+      intro e c' H hH
+      refine .bind (mul_spec hd _ _) fun v => .pure fun hv h hS => ?_
+      obtain ⟨hS', _, _, ev⟩ := hH h hS
+      refine ⟨⟨hS'.1, fun q' v' h => ?_⟩, hv.1, fun l hl => ?_⟩
+      · rw [lookup_cons] at h
+        split at h
+        · next hz =>
+          cases h; obtain rfl := eq_of_beq hz
+          exact ⟨hv.1, fun l hl => by have e1 := hv.2.2 l hl; dsimp only at e1; rw [e1, ev l hl]; rfl⟩
+        · exact hS'.2 q' v' h
+      · have e1 := hv.2.2 l hl; dsimp only at e1; rw [e1, ev l hl]; rfl
+    split
+    · next e he =>
+      simp only [pure_bind]
+      exact (fin e c True fun _ hS => ⟨hS, rfl, hS.1 _ e he⟩).weaken fun r h => h trivial
+    · refine .bind (mul_spec hd _ _) fun e => ?_
+      simp only [pure_bind]
+      refine fin e { bits := (q.2, e) :: c.bits, prods := c.prods } _ ?_
+      intro he hS
+      refine ⟨⟨fun z e' h => ?_, hS.2⟩, rfl, he.1, fun l hl => he.2.2 l hl⟩
+      rw [lookup_cons] at h
+      split at h
+      · next hz => cases h; obtain rfl := eq_of_beq hz; exact ⟨he.1, fun l hl => he.2.2 l hl⟩
+      · exact hS.1 z e' h
+
+omit hd in
+/-- A fold over a list whose step takes an invariant at the prefix done to one at the prefix one longer. -/
+theorem Spec.foldlM_list {α β : Type} {f : β → α → B β} (I : List α → β → Prop)
+    (h : ∀ pre x acc, Spec d w lane (f acc x) fun b => I pre acc → I (pre ++ [x]) b) :
+    ∀ (xs pre : List α) init, Spec d w lane (xs.foldlM f init) fun b => I pre init → I (pre ++ xs) b
+  | [], pre, init => by simp only [List.foldlM_nil, List.append_nil]; exact .pure id
+  | x :: xs, pre, init => by
+    rw [List.foldlM_cons]
+    refine .bind (h pre x init) fun acc => ?_
+    refine (Spec.foldlM_list I h xs (pre ++ [x]) acc).weaken fun b hb h0 hi => ?_
+    rw [show pre ++ x :: xs = pre ++ [x] ++ xs by simp]
+    exact hb (h0 hi)
+
+theorem E_snoc_sum (l : Nat) (ts : List Lin) (v : Lin) : E d w l (sum (ts ++ [v])) = E d w l (sum ts) + E d w l v := by
+  rw [E_sum hd, E_sum hd, List.map_append, List.foldl_append]
+  rfl
+
+/-- The value of the round-constant weight at bit `z`: the eleven moved places that theta's parity at `z` reads. -/
+def KVal (d : Decode F) (w : Seg) (wr : Wiring) (l : Nat) (qs : List (Nat × Nat)) : F :=
+  (qs.map fun q => Wt d w wr l q.1 * B6 d w wr l q.2).foldl (· + ·) 0
+
+theorem constantWeights_spec (wr : Wiring) :
+    Spec d w lane (constantWeights wr) fun out => out.length = 7 ∧ ∀ i, i < 7 → Own (at' out i) ∧
+      ∀ l, On lane l → E d w l (at' out i) = KVal d w wr l ((reads (rcBits.getD i 0)).map moved) := by
+  unfold constantWeights
+  let Iin : List (Nat × Nat) → List Lin × Seen → Prop := fun pre acc =>
+    SeenOk d w lane wr acc.2 ∧ (∀ t ∈ acc.1, Own t) ∧ ∀ l, On lane l → E d w l (sum acc.1) = KVal d w wr l pre
+  let Iout : List Nat → List Lin × Seen → Prop := fun pre acc =>
+    SeenOk d w lane wr acc.2 ∧ acc.1.length = pre.length ∧ ∀ i, i < pre.length → Own (at' acc.1 i) ∧
+      ∀ l, On lane l → E d w l (at' acc.1 i) = KVal d w wr l ((reads (pre.getD i 0)).map moved)
+  have inner : ∀ pre q (acc : List Lin × Seen), Spec d w lane ((fun (acc : List Lin × Seen) (q : Nat × Nat) => do
+      let (v, c) ← readBit wr acc.2 q
+      return (acc.1 ++ [v], c)) acc q) fun b => Iin pre acc → Iin (pre ++ [q]) b := by
+    intro pre q acc
+    refine .bind (readBit_spec hd wr acc.2 q) fun y => ?_
+    obtain ⟨v, c'⟩ := y
+    refine .pure fun hy hI => ?_
+    obtain ⟨hS, ho, he⟩ := hI
+    obtain ⟨hS', hv, ev⟩ := hy hS
+    refine ⟨hS', fun t ht => ?_, fun l hl => ?_⟩
+    · rcases List.mem_append.1 ht with ht | ht
+      · exact ho t ht
+      · rw [List.mem_singleton.1 ht]; exact hv
+    · show E d w l (sum (acc.1 ++ [v])) = _
+      rw [E_snoc_sum hd, he l hl, ev l hl]
+      unfold KVal
+      rw [List.map_append, List.foldl_append]
+      rfl
+  refine .bind (Spec.foldlM_list (d := d) (w := w) Iout (fun pre z acc => ?_) rcBits [] ([], {})) fun x => ?_
+  · obtain ⟨out, c⟩ := acc
+    refine .bind (Spec.foldlM_list (d := d) (w := w) Iin (fun pre' q acc' => ?_) ((reads z).map moved) [] ([], c))
+      fun y => ?_
+    · obtain ⟨ts, c1⟩ := acc'
+      exact inner pre' q (ts, c1)
+    · obtain ⟨ts, c'⟩ := y
+      refine .pure fun hy hI => ?_
+      obtain ⟨hS, hlen, hout⟩ := hI
+      have hlen' : out.length = pre.length := hlen
+      obtain ⟨hS', ho, he⟩ := hy ⟨hS, fun t ht => (by simp at ht), fun l _ => E_zero hd l⟩
+      refine ⟨hS', by simp [hlen'], fun i hi => ?_⟩
+      simp only [List.length_append, List.length_singleton] at hi
+      show Own (at' (out ++ [sum ts]) i) ∧ ∀ l, On lane l → E d w l (at' (out ++ [sum ts]) i) = _
+      rw [at'_snoc]
+      by_cases e : i < out.length
+      · rw [if_pos e, getD_snoc_lt _ _ _ _ (by omega)]
+        exact hout i (by omega)
+      · rw [if_neg e, if_pos (by omega)]
+        obtain rfl : i = pre.length := by omega
+        refine ⟨own_sum hd ts ho, fun l hl => ?_⟩
+        rw [he l hl, getD_snoc_len, List.nil_append]
+  · obtain ⟨out, c⟩ := x
+    refine .pure fun h => ?_
+    obtain ⟨_, hlen, hout⟩ := h ⟨⟨fun z e h => (by simp at h), fun q v h => (by simp at h)⟩, rfl, fun i hi => (by simp at hi)⟩
+    exact ⟨hlen, fun i hi => hout i hi⟩
+
 #assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
-  powers_spec horner_spec embed_val
+  powers_spec horner_spec embed_val readBit_spec constantWeights_spec
 
 end Dsig.Sheetpan.KeccakRowsSound
