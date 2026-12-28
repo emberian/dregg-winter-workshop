@@ -375,5 +375,43 @@ mod tests {
         }
         assert_eq!(pair.goods.amount, 512 * clear.size);
         assert_eq!(pair.money.amount, cap.amount - 512 * clear.price);
+        // The heavy gate runs the Lean reader on these two exact executions.
+        // Transfer only the synthetic test inputs, public paths and results.
+        // Keep the independently supplied header after the variable paths.
+        if let Some(reader) = std::env::var_os("OWNER_PAIR_REPLAY") {
+            use std::io::{BufWriter, Write};
+            use panzk_zkvm::solana_squared::fission;
+            let capture = tempfile::tempdir().unwrap();
+            let root = capture.path();
+            let w = &live;
+            let mut f = BufWriter::new(std::fs::File::create_new(root.join("orders.bin")).unwrap());
+            f.write_all(&(w.arena.len() as u64).to_le_bytes()).unwrap();
+            for xs in [w.arena.as_slice(), &w.before, &w.after, &w.terms, &w.digest, &w.outs, &w.pool_data,
+                    &w.prior.rates, &w.prior.pool_before, &w.prior.pool_vk, &[w.prior.fee, w.prior.pool_nonce],
+                    &demand.buy_demand_by_tick, &demand.sell_supply_by_tick] {
+                for n in xs { f.write_all(&n.to_le_bytes()).unwrap(); }
+            }
+            f.write_all(fission::book().book_digest()).unwrap();
+            f.write_all(&amm::bytes(&w.prior.ledger_root)).unwrap();
+            f.write_all(&w.prior.inbox.to_le_bytes()).unwrap();
+            for path in [&w.prior.account_opening, &w.prior.pool_opening] {
+                f.write_all(&(path.len() as u64).to_le_bytes()).unwrap();
+                f.write_all(path).unwrap();
+            }
+            for n in [w.prior.seq, w.prior.epoch, w.prior.asset].into_iter().chain(w.prior.ladder) {
+                f.write_all(&n.to_le_bytes()).unwrap();
+            }
+            f.flush().unwrap();
+            let mut c = BufWriter::new(std::fs::File::create_new(root.join("collect.bin")).unwrap());
+            c.write_all(&(collect_run.arena_words.len() as u64).to_le_bytes()).unwrap();
+            for xs in [collect_run.arena_words.as_slice(), &w.after, &w.terms, &collect_run.statement.settled_root,
+                    &candidate.expected_outs()] {
+                for n in xs { c.write_all(&n.to_le_bytes()).unwrap(); }
+            }
+            c.flush().unwrap();
+            drop((f, c));
+            let status = std::process::Command::new(reader).arg(root).status().expect("start flow-owner-replay");
+            assert!(status.success(), "Lean rejected paired Flow replay ({status})");
+        }
     }
 }
