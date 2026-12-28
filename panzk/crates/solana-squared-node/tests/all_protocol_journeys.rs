@@ -151,6 +151,9 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
 #[path = "multi_node/venues.rs"]
 mod venues;
 
+#[path = "multi_node/shared_book.rs"]
+mod shared_book;
+
 use solana_squared_node::{claims::Act, markets::MarketAct};
 
 fn root(v: &Value) -> Root {
