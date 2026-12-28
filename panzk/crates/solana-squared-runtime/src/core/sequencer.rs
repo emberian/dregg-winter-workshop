@@ -3286,8 +3286,12 @@ impl Sequencer {
         if over && f.tally.polkas.is_empty() && f.p.polka.is_none() {
             // The members refuse a batch that leaves out a list of theirs, or an entry that they could open. What this node learned since it made the batch goes into another.
             let lacks_list = self.lists.counts().contains_key(&self.head.seq) && self.lists.check(&mut c.env, Some(&self.head), self.head.seq, &f.public).is_err();
-            // While entries wait to be opened a member may refuse it for one that this node cannot open, and has said so with what opens it ([`super::Common::leaves_none_out`]).
-            if lacks_list || !self.head.sealed.is_empty() {
+            // A plain proposal can still be refused for an entry a member has long been
+            // able to open. Resend it while the keys are missing. Spend the last fresh
+            // round only when we can change the openings. The logged round survives restart.
+            let save_last = self.turn.is_none() && f.p.round + 2 == c.manifest.max_rounds
+                && u64::from(f.p.round) >= super::forced::BARE_FROM && f.public.items.is_empty() && !f.public.sealed();
+            if lacks_list || !self.head.sealed.is_empty() && (!save_last || c.can_add_opening(&self.head, &f.public)) {
                 let f = self.flight.take().expect("an unsealed proposal");
                 self.replacement = Some((self.head.seq, f.p.round + 1));
                 self.offered.1.clear();

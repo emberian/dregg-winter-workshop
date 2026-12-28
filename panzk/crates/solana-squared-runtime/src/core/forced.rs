@@ -258,7 +258,6 @@ impl Common {
         self.read_sealed();
         self.sees_quiet();
         let (now, chosen) = (self.now_ms, !p.items.is_empty() || p.sealed());
-        let opened: BTreeSet<u64> = p.windows.iter().flat_map(|w| w.entries.iter().map(|e| e.0)).collect();
         if chosen {
             // Of a batch that was here before this member gave its key nobody can say that its maker had read anything. It has its votes soon, or its maker may have chosen it among several by now.
             let brings = |at: &At| p.windows.iter().any(|w| (w.epoch, w.window) == *at);
@@ -267,11 +266,23 @@ impl Common {
                 return pre.sealed.iter().find(|(_, e)| e.at == at).map(|(n, _)| *n);
             }
         }
-        let had = |n: &u64, e: &Pending| {
-            let ready = self.opens.ready.get(n).copied();
-            if chosen { ready.is_some() && self.opens.due.get(&e.at).is_none_or(|since| *since <= first || now >= since + PAUSE_MS) } else { ready.is_some_and(|r| r + PATIENT_MS <= first) }
-        };
-        let (n, _) = self.can_open(pre).find(|(n, e)| !opened.contains(n) && had(n, e))?;
+        self.missing_opening(pre, p, |o, n, e| {
+            let ready = o.ready.get(n).copied();
+            if chosen { ready.is_some() && o.due.get(&e.at).is_none_or(|since| *since <= first || now >= since + PAUSE_MS) } else { ready.is_some_and(|r| r + PATIENT_MS <= first) }
+        })
+    }
+
+    /// A maker can improve a refused batch as soon as it has the keys. The member's wait
+    /// for a plain batch started when that member could open the entry, possibly much earlier.
+    pub(super) fn can_add_opening(&mut self, pre: &DeskState, p: &PublicPart) -> bool {
+        self.read_sealed();
+        self.missing_opening(pre, p, |_, _, _| true).is_some()
+    }
+
+    /// The oldest eligible omission, subject to the same order and room limits for maker and voter.
+    fn missing_opening(&mut self, pre: &DeskState, p: &PublicPart, eligible: impl Fn(&Opens, &u64, &Pending) -> bool) -> Option<u64> {
+        let opened: BTreeSet<u64> = p.windows.iter().flat_map(|w| w.entries.iter().map(|e| e.0)).collect();
+        let (n, _) = self.can_open(pre).find(|(n, e)| !opened.contains(n) && eligible(&self.opens, n, e))?;
         if opened.last().is_some_and(|last| n < *last) {
             return Some(n);
         }

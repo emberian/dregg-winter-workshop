@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::slot_encrypt::{L1WindowEpoch, SingleUseTicketColumn, l1_window_key_hash};
-use panzk_zkvm::solana_squared::step::{claims::vk_of, home_of};
+use panzk_zkvm::solana_squared::step::claims::{key_of, vk_of};
+use panzk_zkvm::solana_squared::step::home_of;
+use panzk_zkvm::solana_squared::Account;
 
 use super::*;
 use crate::book::{Env, PublicPart};
@@ -342,12 +344,74 @@ fn a_batch_that_leaves_out_an_entry_gets_no_votes() {
     b.over();
     let end = b.now + 50_000;
     b.until("the members could open it for long enough", |b| b.now >= end);
+    // Each refusal sends the omitted entry back to its maker. Count the four answers
+    // and observe the votes on the wire, so a sequencer that never asks cannot pass.
+    let refused = Rc::new(RefCell::new(BTreeSet::new()));
+    let seen = refused.clone();
+    b.drops = Some(Box::new(move |from, to, msg| {
+        if let WireMsg::ProposeBlind { public_hex: Some(bytes), .. } = &msg {
+            let p = PublicPart::from_bytes(bytes.as_slice()).unwrap();
+            assert_eq!((p.inbox, p.deposits.len(), p.windows.len()), (1, 1, 0));
+        }
+        if to == PeerId::Sequencer {
+            match &msg {
+                WireMsg::WindowKey { .. } => return None,
+                WireMsg::SealedEntry { index: 0, .. } => {
+                    seen.borrow_mut().insert(from);
+                }
+                WireMsg::CastVote { .. } => panic!("{from:?} voted for the omission"),
+                _ => {}
+            }
+        }
+        Some(msg)
+    }));
     b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
     let end = b.now + 20_000;
     b.until("the sequencer asks for votes in vain", |b| b.now >= end);
+    assert_eq!(*refused.borrow(), (0..4).map(PeerId::Committee).collect());
     assert!(!b.took(2) && !b.has(&account));
+    assert_eq!(b.certified, [0]);
     b.drops = None;
-    b.until("the entry runs, and the deposit is taken in", |b| b.took(2) && b.has(&account));
+    b.until("the entry runs, and the deposit is taken in", |b| b.took(2) && b.has(&account) && b.certified.contains(&1));
+    let state = b.nodes[&PeerId::Sequencer].common.newest();
+    assert!(state.sealed.is_empty());
+    assert!(matches!(state.ledger.get(&key_of(&[0x71; 32])), Some(Account::Svm { lamports: 1_500_000, .. })));
+}
+
+/// The first entry never gets enough keys. The maker gets them for the next two only after it
+/// has replayed the refused proposal from disk and spent several more timeouts retrying it.
+#[test]
+fn a_restarted_sequencer_keeps_a_round_for_the_entries_it_can_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = begin(dir.path(), 64);
+    let (lost, never) = makes_account(0x11);
+    let (what, account) = makes_account(0xee);
+    let (more, second) = makes_account(0x22);
+    b.force(&[0, 1, 3], &lost);
+    b.force(&[0, 1, 2, 3], &what);
+    b.force(&[0, 1, 2], &more);
+    let silent = PeerId::Committee(3);
+    let maker = PeerId::Sequencer;
+    b.drops = Some(Box::new(move |from, to, msg| (!is_key(&msg) || from != silent && to != maker).then_some(msg)));
+    b.until("all three entries are taken in", |b| b.took(3));
+    b.over();
+    let end = b.now + 50_000;
+    b.until("the members insist on opening the two readable entries", |b| b.now >= end);
+    b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
+    let end = b.now + 10_000;
+    b.until("a refused plain batch", |b| b.now >= end);
+    let round = b.nodes[&maker].status()["sealed_round"]["round"].clone();
+    assert_eq!(round, b.made.manifest.max_rounds - 2);
+    b.nodes.remove(&maker);
+    b.up(maker);
+    let end = b.now + 10_000;
+    b.until("the same batch after restart", |b| b.now >= end);
+    assert_eq!(b.nodes[&maker].status()["sealed_round"]["round"], round);
+    assert!(!b.took(4) && !b.has(&account) && !b.has(&second));
+    b.drops = Some(Box::new(move |from, _, msg| (from != silent || !is_key(&msg)).then_some(msg)));
+    b.until("both readable entries run beside the deposit", |b| b.took(4) && b.has(&account) && b.has(&second) && b.certified.contains(&1));
+    assert!(!b.has(&never));
+    assert_eq!(b.nodes[&maker].common.newest().sealed.keys().copied().collect::<Vec<_>>(), [0]);
 }
 
 /// **Keys that come to a member and not to the sequencer cost a round or two, and not the ledger.** The members refuse what somebody handed in, because of an entry that they could open. The sequencer then
