@@ -92,6 +92,8 @@ pub struct BoundDirectoryEnv {
     /// Use the direct proof for drained clock edits. Either proof is valid
     /// for the joint key. The ordinary key only takes the general edit.
     pub(crate) direct_clock: bool,
+    /// Whether the key's first shape is the joint receiver of seals and clocks, whose seals have a heap of their own.
+    joint: bool,
     pub(crate) descs: Arc<BoundDescriptors>,
     pub pins: Pins,
     pub key: ProvenKey,
@@ -176,6 +178,7 @@ impl BoundDirectoryEnv {
         };
         Ok(Self {
             direct_clock: profile == Profile::SealClock,
+            joint: profile == Profile::SealClock,
             descs,
             pins,
             key,
@@ -470,6 +473,7 @@ pub(crate) fn append_directory_seal(
         let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
         let work = cand
             .seal_work(shapes)
+            .and_then(|w| if env.joint { w.joint_seal() } else { Ok(w) })
             .map_err(|e| format!("bound directory_seal work: {e:?}"))?;
         work.check(batch.instance(), claim)
             .map_err(|e| format!("bound directory_seal work check: {e}"))?;

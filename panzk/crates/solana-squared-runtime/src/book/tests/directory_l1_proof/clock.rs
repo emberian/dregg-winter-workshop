@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Compare two proofs of precisely the same paid registration, including
-//! the clock transaction preceding it and the seal after it.
+//! the clock transaction preceding it.
 
 use super::*;
 use panzk_zkvm::solana_squared::step::closing::directory::{
@@ -73,14 +73,15 @@ fn ordinary_paid_edit_positions_and_refusals() {
     assert_eq!((a.exits.len(), a.exits[0].recipient, a.exits[0].amount), (1, lease.treasury, lease.lamports));
     let legs = legs(&a);
     assert_eq!(legs.iter().map(|(i, w)| (*i, w.kind())).collect::<Vec<_>>(),
-        [(0, Kind::Edit), (1, Kind::Edit), (2, Kind::Seal)]);
+        [(0, Kind::Edit), (1, Kind::Edit)]);
     let keys = tree_keys().unwrap();
     let mut shown = taken_in(&a.proofs).collect::<Vec<_>>();
     let plan = plan::preflight(inside(&shown).unwrap(), &a.tape.inst, &a.tape.claims, SPAN_ROOM, &keys).unwrap();
     let (index, register) = next_edit(0, legs[0].1, plan.steps.get(1)).unwrap();
     assert_eq!(index, 1);
     assert!(std::ptr::eq(register, legs[1].1));
-    assert!(next_edit(1, register, plan.steps.get(2)).is_none());
+    assert_eq!(plan.steps.len(), 2);
+    assert!(next_edit(1, register, None).is_none());
     assert!(next_edit(0, legs[0].1, None).is_none());
     // The same keys and slot cannot justify swapped or repeated claims.
     let clock = shown[0].1;
@@ -139,8 +140,8 @@ fn paid_name_same_claims_and_roots() {
     assert!(general.after.to_bytes() == direct.after.to_bytes());
     assert!(encode_proving_tape(&general.tape) == encode_proving_tape(&direct.tape));
     let (old, new) = (legs(&general), legs(&direct));
-    assert_eq!(old.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Edit, Kind::Edit, Kind::Seal]);
-    assert_eq!(new.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Clock, Kind::Edit, Kind::Seal]);
+    assert_eq!(old.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Edit, Kind::Edit]);
+    assert_eq!(new.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Clock, Kind::Edit]);
     for ((i, a), (j, b)) in old.iter().zip(&new) {
         assert_eq!((i, a.place(), a.shapes()), (j, b.place(), b.shapes()));
         if b.kind() != Kind::Clock { assert!(a.to_bytes() == b.to_bytes()); }

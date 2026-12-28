@@ -1094,7 +1094,9 @@ impl State {
                 state.apply(scope, &authority, slot, payload, came, &mut vec![]).ok()?;
             }
         }
-        if !state.log.last()?.2.is_empty() { return None; }
+        // Every batch leaves the directory at its slot, by its acts or by a seal.
+        let (slot, _, payload) = state.log.last()?;
+        if !payload.is_empty() && state.machine.slot() != *slot { return None; }
         if state.setup.is_some() {
             state.pins(scope).ok()?;
         }

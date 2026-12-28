@@ -1,10 +1,14 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.DirectoryEditChild.Trees
 
-/-! A candidate replacement for just the seal descriptor in a six-shape
-directory key. Both branches consume the original frame, config and place
-and return the ordinary 17 words. Tag 0 runs the original seal program.
-Tag 1 is a drained clock edit. A pending queue still uses the edit child.
+/-! The program of the first shape in a directory's key. Both branches consume
+the frame, config and place of a leg and return the ordinary 17 words. Tag 0
+is the end of a batch, which counts one up and sets the slot. Tag 1 is a
+drained clock edit. A pending queue still uses the edit child.
+
+What a closing pays to check a program's proof grows with the words of the
+program's regions, however few of its lanes run. So both are written out here
+and neither is rows of a circuit.
 
 The latter's heap is the first 216 cells of the ordinary edit child with
 word 11 set to 1. No receipt, signature or path arena is needed. The only
@@ -100,6 +104,35 @@ def tickM : SemM Wire := do
   metadataM x sf zero
   frameM x a b ⟨zero, zero, zero, zero⟩ (dwAt 2) (dwAt 6) zero
 
+/-- One batch more, in bytes 273 to 281 of the state's preimage, which lie in the words 34 and 35. No other byte moves. -/
+def sequenceM (w w' : Nat → Wire) : SemM Unit := do
+  let old ← extractWordM w 273
+  let new ← extractWordM w' 273
+  requireEqW new (← addKW old 1#64)
+  let low ← constW 0xff#64
+  let high ← constW 0xffffffffffffff00#64
+  requireEqW (← andW (w' 34) low) (← andW (w 34) low)
+  requireEqW (← andW (w' 35) high) (← andW (w 35) high)
+  sameL ((List.range 34).map w') ((List.range 34).map w)
+  sameL ((List.range 14).map (fun i => w' (36+i))) ((List.range 14).map (fun i => w (36+i)))
+
+/-- The end of a batch: the queue is empty, the slot does not go back, the batch counts one up and nothing else of the
+state moves, nor its metadata. The heap is laid as a clock's as far as the two preimages, which end at the word 184. -/
+def sealM : SemM Wire := do
+  let zero ← constW 0#64
+  let inputs := (← cellsM zero 92).toArray
+  let x := fun i => if i < 184 then inputs[i]?.getD zero else zero
+  let w := fun i => x (84+i)
+  let w' := fun i => x (134+i)
+  requireLeW (x 65) (x 9)
+  sequenceM w w'
+  let a ← hash397M w (x 65) zero
+  let b ← hash397M w' (x 9) zero
+  let queue ← extractNodeM w 165
+  sameNodeM queue (← zeroNodeM)
+  sameD (block x 11) (block x 10)
+  frameM x a b ⟨zero, zero, zero, zero⟩ (dwAt 2) (dwAt 6) zero
+
 def dispatchM : SemM Wire := do
   let zero ← constW 0#64
   let one ← constW 1#64
@@ -111,8 +144,8 @@ def dispatchM : SemM Wire := do
 def book : SemBook :=
   { name := "ssq_directory_seal_clock", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := [SemM.regionC 0 "directory_seal_clock" 1 8 dispatchM,
-             SemM.regionC 1 "directory_seal" 1 8 (DirectoryFrame.entryM .seal),
+             SemM.regionC 1 "directory_seal" 1 8 sealM,
              SemM.regionC 2 "directory_clock" 1 8 tickM] }
 
-#assert_std_axioms authorityM replayM rootsM metadataM frameM tickM dispatchM book
+#assert_std_axioms authorityM replayM rootsM metadataM frameM tickM sequenceM sealM dispatchM book
 end PanZk.Zkvm.SolanaSquared.DirectoryClock

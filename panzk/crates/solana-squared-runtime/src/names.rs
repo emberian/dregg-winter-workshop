@@ -175,7 +175,7 @@ impl Book {
         !self.moves() && self.ordered.is_empty() && self.pieces.is_empty() && self.doors.is_empty()
     }
 
-    /// Whether the directory changes, so that the batch ends in its seal. An upload that came to nothing changes none of it, and pieces and doors have claims of their own.
+    /// Whether the directory changes, so that it has to come to the batch's slot ([`Self::seal`]). An upload that came to nothing changes none of it, and pieces and doors have claims of their own.
     pub fn moves(&self) -> bool {
         self.v2_expiry || !self.v2_ops.is_empty()
     }
@@ -229,7 +229,9 @@ impl Book {
     }
 
     /// Record VM-verified deferred directory and Studio proofs where `prove`, and close the
-    /// directory in the batch's slot: one claim more, of the seal. Heavy lane-18 proving runs
+    /// directory in the batch's slot: one claim more, of the seal, where no act of the batch has
+    /// brought the directory to that slot. An act does so with its clock, and a closing takes in the
+    /// proofs of a clock and an act together, but not a third. Heavy lane-18 proving runs
     /// off the sequencer actor thread inside `core::prove_span`.
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
@@ -260,8 +262,8 @@ impl Book {
                 shown(pending.claim_idx, bound::show_pending_edit(env, &inst, claim, pending)?)?;
             }
         }
-        *recursive |= !self.pieces.is_empty();
-        if !self.moves() {
+        *recursive |= !self.pieces.is_empty() || !self.pending_bound.is_empty();
+        if !self.moves() || !self.pending_bound.is_empty() && names.v2.machine.slot() == slot {
             return Ok(());
         }
         // The seal moves the directory's slot and nothing of its metadata.
