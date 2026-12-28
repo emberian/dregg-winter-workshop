@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// From a built web tree: node ../../scripts/browser-network.mjs --two-provers --no-maker node scripts/note-box-e2e.mjs
+// From a built web tree: node ../../scripts/browser-network.mjs --two-provers --no-maker node scripts/note-box-e2e.mjs [--use-note]
 // Local Solana deposit only. No EVM service, wallet, funding or settlement.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -244,6 +244,16 @@ try {
   assert.equal(registrations, 1);
   await put("Landing batch", String(before.seq));
   assert.equal(await link.count(), 0, "editing a receipt clears the verified batch");
+  if (process.argv.includes("--use-note")) {
+    // The editing control cleared the verified link. Check again without
+    // supplying a batch, then follow the fresh link in this wallet.
+    assert.match(await check(), /^Verified one NoteBox credit of 2000001 lamports to this wallet\./);
+    assert.equal(await copy("landing transaction"), expected.tx);
+    const { useNote } = await import("./note-box-use.mjs");
+    await useNote({ page, browser, site, url, node, n, core: other, notes: expected.notes, cm, netNote,
+      landing: result.seq, final, until, proofTimeout });
+    assert.equal(registrations, 1);
+  }
   assert.deepEqual(errors, []);
   console.log("Reopened, deposit alone refused, exact first credit checked", { answer, seq: result.seq, tx: expected.tx });
 } finally {

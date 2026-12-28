@@ -1,1 +1,2 @@
 note-box-use	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	note_box_use::reopened_recipient_spends_the_landed_note_once	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--exact --nocapture --test-threads=1
+note-box-use	tree:dreggference/web	node	-	scripts/note-box-use.test.mjs	light	-	-

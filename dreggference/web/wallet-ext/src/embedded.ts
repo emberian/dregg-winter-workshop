@@ -110,8 +110,9 @@ export function prepareEmbedded(options: Options): () => Installed {
   async function ask<T>(kind: Kind, details: unknown, attempt?: Attempt): Promise<T | undefined> {
     if (kind === "permission" || kind === "network") return true as T;
     if (kind === "intent") {
-      const { review, submitsFlow } = details as { review: Review; submitsFlow?: boolean };
-      if (!submitsFlow) return (review.refused === null ? review.shown : undefined) as T | undefined;
+      // Only the wallet knows which notes will be spent and how much change comes back.
+      const { review, submitsFlow, paysNotes } = details as { review: Review; submitsFlow?: boolean; paysNotes?: boolean };
+      if (!submitsFlow && !paysNotes) return (review.refused === null ? review.shown : undefined) as T | undefined;
     }
     return dialog<T>((root, done) => draw(root, kind, details, { binary: true, attempt: async x => attempt?.(x), decide: async answer => done(answer === null ? undefined : answer as T) }));
   }
