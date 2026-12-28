@@ -506,6 +506,29 @@ class Crowded(unittest.TestCase):
             self.assertFalse(check.crowded(5, load=200, cpus=48))
 
 
+class Shares(unittest.TestCase):
+    def gate(self, n, **k):
+        return {"id": f"{n:020x}", "class": "heavy", "crate": "c", "target": "lib", "features": "", "env": "GATE_GB=8", "line": "a\tc\tlib\t-\t-\theavy\tGATE_GB=8\t-"} | k
+
+    def test_half_of_the_plain_heavy_gates_are_lent(self):
+        lent = [n for n in range(200) if I.lent(self.gate(n))]
+        self.assertTrue(70 < len(lent) < 130)
+        g = self.gate(lent[0])
+        self.assertFalse(I.for_hbox(g))
+        self.assertTrue(I.for_hbox(self.gate(next(n for n in range(200) if n not in lent))))
+        for k in ({"env": "X=/tank/a"}, {"features": "last-proof"}, {"target": "browser"}, {"crate": "path:x"}, {"class": "light"}, {"request": "r"}):
+            self.assertFalse(I.lent(g | k), k)
+
+    def test_a_feature_set_does_not_wait_for_the_files_of_red_jobs(self):
+        jobs = [{"name": "red", "outputs": "r"}, {"name": "good", "outputs": "g"}]
+        for have, want in (({"g"}, "E"), (set(), None)):
+            with tempfile.TemporaryDirectory() as d, patch.object(I, "ARTS", Path(d)), patch.object(I, "parse_jobs", return_value=jobs), \
+                    patch.object(I.registries, "at", return_value=""), patch.dict(I.S, {"emitted": {"commit": "E", "failed": ["red"]}, "emit": {}}):
+                for f in have:
+                    (Path(d) / f).touch()
+                self.assertEqual(I.whole("P"), want)
+
+
 class Renew(unittest.TestCase):
     def test_a_changed_file_is_newer_than_an_older_commits_build(self):
         with tempfile.TemporaryDirectory() as d:

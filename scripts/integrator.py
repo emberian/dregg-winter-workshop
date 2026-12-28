@@ -2166,9 +2166,17 @@ def browser_need():
     return ""
 
 
+def lent(g):
+    """Heavy, and still for the machine of the light gates: every second one that needs nothing which only the box of the heavy ones has (a path
+    outside the tree, a feature set, a tree or workspace of its own, a browser). On 2026-12-27 some 210 stood in line on that box at its load limit
+    for hours, and the other was half idle. One that does not fit there goes back by `elsewhere`."""
+    return g["class"] == "heavy" and not g.get("request") and "=/" not in g["env"] and not g["features"] and not on_gpu(g["line"]) \
+        and g["target"] != "browser" and not g["crate"].startswith(("tree:", "path:")) and int(hashlib.sha256(g["id"].encode()).hexdigest(), 16) % 2 == 0
+
+
 def for_hbox(g):
     """It needs hbox's memory, its GPU, data of its /tank, or for its build the shader compiler that is only there."""
-    return g["class"] == "heavy" or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
+    return g["class"] == "heavy" and not lent(g) or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
 
 
 def only_hbox(g):
@@ -2213,8 +2221,10 @@ def whole(pick):
     """The newest commit with all of its declared artifacts in the store: `pick`, or the one they are of, or none."""
     if not lacks(pick):
         return pick
+    # Without the files of a few red jobs, as the batches: the live custody test, of a feature set, had no run for hours for two red recorders (2026-12-27).
     e = S["emitted"]
-    return e["commit"] if e and not lacks(e["commit"]) else None
+    red = {*S["emit"], *e.get("failed", ())} if e else set()
+    return e["commit"] if e and len(red) < FEW and not lacks(e["commit"], red) else None
 
 
 AIM = [None]                 # the commit that the light part would judge now
@@ -2522,7 +2532,7 @@ def batch_of(c, wide, asked, alone):
                     inputs = "command and tracked trees" if g.get("cmd") else "executable and tracked inputs"
                     old["skipped"] = f"skipped in {bid}, unchanged {inputs} (last run {old.get('batch', '?')})"
                     vouch(old, g, c, seq)
-    slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+    slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or g["class"] == "heavy" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
     light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
@@ -3499,7 +3509,7 @@ def run():
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if LIGHT_PART:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] if LIGHT_PART else loops + [(slow_loop, ("heavy", True))] if GPU \
+    for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] + [(slow_loop, (w, True)) for w in (("heavy", "heavy2") if LIGHT_BOX else ())] if LIGHT_PART else loops + [(slow_loop, ("heavy", True))] if GPU \
             else loops + [(lean_loop, ()), (slow_loop, ("slow2", False))] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3, 4, 5, 6)] if BOX \
             else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, *range(2, AT_AWAY["loops"] + 1))]:
         threading.Thread(target=f, args=a, daemon=True).start()
