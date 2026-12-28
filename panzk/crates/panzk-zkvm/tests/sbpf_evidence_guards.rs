@@ -2,7 +2,7 @@
 //! Mutation-sweep killer tests for the sBPF evidence book, sBPF closing book,
 //! CustodyWrap, close_posts, and FoldBook slot 6-7 exclusion (`3775fd8196`).
 //!
-//! Covers E03 to E08, E10, E11 and E14 to E22. That `Stretch::execute` takes no run that the book refuses (E12) has no test here: none is known that `Stretch::new` lets through.
+//! Covers E03 to E08, E10 to E12 and E14 to E22.
 
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
@@ -196,8 +196,8 @@ fn e03_e04_legacy_stack_len_v0_and_callx() {
     assert_eq!(legacy_stack_len(&callx_prog), 65_536);
 }
 
-/// Kills E05 (opening manifest checks), E06 (decode counter owner/holder),
-/// E07 (decode SPL is_l1_asset), E08 (decode SPL owner/state/auth/mint/op12),
+/// Kills E05 (opening manifest checks), E06 (the message and its accounts),
+/// E07 (is_l1_asset), E08 (token accounts),
 /// E10 (nonzero exit_code), E11 (cross-instance Stretch::new), E12 (Stretch::execute outcome).
 #[test]
 fn e05_to_e12_evidence_book_host_guards() {
@@ -237,85 +237,63 @@ fn e05_to_e12_evidence_book_host_guards() {
             c.programs.deployed[0].0 = reserved;
             let err = PostedRun::replay(&c, &msg, &imgs, &aside, 0).unwrap_err();
             assert!(
-                err.contains("unsupported sparse deployment"),
+                err.contains("a chain whose programs the book does not read"),
                 "reserved key {reserved:?} must fail opening: {err}"
             );
         }
     }
 
-    // E06: decode() rejects mismatched counter holder and mismatched counter owner.
+    let taken = |chain: &Chain, run: PostedRun| {
+        let claim = run.claim(0);
+        Stretch::new(chain, ZERO, &[run], &[claim]).is_ok_and(|s| s.execute(sbpf_evidence_book()).is_ok())
+    };
+
+    // E06: the accounts are the message's, in its order, and the payer is a wallet of the System program.
     {
-        let mut wrong_holder = imgs.clone();
-        wrong_holder[1].data[0] ^= 1;
-        assert!(
-            PostedRun::replay(&chain, &msg, &wrong_holder, &aside, 0).is_err(),
-            "counter holder != payer must be rejected"
-        );
-        let mut wrong_owner = imgs.clone();
-        wrong_owner[1].owner[0] ^= 1;
-        let err = PostedRun::replay(&chain, &msg, &wrong_owner, &aside, 0).unwrap_err();
-        assert!(
-            err.contains("counter or holder mismatch"),
-            "wrong counter owner must fail decode: {err}"
-        );
+        let swapped = [counter_img.clone(), payer.clone()];
+        assert!(PostedRun::replay(&chain, &msg, &swapped, &aside, 0).is_err(), "accounts in another order");
+        assert!(PostedRun::replay(&chain, &msg, &imgs[..1], &aside, 0).is_err(), "an account missing");
+        let owned = [Image { owner: PROGRAM, ..payer.clone() }, counter_img.clone()];
+        assert!(PostedRun::replay(&chain, &msg, &owned, &aside, 0).is_err(), "a payer that a program has");
+        let mut code = imgs.clone();
+        code[1].executable = true;
+        assert!(PostedRun::replay(&chain, &msg, &code, &aside, 0).is_err(), "an executable account");
+        // A byte of the header, the count of instructions, and a byte behind the end.
+        let ix = 4 + 32 * 3 + 32;
+        for (at, to) in [(0, 2), (1, 1), (ix, 2)] {
+            let mut bad = msg.clone();
+            bad[at] = to;
+            assert!(PostedRun::replay(&chain, &bad, &imgs, &aside, 0).is_err(), "byte {at}");
+        }
+        assert!(PostedRun::replay(&chain, &[&msg[..], &[0]].concat(), &imgs, &aside, 0).is_err(), "a byte behind the end");
     }
 
-    // E07: decode() rejects an L1-class mint (top 16 bits == 0x351D).
+    // E07: the book rejects a token account of an L1-class mint (top 16 bits == 0x351D).
     {
         let mut l1_mint = [0u8; 32];
-        let mut found = false;
-        for n in 0u64..1_000_000 {
+        let found = (0u64..1_000_000).any(|n| {
             l1_mint[..8].copy_from_slice(&n.to_le_bytes());
-            if step::is_l1_asset(step::asset_of(&dg(&l1_mint))) {
-                found = true;
-                break;
-            }
-        }
+            step::is_l1_asset(step::asset_of(&dg(&l1_mint)))
+        });
         assert!(found, "failed to find L1-class mint within 1,000,000 probes");
-        let l1_imgs = token_images(h, l1_mint);
-        let l1_msg = token_msg(&chain, 3, &h, l1_mint, 12);
-        assert!(
-            PostedRun::replay(&chain, &l1_msg, &l1_imgs, &Aside::default(), 0).is_err(),
-            "L1-bridged mint asset class must be refused"
-        );
+        let run = |mint| {
+            let msg = token_msg(&chain, 3, &h, mint, 12);
+            PostedRun::replay(&chain, &msg, &token_images(h, mint), &Aside::default(), 0)
+        };
+        assert!(taken(&chain, run(MINT).unwrap()));
+        assert!(!run(l1_mint).is_ok_and(|r| taken(&chain, r)), "L1-bridged mint asset class must be refused");
     }
 
-    // E08: decode() rejects SPL owner != TOKEN, uninitialized/native state, wrong authority,
-    // mismatched mint, and non-TransferChecked opcode.
+    // E08: what a token account has to be for an instruction is the program's to say, and the book leaves it there; what the ledger cannot read it refuses.
     {
-        let mut bad_auth = spl_imgs.clone();
-        bad_auth[1].data[32] ^= 1;
-        assert!(
-            PostedRun::replay(&chain, &spl_msg, &bad_auth, &Aside::default(), 0).is_err(),
-            "SPL src authority != payer"
-        );
-
-        let mut bad_state = spl_imgs.clone();
-        bad_state[1].data[108] = 0;
-        assert!(
-            PostedRun::replay(&chain, &spl_msg, &bad_state, &Aside::default(), 0).is_err(),
-            "SPL uninitialized token account"
-        );
-
-        let mut bad_mint = spl_imgs.clone();
-        bad_mint[2].data[0] ^= 1;
-        assert!(
-            PostedRun::replay(&chain, &spl_msg, &bad_mint, &Aside::default(), 0).is_err(),
-            "SPL dst mint mismatch"
-        );
-
-        let mut bad_owner = spl_imgs.clone();
-        bad_owner[1].owner = [0; 32];
-        assert!(
-            PostedRun::replay(&chain, &spl_msg, &bad_owner, &Aside::default(), 0).is_err(),
-            "SPL src owner != TOKEN"
-        );
-
-        let bad_op_msg = token_msg(&chain, 4, &h, MINT, 3);
-        assert!(
-            PostedRun::replay(&chain, &bad_op_msg, &spl_imgs, &Aside::default(), 0).is_err(),
-            "SPL opcode != 12"
-        );
+        let judge = |change: &dyn Fn(&mut Image)| {
+            let mut imgs = spl_imgs.clone();
+            change(&mut imgs[1]);
+            PostedRun::replay(&chain, &spl_msg, &imgs, &Aside::default(), 0).is_ok_and(|r| taken(&chain, r))
+        };
+        assert!(judge(&|a| a.data[32] ^= 1), "another authority");
+        assert!(judge(&|a| a.data[108] = 0), "a token account that is not begun");
+        assert!(!judge(&|a| a.data.truncate(164)), "neither a token account nor a mint");
     }
 
     // E10: PostedRun::reexecute rejects nonzero exit_code even when the claimed word was written.
@@ -350,6 +328,13 @@ fn e05_to_e12_evidence_book_host_guards() {
         };
         assert!(with(imgs[0].lamports).is_ok());
         assert!(matches!(with((1 << 62) + 5_000), Err(StepError::Shape("invalid evidence"))));
+
+        // E12: from 2^57 on they have one, and the book, which adds up to 127 accounts in a word, refuses the run.
+        for (lamports, fine) in [((1 << 57) + 4_999, true), ((1 << 57) + 5_000, false)] {
+            let mut imgs = imgs.clone();
+            imgs[0].lamports = lamports;
+            assert_eq!(taken(&chain, PostedRun::replay(&chain, &msg, &imgs, &aside, 0).unwrap()), fine, "{lamports}");
+        }
     }
 }
 
