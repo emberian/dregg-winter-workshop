@@ -301,6 +301,7 @@ pub fn looks(path: &str) -> bool {
         || tail("/agents/brain/").is_some_and(|k| k.len() == 100 && k.bytes().all(|c| c.is_ascii_hexdigit()))
         || tail("/agents/beacon/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/ledger/").is_some_and(|p| p.split('/').count() <= dsig_solana_wire::wind_out::MAX_WAY && p.split('/').all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())))
+        || path == "/forced-windows"
         || tail("/messages/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || tail("/child/").is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
         || tail("/layers/trips/").or(tail("/layers/swaps/")).is_some_and(named)
@@ -324,6 +325,9 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
             let tx = query?.strip_prefix("tx=").filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))?;
             Some(format!("{path}?tx={tx}"))
         }
+        // A bare request selects the current window. Never turn a malformed
+        // request for a particular window into a request for a different key.
+        "/forced-windows" if query.is_some() => numbers(&["window"]),
         "/pool/buckets" => numbers(&["from", "to"]),
         // All of it is an answer to any question about it.
         "/state" | "/light/notes" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
@@ -1044,7 +1048,7 @@ follower = "http://127.0.0.1:18994"
                 let steps = ["down", "count", "touch", "vanish", "home"];
                 for step in steps {
                     let path = path.split('?').next().unwrap().replace("<step>", step).replace("<id>", "0123456789abcdef").replace("<64 hex>", &"ab".repeat(32)).replace("<100 hex>", &"ab".repeat(50));
-                    let path = path.replace("<number>/<", "1/<").replace("<number>", "1").replace("<n>", "1").replace("<from>", "1").replace("<text>", "1").replace("<account>", &solana_address::Address::new_from_array([7; 32]).to_string()).replace("<lamports>", "1");
+                    let path = path.replace("<number>/<", "1/<").replace("<number>", "1").replace("<n>", "1").replace("<entry>", "1").replace("<from>", "1").replace("<text>", "1").replace("<account>", &solana_address::Address::new_from_array([7; 32]).to_string()).replace("<lamports>", "1");
                     asked += 1;
                     if front == "yes" && path != "/ws" && ((get && !looks(&path)) || (post && !takes(&path) && !shows(&path))) {
                         wrong.push(format!("does not pass {path}: {row}"));
@@ -1099,7 +1103,7 @@ follower = "http://127.0.0.1:18994"
             "rows":4, "number":1, "reward":2, "flexible":false});
         let open = serde_json::to_vec(&open).unwrap();
         assert!(acts("/submit", &open).is_ok() && acts("/improve", &open).is_err());
-        assert_eq!((post_limit("/submit"), post_limit("/improve")), (2 << 20, 16 << 20));
+        assert_eq!((post_limit("/submit"), post_limit("/improve")), (4 << 20, 16 << 20));
         let leg = |id, n, shown| AcrossLeg { account: [id; 4], commitment: [2; 4], lamports: n, asset: 0, amount: 0, shown };
         let paid = leg(1, 1, AcrossProof::OneTime("00".into()));
         let with = |p| MempoolAction::AcrossInstances { salt: [0; 4], legs: vec![paid.clone(), leg(2, -1, p)], fee: 0 };
@@ -1162,6 +1166,14 @@ follower = "http://127.0.0.1:18994"
         for p in ["/bounties/", "/bounties/fund", "/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/ask", "/names/whole", "/names/letters/0", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
             assert!(!looks(p), "{p}");
         }
+        let windows = "/forced-windows";
+        assert!(looks(windows) && !takes(windows) && !looks("/forced-windows/"));
+        assert_eq!(asked_for(windows, None).as_deref(), Some(windows));
+        assert_eq!(asked_for(windows, Some("window=07")).as_deref(), Some("/forced-windows?window=7"));
+        for q in ["", "window=-1", "window=18446744073709551616", "window=1&window=2", "window=4&owner=x", "epoch=4"] {
+            assert!(asked_for(windows, Some(q)).is_none(), "{q:?}");
+        }
+        assert!(looks("/messages/0") && !looks("/messages/<entry>") && !looks("/messages/1/extra"));
         // Two epochs, and nothing a wallet could say of itself.
         assert_eq!(asked_for("/pool/buckets", Some("from=3&to=+9")).as_deref(), Some("/pool/buckets?from=3&to=9"));
         for q in [None, Some(""), Some("from=3"), Some("to=9&from=3"), Some("from=3&to=9&nullifier=00"), Some("from=3&to=-1")] {

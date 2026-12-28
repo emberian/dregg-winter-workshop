@@ -445,6 +445,6 @@ In Lean (`PanZk.Zkvm.SovereignAgent`, `SovereignSpend`, `PanZk.Bushel.Soonvar`),
 | | |
 |---|---|
 | Body of a request to a node | 16 MiB |
-| Body of a request through the front | 2 MiB by default, 8 MiB for a proof and at `/names/v2/ask`, `/improve/check` and `/verifier/check`, 16 MiB at `/improve` and the program and EVM submission routes |
+| Body of a request through the front | 4 MiB by default, 8 MiB for a proof and at `/names/v2/ask`, `/improve/check` and `/verifier/check`, 16 MiB at `/improve` and the program and EVM submission routes |
 | Through the front | [by address, with 429 and `Retry-After`](operating.md#face-strangers) |
 | A look that many want at once | asked of the node once a second |
