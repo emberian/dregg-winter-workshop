@@ -1,33 +1,17 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredFold
+import PanZk.Zkvm.DirectoryIndex
+import PanZk.Pool.GlobalNullifiers
 import Dsig.Emit.TurboShake
 
 /-!
-# `Pool5Spend` (`ShieldedLeg`) Lane-18 `SemBook` (`StateAbi ⟨4, 17⟩`, `boundKey` head 23)
+# A Pool5 spend as a bound child of ClosingBook
 
-Verifies a `DRGPOOL5` hiding-slab spend child (`pool5/verifier.desc`) through `TransparentMachine`
-(regions `0..8`) and advances the shielded pool account commitment across all four state components:
-
-1. **Tree frontier (`frontier`)**: depth-12 4-ary `DRGPOOL5` note tree (`POOL5_QUAD_DEPTH = 12`),
-   pushing the three output commitments `cm_out[0..3]` via exact `quad_node_hash` (`keccak_p12`
-   over `"DRGPQN1"`) and computing the new root with exact `POOL5_QUAD_ZERO_HASHES`.
-2. **Anchors (`anchors`)**: 256-slot rolling Merkle ring buffer (`ANCHORS = 256`) verifying that
-   the spend's `pool_root` is a recorded anchor and inserting the post-spend frontier root.
-3. **Nullifier ladder (`ladder`)**: horizon-routed epoch nullifier ladder (`L = 8` levels,
-   depth-16 sorted-gap blocks, depth-44 closed-block map keyed injectively by `(run <<< 4) ||| level`)
-   with three small recursive regions:
-   - region `10` (`pool5_rollover`): advances `curEpoch → slot / epochSlots`, closing completed
-     blocks into `closedRoot` and resetting open blocks to the genesis gap `(Dg.zero, Dg.max)`;
-   - region `11` (`pool5_cover`): verifies an exact `Chain born epoch` tiling of `[born, epoch)`
-     and checks depth-16 sorted-gap non-membership of both `nf0` and `nf1` in every closed block;
-   - region `12` (`pool5_insert`): inserts each routed nullifier into all 9 open blocks `0..=8`.
-4. **Waiting escrows (`escrows`)**: committed in the 4-component state frame and preserved across
-   pure `Pool5Spend` legs.
-
-Computes `scope(instance, account)` and `binding` (`renew_binding`, `exit_binding`, `pay_binding`)
-with exact `digest50_framed` (`TurboSHAKE256` domain `0x1F`) matching `shielded_note.rs` and
-`wallet.wasm` (`0 B` added to `wallet.wasm`), binds `tx_of` for `Renew` and `Exit`, and returns all
-17 outputs checked by `ClosingBook` lane 18 (`boundProg`, `boundKey` head `23`).
+The four arguments name the account terms, including its v5 key and the
+Common128 descriptors (depths 12 and 20). The pre/post roots are
+`shielded_amm::View` commitments. The child opens 37 public words and
+the four context words. Its nullifiers split two gaps in order, so the
+second insertion sees the first one's tree. The path region is
+independent of slot and of the age of the notes.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Pool5Leg
@@ -40,35 +24,35 @@ set_option autoImplicit false
 
 abbrev Wire := W .u64
 
-/-! ## Constants & Domain Tags -/
+open PanZk.Zkvm.SolanaSquared.DirectoryIndex (Node checkCanonicalM pairM selectM)
 
-def tagPool5Leg : Word := 0x53535150354c4547#64  -- "SSQP5LEG"
-def tagFrontier : Word := 0x5353515035465231#64  -- "SSQP5FR1"
-def tagAnchors  : Word := 0x5353515035414e31#64  -- "SSQP5AN1"
-def tagLadder   : Word := 0x53535150354c4431#64  -- "SSQP5LD1"
-def tagRnf      : Word := 0x5353515035524e31#64  -- "SSQP5RN1"
+def tagPool5Leg : Word := 0x53535150354c4547#64
+def entryId : Nat := 9
+def pathId : Nat := 10
+def startDepth : Nat := 16
+def maxDepth : Nat := 40
+def initialDepth : Nat := 12
+def pool5Depth : Nat := 20
+def frontierRows : Nat := pool5Depth + 1
+def pool5Cap : Nat := 4 ^ pool5Depth
+def amountLimit : Nat := 2 ^ 62
+
+structure PoolTerms where
+  asset : Word
+  key : Dg
+  pool5Desc : Dg
+  wideDesc : Dg
+  /-- What the orders of its flow curve are bound to, and the proof by which an owner settles one that waits (`Pool5FlowCollect`). -/
+  venue : Dg
+  selfDesc : Dg
+
+def PoolTerms.commit (H : Comp) (t : PoolTerms) : Dg :=
+  chain H [⟨tagPool5Leg, t.asset, 16, 40⟩, t.key, t.pool5Desc, t.wideDesc, t.venue, t.selfDesc]
 
 /-- `"DRGPQN1"` packed little-endian in bytes `0..7` (byte 7 = 0). -/
 def poolNodeTagWord : Word := 0x00314e5150475244#64
 /-- Domain byte `0x1F` XOR final padding `0x80` at byte 135 (byte 7 of word 16). -/
 def poolNodePadWord : Word := 0x9f00000000000000#64
-
-def pool5Depth : Nat := 12
-def pool5Cap : Nat := 16777216        -- 4^12
-def anchorDepth : Nat := 8            -- 2^8 = 256 = ANCHORS
-def ladderLevels : Nat := 9           -- levels 0..=8 (LADDER_LEVELS = 8)
-def gapDepth : Nat := 16              -- LADDER_DEPTH = 16
-def closedDepth : Nat := 44           -- (run < 2^40) <<< 4 ||| (level < 16)
-def openDepth : Nat := 4              -- 2^4 = 16 slots for 9 open blocks (0..8)
-def epochCap : Nat := 1099511627776   -- 2^40
-def amountLimit : Nat := 4611686018427387904 -- 2^62 = step::LIMIT
-
-def entryId : Nat := 9
-def rolloverId : Nat := 10
-def coverId : Nat := 11
-def insertId : Nat := 12
-
-def dgMax : Dg := ⟨0xffffffffffffffff#64, 0xffffffffffffffff#64, 0xffffffffffffffff#64, 0xffffffffffffffff#64⟩
 
 /-- `"DRGPQN1"` domain prefix bytes for `quad_node_hash` (`TurboSHAKE256`, domain `0x1F`). -/
 private def poolNodeTagBytes : List UInt8 := "DRGPQN1".toUTF8.toList
@@ -85,15 +69,7 @@ def quadNodeDg (c0 c1 c2 c3 : Dg) : Dg :=
   let out := Dsig.Emit.turboShake256List msg 0x1F 32
   ⟨wordOfBytes out 0, wordOfBytes out 8, wordOfBytes out 16, wordOfBytes out 24⟩
 
-private def mulW (a b : Wire) : SemM (Wire × Wire) := do
-  let lo ← emitW .u64 (.mul a.id b.id)
-  pure (lo, ⟨lo.id + 1⟩)
-
-private def permW (st : List Wire) : SemM (List Wire) := fun _ => do
-  let a ← CertSP.emitOp (.hashAl (st.map W.id) 25) rfl
-  return (List.range 25).map fun i => ⟨a + i⟩
-
-private def xorL : List Wire → List Wire → SemM (List Wire)
+def xorL : List Wire → List Wire → SemM (List Wire)
   | x :: xs, y :: ys => do
     let z ← x ^w y
     let r ← xorL xs ys
@@ -107,265 +83,350 @@ def pool5Zero : Nat → Dg
     let z := pool5Zero l
     quadNodeDg z z z z
 
-/-- Precomputed empty subtree roots for levels `0..12`. -/
+/-- Precomputed empty subtree roots for levels `0..20`. -/
 def pool5Zeros : Array Dg := (List.range (pool5Depth + 1)).toArray.map pool5Zero
 
-/-- Empty subtree root of a depth-`d` binary `H` tree (`treeRoot H d (fun _ => Dg.zero)`). -/
-def zeroNode (H : Comp) : Nat → Dg
-  | 0 => Dg.zero
-  | d + 1 =>
-    let z := zeroNode H d
-    H z z
-
-/-- Genesis root of a depth-`d` binary `H` tree whose slot 0 holds `leaf0` and all other slots are `Dg.zero`. -/
-def gapGenesisAt (H : Comp) : Nat → Dg → Dg → Dg
-  | 0, x, _ => x
-  | d + 1, x, empty => gapGenesisAt H d (H x empty) (H empty empty)
-
-def gapGenesisLeaf (H : Comp) : Dg := H Dg.zero dgMax
-
-def gapGenesisRoot (H : Comp) : Dg := gapGenesisAt H gapDepth (gapGenesisLeaf H) Dg.zero
-
-/-! ## Pure State & Ordering Primitives -/
-
-/-- Strict 256-bit unsigned comparison `(a.d, a.c, a.b, a.a) < (b.d, b.c, b.b, b.a)` on `Dg`. -/
-def dgLt (a b : Dg) : Bool :=
-  if a.d != b.d then a.d < b.d
-  else if a.c != b.c then a.c < b.c
-  else if a.b != b.b then a.b < b.b
-  else a.a < b.a
-
-/-- Terms committed under `boundKey` head `23`. -/
-structure PoolTerms where
-  asset : Word
-  epochSlots : Word
-  bornEpoch : Word
-  pool5Desc : Dg
-
-def PoolTerms.commit (H : Comp) (t : PoolTerms) : Dg :=
-  chain H [⟨tagPool5Leg, t.asset, t.epochSlots, t.bornEpoch⟩, t.pool5Desc]
-
-/-- The four-component shielded pool account commitment. -/
-structure PoolState where
-  frontier : Dg
-  anchors : Dg
-  ladder : Dg
-  escrows : Dg
-
-def PoolState.commit (H : Comp) (s : PoolState) : Dg :=
-  chain H [s.frontier, s.anchors, s.ladder, s.escrows]
-
-/-! ## `SemM` Helpers: Framing, `quadNodeM`, Comparisons, and Merkle Climbs -/
-
-private def k (n : Nat) : SemM Wire := constW (BitVec.ofNat 64 n)
+def k (n : Nat) : SemM Wire := constW (BitVec.ofNat 64 n)
 
 def constDg (d : Dg) : SemM DW := do
   return ⟨← constW d.a, ← constW d.b, ← constW d.c, ← constW d.d⟩
 
-private def readArr (base : Wire) (n : Nat) : SemM (Array Wire) := do
-  let mut out := #[]
-  for i in [0:(n + 1) / 2] do
-    let p ← addKW base (BitVec.ofNat 64 i)
-    let (a, b) ← consReadW p.toConsPtr
-    out := (out.push a).push b
-  return out.take n
-
-private def readDgs (base : Wire) (n : Nat) : SemM (List DW) := do
-  let mut out := #[]
-  for i in [0:n] do
-    let p ← addKW base (BitVec.ofNat 64 (2 * i))
-    out := out.push (← readD p)
-  return out.toList
-
-private def eqDM' (a b : DW) : SemM (W .mask) := do
+def eqDM' (a b : DW) : SemM (W .mask) := do
   let ab ← (← eqW a.a b.a) &&w (← eqW a.b b.b)
   let cd ← (← eqW a.c b.c) &&w (← eqW a.d b.d)
   ab &&w cd
 
-private def neZeroD (a z : DW) : SemM Unit := do
+def neZeroD (a z : DW) : SemM Unit := do
   requireW (← ~w (← eqDM' a z))
 
-/-- In-circuit `dgLt a b`: returns `1` iff `(a.d, a.c, a.b, a.a) < (b.d, b.c, b.b, b.a)`. -/
-def ltDM (a b : DW) : SemM (W .mask) := do
-  let l0 ← ltW a.a b.a
-  let t1 ← ltW a.b b.b
-  let e1 ← eqW a.b b.b
-  let a1 ← andW e1 l0
-  let l1 ← orW t1 a1
-  let t2 ← ltW a.c b.c
-  let e2 ← eqW a.c b.c
-  let a2 ← andW e2 l1
-  let l2 ← orW t2 a2
-  let t3 ← ltW a.d b.d
-  let e3 ← eqW a.d b.d
-  let a3 ← andW e3 l2
-  let l3 ← orW t3 a3
-  return l3
+abbrev Part := Nat × List Wire
 
-/-- Exact `TurboSHAKE256` (`digest50_framed`, domain `0x1F`) truncated to 32 bytes (`DW`),
-matching `shielded_note::hash32` and `wallet.wasm`. -/
-private abbrev Part := Nat × List Wire
-
-private def literalPart (s : String) : SemM Part := do
+def literalWords (s : String) : List Nat :=
   let bytes := s.toUTF8.data
-  let mut ws := #[]
-  for i in [0:(bytes.size + 7) / 8] do
-    let mut n := 0
-    for j in [0:8] do
-      n := n + (bytes[8 * i + j]?.getD 0).toNat * 256 ^ j
-    ws := ws.push (← k n)
-  return (bytes.size, ws.toList)
+  (List.range ((bytes.size + 7) / 8)).map fun i =>
+    (List.range 8).foldl (fun n j => n + (bytes[8 * i + j]?.getD 0).toNat * 256 ^ j) 0
 
-private def packParts (parts : List Part) : SemM Part := do
+def constWordsM : List Nat → SemM (List Wire)
+  | [] => pure []
+  | w :: ws => do
+    let x ← k w
+    let xs ← constWordsM ws
+    return x :: xs
+
+def literalPart (s : String) : SemM Part := do
+  let ws ← constWordsM (literalWords s)
+  return (s.toUTF8.data.size, ws)
+
+def packOnePartM (z : Wire) : Nat → Array Wire → List Wire → SemM (Array Wire)
+  | _, words, [] => pure words
+  | atByte, words, x :: xs => do
+    let i := atByte / 8
+    let shift := (atByte % 8) * 8
+    let lo ← if shift == 0 then pure x else shlW x (UInt8.ofNat shift)
+    let hi ← if shift == 0 then pure z else shrW x (UInt8.ofNat (64 - shift))
+    let xored ← xorW (words[i]?.getD z) lo
+    packOnePartM z (atByte + 8) ((words.set! i xored).set! (i + 1) hi) xs
+
+def packPartsLoop (z : Wire) : Nat → Array Wire → List Part → SemM (Nat × Array Wire)
+  | len, words, [] => pure (len, words)
+  | len, words, (n, xs) :: rest => do
+    let words' ← packOnePartM z len words xs
+    packPartsLoop z (len + n) words' rest
+
+def packParts (parts : List Part) : SemM Part := do
   let z ← k 0
   let size := parts.foldl (fun n p => n + p.1) 0
-  let mut words := Array.replicate ((size + 7) / 8 + 1) z
-  let mut len := 0
-  for (n, xs) in parts do
-    let mut atByte := len
-    for x in xs do
-      let i := atByte / 8
-      let shift := (atByte % 8) * 8
-      let lo ← if shift == 0 then pure x else shlW x (UInt8.ofNat shift)
-      let hi ← if shift == 0 then pure z else shrW x (UInt8.ofNat (64 - shift))
-      words := (words.set! i (← xorW (words[i]?.getD z) lo)).set! (i + 1) hi
-      atByte := atByte + 8
-    len := len + n
+  let (len, words) ← packPartsLoop z 0 (Array.replicate ((size + 7) / 8 + 1) z) parts
   return (len, words.toList.take ((len + 7) / 8))
 
-def hash32FramedM (label : String) (parts : List Part) : SemM DW := do
-  let mut msg := #[]
-  for p in (← literalPart label) :: parts do
-    msg := (msg.push (8, [← k p.1])).push p
-  let (len, packed) ← packParts (msg.toList ++ [(1, [← k 31])])
+def limbs (x : Node) : List Wire := x.lo.wires ++ [x.e, x.f, x.g]
+
+def take50 (st : List Wire) (z : Wire) : SemM Node := do
+  let atW := fun i => st.getD i z
+  return ⟨⟨atW 0, atW 1, atW 2, atW 3⟩, atW 4, atW 5, ← andW (atW 6) (← k 65535)⟩
+
+def framedLoop : List Part → SemM (List Part)
+  | [] => pure []
+  | p :: ps => do
+    let lenW ← k p.1
+    let rest ← framedLoop ps
+    return (8, [lenW]) :: p :: rest
+
+def framed (label : String) (parts : List Part) : SemM (List Part) := do
+  let lp ← literalPart label
+  framedLoop (lp :: parts)
+
+def absorbBlockM (words : Array Wire) (z : Wire) (i : Nat) (last : W .mask) :
+    List Nat → Array Wire → SemM (Array Wire)
+  | [], blk => pure blk
+  | j :: rest, blk => do
+    let x := words[17 * i + j]?.getD z
+    let w ← if j == 16 then xorW x (← muxW last (← constW 0x8000000000000000#64) z) else pure x
+    absorbBlockM words z i last rest (blk.push w)
+
+def absorbLoop (words : Array Wire) (z len : Wire) :
+    List Nat → List Wire → Node → SemM Node
+  | [], _, out => pure out
+  | i :: rest, st, out => do
+    let active ← ltW (← k (i * 136)) len
+    let last ← leW len (← k ((i + 1) * 136))
+    let blk ← absorbBlockM words z i last (List.range 17) #[]
+    let st' ← permW (← xorL blk.toList st)
+    let out' ← selectM active (← take50 st' z) out
+    absorbLoop words z len rest st' out'
+
+/-- Absorb the exact length in bytes, including the domain byte. Only the
+last block gets the final pad bit. A variable tail is zero beyond that block. -/
+def absorbM (parts : List Part) (len : Wire) : SemM Node := do
+  let (size, packed) ← packParts parts
   let words := packed.toArray
   let z ← k 0
-  let mut st := List.replicate 25 z
-  for i in [0:(len + 135) / 136] do
-    let mut block := #[]
-    for j in [0:17] do
-      let x := words[17 * i + j]?.getD z
-      let w ← if j == 16 && (i + 1) * 136 ≥ len then xorW x (← constW 0x8000000000000000#64) else pure x
-      block := block.push w
-    st ← permW (← xorL block.toList st)
-  return ⟨st.getD 0 z, st.getD 1 z, st.getD 2 z, st.getD 3 z⟩
+  let st := List.replicate 25 z
+  let out ← take50 st z
+  absorbLoop words z len (List.range ((size + 135) / 136)) st out
+
+def rawM (parts : List Part) : SemM Node := do
+  let n := parts.foldl (fun i p => i + p.1) 1
+  absorbM (parts ++ [(1, [← k 31])]) (← k n)
+
+def hash32FramedM (label : String) (parts : List Part) : SemM DW := do
+  return (← rawM (← framed label parts)).lo
+
+def chunksWordLoop (tailWords : List Wire) (z : Wire) (inside first second : W .mask) :
+    Nat → List Wire → Array Wire → SemM (Array Wire)
+  | _, [], acc => pure acc
+  | j, w :: ws, acc => do
+    let t2 ← muxW second (tailWords.getD (j + 4) z) z
+    let t ← muxW first (tailWords.getD j z) t2
+    let v ← muxW inside w t
+    chunksWordLoop tailWords z inside first second (j + 1) ws (acc.push v)
+
+def chunksLoop (base count : Wire) (capacity : Nat) (tailWords : List Wire) (z : Wire) :
+    List Nat → Array Wire → SemM (Array Wire)
+  | [], body => pure body
+  | i :: rest, body => do
+    let pos ← k i
+    let inside ← ltW pos count
+    let first ← eqW pos count
+    let second ← eqW pos (← addKW count 1#64)
+    let d ← if i < capacity then readD (← addKW base (BitVec.ofNat 64 (2 * i)))
+      else pure (⟨z, z, z, z⟩ : DW)
+    let body' ← chunksWordLoop tailWords z inside first second 0 d.wires body
+    chunksLoop base count capacity tailWords z rest body'
+
+/-- The final variable part is a compact array of 32-byte values, followed
+by either nothing or a length-framed 50-byte digest. Put its suffix and the
+domain immediately after the live prefix, even at a rate boundary. -/
+def chunksM (label : String) (parts : List Part) (base count : Wire)
+    (capacity : Nat) (suffix : Option Node) : SemM Node := do
+  let bytes ← shlW count 5
+  let pre := (← framed label parts) ++ [(8, [bytes])]
+  let rest ← match suffix with
+    | none => pure []
+    | some d => pure [(8, [← k 50]), (50, limbs d)]
+  let (tailLen, tailWords) ← packParts (rest ++ [(1, [← k 31])])
+  let n := pre.foldl (fun i p => i + p.1) tailLen
+  let z ← k 0
+  let body ← chunksLoop base count capacity tailWords z (List.range (capacity + 2)) #[]
+  absorbM (pre ++ [(body.size * 8, body.toList)]) (← addKW bytes (BitVec.ofNat 64 n))
+
+def quadBlkLoop (ws : Array Wire) (z : Wire) : List Nat → Array Wire → SemM (Array Wire)
+  | [], blk => pure blk
+  | i :: rest, blk => do
+    let prev ← shrW (ws[i - 1]?.getD z) 8
+    let cur ← shlW (ws[i]?.getD z) 56
+    let w ← xorW prev cur
+    quadBlkLoop ws z rest (blk.push w)
 
 /-- Exact `quad_node_hash([c0, c1, c2, c3])` in ONE `permW` call (`"DRGPQN1" || 128 B || 0x1F ^ 0x80`). -/
 def quadNodeM (c0 c1 c2 c3 : DW) : SemM DW := do
   let z ← k 0
   let ws : Array Wire := #[c0.a, c0.b, c0.c, c0.d, c1.a, c1.b, c1.c, c1.d,
                            c2.a, c2.b, c2.c, c2.d, c3.a, c3.b, c3.c, c3.d]
-  let mut blk : Array Wire := #[]
   let tag ← constW poolNodeTagWord
   let w0 ← xorW tag (← shlW (ws[0]?.getD z) 56)
-  blk := blk.push w0
-  for i in [1:16] do
-    let prev ← shrW (ws[i - 1]?.getD z) 8
-    let cur ← shlW (ws[i]?.getD z) 56
-    blk := blk.push (← xorW prev cur)
+  let blk ← quadBlkLoop ws z (List.range' 1 15) #[w0]
   let pad ← constW poolNodePadWord
   let w16 ← xorW (← shrW (ws[15]?.getD z) 8) pad
-  blk := blk.push w16
-  let st ← permW (blk.toList ++ List.replicate 8 z)
+  let st ← permW ((blk.push w16).toList ++ List.replicate 8 z)
   return ⟨st.getD 0 z, st.getD 1 z, st.getD 2 z, st.getD 3 z⟩
 
-/-- Climb a binary `hashD` Merkle tree of depth `d` from `leaf` at index `idx` (LSB-first). -/
-def climbM (leaf : DW) (idx : Wire) : List DW → SemM DW
-  | [] => pure leaf
-  | s :: rest => do
-    let side ← bit0W idx
-    let next ← hashD (← muxD side s leaf) (← muxD side leaf s)
-    climbM next (← shrW idx 1) rest
 
-/-- Simultaneously climb `oldLeaf` and `newLeaf` along the SAME siblings at index `idx`. -/
-def climbPairM (oldLeaf newLeaf : DW) (idx : Wire) : List DW → SemM (DW × DW)
-  | [] => pure (oldLeaf, newLeaf)
-  | s :: rest => do
-    let side ← bit0W idx
-    let a ← hashD (← muxD side s oldLeaf) (← muxD side oldLeaf s)
-    let b ← hashD (← muxD side s newLeaf) (← muxD side newLeaf s)
-    climbPairM a b (← shrW idx 1) rest
+/-! ## The global nullifier tree -/
 
-/-- Routed nullifier `hashD ⟨tagRnf, level, run, 0⟩ nf`, verified strictly inside `(Dg.zero, dgMax)`. -/
-def rnfM (nf : DW) (level run zero : Wire) : SemM DW := do
-  let x ← hashD ⟨← constW tagRnf, level, run, zero⟩ nf
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let mx ← constDg dgMax
-  requireW (← ltDM z x)
-  requireW (← ltDM x mx)
+def readNode (p : Wire) : SemM Node := do
+  let lo ← readD p
+  let hi ← readD (← addKW p 2#64)
+  requireEqW hi.d (← k 0)
+  let x : Node := ⟨lo, hi.a, hi.b, hi.c⟩
+  checkCanonicalM x
   return x
 
-/-- Shift `w >>> l` for `l < 9` using constant shifts. -/
-def shrLevelM (w l : Wire) : SemM Wire := do
-  let mut acc := w
-  for i in [1:ladderLevels] do
-    let hit ← eqW l (← k i)
-    let shifted ← shrW w (UInt8.ofNat i)
-    acc ← muxW hit shifted acc
-  return acc
+def sameNode (a b : Node) : SemM Unit := do
+  sameD a.lo b.lo
+  requireEqW a.e b.e
+  requireEqW a.f b.f
+  requireEqW a.g b.g
 
-/-- Shift `w <<< l` for `l < 9` using constant shifts. -/
-def shlLevelM (w l : Wire) : SemM Wire := do
-  let mut acc := w
-  for i in [1:ladderLevels] do
-    let hit ← eqW l (← k i)
-    let shifted ← shlW w (UInt8.ofNat i)
-    acc ← muxW hit shifted acc
-  return acc
+def ltLimbsM : List (Wire × Wire) → W .mask → SemM (W .mask)
+  | [], r => pure r
+  | (x, y) :: rest, r => do
+    let r' ← orW (← ltW x y) (← andW (← eqW x y) r)
+    ltLimbsM rest r'
 
-/-- Mask `(1 <<< l) - 1` for `l < 9`. -/
-def maskLevelM (l : Wire) : SemM Wire := do
-  let mut acc ← k 0
-  for i in [1:ladderLevels] do
-    let hit ← eqW l (← k i)
-    acc ← muxW hit (← k ((1 <<< i) - 1)) acc
-  return acc
+def ltNode (a b : Node) : SemM (W .mask) := do
+  let r0 ← ltW a.lo.a b.lo.a
+  ltLimbsM ((limbs a).tail.zip (limbs b).tail) r0
 
-/-- Genesis root of a depth-16 sorted-gap tree computed directly via `hashD` inside `SemM`
-(matching `treeRoot H 16 (set (fun _ => Dg.zero) 0 (H Dg.zero dgMax))`). -/
-def gapGenesisRootM (z : DW) : SemM DW := do
-  let mx ← constDg dgMax
-  let mut cur ← hashD z mx
-  let mut empty := z
-  for _ in [0:gapDepth] do
-    cur ← hashD cur empty
-    empty ← hashD empty empty
-  return cur
+/-- DRG-GNF/v1, clamping byte 49 to 1 + byte % 254. -/
+def keyM (nf : DW) : SemM Node := do
+  let x ← rawM [← literalPart "DRG-GNF/v1", (32, nf.wires)]
+  let top ← shrW x.g 8
+  let wrap ← leW (← k 254) top
+  let g ← addKW x.g 256#64
+  return { x with g := ← muxW wrap (← g -w (← k (254 * 256))) g }
 
-/-! ## Frontier Push & Root (Depth-12 4-ary `DRGPOOL5` Tree) -/
+/-- Computed at emission, beginning at hash_leaf(0^100). -/
+def emptyTable : Array D50 := Id.run do
+  let mut bs := Dsig.Emit.turboShake256List (List.replicate 100 0) 26 50
+  let mut out := #[]
+  for _ in [0:maxDepth + 1] do
+    out := out.push ⟨wordOfBytes bs 0, wordOfBytes bs 8, wordOfBytes bs 16,
+      wordOfBytes bs 24, wordOfBytes bs 32, wordOfBytes bs 40, wordOfBytes bs 48⟩
+    bs := Dsig.Emit.turboShake256List (bs ++ bs) 27 50
+  return out
 
-/-- Commit to `(next, left[12][3])` via `chainM`. -/
-def frontierCommitM (next : Wire) (left : Array (Array DW)) (z : DW) : SemM DW := do
-  let mut blocks : List DW := [⟨← constW tagFrontier, next, z.a, z.a⟩]
-  for l in [0:pool5Depth] do
-    let row := left[l]?.getD #[]
-    for d in [0:3] do
-      blocks := blocks ++ [row[d]?.getD z]
-  chainM z blocks
+def emptyM (i : Nat) : SemM Node := do
+  let x := emptyTable[i]?.getD (headD50 [])
+  return ⟨← constDg ⟨x.a, x.b, x.c, x.d⟩, ← constW x.e, ← constW x.f, ← constW x.g⟩
 
-/-- Enforce canonical zeros in `left[l][d]` for `d ≥ (next >>> (2*l)) & 3`. -/
-def checkCanonicalFrontierM (next : Wire) (left : Array (Array DW)) (z : DW) : SemM Unit := do
-  let mut cur := next
-  let three ← k 3
-  for l in [0:pool5Depth] do
-    let digit ← andW cur three
-    let row := left[l]?.getD #[]
-    for d in [0:3] do
-      let unused ← leW digit (← k d)
-      let cell := row[d]?.getD z
-      let eqZ ← eqDM' cell z
-      requireW (← orW (← ~w unused) eqZ)
-    cur ← shrW cur 2
+def nodeAt (i : Nat) : Node := ⟨dwAt i, ⟨i + 4⟩, ⟨i + 5⟩, ⟨i + 6⟩⟩
 
-/-- Push one non-zero note commitment `cm` into the depth-12 quad frontier. -/
-def frontierPushM (next : Wire) (left : Array (Array DW)) (cm z : DW) : SemM (Wire × Array (Array DW)) := do
-  neZeroD cm z
-  let mut carry := cm
-  let mut active ← neZeroW (← k 1)
-  let mut curNext := next
-  let mut out := left
-  let three ← k 3
-  for l in [0:pool5Depth] do
+def ascendM (idx : Wire) (s x : Node) : SemM Node := do
+  let side ← bit0W idx
+  pairM 27 (← selectM side s x) (← selectM side x s)
+
+/-- One old/new path with shared siblings. The last row checks both the
+remaining index and the expected old root before exposing the new root. -/
+def pathProg : SemM Wire := do
+  let p ← arg0W .u64
+  let remaining ← arg1W .u64
+  let idx : Wire := ⟨2⟩
+  let old := nodeAt 3
+  let fresh := nodeAt 10
+  let want := nodeAt 17
+  let z ← k 0
+  let more ← neZeroW remaining
+  -- At the terminal row use the canonical pre-root as a dummy sibling.
+  let s ← readNode (← muxW more p (← k 20))
+  let a ← ascendM idx s old
+  let b ← ascendM idx s fresh
+  let self ← k pathId
+  let q ← addKW p 4#64
+  let d ← remaining -w (← k 1)
+  let j ← shrW idx 1
+  let next ← withGuard more (callW self q d ([j] ++ limbs a ++ limbs b ++ limbs want))
+  let last ← ~w more
+  let e ← withGuard last (do
+    requireEqW idx z
+    sameNode old want
+    let l ← allocD fresh.lo
+    let r ← allocD ⟨fresh.e, fresh.f, fresh.g, z⟩
+    consAllocW l.fromHashPtr r.fromHashPtr)
+  muxW more next e.fromConsPtr
+
+def updateM (p depth idx : Wire) (old fresh want : Node) : SemM Node := do
+  let ptr ← callW (← k pathId) p depth ([idx] ++ limbs old ++ limbs fresh ++ limbs want)
+  let (l, r) ← consReadW ptr.toConsPtr
+  let lo ← readD l
+  let hi ← readD r
+  return ⟨lo, hi.a, hi.b, hi.c⟩
+
+structure Tree where
+  depth : Wire
+  root : Node
+  next : Wire
+
+def growLookupM (depth : Wire) : List Nat → Wire → Node → SemM (Wire × Node)
+  | [], cap, empty => pure (cap, empty)
+  | i :: rest, cap, empty => do
+    let hit ← eqW depth (← k i)
+    let cap' ← muxW hit (← k (2 ^ i)) cap
+    let empty' ← selectM hit (← emptyM i) empty
+    growLookupM depth rest cap' empty'
+
+def growM (t : Tree) : SemM Tree := do
+  requireLeW (← k startDepth) t.depth
+  requireLeW t.depth (← k maxDepth)
+  requireLtW (← k 0) t.next
+  let cap0 ← k (2 ^ startDepth)
+  let empty0 ← emptyM startDepth
+  let (cap, empty) ← growLookupM t.depth (List.range' (startDepth + 1) (maxDepth - startDepth)) cap0 empty0
+  requireLeW t.next cap
+  let full ← eqW t.next cap
+  whenW full (requireLtW t.depth (← k maxDepth))
+  let depth ← muxW full (← addKW t.depth 1#64) t.depth
+  let root ← selectM full (← pairM 27 t.root empty) t.root
+  return ⟨depth, root, t.next⟩
+
+/-- slot (two cells), lo and hi (four cells each), then two paths of up
+to 40 canonical seven-limb digests. The next slot opens against the cut. -/
+def insertM (t : Tree) (nf : DW) (base : Nat) : SemM Tree := do
+  let ready ← growM t
+  let x ← keyM nf
+  let idx := (← consReadW (← k base).toConsPtr).1
+  requireLtW idx ready.next
+  let lo ← readNode (← k (base + 2))
+  let hi ← readNode (← k (base + 6))
+  requireW (← ltNode lo x)
+  requireW (← ltNode x hi)
+  let mid ← updateM (← k (base + 10)) ready.depth idx (← pairM 26 lo hi) (← pairM 26 lo x) ready.root
+  let root ← updateM (← k (base + 170)) ready.depth ready.next (← emptyM 0) (← pairM 26 x hi) mid
+  return ⟨ready.depth, root, ← addKW ready.next 1#64⟩
+
+def treeCommitM (t : Tree) : SemM Node :=
+  do rawM (← framed "solana-squared.global-nullifiers/v1" [(8, [t.depth]), (50, limbs t.root), (8, [t.next])])
+
+/-! ## Compact frontier and the ordered anchor window -/
+
+def frontierRowReadM (ptr digit : Wire) (z : DW) : List Nat → Array DW → SemM (Array DW)
+  | [], row => pure row
+  | i :: rest, row => do
+    let cell ← readD (← addKW ptr (BitVec.ofNat 64 (2 * i)))
+    let w ← muxD (← ltW (← k i) digit) cell z
+    frontierRowReadM ptr digit z rest (row.push w)
+
+def frontierRowsM (base : Wire) (z : DW) : Nat → Wire → Wire → Array (Array DW) → SemM (Wire × Array (Array DW))
+  | 0, _, count, left => pure (count, left)
+  | rem + 1, cur, count, left => do
+    let digit ← andW cur (← k 3)
+    let ptr ← base +w (← shlW count 1)
+    let row ← frontierRowReadM ptr digit z [0, 1, 2] #[]
+    let count' ← count +w digit
+    let cur' ← shrW cur 2
+    frontierRowsM base z rem cur' count' (left.push row)
+
+def frontierM (base next : Wire) (z : DW) : SemM (Array (Array DW) × Node) := do
+  let (count, left) ← frontierRowsM base z frontierRows next z.a #[]
+  let small ← ltW next (← k (4 ^ initialDepth))
+  let h ← chunksM "solana-squared.shielded-notes/v1" [(4, [next])] base count (3 * initialDepth) none
+  let wide ← chunksM "solana-squared.shielded-notes/v1" [(8, [next])] base count (3 * frontierRows) none
+  return (left, ← selectM small h wide)
+
+def viewM (tree : Node) (t : Tree) (base n reserve0 reserve1 present : Wire)
+    (pending : Node) : SemM DW := do
+  let someReserve ← neZeroW (← orW reserve0 reserve1)
+  let reserve ← rawM (← framed "solana-squared.flow-reserve/v1" [(50, limbs tree), (16, [reserve0, reserve1])])
+  let b ← selectM someReserve reserve tree
+  let escrows ← rawM (← framed "solana-squared.flow-pending/v2" [(50, limbs b), (50, limbs pending)])
+  let growing ← selectM (← neZeroW present) escrows b
+  let global ← treeCommitM t
+  return (← chunksM "solana-squared.shielded/v3" [(50, limbs growing)] base n 256 (some global)).lo
+
+def frontierPushLoop (z : DW) (three : Wire) :
+    List Nat → DW → W .mask → Wire → Array (Array DW) → SemM (DW × W .mask × Array (Array DW))
+  | [], carry, active, _, out => pure (carry, active, out)
+  | l :: rest, carry, active, curNext, out => do
     let digit ← andW curNext three
     let row := out[l]?.getD #[z, z, z]
     let c0 := row[0]?.getD z
@@ -379,19 +440,26 @@ def frontierPushM (next : Wire) (left : Array (Array DW)) (cm z : DW) : SemM (Wi
     let n0 ← muxD is3 z (← muxD is0 carry c0)
     let n1 ← muxD is3 z (← muxD is1 carry c1)
     let n2 ← muxD is3 z (← muxD is2 carry c2)
-    out := out.set! l #[n0, n1, n2]
-    carry ← muxD is3 parent carry
-    active := is3
-    curNext ← shrW curNext 2
+    let out' := out.set! l #[n0, n1, n2]
+    let carry' ← muxD is3 parent carry
+    let curNext' ← shrW curNext 2
+    frontierPushLoop z three rest carry' is3 curNext' out'
+
+/-- Push one non-zero note commitment `cm` into the quad frontier. -/
+def frontierPushM (next : Wire) (left : Array (Array DW)) (cm z : DW) : SemM (Wire × Array (Array DW)) := do
+  neZeroD cm z
+  let active ← neZeroW (← k 1)
+  let three ← k 3
+  let (carry, activeEnd, out0) ← frontierPushLoop z three (List.range pool5Depth) cm active next left
+  -- At exactly 4^20 the final carry is the root, never a zero frontier.
+  let out := out0.set! pool5Depth #[← muxD activeEnd carry z, z, z]
   let next' ← addKW next 1#64
   return (next', out)
 
-/-- Compute the current `DRGPOOL5` Merkle root from `(next, left[12][3])` using exact `pool5Zeros`. -/
-def frontierRootM (next : Wire) (left : Array (Array DW)) (z : DW) : SemM DW := do
-  let mut acc := z
-  let mut cur := next
-  let three ← k 3
-  for l in [0:pool5Depth] do
+def frontierRootLoop (left : Array (Array DW)) (z : DW) (three : Wire) :
+    List Nat → DW → DW → Wire → SemM (DW × DW)
+  | [], acc, early, _ => pure (acc, early)
+  | l :: rest, acc, early, cur => do
     let digit ← andW cur three
     let row := left[l]?.getD #[z, z, z]
     let zl ← constDg (pool5Zeros[l]?.getD Dg.zero)
@@ -402,262 +470,79 @@ def frontierRootM (next : Wire) (left : Array (Array DW)) (z : DW) : SemM DW := 
     let c1 ← muxD d0 zl (← muxD d1 acc (row[1]?.getD z))
     let c2 ← muxD (← orW d0 d1) zl (← muxD d2 acc (row[2]?.getD z))
     let c3 ← muxD (← eqW digit three) acc zl
-    acc ← quadNodeM c0 c1 c2 c3
-    cur ← shrW cur 2
-  return acc
+    let acc' ← quadNodeM c0 c1 c2 c3
+    let early' := if l + 1 == initialDepth then acc' else early
+    let cur' ← shrW cur 2
+    frontierRootLoop left z three rest acc' early' cur'
 
-/-! ## Recursive Regions 10, 11, 12: Epoch Rollover, Cover Check, and Open-Block Insertion -/
+/-- Compute the current `DRGPOOL5` Merkle root from `(next, left[21][3])` using exact `pool5Zeros`. -/
+def frontierRootM (next : Wire) (left : Array (Array DW)) (z : DW) : SemM DW := do
+  let three ← k 3
+  let (acc, early) ← frontierRootLoop left z three (List.range pool5Depth) z z next
+  let full := (left[pool5Depth]?.getD #[z, z, z])[0]?.getD z
+  let wide ← muxD (← eqW next (← k pool5Cap)) full acc
+  muxD (← ltW next (← k (4 ^ initialDepth))) early wide
 
-/-- Pack two `DW`s into a freshly allocated heap cons cell pointing to two hash pointers. -/
-private def packTwoDgs (a b : DW) : SemM Wire := do
-  let pa ← allocD a
-  let pb ← allocD b
-  let c ← consAllocW pa.fromHashPtr pb.fromHashPtr
-  return c.fromConsPtr
+def sameRowM : List (DW × DW) → SemM Unit
+  | [] => pure ()
+  | (x, y) :: rest => do
+    sameD x y
+    sameRowM rest
 
-/-- Region `10`: Advance nullifier ladder epochs `c → targetEpoch`, closing completed blocks into
-`closedRoot` (depth-44 map at `(run <<< 4) ||| l`) and resetting `open[l]` in `openRoot` (depth-4 tree).
-Carry (12 words): `[c, target, l, ptr, openRoot(4), closedRoot(4)]`. -/
-def rolloverProg : SemM Wire := do
-  let zero ← k 0
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let c := (dwAt 2).a
-  let target := (dwAt 2).b
-  let l := (dwAt 2).c
-  let ptr := (dwAt 2).d
-  let openRoot := dwAt 6
-  let closedRoot := dwAt 10
-  let done ← eqW c target
-  ifW done
-    (packTwoDgs openRoot closedRoot)
-    (do
-      requireLtW c target
-      let c1 ← addKW c 1#64
-      let inRange ← ltW l (← k ladderLevels)
-      let mask ← maskLevelM l
-      let divides ← eqW (← andW c1 mask) zero
-      let doClose ← andW inRange divides
-      ifW doClose
-        (do
-          -- Record at even `ptr` (100 cells total, every `readD` address even):
-          -- cell 0 = `(next, pad)`, cells 2..3 = `root` (DW),
-          -- cells 4..11 = `openPath[4]` (4 DWs), cells 12..99 = `closedPath[44]` (44 DWs).
-          let head ← consReadW ptr.toConsPtr
-          let next := head.1
-          let root ← readD (← addKW ptr 2#64)
-          neZeroD root z
-          let openPath ← readDgs (← addKW ptr 4#64) openDepth
-          let closedPath ← readDgs (← addKW ptr 12#64) closedDepth
-          let run ← shrLevelM c l
-          let nextRun ← shrLevelM c1 l
-          let oldLeaf ← hashD ⟨l, run, next, zero⟩ root
-          let genRoot ← gapGenesisRootM z
-          let newLeaf ← hashD ⟨l, nextRun, ← k 1, zero⟩ genRoot
-          let (oPre, oPost) ← climbPairM oldLeaf newLeaf l openPath
-          sameD oPre openRoot
-          let key ← orW (← shlW run 4) l
-          let (cPre, cPost) ← climbPairM z root key closedPath
-          sameD cPre closedRoot
-          let l' ← addKW l 1#64
-          let ptr' ← addKW ptr 100#64
-          callW (← k rolloverId) zero zero
-            ([c, target, l', ptr'] ++ oPost.wires ++ cPost.wires))
-        (do
-          callW (← k rolloverId) zero zero
-            ([c1, target, zero, ptr] ++ openRoot.wires ++ closedRoot.wires)))
+def sameGridM : List (Array DW × Array DW) → SemM Unit
+  | [] => pure ()
+  | (a, b) :: rest => do
+    sameRowM (a.toList.zip b.toList)
+    sameGridM rest
 
-/-- Region `11`: Verify an exact `Chain born epoch` cover of `[born, epoch)` and depth-16
-sorted-gap non-membership of both `nf0` and `nf1` in every closed block of the cover.
-Carry (16 words): `[pos, epoch, ptr, pad, closedRoot(4), nf0(4), nf1(4)]`. -/
-def coverProg : SemM Wire := do
-  let zero ← k 0
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let pos := (dwAt 2).a
-  let epoch := (dwAt 2).b
-  let ptr := (dwAt 2).c
-  let closedRoot := dwAt 6
-  let nf0 := dwAt 10
-  let nf1 := dwAt 14
-  let done ← eqW pos epoch
-  ifW done
-    (pure zero)
-    (do
-      requireLtW pos epoch
-      -- Record at even `ptr` (168 cells total, every `readD` address even):
-      -- cell 0: `(level, run)`
-      -- cells 2..3: `blockRoot` (DW)
-      -- cells 4..91: `closedPath[44]` (44 DWs)
-      -- Opening 0: cell 92 = `(idx0, 0)`, 94..95 = `lo0`, 96..97 = `hi0`, 98..129 = `sibs0[16]`
-      -- Opening 1: cell 130 = `(idx1, 0)`, 132..133 = `lo1`, 134..135 = `hi1`, 136..167 = `sibs1[16]`
-      let lr ← consReadW ptr.toConsPtr
-      let level := lr.1
-      let run := lr.2
-      requireLtW level (← k ladderLevels)
-      requireLtW run (← k epochCap)
-      let start ← shlLevelM run level
-      requireEqW start pos
-      let stop ← shlLevelM (← addKW run 1#64) level
-      requireLeW stop epoch
-      let blockRoot ← readD (← addKW ptr 2#64)
-      neZeroD blockRoot z
-      let closedPath ← readDgs (← addKW ptr 4#64) closedDepth
-      let key ← orW (← shlW run 4) level
-      let gotClosed ← climbM blockRoot key closedPath
-      sameD gotClosed closedRoot
-      -- Check non-membership of `nf0`
-      let idx0 := (← consReadW (← addKW ptr 92#64).toConsPtr).1
-      requireLtW idx0 (← k 65536)
-      let lo0 ← readD (← addKW ptr 94#64)
-      let hi0 ← readD (← addKW ptr 96#64)
-      let sibs0 ← readDgs (← addKW ptr 98#64) gapDepth
-      let r0 ← rnfM nf0 level run zero
-      requireW (← ltDM lo0 r0)
-      requireW (← ltDM r0 hi0)
-      sameD (← climbM (← hashD lo0 hi0) idx0 sibs0) blockRoot
-      -- Check non-membership of `nf1`
-      let idx1 := (← consReadW (← addKW ptr 130#64).toConsPtr).1
-      requireLtW idx1 (← k 65536)
-      let lo1 ← readD (← addKW ptr 132#64)
-      let hi1 ← readD (← addKW ptr 134#64)
-      let sibs1 ← readDgs (← addKW ptr 136#64) gapDepth
-      let r1 ← rnfM nf1 level run zero
-      requireW (← ltDM lo1 r1)
-      requireW (← ltDM r1 hi1)
-      sameD (← climbM (← hashD lo1 hi1) idx1 sibs1) blockRoot
-      let ptr' ← addKW ptr 168#64
-      callW (← k coverId) zero zero
-        ([stop, epoch, ptr', zero] ++ closedRoot.wires ++ nf0.wires ++ nf1.wires))
 
-/-- Region `12`: Insert routed nullifiers of `nf` into all 9 open blocks `l = 0..8` at `epoch`.
-Carry (12 words): `[l, epoch, ptr, pad, openRoot(4), nf(4)]`. Returns `allocD openRoot'`. -/
-def insertProg : SemM Wire := do
-  let zero ← k 0
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  let l := (dwAt 2).a
-  let epoch := (dwAt 2).b
-  let ptr := (dwAt 2).c
-  let openRoot := dwAt 6
-  let nf := dwAt 10
-  let done ← eqW l (← k ladderLevels)
-  ifW done
-    (do return (← allocD openRoot).fromHashPtr)
-    (do
-      requireLtW l (← k ladderLevels)
-      -- Record at even `ptr` (80 cells total, every `readD` address even):
-      -- cell 0: `(slot, next)`
-      -- cells 2..3: `root` (DW)
-      -- cells 4..5: `lo` (DW), cells 6..7: `hi` (DW)
-      -- cells 8..39: `cutSibs[16]` (16 DWs)
-      -- cells 40..71: `appSibs[16]` (16 DWs)
-      -- cells 72..79: `openPath[4]` (4 DWs)
-      let sn ← consReadW ptr.toConsPtr
-      let slot := sn.1
-      let next := sn.2
-      requireLtW slot next
-      requireLtW next (← k 65536)
-      let root ← readD (← addKW ptr 2#64)
-      let lo ← readD (← addKW ptr 4#64)
-      let hi ← readD (← addKW ptr 6#64)
-      let cutSibs ← readDgs (← addKW ptr 8#64) gapDepth
-      let appSibs ← readDgs (← addKW ptr 40#64) gapDepth
-      let openPath ← readDgs (← addKW ptr 72#64) openDepth
-      let run ← shrLevelM epoch l
-      let x ← rnfM nf l run zero
-      requireW (← ltDM lo x)
-      requireW (← ltDM x hi)
-      let (r0, rMid) ← climbPairM (← hashD lo hi) (← hashD lo x) slot cutSibs
-      sameD r0 root
-      let (r1, rPost) ← climbPairM z (← hashD x hi) next appSibs
-      sameD r1 rMid
-      let oldOpenLeaf ← hashD ⟨l, run, next, zero⟩ root
-      let newOpenLeaf ← hashD ⟨l, run, ← addKW next 1#64, zero⟩ rPost
-      let (oPre, oPost) ← climbPairM oldOpenLeaf newOpenLeaf l openPath
-      sameD oPre openRoot
-      let l' ← addKW l 1#64
-      let ptr' ← addKW ptr 80#64
-      callW (← k insertId) zero zero
-        ([l', epoch, ptr', zero] ++ oPost.wires ++ nf.wires))
+def frontAt : Nat := 38
+def postAt : Nat := frontAt + 6 * frontierRows
+def anchorsAt : Nat := postAt + 6 * frontierRows
+def proofAt : Nat := anchorsAt + 2 * 257
 
-/-! ## Region 9: `Pool5Spend` Entry (`StateAbi ⟨4, 17⟩`, `boundKey` head `23`) -/
-
-/-- Fixed heap prefix of `Pool5Leg` (every `readD` address is even):
-- cells `0..1`: `tx` (`DW`), cells `2..3`: `account` (`DW`), cells `4..5`: `inst` (`DW`)
-- cell `6`: `(nonce, slot)`, cell `7`: `(opKind, payToken)`
-- cell `8`: `(lamportsOrOut, fee)`, cell `9`: `(childBase, asset)`
-- cells `10..11`: `recipient` (`DW`), cells `12..13`: `salt` (`DW`), cells `14..15`: `pool5Desc` (`DW`)
-- cell `16`: `(epochSlots, bornEpoch)`, cell `17`: `(epoch, rem)`
-- cell `18`: `(curEpoch, anchorHead)`, cell `19`: `(next, anchorIdx)`
-- cells `20..21`: `anchorTree` (`DW`), cells `22..23`: `openRoot` (`DW`)
-- cells `24..25`: `closedRoot` (`DW`), cells `26..27`: `escrows` (`DW`)
-- cells `28..99`: `frontierLeft[12][3]` (36 `DW`s = 72 cells)
-- cells `100..115`: `anchorReadPath[8]` (8 `DW`s = 16 cells)
-- cells `116..117`: `oldAnchorSlot` (`DW`)
-- cells `118..133`: `anchorWritePath[8]` (8 `DW`s = 16 cells)
-- cell `134`: `(rolloverPtr, coverPtr)`
-- cell `135`: `(insert0Ptr, insert1Ptr)` -/
-def entryProg : SemM Wire := do
+/-- Check both roots, proof, binding and operation before publishing the result. -/
+def transitionM (tx account inst post : DW) (opKind payToken amt0 fee outExit pubOut : Wire)
+    (isRenew isExit isTokenPay : W .mask) : SemM Unit := do
   let zero ← k 0
   let one ← k 1
-  let two ← k 2
   let z : DW := ⟨zero, zero, zero, zero⟩
-  let tx ← readD (← k 0)
-  let account ← readD (← k 2)
-  let inst ← readD (← k 4)
-  let (nonce, slot) ← consReadW (← k 6).toConsPtr
-  let (opKind, payToken) ← consReadW (← k 7).toConsPtr
-  let (amt0, fee) ← consReadW (← k 8).toConsPtr
   let (childBase, asset) ← consReadW (← k 9).toConsPtr
   let recipient ← readD (← k 10)
   let salt ← readD (← k 12)
-  let pool5Desc ← readD (← k 14)
-  let (epochSlots, bornEpoch) ← consReadW (← k 16).toConsPtr
-  let (epoch, rem) ← consReadW (← k 17).toConsPtr
-  let (curEpoch, anchorHead) ← consReadW (← k 18).toConsPtr
-  let (next, anchorIdx) ← consReadW (← k 19).toConsPtr
-  let anchorTree ← readD (← k 20)
-  let openRoot ← readD (← k 22)
-  let closedRoot ← readD (← k 24)
-  let escrows ← readD (← k 26)
-  -- 1. Verify pinned `terms` (`dwAt 6`)
-  requireLtW zero epochSlots
-  requireLtW bornEpoch (← k epochCap)
-  neZeroD pool5Desc z
-  let terms ← chainM z [⟨← constW tagPool5Leg, asset, epochSlots, bornEpoch⟩, pool5Desc]
+  let smallDesc ← readD (← k 14)
+  let wideDesc ← readD (← k 30)
+  let venue ← readD (← k 34)
+  let selfDesc ← readD (← k 36)
+  let (next, n) ← consReadW (← k 16).toConsPtr
+  let (depth, nfNext) ← consReadW (← k 17).toConsPtr
+  let (anchorIdx, present) ← consReadW (← k 18).toConsPtr
+  let (reserve0, reserve1) ← consReadW (← k 19).toConsPtr
+  let root ← readNode (← k 20)
+  let pending ← readNode (← k 24)
+  let vk ← readD (← k 28)
+  requireLtW zero asset
+  neZeroD smallDesc z
+  -- A zero `wideDesc` says the account has no depth-20 circuit: what its way out names reads depth 12. Three notes are added,
+  -- so its tree ends below `4^12`, and no child can be the wide one (`whenW wide` below asks `4^12 ≤ next`).
+  let noWide ← eqDM' wideDesc z
+  whenW noWide (requireLeW next (← k (4 ^ initialDepth - 4)))
+  let terms ← chainM z [⟨← constW tagPool5Leg, asset, ← k startDepth, ← k maxDepth⟩, vk, smallDesc, wideDesc, venue, selfDesc]
   sameD terms (dwAt 6)
-  -- 2. Verify `slot = epoch * epochSlots + rem`, `rem < epochSlots`, `bornEpoch ≤ epoch`, `curEpoch ≤ epoch`
-  requireLtW rem epochSlots
-  requireLtW epoch (← k epochCap)
-  requireLeW bornEpoch epoch
-  requireLeW curEpoch epoch
-  let (epLo, epHi) ← mulW epoch epochSlots
-  requireEqW epHi zero
-  let slotCalc ← epLo +w rem
-  requireW (← ~w (← ltW slotCalc epLo))
-  requireEqW slotCalc slot
-  -- 3. Read depth-12 quad frontier & verify pre-state commitment (`dwAt 2`)
-  let mut leftArr : Array (Array DW) := #[]
-  for l in [0:pool5Depth] do
-    let d0 ← readD (← k (28 + 6 * l))
-    let d1 ← readD (← k (28 + 6 * l + 2))
-    let d2 ← readD (← k (28 + 6 * l + 4))
-    leftArr := leftArr.push #[d0, d1, d2]
-  requireLeW (← addKW next 3#64) (← k pool5Cap)
-  checkCanonicalFrontierM next leftArr z
-  let preFrontier ← frontierCommitM next leftArr z
-  let preAnchors ← hashD ⟨← constW tagAnchors, anchorHead, zero, zero⟩ anchorTree
-  let preLadder ← chainM z [⟨← constW tagLadder, bornEpoch, curEpoch, zero⟩, openRoot, closedRoot]
-  let preState ← chainM z [preFrontier, preAnchors, preLadder, escrows]
-  sameD preState (dwAt 2)
+  requireLeW present one
+  requireLeW n (← k 256)
+  requireLtW anchorIdx n
+  requireLeW next (← k (pool5Cap - 3))
+  let t : Tree := ⟨depth, root, nfNext⟩
+  let (leftArr, preTree) ← frontierM (← k frontAt) next z
+  let base ← k anchorsAt
+  sameD (← viewM preTree t base n reserve0 reserve1 present pending) (dwAt 2)
   -- 4. Validate opKind ∈ {0=Renew, 1=Exit, 2=Pay}, transaction opening, gains, pub_asset, pub_out, scope, binding
   requireLtW opKind (← k 3)
-  let isRenew ← eqW opKind zero
-  let isExit ← eqW opKind one
-  let isPay ← eqW opKind two
+  let isPay ← eqW opKind (← k 2)
   requireLeW payToken one
-  let isTokenPay ← andW isPay (← neZeroW payToken)
-  whenW isTokenPay (requireLtW zero asset)
+  whenW (← ~w isPay) (requireEqW payToken zero)
   let lim ← k amountLimit
-  let outExit ← amt0 +w fee
   whenW isExit (do
     requireLtW amt0 lim
     requireLtW fee lim
@@ -669,13 +554,8 @@ def entryProg : SemM Wire := do
   whenW isRenew (do
     requireEqW amt0 zero
     requireEqW fee zero)
-  let pubOut ← muxW isRenew zero (← muxW isExit outExit amt0)
   let pubAssetW0 ← muxW isTokenPay asset zero
   let pubAsset : DW := ⟨pubAssetW0, zero, zero, zero⟩
-  -- Signed gains `(d0, d1)` for ClosingBook lane 18
-  let negOut ← zero -w pubOut
-  let d0 ← muxW isRenew zero (← muxW isTokenPay zero negOut)
-  let d1 ← muxW isTokenPay negOut zero
   -- Recompute transaction digest for `Renew` (no exits, [account]) and `Exit` ([Crossing::value(recipient, amt0)], [account])
   let eight ← k 8
   let exitDue ← hashD recipient (← hashD z (← hashD ⟨eight, amt0, zero, zero⟩ z))
@@ -690,10 +570,13 @@ def entryProg : SemM Wire := do
   let bPay ← hash32FramedM "solana-squared.shielded-pay/v1"
     [(32, scope.wires), (32, tx.wires), (8, [amt0])]
   let binding ← muxD isRenew bRenew (← muxD isExit bExit bPay)
-  -- 5. Invoke `TransparentMachine` region `0` on `childBase` (`pool5/verifier.desc`)
+  -- 5. Invoke `TransparentMachine` region `0` on `childBase` (`pool5/verifier.desc` or `pool5_wide/verifier.desc`)
   requireLtW zero childBase
   let out ← childM childBase
-  sameD pool5Desc (← fourM (fun i => wordM out (0 + i)) 0)
+  let pool5Desc ← fourM (fun i => wordM out (0 + i)) 0
+  let wide ← eqDM' wideDesc pool5Desc
+  requireW (← orW wide (← eqDM' smallDesc pool5Desc))
+  whenW wide (requireLeW (← k (4 ^ initialDepth)) next)
   -- Read & bind all 37 public words + 4 context words of `Pool5Spend`
   let anchor ← fourM (fun i => wordM out (nameWords + i)) 0
   sameD scope (← fourM (fun i => wordM out (nameWords + i)) 4)
@@ -710,61 +593,64 @@ def entryProg : SemM Wire := do
   neZeroD nf0 z
   neZeroD nf1 z
   requireW (← ~w (← eqDM' nf0 nf1))
-  -- 6. Verify `anchor` ∈ `anchors` (depth-8 ring buffer)
-  neZeroD anchor z
-  requireLtW anchorIdx (← k 256)
-  requireLtW anchorIdx anchorHead
-  let anchorReadPath ← readDgs (← k 100) anchorDepth
-  sameD (← climbM anchor anchorIdx anchorReadPath) anchorTree
-  -- 7. Push `cm0, cm1, cm2` into depth-12 quad frontier and append new root to `anchors`
+  sameD anchor (← readD (← base +w (← shlW anchorIdx 1)))
   let (next1, left1) ← frontierPushM next leftArr cm0 z
   let (next2, left2) ← frontierPushM next1 left1 cm1 z
   let (next3, left3) ← frontierPushM next2 left2 cm2 z
-  let postFrontier ← frontierCommitM next3 left3 z
+  let (claimed, postTree) ← frontierM (← k postAt) next3 z
+  sameGridM (left3.toList.zip claimed.toList)
   let newRoot ← frontierRootM next3 left3 z
-  let writeIdx ← andW anchorHead (← k 255)
-  let oldSlot ← readD (← k 116)
-  whenW (← ltW anchorHead (← k 256)) (sameD oldSlot z)
-  let anchorWritePath ← readDgs (← k 118) anchorDepth
-  let (aPre, aPost) ← climbPairM oldSlot newRoot writeIdx anchorWritePath
-  sameD aPre anchorTree
-  let postAnchors ← hashD ⟨← constW tagAnchors, ← addKW anchorHead 1#64, zero, zero⟩ aPost
-  -- 8. Advance nullifier ladder: rollover `curEpoch → epoch`, cover `[bornEpoch, epoch)`, insert `nf0` and `nf1`
-  let (rollPtr, covPtr) ← consReadW (← k 134).toConsPtr
-  let (ins0Ptr, ins1Ptr) ← consReadW (← k 135).toConsPtr
-  let rollRet ← callW (← k rolloverId) zero zero
-    ([curEpoch, epoch, zero, rollPtr] ++ openRoot.wires ++ closedRoot.wires)
-  let (pOpen, pClosed) ← consReadW rollRet.toConsPtr
-  let openAfterRoll ← readD pOpen
-  let closedAfterRoll ← readD pClosed
-  let _ ← callW (← k coverId) zero zero
-    ([bornEpoch, epoch, covPtr, zero] ++ closedAfterRoll.wires ++ nf0.wires ++ nf1.wires)
-  let pOpen1 ← callW (← k insertId) zero zero
-    ([zero, epoch, ins0Ptr, zero] ++ openAfterRoll.wires ++ nf0.wires)
-  let openAfter0 ← readD pOpen1
-  let pOpen2 ← callW (← k insertId) zero zero
-    ([zero, epoch, ins1Ptr, zero] ++ openAfter0.wires ++ nf1.wires)
-  let openAfter1 ← readD pOpen2
-  let postLadder ← chainM z [⟨← constW tagLadder, bornEpoch, epoch, zero⟩, openAfter1, closedAfterRoll]
-  -- 9. Commit post-state (preserving `escrows`) and pack all 17 bound outputs (`StateAbi ⟨4, 17⟩`)
-  let postState ← chainM z [postFrontier, postAnchors, postLadder, escrows]
-  let rootPtr ← allocD postState
-  let mut tail := zero
-  for x in ([opKind, d0, d1] ++ tx.wires ++ [nonce, slot] ++ account.wires ++ inst.wires).reverse do
-    tail := (← consAllocW x tail).fromConsPtr
+  sameD newRoot (← readD (← base +w (← shlW n 1)))
+  let full ← eqW n (← k 256)
+  let newBase ← muxW full (← addKW base 2#64) base
+  let count ← muxW full n (← addKW n 1#64)
+  let first ← insertM t nf0 proofAt
+  let last ← insertM first nf1 (proofAt + 330)
+  let postState ← viewM postTree last newBase count reserve0 reserve1 present pending
+  sameD postState post
+
+def publishM (t : Wire) : List Wire → SemM Wire
+  | [] => pure t
+  | x :: xs => do
+    let tail ← publishM t xs
+    return (← consAllocW x tail).fromConsPtr
+
+/-- Cells 0..15 carry the transaction, place, operation and descriptor.
+16..19 are (notes, anchors), (depth, next), (anchor slot, pending flag),
+and reserves. 20..27 hold the global and pending roots. 28..29 pin the
+v5 key. Cells 30..31 pin the second circuit. Cells 32..33 hold the checked post-state, 34..37 the
+venue and the settlement proof of the terms. Compact frontiers and the ordered anchor window follow. -/
+def entryProg : SemM Wire := do
+  let zero ← k 0
+  let one ← k 1
+  let tx ← readD (← k 0)
+  let account ← readD (← k 2)
+  let inst ← readD (← k 4)
+  let (nonce, slot) ← consReadW (← k 6).toConsPtr
+  let (opKind, payToken) ← consReadW (← k 7).toConsPtr
+  let (amt0, fee) ← consReadW (← k 8).toConsPtr
+  let post ← readD (← k 32)
+  let isRenew ← eqW opKind zero
+  let isExit ← eqW opKind one
+  let isTokenPay ← neZeroW payToken
+  let outExit ← amt0 +w fee
+  let pubOut ← muxW isRenew zero (← muxW isExit outExit amt0)
+  let negOut ← zero -w pubOut
+  let d0 ← muxW isTokenPay zero negOut
+  let d1 ← muxW isTokenPay negOut zero
+  transitionM tx account inst post opKind payToken amt0 fee outExit pubOut isRenew isExit isTokenPay
+  let rootPtr ← allocD post
+  let tail ← publishM zero ([opKind, d0, d1] ++ tx.wires ++ [nonce, slot] ++ account.wires ++ inst.wires)
   let ret ← consAllocW rootPtr.fromHashPtr tail
   return ret.fromConsPtr
 
-/-- The complete 13-region `Pool5Spend` (`ShieldedLeg`) lane-18 `SemBook`. -/
 def book : SemBook where
   name := "pool5_spend_leg"
   hashKind := .turboShake12
   rootMode := .arenaHashPtr
   srcs := TransparentMachine.machineBook.srcs ++
-    [ SemM.regionC entryId "pool5_entry" 1 8 entryProg,
-      SemM.regionC rolloverId "pool5_rollover" 1 12 rolloverProg,
-      SemM.regionC coverId "pool5_cover" 1 16 coverProg,
-      SemM.regionC insertId "pool5_insert" 1 12 insertProg ]
+    [SemM.regionC entryId "pool5_entry" 1 8 entryProg,
+     SemM.regionC pathId "pool5_path" 1 22 pathProg]
 
 def abi : StateAbi := ⟨4, 17⟩
 
@@ -776,8 +662,7 @@ def emit (dest : String) : IO Unit := do
     throw (IO.userError "invalid pool5_spend_leg state book")
   IO.FS.writeBinFile dest (encodeStateBook book abi)
 
-#assert_std_axioms quadNodeDg pool5Zero gapGenesisRoot dgLt PoolTerms.commit PoolState.commit
-  ltDM hash32FramedM quadNodeM climbM climbPairM rnfM frontierCommitM frontierPushM frontierRootM
-  rolloverProg coverProg insertProg entryProg book
+#assert_std_axioms quadNodeDg pool5Zero PoolTerms.commit hash32FramedM quadNodeM
+  keyM growM pathProg insertM treeCommitM frontierPushM frontierRootM transitionM entryProg book
 
 end PanZk.Zkvm.SolanaSquared.Pool5Leg

@@ -935,9 +935,14 @@ structure AgilePoolVk where
   vkId        : BitVec 64
   epoch       : Nat
   pool5Desc   : PanZk.Zkvm.SolanaSquared.Book.Dg
+  /-- The descriptor of the depth-20 spend, which the leg reads once the note tree has grown past `4^12`. -/
+  wideDesc    : PanZk.Zkvm.SolanaSquared.Book.Dg
+  /-- What the orders of the account's flow curve are bound to, and the descriptor of the proof that settles one that waits. -/
+  venue       : PanZk.Zkvm.SolanaSquared.Book.Dg
+  selfDesc    : PanZk.Zkvm.SolanaSquared.Book.Dg
   assetScope  : BitVec 64
-  epochSlots  : BitVec 64
-  bornEpoch   : BitVec 64
+  /-- The digest of the account's key (`vk.shielded/v5`): its epochs and its floor are under it. -/
+  key         : PanZk.Zkvm.SolanaSquared.Book.Dg
   floorDigest : PanZk.Zkvm.SolanaSquared.Book.Dg
   upgradeCode : PanZk.ZkLean.UpgradeFloor.Code
   cone        : List CryptoPrimitiveTag
@@ -945,10 +950,12 @@ structure AgilePoolVk where
 
 /-- Project an `AgilePoolVk` onto the exact lane-18 `Pool5Leg.PoolTerms` committed under `boundKey`. -/
 def AgilePoolVk.toPoolTerms (vk : AgilePoolVk) : PanZk.Zkvm.SolanaSquared.Pool5Leg.PoolTerms where
-  asset      := vk.assetScope
-  epochSlots := vk.epochSlots
-  bornEpoch  := vk.bornEpoch
-  pool5Desc  := vk.pool5Desc
+  asset     := vk.assetScope
+  key       := vk.key
+  pool5Desc := vk.pool5Desc
+  wideDesc  := vk.wideDesc
+  venue     := vk.venue
+  selfDesc  := vk.selfDesc
 
 /-- Bounded grace-window deprecation record for a compromised cryptographic primitive. -/
 structure DeprecationPolicy where
@@ -3839,6 +3846,19 @@ def legacyDescDg : PanZk.Zkvm.SolanaSquared.Book.Dg :=
 def hardenedDescDg : PanZk.Zkvm.SolanaSquared.Book.Dg :=
   ⟨0x0000000000000101#64, 0#64, 0#64, 0#64⟩
 
+def sampleVenueDg : PanZk.Zkvm.SolanaSquared.Book.Dg := ⟨0x76#64, 1#64, 2#64, 3#64⟩
+
+def sampleSelfDg : PanZk.Zkvm.SolanaSquared.Book.Dg := ⟨0x73#64, 1#64, 2#64, 3#64⟩
+
+def legacyWideDg : PanZk.Zkvm.SolanaSquared.Book.Dg :=
+  ⟨0x0000000000000200#64, 0#64, 0#64, 0#64⟩
+
+def hardenedWideDg : PanZk.Zkvm.SolanaSquared.Book.Dg :=
+  ⟨0x0000000000000201#64, 0#64, 0#64, 0#64⟩
+
+def sampleKeyDg : PanZk.Zkvm.SolanaSquared.Book.Dg :=
+  ⟨0x0123456789abcdef#64, 0x1032547698badcfe#64, 0x2143658709badcfe#64, 0x3254769810cbedf0#64⟩
+
 def sampleUpgradedCode : PanZk.ZkLean.UpgradeFloor.Code :=
   .mk .spendOne .close .spendBatch .refuse
 
@@ -3852,9 +3872,11 @@ def legacyPool5Vk : AgilePoolVk where
   vkId        := 1#64
   epoch       := 10
   pool5Desc   := legacyDescDg
+  wideDesc    := legacyWideDg
+  venue       := sampleVenueDg
+  selfDesc    := sampleSelfDg
   assetScope  := 42#64
-  epochSlots  := 1000#64
-  bornEpoch   := 0#64
+  key         := sampleKeyDg
   floorDigest := sampleFloorDg
   upgradeCode := sampleFloorCode
   cone        := [.sha3Qrom, .rank1SmoothRingSis]
@@ -3863,9 +3885,11 @@ def migratedPool5Vk : AgilePoolVk where
   vkId        := 2#64
   epoch       := 11
   pool5Desc   := hardenedDescDg
+  wideDesc    := hardenedWideDg
+  venue       := sampleVenueDg
+  selfDesc    := sampleSelfDg
   assetScope  := 42#64
-  epochSlots  := 1000#64
-  bornEpoch   := 0#64
+  key         := sampleKeyDg
   floorDigest := sampleFloorDg
   upgradeCode := sampleUpgradedCode
   cone        := [.sha3Qrom, .moduleSisKappaGe2, .volePrg]

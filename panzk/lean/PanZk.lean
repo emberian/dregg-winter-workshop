@@ -624,8 +624,13 @@ import PanZk.Zkvm.TransparentHidingSpec
 import PanZk.Zkvm.TransparentHidingWireSpec
 import PanZk.Zkvm.TransparentHidingOpeningSpec
 import PanZk.Zkvm.TransparentHidingSound
+import PanZk.Zkvm.SolanaSquaredPool5FlowCollect
+import PanZk.Zkvm.SolanaSquaredPool5FlowCollectRegions
+import PanZk.Zkvm.SolanaSquaredPool5FlowCollectSound
 import PanZk.Zkvm.SolanaSquaredPool5Leg
+import PanZk.Zkvm.SolanaSquaredPool5LegLemmas
 import PanZk.Zkvm.SolanaSquaredPool5LegSound
+import PanZk.Zkvm.SolanaSquaredPool5LegTable
 import PanZk.Zkvm.SolanaSquaredCredentialLeg
 
 import PanZk.Zkvm.WalletAuthorityBookSound
