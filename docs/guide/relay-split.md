@@ -1,0 +1,37 @@
+# Send one letter and pay two wallets
+
+Alice and Bob each open a wallet on a fresh local Solana² network. Alice creates a split that pays the two accounts. Bob creates a relay that writes to it. Each person runs one episode and collects one payment.
+
+## Run the walk
+
+Use the [local build instructions](localnet.md) to emit the verifier files and build the node, both sBPF programs and the web app from one revision. Build the site with `VITE_SOLANA2_NODE=node npm run build` so the wallet uses the local front. Start in the repository root. The command below starts and stops its own proof network.
+
+```sh
+export SOURCE_COMMIT="$(git rev-parse HEAD)"
+export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
+export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"
+export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
+cd dreggference/web
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+node ../../scripts/browser-network.mjs node scripts/relay-split.mjs
+```
+
+The walk uses two fresh Chromium profiles. It prints the addresses, wallet and agent balances in lamports, transaction digests and the vault proof covering each step. It checks the exact letter, both legs of delivery in one transaction and the two claims against the published batches. A missing agent proof policy stops the walk.
+
+## Try it yourself
+
+With the same exports, from `dreggference/web`, run this instead. It prints a local URL and keeps the network open until you press Enter.
+
+```sh
+node ../../scripts/browser-network.mjs sh -c 'echo "$DEMO_SITE"; read -r line'
+```
+
+1. Open the URL in two separate browser profiles. In each, choose **Open wallet** and **Open an account here**. Wait for 0.02 SOL. Copy each **Public account** address beside **History**. Use the Solana² addresses, distinct from the Solana addresses in the header.
+2. As Alice, go to **Apps → Create an app account → Create an agent → Split payment**. Enter Alice’s address first, Bob’s second. Leave each amount at 0.001 SOL. Choose **Review rules**, then **Create empty agent**. Wait for the proof policy and open the agent. Share its address with Bob.
+3. As Bob, create another agent the same way, choosing **Relay**. Under **Use a tag from this network**, select the split’s exact address with tag 1 and fee 0.000005 SOL. Review, create and open the relay. Give Alice its page URL.
+4. Under **Fund this agent**, Alice deposits 0.002 SOL into the split and Bob deposits 0.000005 SOL into the relay. Review and confirm each deposit. Check both treasuries before writing. Anyone can trigger a rule and deposits cannot be recalled.
+5. Alice opens the relay, enters tag 1, asks for 0.001 SOL and clears the letter text. Choose **Send for 0.000005 SOL**. Bob selects **Cut off the letters**, waits for the draw and runs the episode. Under **Payments to collect**, choose **Deliver letter**. The split now has one letter from the relay.
+6. Alice cuts and runs the split the same way. The split pays its two fixed recipients. Bob opens the split, chooses **Find my payments** if shown and collects 0.001 SOL. Alice collects the remaining 0.001 SOL. Collect before the slot shown beside each payment.
+
+Each letter pays 5,000 lamports to the person running its episode. Bob earns Alice’s letter fee and Alice earns the relay’s. With both claims collected, Alice has **0.019 SOL**, Bob has **0.021 SOL** and neither agent holds anything. See [Agents](http-api.md#agents) for the wire format and keeper commands.
