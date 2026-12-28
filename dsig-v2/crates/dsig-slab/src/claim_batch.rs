@@ -451,7 +451,7 @@ fn term_banks<'a, E: ChallengeField>(words: &'a [u64], points: &[&[E]], k: usize
         }
         false
     });
-    let groups = par::map_range(by_support.len(), 1, |g| {
+    let compute = |g: usize| {
         let ((kt, base), ids) = &by_support[g];
         let (kt, base) = (*kt, *base);
         let eqs: Vec<StreamingEq<E>> = ids.iter().map(|&i| StreamingEq::new(&points[i][k..kt])).collect();
@@ -465,7 +465,23 @@ fn term_banks<'a, E: ChallengeField>(words: &'a [u64], points: &[&[E]], k: usize
                 (i, (support, Banks::Weighted(banks)))
             })
             .collect::<Vec<_>>()
-    });
+    };
+    // A row dispatch in lane_evals_multi can only claim workers idle at
+    // its start. Under an outer dispatch, a long group can run alone even
+    // after the other groups finish. Give groups of at least 64K rows the
+    // pool directly. Small groups still share a dispatch. Both paths write
+    // banks by original term index.
+    let mut small = Vec::new();
+    for (g, ((kt, _), _)) in by_support.iter().enumerate() {
+        if *kt - k >= 16 {
+            for (i, tb) in compute(g) {
+                out[i] = Some(tb);
+            }
+        } else {
+            small.push(g);
+        }
+    }
+    let groups = par::map_range(small.len(), 1, |j| compute(small[j]));
     for (i, tb) in groups.into_iter().flatten() {
         out[i] = Some(tb);
     }

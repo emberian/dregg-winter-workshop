@@ -1,0 +1,1 @@
+claim-bank-scheduling	dsig-slab	lib	-	claim_batch::tests::large_and_small_banks_keep_the_input_order claim_batch::tests::shared_block_banks_preserve_proof_bytes_and_order claim_batch::tests::claims_on_a_tiled_view_reduce_to_the_committed_table	light	-	--exact

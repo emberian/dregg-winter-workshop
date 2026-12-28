@@ -602,3 +602,31 @@ fn claim_batch_on_the_gpu_has_the_cpu_proof() {
     assert!(stats.dense_sessions_started > 0);
     assert_eq!(gpu, cpu);
 }
+
+/// A large row dispatch between two small groups, with a second term
+/// sharing its support. Compare each result with the same job by itself.
+#[test]
+fn large_and_small_banks_keep_the_input_order() {
+    let k = 3;
+    let width = k + 16;
+    let words = table(width + LANE_VARS, 7101);
+    let mut rng = BinTranscript::new(b"mixed-bank-work");
+    let inputs: Vec<Vec<BinExt>> = [8, width, 2, 10, width].into_iter().map(|n| {
+        let mut z = rng.challenge_exts(n);
+        z.resize(width, BinExt::ONE);
+        z
+    }).collect();
+    let points = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let (supports, banks) = term_banks(&words, &points, k);
+    assert_eq!(supports[1].blocks, 1 << 16);
+    assert_eq!(supports[4].blocks, 1 << 16);
+    for (i, point) in points.iter().enumerate() {
+        let (want, alone) = term_banks(&words, &[*point], k);
+        assert_eq!((supports[i].h0, supports[i].blocks), (want[0].h0, want[0].blocks));
+        match (&banks[i], &alone[0]) {
+            (Banks::Weighted(a), Banks::Weighted(b)) => assert_eq!(a, b),
+            (Banks::Packed(a), Banks::Packed(b)) => assert_eq!(a, b),
+            _ => panic!("bank kind changed at position {i}"),
+        }
+    }
+}
