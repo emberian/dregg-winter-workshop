@@ -2,12 +2,13 @@
 // The first visit, as the overview leads through it: open an account, deposit from Solana, take a name, make a private note, swap it, withdraw. One browser with nothing in it, from the
 // first page to the last, each step held against the page's own word and, where SOL moves on Solana, against its RPC. A step that the overview does not offer is not walked, and is said.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/first-visit.mjs --site http://localhost:4393 [--shots DIR] [--minutes 5]
-// The network is proof-settled with one-time keys, and its faucet leaves on Solana what a deposit needs (`scripts/demo-network.sh`).
+// The standalone demo funds both sides. browser-network.mjs supplies a separate, local Solana faucet.
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { visitDeposit } from "./first-visit-funding.mjs";
 import { getJson, openDialogs, optionalLine } from "./demo-checks.mjs";
 
 const { chromium } = process.env.PLAYWRIGHT ? await import(pathToFileURL(process.env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -53,12 +54,7 @@ const STEPS = {
     return await page.locator("p.balance").first().innerText();
   },
   async "Deposit from Solana"() {
-    const had = await lamports(solana), amount = 0.1;
-    await page.getByLabel("Amount").first().fill(String(amount));
-    await button("Deposit to Solana²").click();
-    await until("Solana paid it in", async () => await lamports(solana) <= had - amount * 1e9);
-    await until("the ledger has it", async () => /batch \d+/i.test((await page.locator("main li").filter({ hasText: "Added from Solana" }).first().innerText().catch(() => ""))));
-    return `${amount} SOL`;
+    return visitDeposit({ page, site: SITE, net, address: solana, lamports, until });
   },
   async "Take a name"() {
     const name = "visit" + Date.now().toString(36), form = page.getByRole("region", { name: "Take a name", exact: true });
