@@ -7,6 +7,33 @@ type Identity = Pick<Network, "anchor" | "vault">;
 type Saved = { seq: number; file: Uint8Array };
 const LIMIT = 256 << 20; // Same bound as the follower's upstream downloads.
 
+type Position = { stateRootHex: string; inbox: number; seq: number };
+const cursor = (n: number) => Number.isSafeInteger(n) && n >= 0;
+
+/** A direct vault records the next header. Custody counts settlement proofs.
+ * SSQEND01 supplies no certified headers to establish a different count. */
+export function exitCountProblem(batches: number, settled: number, direct: boolean): string {
+  return direct
+    ? "The batch count in the file differs from the direct vault’s count. Choose a current file or enter a surviving light client URL."
+    : `The file lists ${batches} batches. Solana records ${settled} settlement proofs. One proof can cover several batches, so this file cannot establish the batch count. Use coded stripes or a surviving light client.`;
+}
+
+/** Only the replayed state is checked here. A stripe file supplies the data
+ * for each transition. Neither file proves the identity of a settled history. */
+export function checkExitReplay(vault: Position, replay: Position, direct: boolean, snapshot: boolean): void {
+  if (![vault.seq, vault.inbox, replay.seq, replay.inbox].every(cursor)) {
+    throw new Error("This browser cannot compare the file and vault counts exactly.");
+  }
+  if (replay.stateRootHex !== vault.stateRootHex || replay.inbox !== vault.inbox) {
+    throw new Error("This file differs from the settled state on Solana. Choose another file or enter a surviving light client URL.");
+  }
+  if (snapshot || direct) {
+    if (replay.seq !== vault.seq) throw new Error(exitCountProblem(replay.seq, vault.seq, direct));
+  } else if (replay.seq < vault.seq || (vault.seq === 0 && replay.seq !== 0)) {
+    throw new Error("The coded batches are inconsistent with the number of settlement proofs.");
+  }
+}
+
 /** Reject a lagging follower, a fallback HTML page and partial transfers before
  * displacing the previous copy. See solana-squared-runtime/src/exit_file.rs. */
 export async function readExitFile(response: Response, settled: number, notes: boolean): Promise<Uint8Array> {
@@ -29,8 +56,11 @@ export async function readExitFile(response: Response, settled: number, notes: b
   let at = 0;
   for (const part of parts) { file.set(part, at); at += part.byteLength; }
   const bytes = new DataView(file.buffer);
-  if (size < 32 || new TextDecoder().decode(file.subarray(0, 8)) !== "SSQEND01" || bytes.getBigUint64(8, true) !== BigInt(settled)) {
-    throw new Error("The follower has not supplied this settled state yet.");
+  if (size < 32 || new TextDecoder().decode(file.subarray(0, 8)) !== "SSQEND01") {
+    throw new Error("The follower has not supplied an exit file.");
+  }
+  if (!cursor(settled) || bytes.getBigUint64(8, true) !== BigInt(settled)) {
+    throw new Error("The file’s batch count differs from the requested count. The browser did not save this file.");
   }
   const ledger = Number(bytes.getBigUint64(16, true));
   // SSQLED02, the root, five amounts/cursors and three counts, before any

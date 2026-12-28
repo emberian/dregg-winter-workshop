@@ -42,7 +42,7 @@ import {
 import { decimal, short, sol } from "../format";
 import { objectHref } from "../objects";
 import type { Session } from "../session";
-import { exitFile } from "../lib/exit_file";
+import { checkExitReplay, exitCountProblem, exitFile } from "../lib/exit_file";
 import { Badge, Copy, Facts, Field, Go, Outcome, Panel, doing } from "../ui";
 import { ByPasskey, Locked } from "./passkey";
 
@@ -202,12 +202,14 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
     if (file) {
       setProgress("Reading the network’s last state in this browser…");
       const rep = await replayZodaEvidence(file, allAddresses, n.bridgedMints ?? [], notesAccountHex);
-      if (rep.stateRootHex !== vault.stateRootHex || rep.inbox !== vault.inbox || (isLastState(file) && rep.seq !== vault.seq)) {
-        throw new Error("This file differs from the settled state on Solana. Choose another exit.ssq or enter a surviving light client URL.");
-      }
+      const snapshot = isLastState(file);
+      checkExitReplay(vault, rep, direct, snapshot);
       via = upload ? "file" : "saved";
       const name = upload ? zodaName() || "uploaded" : "exit.ssq saved automatically in this browser";
-      sourceLabel = `${isLastState(file) ? "The network’s last state" : "Coded ZODA stripes"} (${name}, after ${rep.seq} batches)`;
+      sourceLabel = snapshot
+        ? `The network’s last state (${name}, file lists ${rep.seq} batches)`
+        : `Coded ZODA stripes (${name}, replayed ${rep.seq} batches)`;
+      if (!direct) sourceLabel += ". Only the state is checked against Solana. The batch history is unconfirmed.";
       for (const bo of rep.bridgeOpenings ?? []) {
         bridgeOpeningByMint.set(bo.mintHex.toLowerCase(), bo.bridgeOpeningHex);
       }
@@ -257,8 +259,8 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
         if (ev.notesTold) notesTold = ev.notesTold;
         if (ev.notesError) notesError = ev.notesError;
         if (ev.accounts.size || notesTold) { sourceLabel = `Light client (${lc})`; via = "light"; }
-        else if (saved) warnings.push(`This browser saved ${saved.seq} settled batches. Solana shows ${vault.seq}. Choose a current exit.ssq or enter a surviving light client URL.`);
-      } else if (saved) warnings.push("The saved exit file is out of date. Choose a current exit.ssq or enter a surviving light client URL.");
+      }
+      if (saved && via !== "light") warnings.push(exitCountProblem(saved.seq, vault.seq, direct));
       // W7: ALWAYS append saved way-out.json candidates (all kept entries, not just kept[0]!) as fallbacks
       // in case a light client is slightly ahead/behind the frozen L1 root.
       const uploadedFile = wayOutFile();
@@ -354,7 +356,7 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
         }
       }
       if (!verified) {
-        warnings.push(`${label} (${addr.slice(0, 10)}…): no opening matched the frozen vault root #${vault.seq}${why && ` (${why})`}.`);
+        warnings.push(`${label} (${addr.slice(0, 10)}…): no opening matched the frozen vault root${why && ` (${why})`}.`);
         return undefined;
       }
       const { parsed, openingHex, raw } = verified;
@@ -984,7 +986,7 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
       }><Locked session={session} /></Show>
     }>
       <Panel title="1. Evidence and destination" note="This browser checks its saved exit.ssq against Solana first. Enter a light client URL or choose a file to use that instead.">
-        <Show when={chain.savedExit()}>{count => <p class="fine">This browser saved exit.ssq after {count()} settled batches.</p>}</Show>
+        <Show when={chain.savedExit()}>{count => <p class="fine">The saved exit.ssq lists {count()} batches.</p>}</Show>
         <Show when={chain.exitProblem()}>{error => <p class="fine">Couldn’t update the saved exit file. {error()}</p>}</Show>
         <Show when={myL2Addr()}>
           <p class="fine" data-escape-l2-addr={myL2Addr()} data-escape-otk-vk={myOtkVk()} data-escape-note-addr={myNoteAddr()}>
@@ -1054,7 +1056,8 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
           <Facts of={[
             ["Evidence source", <span data-escape-source={evidence()}>{d().source}</span>],
             ["Frozen state root", <Copy text={d().vault.stateRootHex} what="frozen state root" head={10} tail={8} />],
-            ["Settled batches", String(d().vault.seq)],
+            [net()?.escape?.direct ? "Settled batches" : "Settlement proofs", String(d().vault.seq)],
+            ["Inbox entries consumed", String(d().vault.inbox)],
             ["Destination on Solana", <Copy text={destination().trim()} what="destination address" head={8} tail={8} />],
             ["Estimated L1 transactions", String(d().cost.txCount)],
             ["Estimated L1 fees", sol(BigInt(d().cost.feeLamports))],
