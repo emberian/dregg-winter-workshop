@@ -5,6 +5,7 @@
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 //   two issuers on an isolated proof localnet: DEMO_ONLY=portfolio with the two binary paths above. See portfolio-walk.mjs.
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
+// All rows on one network take longer than the 90 minutes that a gate has, so `scripts/gates.d` runs them in parts by DEMO_ONLY, each on a network of its own. A new row goes into one of those.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
 // The row "tree" gives its receipt to the program at CHECK_NAME_RECEIPT (`cargo build -p oblivious-naming --bin check-name-receipt`), if it is set.
 // The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, forced, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
@@ -29,7 +30,11 @@ import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkCl
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
-const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
+const only = env.DEMO_ONLY?.split(","), rows = new Set();
+/** Whether the row `id` runs. Every row asks, so its name is known from then on. */
+const runs = id => { rows.add(id); return !only || only.includes(id); };
+/** A gate names the rows that it is for. One that the network lacks is red there: a row that did not run would pass for a green one. */
+const asked = t => { if (only) t.skip = why => { throw new Error("asked for by name, and not run: " + why); }; return t; };
 const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("forced") || only?.includes("solana_programs") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
 const afterFailure = failedJourneyCleanup(env, T);
 if (shots) mkdirSync(shots, { recursive: true });
@@ -117,6 +122,7 @@ after(async () => { await browser?.close(); server?.close(); down?.(); });
 function row(name, does, options = {}) {
   const id = name.split(":")[0];
   test(name, { skip: !runs(id), ...options }, async t => {
+    asked(t);
     const all = [];
     let completed = false;
     try {
@@ -1141,7 +1147,7 @@ const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--m
 /** `lacks` says what this network or site has not, and then the row is skipped. */
 const script = (name, lacks, run) => test(name, { skip: !runs(name.split(":")[0]), timeout: 4 * T }, async t => {
   const no = await lacks();
-  if (no) return t.skip(no);
+  if (no) return asked(t).skip(no);
   try { await run(); }
   catch (e) { afterFailure(t); throw e; }
 });
@@ -1226,6 +1232,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
 
 // Select either public venue directly. Only an explicitly requested hall needs a bearer feed.
 for (const which of ["hall", "claims"]) {
+  rows.add(which);
   test(which + ": one-time orders settle in the L1 proof", { skip: !only?.includes(which), timeout: 4 * T }, async t => {
     const manifest = await ask("/manifest");
     proofNetwork(net, manifest, await ask("/status"));
@@ -1236,6 +1243,7 @@ for (const which of ["hall", "claims"]) {
 }
 
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
+  asked(t);
   if (!net.markets) return t.skip("this network has no markets");
   const m = await ask("/markets");
   const venues = [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books",
@@ -1302,3 +1310,5 @@ test("senders: the node reads each request that the pages of treasuries, bountie
   }
   assert.deepEqual(wrong, []);
 });
+
+test("asked: every name in DEMO_ONLY is a row", { skip: !only }, () => assert.deepEqual(only.filter(id => !rows.has(id)), []));
