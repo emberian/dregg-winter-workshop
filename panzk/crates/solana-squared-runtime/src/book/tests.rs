@@ -1183,6 +1183,26 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
     assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &proofs).unwrap().is_empty());
     let lie = Claim::Stuck { root: *root, to: *to, what: message_salt(&message(&chain, 2, &hers, &[count(2)])), lamports: *lamports, kind: CALL };
     assert!(stripped(&t.member.world, &t.member.of, &[ran.clone(), lie], &proofs).is_err());
+    // Solana comes to the claims of the batch by the calls that a settler sends it: the message that ran, and the one that did not.
+    use crate::l1_shown::{ReplayCtx, Shown};
+    use dsig_solana_wire::bridge_vault::{CLAIMS_GO, CLAIMS_OPENED, CLAIMS_WRITE};
+    use dsig_solana_wire::claim_run;
+    let progs = panzk_zkvm::solana_squared::step::l1_claims::programs(&chain);
+    let ctx = ReplayCtx { progs: &progs, ..ReplayCtx::empty() };
+    // `None` where a message is still under way at the end, which is no account of claims that settles a batch.
+    let comes_to = |t: &Two, s: &Shown| -> Result<Option<Root>, String> {
+        let w = s.whole_with(&t.member.instance, &ctx)?;
+        let h = claim_run::head(crate::l1_shown::bytes(&w)).unwrap();
+        Ok((h.phase == claim_run::IDLE).then_some(h.claims))
+    };
+    let shown_on_l1 = |t: &Two, a: &Assembled| -> (Shown, Root) {
+        let shown = Shown::of(&t.member, a.batch.claims(), &a.proofs).unwrap().expect("a batch that leaves claims");
+        assert_eq!(Shown::from_bytes(&shown.to_bytes()).as_ref(), Some(&shown));
+        let of = panzk_zkvm::solana_squared::step::l1_claims::digest(&t.member.of, a.batch.claims()).unwrap();
+        assert_eq!(comes_to(t, &shown).unwrap(), Some(of));
+        (shown, of)
+    };
+    shown_on_l1(&t, &a);
 
     // It leaves with what it became, and its bytes are in the data that names it.
     let data = t.state.svm[&COUNTER].data.clone();
@@ -1212,6 +1232,33 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
     let [Proof::Stuck(p)] = &a.proofs[..] else { panic!("what shows it") };
     assert!(p.accounts.len() > 100_000);
     assert!(stripped(&t.member.world, &t.member.of, a.batch.claims(), &crossed(&a)).unwrap().is_empty());
+    // Solana is shown it by the message, its accounts, what opens each, and the program carrying the message out to where it stops.
+    let (shown, of) = shown_on_l1(&t, &a);
+    let calls = |op: u8| shown.calls.iter().enumerate().filter(move |c| c.1.data[0] == op).map(|c| c.0).collect::<Vec<_>>();
+    let (opened, went) = (calls(CLAIMS_OPENED), calls(CLAIMS_GO));
+    assert!(opened.len() == p.paths.len() && opened.len() > 1 && !went.is_empty());
+    // Each account has to be opened, and the message carried to its end: without one of these calls it is not the claims of the batch.
+    for i in opened.iter().chain(&went) {
+        let mut less = shown.clone();
+        less.calls.remove(*i);
+        assert_ne!(comes_to(&t, &less).ok().flatten(), Some(of), "without call {i}");
+    }
+    // The counter with another byte than the ledger has is not opened, and neither is an account by another path.
+    let counter = &t.state.svm[&COUNTER].data;
+    let at = claim_run::data_at(claim_run::STACK, claim_run::HEAP) + p.accounts.windows(counter.len()).position(|w| w == &counter[..]).unwrap();
+    let mut other = shown.clone();
+    let byte = other.calls.iter_mut().filter(|c| c.data[0] == CLAIMS_WRITE).find_map(|c| {
+        let from = u32::from_le_bytes(c.data[1..5].try_into().unwrap()) as usize;
+        c.data.get_mut(5 + at.checked_sub(from)?)
+    });
+    *byte.unwrap() ^= 1;
+    let refused = comes_to(&t, &other).unwrap_err();
+    assert!(opened.iter().any(|i| refused.starts_with(&format!("call {i} of the claims: Account"))), "{refused}");
+    for i in &opened {
+        let mut other = shown.clone();
+        *other.calls[*i].data.last_mut().unwrap() ^= 1;
+        assert_eq!(comes_to(&t, &other).unwrap_err(), format!("call {i} of the claims: Account"));
+    }
     let mut other = t.state.clone();
     other.svm.get_mut(&COUNTER).unwrap().data[33] ^= 1;
     assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());

@@ -14,7 +14,7 @@
 //! ([`crate::book::ProvedPoolEnv`]): the proof that L1 is given has taken in the proofs that show them ([`crate::core::inside`]).
 
 use dsig_solana_wire::bridge_vault::{
-    CLAIMS_BEGIN, CLAIMS_CONSENT, CLAIMS_GO, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STEP, CLAIMS_STUCK, CLAIMS_WRITE,
+    CLAIMS_BEGIN, CLAIMS_CONSENT, CLAIMS_GO, CLAIMS_LEG, CLAIMS_NOTES, CLAIMS_NOTES_GO, CLAIMS_OPENED, CLAIMS_POOL, CLAIMS_SPENT, CLAIMS_STEP, CLAIMS_STUCK, CLAIMS_WRITE,
 };
 use dsig_solana_wire::claim_run::{self, Head, Prog, RECORD, Refused, Tx, shielded, stuck};
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -307,6 +307,46 @@ impl Shown {
         for (i, show) in s.shows.iter().enumerate() {
             match show {
                 Show::Stuck(p) if p.message.is_empty() && p.accounts.is_empty() && p.paths.is_empty() => calls.push(plain([&[CLAIMS_STUCK][..], &p.data].concat())),
+                // A call with a message: L1 has the message in the memory of the claims, and of one that is carried out there and stops ([`stuck::STOPS`]) its accounts as
+                // they were and what opens each under the root, as `StuckProof::run` gives them to a member.
+                Show::Stuck(p) => {
+                    let at = claim_run::data_at(s.stack, s.heap);
+                    for (k, piece) in p.message.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    for (k, piece) in p.accounts.chunks(PIECE).enumerate() {
+                        calls.push(plain([&[CLAIMS_WRITE][..], &((at + k * PIECE) as u32).to_le_bytes(), piece].concat()));
+                    }
+                    calls.push(plain([&[CLAIMS_STUCK][..], &p.data].concat()));
+                    calls.extend(p.paths.iter().map(|path| plain([&[CLAIMS_OPENED][..], path].concat())));
+                    // How many cranks carry the message out to where it stops is seen by doing so.
+                    let mut w = vec![0u64; s.space / 8];
+                    let (h, m) = claim_run::split(slice(&mut w)).ok_or("the size of an account of claims")?;
+                    let rec_n = if matches!(open_data.get(56), Some(&1 | &2)) { records.len() } else { 0 };
+                    claim_run::open(h, m, &[0; 32], who, &open_data, rec_n, |j| records.get(j).copied()).map_err(|e| format!("the opening of the claims: {e:?}"))?;
+                    claim_run::write(h, m, 0, &p.message).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    claim_run::write(h, m, at, &p.accounts).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    stuck::stuck(h, m, &p.data).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    for path in &p.paths {
+                        stuck::opened(h, m, path).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    }
+                    let mut cranks = 0;
+                    while h.phase != claim_run::IDLE {
+                        if cranks == 256 {
+                            return Err(format!("claim {i}: a call that does not run exceeded L1 crank bound"));
+                        }
+                        cranks += 1;
+                        let mut tx = Tx::of(
+                            h,
+                            m,
+                            |seeds, program| derive_address(&seeds.iter().map(|s| s.to_vec()).collect::<Vec<_>>(), program),
+                            on_curve,
+                        );
+                        let prog = tx.wants().map(|j| &parsed_progs[j]);
+                        calls.push(plain([&[CLAIMS_GO][..], &GO_UNITS.to_le_bytes()].concat()));
+                        tx.go(prog, u64::from(GO_UNITS)).map_err(|e| format!("claim {i}: {e:?}"))?;
+                    }
+                }
                 Show::Call { op: CLAIMS_POOL, data, .. } => calls.push(plain([&[CLAIMS_POOL][..], data].concat())),
                 Show::Call { op: op @ (CLAIMS_LEG | CLAIMS_CONSENT), data, signed } => calls.push(Call { data: [&[*op, 0][..], data].concat(), signed: signed.clone() }),
                 Show::Notes { verifier, begin, leg } => {
@@ -649,6 +689,7 @@ fn run(
     let word = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?));
     match *op {
         CLAIMS_STUCK => stuck::stuck(h, m, data).map(|()| None),
+        CLAIMS_OPENED => stuck::opened(h, m, data).map(|()| None),
         CLAIMS_WRITE => claim_run::write(h, m, word(data).ok_or(Refused::Shape)? as usize, &data[4..]).map(|()| None),
         CLAIMS_LEG => claim_run::leg(h, data.get(1..).ok_or(Refused::Shape)?, by).map(|()| None),
         CLAIMS_CONSENT => claim_run::consent(h, data.get(1..).ok_or(Refused::Shape)?, by).map(|()| None),
@@ -702,6 +743,8 @@ pub fn units(call: &Call) -> u32 {
     match call.data[0] {
         CLAIMS_NOTES_GO => LEG_UNITS + 40_000,
         CLAIMS_GO => GO_UNITS + 40_000,
+        // It hashes the whole account and up to 64 blocks of its path, at `claim_run::price::BLOCK` each, so it has a transaction of its own.
+        CLAIMS_OPENED => GO_UNITS + 40_000,
         CLAIMS_STUCK | CLAIMS_STEP => 440_000,
         CLAIMS_WRITE => 12_000,
         CLAIMS_POOL => 120_000,
