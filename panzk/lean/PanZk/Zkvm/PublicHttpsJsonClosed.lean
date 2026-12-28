@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.PublicHttpsJsonFinal
+import PanZk.Zkvm.PublicHttpsJsonContract
 import PanZk.Zkvm.PublicHttpsJsonDfa
 
 /-! # A completed capture in region 28
@@ -106,18 +107,18 @@ variable {big : SemBook} {cell : Nat} {H : Comp} {Q : Asked} {r : SRec}
 
 /-- A successful continuation starting at a closed capture checks
 precisely the accumulated digest at that point. -/
-theorem closed_digest (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
-    (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64) :
+theorem closed_via {valid : SRec → Prop} (ind : ScannerInduction cell mem sp valid) (hs : IsComp H Q sp)
+    (hd : valid r) (hr : r.region = 28#64) (ok : r.status = 0#64) :
     r.carry.getD 10 0#64 = 2#64 →
       recAt mem (BitVec.ofNat 64 cell) = dgAt r.carry 17 := by
-  refine induct_run hb hd hr ok (fun x => x.carry.getD 10 0#64 = 2#64 →
+  refine ind hd hr ok (fun x => x.carry.getD 10 0#64 = 2#64 →
     recAt mem (BitVec.ofNat 64 cell) = dgAt x.carry 17) ?_
   intro x run reg status V es v0 v1 vc
   by_cases done : x.carry.getD 10 0#64 = 2#64
   case neg => exact after_checks fun e => (done e).elim
   by_cases eof : x.arg0 = x.arg1
   · refine after_checks fun _ => ?_
-    have q := EndCheck.digest (eof_of_run hb hs run reg status eof)
+    have q := EndCheck.digest (end_via ind hs run reg status eof)
     rw [ite_eq_right (fun h => absurd (done.symm.trans h.2.1) (by decide))] at q
     exact q
   jsonInputs
@@ -230,7 +231,13 @@ theorem closed_digest (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
   rw [eqD, vo, va]
   exact Dg.ext (vc 17 (by decide)) (vc 18 (by decide)) (vc 19 (by decide)) (vc 20 (by decide))
 
-#assert_std_axioms closed_digest
+theorem closed_digest (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64) :
+    r.carry.getD 10 0#64 = 2#64 →
+      recAt mem (BitVec.ofNat 64 cell) = dgAt r.carry 17 :=
+  closed_via (book_induction hb) hs hd hr ok
+
+#assert_std_axioms closed_via closed_digest
 #print axioms closed_digest
 
 end PanZk.Zkvm.SolanaSquared.PublicHttps.Json
