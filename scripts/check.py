@@ -2350,11 +2350,13 @@ def trial():
     with cf.ThreadPoolExecutor(len(ps)) as ex:
         outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
     rcs = [p.wait() for p in ps]
-    for _ in range(4):                                        # a repeat has the answer it had, unless a new snapshot came in between: then it is asked once more
+    for _ in range(5):                                        # a repeat has the answer it had, unless a snapshot came since the last asking began: then it is asked once more
+        now = test_inputs()
         p = ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test)
-        out, was, then = p.stdout.read().decode(), then, test_inputs()
-        if "asked exactly this" in out or then == was:
+        out = p.stdout.read().decode()
+        if "asked exactly this" in out or test_inputs() == then:
             break
+        then = now
     outs.append(out)
     ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
         and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2 \
