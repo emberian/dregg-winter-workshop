@@ -738,7 +738,7 @@ row("tree: a delegated name pays Alice once and a fresh browser checks its recei
   const queries = [];
   reader.context.on("request", r => { if (r.url().includes("/names/v2/")) queries.push(new URL(r.url()).pathname); });
   await reader.go("network/receipts");
-  await reader.panel("Your receipts").getByText("Pay somebody by name to have one.").waitFor();
+  await reader.panel("Your receipts").getByText("Pay or write to an agent by name to keep a receipt here.").waitFor();
   assert.equal(await reader.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null);
   const verify = reader.panel("Check a receipt");
   await verify.getByLabel("Receipt file").setInputFiles({ name: file.suggestedFilename(), mimeType: "application/octet-stream", buffer: bytes });
