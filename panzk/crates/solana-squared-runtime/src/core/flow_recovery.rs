@@ -43,7 +43,13 @@ fn public_request(action: &MempoolAction) -> std::borrow::Cow<'_, MempoolAction>
 /// any proofs. A possible match still needs the entire public request.
 /// Keep the last matching position, including for non-order actions.
 pub(super) fn locked_items(items: &[PublicItem]) -> impl Fn(&MempoolAction) -> Option<usize> {
-    let bytes = |a: &MempoolAction| serde_json::to_vec(public_request(a).as_ref()).ok();
+    index_items(items, |a| serde_json::to_vec(public_request(a).as_ref()).ok())
+}
+
+fn index_items(
+    items: &[PublicItem],
+    bytes: impl Fn(&MempoolAction) -> Option<Vec<u8>>,
+) -> impl Fn(&MempoolAction) -> Option<usize> {
     let mut escrows = BTreeSet::new();
     let mut positions = BTreeMap::new();
     for (i, item) in items.iter().enumerate() {
@@ -209,6 +215,30 @@ mod tests {
             keeper_cap_hex: None,
             crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow,
         }
+    }
+
+    #[test]
+    fn absent_escrows_skip_the_proof_encoder() {
+        let items: [PublicItem; 1] = [order([1; 32]).into()];
+        let calls = std::cell::Cell::new(0usize);
+        let find = index_items(&items, |a| {
+            calls.set(calls.get() + 1);
+            serde_json::to_vec(public_request(a).as_ref()).ok()
+        });
+        assert_eq!(calls.replace(0), 1);
+        assert_eq!(find(&order([2; 32])), None);
+        assert_eq!(calls.get(), 0);
+        let mut changed = order([1; 32]);
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut changed {
+            *until += 1;
+        }
+        assert_eq!(find(&changed), None);
+        assert_eq!(calls.replace(0), 1);
+        if let MempoolAction::FlowCurveOrder { spend_wire_hex, .. } = &mut changed {
+            spend_wire_hex.clear();
+        }
+        assert_eq!(find(&changed), None);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
