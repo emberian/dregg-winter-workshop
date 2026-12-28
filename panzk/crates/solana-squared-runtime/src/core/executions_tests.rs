@@ -66,6 +66,22 @@ fn post(b: &Bus, m: &[u8]) {
     b.l1.enqueue(Kind::Public, payer, 0, None, m, None).unwrap();
 }
 
+#[test]
+fn each_post_returns_its_own_queue_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = counting(dir.path());
+    let me = payer(&b.made);
+    let msg = count(&b, 12, 1);
+    // Two deposits precede the calls. Only their accompanying credit differs.
+    for (seq, credit) in [(2, 5_000), (3, 7_000)] {
+        let entry = crate::message_cli::enqueue(&b.l1, &me, credit, &msg).unwrap();
+        assert_eq!(entry, seq);
+        let r = b.l1.inbox_record(entry).unwrap();
+        assert_eq!((r.kind, r.recipient, r.refund, r.amount), (Kind::Public, me, me, credit));
+        assert_eq!(r.payload, msg);
+    }
+}
+
 fn counted(b: &Bus) -> u64 {
     let data = &b.nodes[&PeerId::Sequencer].common.state().svm[&COUNTER].data;
     u64::from_le_bytes(data[32..40].try_into().unwrap())

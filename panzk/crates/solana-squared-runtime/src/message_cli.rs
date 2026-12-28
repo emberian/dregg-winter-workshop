@@ -13,7 +13,7 @@ use solana_signer::Signer as _;
 
 use crate::bounty::{At, Desk, num, text};
 use crate::config::{NetworkManifest, load_solana_keypair};
-use crate::l1::SolanaRpcL1Client;
+use crate::l1::{L1Rpc, SolanaRpcL1Client, VaultClient};
 use crate::l1::clean::Kind;
 
 type Address = [u8; 32];
@@ -72,17 +72,10 @@ fn account(s: &str, me: &Address) -> Result<(Address, bool, bool), String> {
     Ok((key, signs, how.contains('w')))
 }
 
-/// Put `payload` into the queue of the vault of `m`, signed and paid for by `l1`'s payer `me`, and return the number of its entry.
-pub fn enqueue(l1: &SolanaRpcL1Client, me: &Address, lamports: u64, payload: &[u8]) -> Result<u64, String> {
-    let from = l1.head()?.total;
-    l1.enqueue(Kind::Public, *me, lamports, Some(*me), payload, None)?;
-    // Others may have put entries there in the same moment.
-    for seq in from..l1.head()?.total {
-        if l1.inbox_record(seq).is_ok_and(|r| r.payload == payload && r.recipient == *me) {
-            return Ok(seq);
-        }
-    }
-    Err("the transaction landed, and its entry is taken in already: look at the accounts".into())
+/// Return the position confirmed by Solana, even if the entry has
+/// already been consumed or another call carries the same message.
+pub fn enqueue<R: L1Rpc>(l1: &VaultClient<R>, me: &Address, lamports: u64, payload: &[u8]) -> Result<u64, String> {
+    l1.enqueue_with_position(Kind::Public, *me, lamports, Some(*me), payload, None).map(|(seq, _)| seq)
 }
 
 fn wait(desk: &Desk, entry: u64, seconds: u64) -> Result<Value, String> {

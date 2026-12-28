@@ -1326,6 +1326,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.ix(accounts, vault::encode_enqueue_v3(mint.as_array(), amount, refund, to, kind as u32, decimals, payload))
     }
 
+    /// Return the compute units used by the confirmed transaction.
     /// For an SPL deposit, supply the mint and the payer's source token account.
     pub fn enqueue(
         &self,
@@ -1336,6 +1337,20 @@ impl<R: L1Rpc> VaultClient<R> {
         payload: &[u8],
         spl: Option<(Address, Address)>,
     ) -> Result<u64, String> {
+        self.enqueue_with_position(kind, recipient, amount, refund, payload, spl).map(|(_, units)| units)
+    }
+
+    /// Return (inbox position, compute units). Each attempt names the record
+    /// for its own position. Only the confirmed attempt determines the receipt.
+    pub(crate) fn enqueue_with_position(
+        &self,
+        kind: Kind,
+        recipient: Address,
+        amount: u64,
+        refund: Option<Address>,
+        payload: &[u8],
+        spl: Option<(Address, Address)>,
+    ) -> Result<(u64, u64), String> {
         let payer = self.payer()?;
         if payload.len() > vault::MAX_INBOX_V3_PAYLOAD || kind != Kind::Deposit && payload.is_empty() {
             return Err("invalid inbox payload length".into());
@@ -1346,7 +1361,7 @@ impl<R: L1Rpc> VaultClient<R> {
         loop {
             let ix = self.enqueue_ix(signer(payer), seq, amount, &recipient, &refund, kind, payload, token);
             match self.try_send(&[ix], &[payer], HEAVY_UNITS) {
-                Ok(n) => return Ok(n),
+                Ok(units) => return Ok((seq, units)),
                 Err(Unlanded::Refused(e)) => {
                     let next = self.head()?.total;
                     if next <= seq {
