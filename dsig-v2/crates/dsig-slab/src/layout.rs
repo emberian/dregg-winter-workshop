@@ -913,6 +913,32 @@ impl Layout {
         }
     }
 
+    /// Repack a tiled table checked at commitment, now on its last read.
+    /// The destination starts zero, including all gaps between the pieces.
+    pub(crate) fn move_tiled_into(&self, logical: &mut [u64], out: &mut [u64]) {
+        assert!(self.is_tiled());
+        assert_eq!(logical.len(), self.words());
+        assert_eq!(out.len(), self.committed_words());
+        self.move_pieces(&self.pieces, &self.piece_range, logical, out);
+    }
+
+    // A segment can contribute several disjoint pieces. Give back its
+    // pages only after copying the last one, largest segments first.
+    fn move_pieces(&self, pieces: &[Piece], piece_range: &[core::ops::Range<usize>], logical: &mut [u64], out: &mut [u64]) {
+        let mut segments: Vec<usize> = (0..piece_range.len()).collect();
+        segments.sort_by_key(|&s| core::cmp::Reverse(self.segments[s].vars));
+        for s in segments {
+            let from = self.word_range(SegId(s));
+            for p in &pieces[piece_range[s].clone()] {
+                let at = (p.offset / 64) as usize;
+                par::for_each_chunk_mut(&mut out[at..at + (1usize << p.vars) / 64], 1 << 12, |off, part| {
+                    copy_piece_of(&self.parts, p, &logical[from.clone()], off..off + part.len(), part);
+                });
+            }
+            dsig_field::arena::zero_and_release(&mut logical[from]);
+        }
+    }
+
     /// Copy the words `local` of piece `p` from its segment's logical words `src` into `dst`.
     fn copy_piece(&self, p: &Piece, src: &[u64], local: core::ops::Range<usize>, dst: &mut [u64]) {
         copy_piece_of(&self.parts, p, src, local, dst);
@@ -1142,18 +1168,7 @@ impl ReservedLayout {
     pub fn move_into_committed_table<E: ChallengeField>(&self, logical: &mut [u64], bank_values: &[E], out: &mut [u64]) -> Result<(), PaddingError> {
         assert_eq!(out.len(), self.committed_words(), "committed table word count");
         self.check_padding(logical)?;
-        let mut segments: Vec<usize> = (0..self.piece_range.len()).collect();
-        segments.sort_by_key(|&s| core::cmp::Reverse(self.logical.segments[s].vars));
-        for s in segments {
-            let from = self.logical.word_range(SegId(s));
-            for p in &self.pieces[self.piece_range[s].clone()] {
-                let at = (p.offset / 64) as usize;
-                par::for_each_chunk_mut(&mut out[at..at + (1usize << p.vars) / 64], 1 << 12, |off, part| {
-                    copy_piece_of(&self.logical.parts, p, &logical[from.clone()], off..off + part.len(), part);
-                });
-            }
-            dsig_field::arena::zero_and_release(&mut logical[from]);
-        }
+        self.logical.move_pieces(&self.pieces, &self.piece_range, logical, out);
         self.fill_bank_range(bank_values, 0, out);
         Ok(())
     }
@@ -1563,6 +1578,18 @@ mod tests {
     /// Whether word `w` of a lane of [`parts_sample`] holds data.
     fn parts_live(w: usize) -> bool {
         w < 37 || (w >= 64 && (w - 64) / 8 < 6 && (w - 64) % 8 < 5)
+    }
+
+    #[test]
+    fn moving_tiled_segments_preserves_every_packed_word() {
+        for (layout, mut logical) in [sample(), parts_sample()] {
+            let expected = layout.committed_table(&logical).unwrap().expect("tiled");
+            assert!(expected.iter().any(|&v| v != 0));
+            let mut packed = vec![0; layout.committed_words()];
+            layout.move_tiled_into(&mut logical, &mut packed);
+            assert_eq!(packed, expected);
+            assert!(logical.iter().all(|&v| v == 0));
+        }
     }
 
     #[test]

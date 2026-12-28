@@ -327,6 +327,26 @@ pub fn retained_bytes() -> usize {
     pool().retained
 }
 
+/// Return idle pages to Linux between large tables with different working
+/// sets. The pool's peak counts only its blocks. Smaller allocations in the
+/// system heap can otherwise grow alongside that entire retained peak.
+/// Neither the limit nor the accounting of live blocks changes.
+pub fn release_unused() {
+    #[cfg(target_os = "linux")]
+    {
+        // Take only free ranges under the lock. As in give_block, unmap them
+        // after releasing it so other threads can keep using the pool.
+        let old = pool().shed(0);
+        old.into_iter().for_each(|(at, len)| unmap_pages(at, len));
+        #[cfg(target_env = "gnu")]
+        if crate::huge_alloc::installed() {
+            // SAFETY: glibc takes its own locks and only discards unused
+            // pages. HugeAlloc keeps small allocations on this heap.
+            unsafe { libc::malloc_trim(0); }
+        }
+    }
+}
+
 /// The bytes of the pool's blocks in use, now and the most there ever were: the large tables that exist,
 /// whatever free pages the process keeps resident beside them.
 pub fn live_bytes() -> [u64; 2] {
@@ -607,6 +627,21 @@ mod tests {
             assert!(p.free.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "step {step}: in order, neighbours joined");
             assert!(p.free.iter().all(|&(a, n)| held.iter().all(|&(b, m)| a + n <= b || b + m <= a)), "free or held");
         }
+    }
+
+    #[test]
+    fn releasing_idle_ranges_preserves_live_blocks_and_peak() {
+        let mut p = Pool { free: Vec::new(), retained: 0, live: 0, peak: 0 };
+        assert!(p.grow(6 * HUGE, 0).is_empty());
+        p.put(HUGE, 2 * HUGE);
+        p.put(5 * HUGE, 2 * HUGE);
+        let mut released = p.shed(0);
+        released.sort_unstable();
+        assert_eq!(released, [(HUGE, 2 * HUGE), (5 * HUGE, 2 * HUGE)]);
+        assert_eq!((p.live, p.retained, p.peak), (2 * HUGE, 0, 6 * HUGE));
+        assert!(p.cut(HUGE).is_none());
+        p.put(3 * HUGE, 2 * HUGE);
+        assert_eq!(p.cut(2 * HUGE), Some(3 * HUGE));
     }
 
     /// The pages of free ranges, one of them two mappings side by side, come to the start of a new block with what they hold, and the

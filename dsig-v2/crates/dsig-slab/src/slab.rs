@@ -58,6 +58,17 @@ pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
     }
 }
 
+// Retained arena bytes are free buffers, distinct from both the live
+// tables in the trace and pages still resident in the system heap.
+fn release_idle_pages() {
+    let start = Span::now();
+    let before = trace_enabled().then(|| (dsig_field::arena::retained_bytes(), dsig_field::traffic::resident()[0]));
+    dsig_field::arena::release_unused();
+    if let Some((held, rss)) = before {
+        trace("release idle pages", start, format_args!("retained {held} -> {} bytes, RSS was {rss} bytes", dsig_field::arena::retained_bytes()));
+    }
+}
+
 /// The phases inside one coprocessor run, for coprocessors of other crates: under
 /// `DSIG_SLAB_TRACE=1` each [`PhaseTimer::lap`] prints the wall time and the bytes streamed since
 /// the last one, in the format of the slab's own lines.
@@ -553,6 +564,12 @@ impl<E: ChallengeField> SlabProver<E> {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let start = Span::now();
+        // Large tiled CPU commitments need the logical table, its packed
+        // copy and transform workspace together. Leave the previous job's
+        // idle heap pages behind before allocating the copy.
+        if layout.is_tiled() && !pcs::keeps_code(&pcs_params) {
+            release_idle_pages();
+        }
         let mut dense = layout.committed_table(&words).map_err(SlabError::Padding)?;
         if let Some(d) = &dense {
             dsig_field::traffic::stream(core::mem::size_of_val(words.as_slice()), core::mem::size_of_val(d.as_slice()));
@@ -587,7 +604,14 @@ impl<E: ChallengeField> SlabProver<E> {
         let (commitment, state) = commit();
         let dense = match dense {
             Some(d) if !state.is_aside() => std::sync::OnceLock::from(d),
-            _ => std::sync::OnceLock::new(),
+            Some(scratch) => {
+                // A streamed commitment has consumed the copy. Dropping it
+                // alone leaves both it and the transform in the arena.
+                drop(scratch);
+                release_idle_pages();
+                std::sync::OnceLock::new()
+            }
+            None => std::sync::OnceLock::new(),
         };
         if trace_enabled() {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
@@ -635,6 +659,12 @@ impl<E: ChallengeField> SlabProver<E> {
         let table = Bits { layout: &self.layout, words: &self.words };
         let start = Span::now();
         let (proof, claims) = c.prove(&table, rng, t).map_err(SlabError::Coprocessor)?;
+        // Retain small scratch for the next coprocessor. When a streamed
+        // proof has left half a packed table or more idle, give it back
+        // before the next phase builds its own lookup tables.
+        if self.state.is_aside() && dsig_field::arena::retained_bytes() >= self.layout.committed_words() * (size_of::<u64>() / 2) {
+            release_idle_pages();
+        }
         if trace_enabled() {
             trace(core::any::type_name::<C>(), start, format_args!("+{} claims", claims.len()));
         }
@@ -673,6 +703,17 @@ impl<E: ChallengeField> SlabProver<E> {
         if let Some(dense) = self.dense.take() {
             self.words = Vec::new();
             return dsig_field::arena::map(dense.len(), 1 << 14, |i| GF2_64(dense[i]));
+        }
+        if cfg!(target_os = "linux") && self.state.is_aside() {
+            // Fault in the opening table as its logical source is released,
+            // just as for a reserved layout. Only the packed words are read
+            // after this point.
+            // SAFETY: GF2_64 is a transparent u64 and all-zero bytes are zero.
+            let mut packed = unsafe {
+                dsig_field::arena::zeroed_in_place_of(self.layout.committed_words(), core::mem::size_of_val(self.words.as_slice()))
+            };
+            self.layout.move_tiled_into(&mut self.words, as_words_mut(&mut packed));
+            return packed;
         }
         dsig_field::arena::fill(self.layout.committed_words(), GF2_64::ZERO, 1 << 12, |off, part| {
             self.layout.fill_tiled_chunk(&self.words, off, as_words_mut(part));
