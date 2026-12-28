@@ -5,8 +5,8 @@
 //! its [`Terms`]. A closing ([`super::closing`], `Shown::Bound`) takes a proof of a move in, and compares the transaction, the count, the slot, the account and the ledger that it states with the leg's. Nobody else looks at the move:
 //! no committee, no receiver of the batch.
 //!
-//! * [`Move::Fund`]: anybody adds to the principal or the bounty, and nothing that stays for good: the principal comes to a whole number of payments that the circuit accepts, and the bounty to no more than the prizes for all
-//!   rows of the circuit in force (Lean `principal_comes_out`, `bounty_is_earned`).
+//! * [`Move::Fund`] adds principal only if the release counter has room for it all and it is a whole number of payments of a size accepted next.
+//!   Exact treasuries can pay out every such installment. The bounty is capped by what all rows in force earn (Lean `bounty_is_earned`).
 //! * [`Move::Pay`]: the owner takes lamports out of the principal. The program evaluates every gate of the circuit in force, or of the first one, which accepts the same payments. The transaction is of this account and the
 //!   owner's alone, so the owner's signature on its own leg is the one under the payment.
 //! * [`Move::Improve`]: the program runs the `.zolean` kernel on a derivation of `Ratchets (Step.mk old new) ∧ f = f`, where `f` are the bits of the other account of the transaction. So a derivation that is
@@ -248,6 +248,10 @@ impl Contract {
                 return Err(StepError::Shape("the principal is no whole number of payments, and the rest could never leave"));
             }
             if *principal != 0 {
+                // Reserve room for the last payment as well as the one whose wires we supply.
+                if self.released.checked_add(next.principal).is_none_or(|n| n >= LIMIT) {
+                    return Err(StepError::Shape("the release counter cannot hold all the principal"));
+                }
                 self.wires(terms, *payment)?;
             }
             if *bounty != 0 && u128::from(next.bounty) > u128::from(terms.reward).saturating_mul(Measure::of(&self.circuit).cost) {

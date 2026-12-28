@@ -122,7 +122,7 @@ The commands above are for a network whose committee checks each move. On a netw
 
 * An accepted run is a move of the contract that its words commit to, or two hashed blocks show a hash event (`contract_moves`).
 * A payment and an improvement are between the contract and one other account. That account signs a salt with the contract's commitments before and after, its count and what it gains, so whoever makes the batch cannot take more and keep the rest as a fee (`Agreed`).
-* Nothing is paid in that could never leave. The program takes a principal only up to a whole number of payments that a circuit of the contract accepts, and a bounty only up to the prizes for all rows of the circuit in force (`principal_comes_out`, `bounty_is_earned`).
+* Each principal deposit must leave a whole number of payments of a size accepted next, with room below 2⁶² for the released count plus all remaining principal. For an exact rule that accepts the same increment at every count, `principal_comes_out_bounded` gives a full payout within the ledger's amount bounds. The bounty is capped by the prizes for all rows in force (`bounty_is_earned`).
 * The owner can always be paid by the first circuit too, so an improvement need not have wires that the owner can find (`owner_can_pay`).
 * **A proof names the slot of its leg, and every batch has a new slot.** Measured on an 8-core x86_64 host, a `fund` or `pay` proof takes ~3.6 seconds and a `.zolean` `upgrade` proof takes ~33 seconds. Submit against a slot window wide enough to cover the proving time (and check the account's nonce before retrying if a batch closed first).
 

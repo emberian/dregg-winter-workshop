@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredContractBook
+import PanZk.Zkvm.SolanaSquaredBook.Accounts
 
 /-!
 # What a proof of a contract's book says
@@ -118,9 +119,10 @@ noncomputable def prize (T : Terms) (s : Contract) (next : CircuitDesc) : Nat :=
 
 /-- **One move of a contract.** -/
 inductive Step (T : Terms) (s : Contract) : Move → Contract → Prop
-  /-- Money comes in, and none that stays for good: the principal comes to a whole number of payments of a size that a circuit accepts next, and the bounty to no more than all rows of the circuit in force earn. -/
-  | fund (p b : Nat) (whole : p = 0 ∨ ∃ q, 0 < q ∧ q ∣ s.principal + p ∧ (Accepts s.circuit s.released (s.released + q) ∨ Accepts T.first s.released (s.released + q)))
-      (earned : b = 0 ∨ s.bounty + b ≤ T.reward.toNat * cost s.circuit) : Step T s (.fund p b) { s with principal := s.principal + p, bounty := s.bounty + b }
+  /-- New principal reserves the entire remaining release count. The circuit need only
+  accept the next payment of the stated size. Repetition needs a policy theorem. -/
+  | fund (p b : Nat) (whole : p = 0 ∨ s.released + (s.principal + p) < lim ∧ ∃ q, 0 < q ∧ q ∣ s.principal + p ∧ (Accepts s.circuit s.released (s.released + q) ∨ Accepts T.first s.released (s.released + q)))
+      (earned : b = 0 ∨ s.bounty + b < lim ∧ s.bounty + b ≤ T.reward.toNat * cost s.circuit) : Step T s (.fund p b) { s with principal := s.principal + p, bounty := s.bounty + b }
   | pay (w : Nat) (some_ : 0 < w) (sat : Accepts s.circuit s.released (s.released + w) ∨ Accepts T.first s.released (s.released + w)) (has : w ≤ s.principal) :
       Step T s (.pay w) { s with released := s.released + w, principal := s.principal - w }
   | improve (next : CircuitDesc) (finder : Dg) (proved : Ratchets (.mk s.circuit next)) : Step T s (.improve next finder) { s with circuit := next, bounty := s.bounty - prize T s next }
@@ -269,28 +271,32 @@ theorem took_moves {mem : Heap} {cs : List Word} {ret : Word} (t : Took H Q mem 
     rw [x1] at a3
     rw [x2] at a4
     obtain ⟨f1, f2⟩ := t.funded k
-    have whole : (B mem 8).c.toNat = 0 ∨ ∃ q, 0 < q ∧ q ∣ s.principal + (B mem 8).c.toNat ∧
+    have whole : (B mem 8).c.toNat = 0 ∨ s.released + (s.principal + (B mem 8).c.toNat) < lim ∧
+        ∃ q, 0 < q ∧ q ∣ s.principal + (B mem 8).c.toNat ∧
         (Accepts s.circuit s.released (s.released + q) ∨ Accepts T.first s.released (s.released + q)) := by
       by_cases z : (B mem 8).c = 0#64
       · exact .inl (by rw [z]; rfl)
-      · obtain ⟨q, y, m, e, ql, pd⟩ := f1 z
+      · obtain ⟨q, y, m, e, ql, room, pd⟩ := f1 z
+        -- The two summands are bounded separately by openM and the post-state checks.
+        rw [r1, r2, BitVec.toNat_add, n1, x1, Nat.mod_eq_of_lt (by omega)] at room
         have ql := lt_lim ql
         have some_ : (B mem 8).c.toNat ≠ 0 := fun h => z (BitVec.eq_of_toNat_eq h)
         rw [r2, x1] at e
         rw [r1] at pd
         have x3 : (w64 s.released + q).toNat = s.released + q.toNat := by rw [BitVec.toNat_add, n1]; omega
-        refine .inr ⟨q.toNat, Nat.pos_of_ne_zero fun h => ?_, ⟨m, by rw [Nat.mul_comm]; exact e.symm⟩, ?_⟩
+        refine .inr ⟨room, q.toNat, Nat.pos_of_ne_zero fun h => ?_, ⟨m, by rw [Nat.mul_comm]; exact e.symm⟩, ?_⟩
         · rw [h, Nat.mul_zero] at e; omega
         · split at pd
           · have := paid_accepts nb hc pd; rw [x3, n1] at this; exact .inl this
           · have := paid_accepts nb hf pd; rw [x3, n1] at this; exact .inr this
-    have earned : (B mem 8).d.toNat = 0 ∨ s.bounty + (B mem 8).d.toNat ≤ T.reward.toNat * cost s.circuit := by
+    have earned : (B mem 8).d.toNat = 0 ∨ s.bounty + (B mem 8).d.toNat < lim ∧
+        s.bounty + (B mem 8).d.toNat ≤ T.reward.toNat * cost s.circuit := by
       by_cases z : (B mem 8).d = 0#64
       · exact .inl (by rw [z]; rfl)
       · obtain ⟨a, ha, le⟩ := f2 z
         obtain rfl := circuit_eq nb ha hc
         rw [r3, x2, show (B mem 4).a = T.reward by rw [b4]] at le
-        exact .inr le
+        exact .inr ⟨a4, le⟩
     refine ⟨.fund (B mem 8).c.toNat (B mem 8).d.toNat, _, P, .fund _ _ whole earned, ⟨l1, a3, a4⟩, ?_, ?_, trivial⟩
     · rw [a5.1, b0]; unfold held heldBlock; rw [w64_eq x1, w64_eq x2]
     · have : (B mem 8).c + (B mem 8).d = BitVec.ofInt 64 (((B mem 8).c.toNat : Int) + (B mem 8).d.toNat) := by
@@ -377,6 +383,32 @@ inductive Run (T : Terms) (s₀ : Contract) : List Move → Contract → Prop
 section Runs
 variable {T : Terms} {s₀ s : Contract} {ms : List Move}
 
+/-- The release counter has room for every lamport still held for the owner.
+The separate bounty must fit its own ledger word. -/
+def Capacity (s : Contract) : Prop := s.released + s.principal < lim ∧ s.bounty < lim
+
+theorem Capacity.small (h : Capacity s) : Small_ s := by
+  obtain ⟨r, b⟩ := h
+  exact ⟨by omega, by omega, b⟩
+
+theorem Run.capacity (h : Run T s₀ ms s) (start : Capacity s₀) : Capacity s := by
+  induction h with
+  | nil => exact start
+  | @snoc _ s _ _ _ one ih =>
+    obtain ⟨room, pot⟩ := ih
+    cases one with
+    | fund p b whole earned =>
+      constructor
+      · rcases whole with rfl | h
+        · exact room
+        · exact h.1
+      · rcases earned with rfl | h
+        · exact pot
+        · exact h.1
+    | pay w _ _ has =>
+      exact ⟨by show s.released + w + (s.principal - w) < lim; omega, pot⟩
+    | improve next _ _ => exact ⟨room, Nat.lt_of_le_of_lt (Nat.sub_le _ _) pot⟩
+
 /-- **The circuit in force accepts what the first one does**, and costs no more, whoever improved it and how often. -/
 theorem same_updates (h : Run T s₀ ms s) (e : s₀.circuit = T.first) : (∀ i o, Accepts s.circuit i o ↔ Accepts T.first i o) ∧ cost s.circuit ≤ cost T.first := by
   induction h with
@@ -431,7 +463,7 @@ theorem bounty_is_earned (h : Run T s₀ ms s) (e : s₀.bounty ≤ T.reward.toN
     | fund p b _ earned =>
       rcases earned with rfl | earned
       · exact ih
-      · exact earned
+      · exact earned.2
     | pay => exact ih
     | improve next _ proved =>
       have saved := PanZk.ZkLean.ParetoBountyAccount.rows_saved (reward := T.reward.toNat) (Nat.le_of_lt (ratchets_iff.1 proved).2.1)
@@ -447,7 +479,7 @@ theorem principal_is_whole {w : Nat} (h : Run T s₀ ms s) (e : s₀.circuit = T
     have first {i o : Nat} (a : Accepts _ i o ∨ Accepts T.first i o) : Accepts T.first i o := a.elim ((same_updates h e).1 _ _).1 id
     cases one with
     | fund p b whole _ =>
-      rcases whole with rfl | ⟨q, pos, whole, sat⟩
+      rcases whole with rfl | ⟨_, q, pos, whole, sat⟩
       · exact ih
       · rw [← only _ q pos (first sat)]; exact whole
     | pay q pos sat has =>
@@ -465,6 +497,88 @@ theorem principal_comes_out {w : Nat} (h : Run T s₀ ms s) (e : s₀.circuit = 
     obtain ⟨ms', s', r, all, z'⟩ := ih (h.snoc (.pay w pos (.inr (live _)) (by omega))) (by show s.principal - w = _; omega)
     refine ⟨.pay w :: ms', s', by rw [List.append_assoc] at r; exact r, fun m hm => ?_, z'⟩
     exact (List.mem_cons.1 hm).elim id (all m)
+
+/-- The unsigned amounts and the signed public gain of a payment, as in
+`entryProg` and `Contract::moved`. Both counter operations compute the Nat results. -/
+structure PaymentFits (T : Terms) (s : Contract) (w : Nat) (s' : Contract) : Prop where
+  before : Small_ s
+  after : Small_ s'
+  amount : w < lim
+  released : (w64 s.released + w64 w).toNat = s'.released
+  principal : (w64 s.principal - w64 w).toNat = s'.principal
+  smallGain : Small (BitVec.ofInt 64 ((Move.pay w).gain T s))
+  debit : (BitVec.ofInt 64 ((Move.pay w).gain T s)).toInt = -(w : Int)
+
+theorem payment_fits {w : Nat} {s' : Contract} (room : Capacity s) (st : Step T s (.pay w) s') :
+    PaymentFits T s w s' := by
+  have before := room.small
+  obtain ⟨hr, hp, hb⟩ := before
+  obtain ⟨bound, _⟩ := room
+  cases st with
+  | pay w _ _ has =>
+    have hw : w < lim := by omega
+    have gain := neg_word (n := w64 w) (by rw [w64_nat hw]; exact hw)
+    rw [w64_nat hw] at gain
+    have eg : BitVec.ofInt 64 ((Move.pay w).gain T s) = 0#64 - w64 w := by
+      rw [Move.gain, BitVec.ofInt_neg, ofInt_nat, BitVec.zero_sub]
+    refine ⟨⟨hr, hp, hb⟩, ⟨?_, ?_, hb⟩, hw, ?_, ?_, by rw [eg]; exact gain.1, by rw [eg]; exact gain.2⟩
+    · show s.released + w < lim; omega
+    · exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) hp
+    · show _ = s.released + w
+      rw [BitVec.toNat_add, w64_nat hr, w64_nat hw]
+      exact Nat.mod_eq_of_lt (Nat.lt_trans (by omega : s.released + w < lim) (by decide))
+    · show _ = s.principal - w
+      rw [BitVec.toNat_sub, w64_nat hp, w64_nat hw]
+      unfold lim at hp; omega
+
+/-- Recover the step at an arbitrary position of the actual run. -/
+theorem Run.step_at {xs ys : List Move} {m : Move} (h : Run T s₀ ms s) (at_ : ms = xs ++ m :: ys) :
+    ∃ a b, Run T s₀ xs a ∧ Step T a m b := by
+  induction h generalizing ys with
+  | nil => simp at at_
+  | snoc prior one ih =>
+    cases e : ys.reverse with
+    | nil =>
+      have z : ys = [] := by simpa using congrArg List.reverse e
+      subst ys
+      obtain ⟨rfl, same⟩ := List.append_inj' at_ rfl
+      cases List.cons.inj same |>.1
+      exact ⟨_, _, prior, one⟩
+    | cons last rest =>
+      have z : ys = rest.reverse ++ [last] := by simpa using congrArg List.reverse e
+      rw [z, ← List.cons_append, ← List.append_assoc] at at_
+      exact ih (List.append_inj' at_ rfl).1
+
+private theorem funding_unchanged {w : Nat} {tail : List Move} (all : ∀ m ∈ tail, m = .pay w) :
+    total Move.toPrincipal (ms ++ tail) = total Move.toPrincipal ms := by
+  have zero : total Move.toPrincipal tail = 0 := by
+    induction tail with
+    | nil => rfl
+    | cons m l ih =>
+      have one := all m List.mem_cons_self
+      have rest := ih (fun x hx => all x (List.mem_cons_of_mem _ hx))
+      change Move.toPrincipal m + total Move.toPrincipal l = 0
+      rw [one, rest]; rfl
+  unfold total at zero ⊢
+  rw [List.map_append, List.foldr_append, zero]
+
+/-- Every payment position in the extension has an actual prefix and a step
+whose counters and signed debit fit the ledger. No room hypothesis on the
+current state or on any future payment is required. -/
+theorem principal_comes_out_bounded {w : Nat} (h : Run T s₀ ms s) (start : Capacity s₀)
+    (e : s₀.circuit = T.first) (pos : 0 < w) (only : ∀ i n, 0 < n → Accepts T.first i (i + n) → n = w)
+    (live : ∀ i, Accepts T.first i (i + w)) (z : w ∣ s₀.principal) :
+    ∃ tail last, Run T s₀ (ms ++ tail) last ∧ (∀ m ∈ tail, m = .pay w) ∧ last.principal = 0 ∧
+      last.released = s.released + s.principal ∧ Capacity last ∧ ∀ xs ys, tail = xs ++ .pay w :: ys →
+        ∃ a b, Run T s₀ (ms ++ xs) a ∧ Step T a (.pay w) b ∧ PaymentFits T a w b := by
+  obtain ⟨tail, last, run, all, done⟩ := principal_comes_out h e pos only live z
+  obtain ⟨i, r, _⟩ := books h
+  obtain ⟨i', r', _⟩ := books run
+  rw [funding_unchanged all] at i'
+  refine ⟨tail, last, run, all, done, by omega, run.capacity start, ?_⟩
+  intro xs ys split
+  obtain ⟨a, b, pre, st⟩ := run.step_at (xs := ms ++ xs) (ys := ys) (m := .pay w) (by rw [split, List.append_assoc])
+  exact ⟨a, b, pre, st, payment_fits (pre.capacity start) st⟩
 
 /-- **One proof about the first circuit is one about every circuit that is ever in force.** -/
 theorem keeps_floor {f : PanZk.ZkLean.VaultFloor.FloorSpec} (h : Run T s₀ ms s) (e : s₀.circuit = T.first) (adm : VaultAdmits (.mk f T.first)) : VaultAdmits (.mk f s.circuit) := by
@@ -494,6 +608,7 @@ theorem owner_can_pay {unit count : Nat} (_h : Run T s₀ ms s) (adm : VaultAdmi
 
 end Runs
 
+#assert_std_axioms Capacity.small Run.capacity payment_fits Run.step_at principal_comes_out_bounded
 #assert_std_axioms small_of_lt paidBy_of_rows took_moves contract_moves same_updates bounty_is_earned principal_is_whole principal_comes_out pays_as_first books keeps_floor pay_capped owner_can_pay
 
 end PanZk.Zkvm.SolanaSquared.Contract

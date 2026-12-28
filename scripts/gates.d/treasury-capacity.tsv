@@ -1,0 +1,1 @@
+treasury-capacity	panzk-ledger	lib	-	solana_squared::step::contract::tests::funding_reserves_room_for_every_payment solana_squared::step::contract::tests::money_that_nobody_could_take_out_is_not_taken_in	light	-	--exact --nocapture

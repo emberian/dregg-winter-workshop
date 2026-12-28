@@ -465,7 +465,8 @@ theorem payM_bwp (hs : IsComp (comp H) (asked Q) sponge) {x y before after : W .
 
 /-- The principal is a whole number of payments of some size, and the circuit with the hash `c` or the one with the hash `first` accepts one of them after `released`. -/
 def Whole (H : Sponge64) (Q : Block64 → Prop) (c first : Dg) (released principal : Word) : Prop :=
-  ∃ (q y : Word) (k : Nat), k * q.toNat = principal.toNat ∧ q.toNat < lim ∧ PaidBy H Q (if y = 0#64 then c else first) released (released + q)
+  ∃ (q y : Word) (k : Nat), k * q.toNat = principal.toNat ∧ q.toNat < lim ∧ (released + principal).toNat < lim ∧
+    PaidBy H Q (if y = 0#64 then c else first) released (released + q)
 
 /-- The bounty is no more than what all rows of the circuit with the hash `c` earn. -/
 def Earned (H : Sponge64) (Q : Block64 → Prop) (c : Dg) (reward bounty : Word) : Prop :=
@@ -485,10 +486,13 @@ theorem wholeM_bwp (hs : IsComp (comp H) (asked Q) sponge) {q k y released princ
   intro _ _ _ _ ⟨_, _, e4⟩
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, e5⟩
+  bstep last sum
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, room⟩
   bstep after e6
   refine (acceptM_bwp hs (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro _ _ _ _ ⟨_, _, e7⟩
-  refine ⟨by omega, trivial, fun t d => ⟨V q.id, V y.id, (V k.id).toNat, ?_, e5 t, ?_⟩⟩
+  refine ⟨by omega, trivial, fun t d => ⟨V q.id, V y.id, (V k.id).toNat, ?_, e5 t, by rw [← sum]; exact room t, ?_⟩⟩
   · rw [ite_eq_left ((e3 t).trans e1)] at e2
     rw [← e4 t]; exact e2.symm
   · have e7 := e7 t d

@@ -28,6 +28,7 @@ open PanZk.ZkLean.SemVmBookSound (SemSponge TraceQueriedSponge HashEvent)
 open PanZk.ZkLean.VaultFloor (FloorSpec VaultSafe VaultLive Allows capOf)
 open PanZk.ZkLean.ParetoRatchetFloor (Accepts cost ratchets_iff)
 open PanZk.ZkLean.ParetoBountyAccount (Contract)
+open PanZk.ZkLean.DirectCircuit (wires rowsOf direct_wires)
 
 set_option autoImplicit false
 
@@ -37,6 +38,14 @@ def termsOf (p : Policy) (owner : Dg) (reward number : Word) : Terms :=
 def fresh (p : Policy) : Contract := ⟨p.first, 0, 0, 0⟩
 
 noncomputable section
+
+theorem fresh_capacity (p : Policy) : Capacity (fresh p) :=
+  ⟨by show 0 + 0 < lim; decide, by show 0 < lim; decide⟩
+
+/-- Every treasury history, exact or flexible, has room for all remaining principal. -/
+theorem treasury_capacity {p : Policy} {owner : Dg} {reward number : Word} {ms : List Move} {s : Contract}
+    (hist : Run (termsOf p owner reward number) (fresh p) ms s) : Capacity s :=
+  hist.capacity (fresh_capacity p)
 
 /-- What a move adds to the account's history. The released count belongs
 to the principal. A finder is paid only from the separate bounty. -/
@@ -105,13 +114,29 @@ theorem exact_pays (exact_ : p.flexible = false) (i o : Nat) : Accepts p.first i
     have rows := rows_exact p.unit p.share i p.rows
     exact ⟨fun _ _ => p.unit * p.share, rows⟩
 
+private theorem cap_pos (p : Policy) : 0 < capOf p.floor := by
+  rw [PanZk.ZkLean.TreasuryPolicy.cap]
+  exact Nat.mul_pos (Nat.succ_pos _) (Nat.mul_pos (Nat.succ_pos _) (Nat.succ_pos _))
+
+/-- The exact criterion for adding principal alone, including a top-up after
+earlier payments. The reverse direction constructs the payment accepted next. -/
+theorem exact_funding_iff (hist : Run (termsOf p owner reward number) (fresh p) ms s)
+    (exact_ : p.flexible = false) (n : Nat) :
+    Step (termsOf p owner reward number) s (.fund n 0) { s with principal := s.principal + n } ↔
+      s.released + (s.principal + n) < lim ∧ capOf p.floor ∣ s.principal + n := by
+  constructor
+  · intro st
+    have run := hist.snoc st
+    exact ⟨(treasury_capacity run).1, principal_is_whole (w := capOf p.floor) run rfl
+      (fun i k _ a => Nat.add_left_cancel ((exact_pays exact_ i (i + k)).1 a)) (Nat.dvd_zero _)⟩
+  · rintro ⟨room, whole⟩
+    exact .fund n 0 (.inr ⟨room, capOf p.floor, cap_pos p, whole,
+      .inr ((exact_pays exact_ _ _).2 rfl)⟩) (.inl rfl)
+
 /-- **What was paid in for the owner of an exact treasury comes out by payments of the cap, all of it**, after any moves by anybody. -/
 theorem treasury_principal_comes_out (hist : Run (termsOf p owner reward number) (fresh p) ms s) (exact_ : p.flexible = false) :
     ∃ ms' s', Run (termsOf p owner reward number) (fresh p) (ms ++ ms') s' ∧ (∀ m ∈ ms', m = .pay (capOf p.floor)) ∧ s'.principal = 0 := by
-  have pos : 0 < capOf p.floor := by
-    rw [PanZk.ZkLean.TreasuryPolicy.cap]
-    exact Nat.mul_pos (Nat.succ_pos _) (Nat.mul_pos (Nat.succ_pos _) (Nat.succ_pos _))
-  exact principal_comes_out hist rfl pos (fun i n _ a => Nat.add_left_cancel ((exact_pays exact_ i (i + n)).1 a)) (fun i => (exact_pays exact_ i _).2 rfl) (Nat.dvd_zero _)
+  exact principal_comes_out hist rfl (cap_pos p) (fun i n _ a => Nat.add_left_cancel ((exact_pays exact_ i (i + n)).1 a)) (fun i => (exact_pays exact_ i _).2 rfl) (Nat.dvd_zero _)
 
 /-- **A treasury has no bounty that nobody could earn.** -/
 theorem treasury_bounty_is_earned (hist : Run (termsOf p owner reward number) (fresh p) ms s) : s.bounty ≤ reward.toNat * cost s.circuit :=
@@ -326,18 +351,59 @@ theorem direct_first (p : Policy) (hflex : p.flexible = true → p.rows = 1)
   · have hr := hflex hf
     simpa [hr, flexGs] using direct_flexible p.unit p.share hstep
 
-/-- Whenever principal covers the policy cap and the policy satisfies the node's bounds
-(`p.flexible = true → p.rows = 1`, `p.unit * p.share < 2 ^ 64`), the owner always retains
+/-- For a payment covered by principal, even the intermediate product of a row
+fits a word. This follows from the funded amount without any CLI assumption. -/
+private theorem payment_bounds (hist : Run (termsOf p owner reward number) (fresh p) ms s)
+    (has : capOf p.floor ≤ s.principal) :
+    p.unit * p.share < 2 ^ 64 ∧ s.released + capOf p.floor < lim := by
+  have room := (treasury_capacity hist).1
+  have le : p.unit * p.share ≤ capOf p.floor := by
+    rw [PanZk.ZkLean.TreasuryPolicy.cap, ← Nat.mul_assoc]
+    exact Nat.le_mul_of_pos_right _ (Nat.succ_pos _)
+  exact ⟨Nat.lt_trans (by omega : p.unit * p.share < lim) (by decide), by omega⟩
+
+/-- An exact treasury can pay all principal by the first circuit. At every payment
+position we get the prefix, the actual step, its ledger arithmetic and computable
+word-sized wires. This concerns amounts and circuit witnesses, not signing or inclusion. -/
+theorem treasury_principal_comes_out_bounded
+    (hist : Run (termsOf p owner reward number) (fresh p) ms s) (exact_ : p.flexible = false) :
+    ∃ tail last, Run (termsOf p owner reward number) (fresh p) (ms ++ tail) last ∧
+      (∀ m ∈ tail, m = .pay (capOf p.floor)) ∧ last.principal = 0 ∧
+      last.released = s.released + s.principal ∧ Capacity last ∧
+      ∀ xs ys, tail = xs ++ .pay (capOf p.floor) :: ys →
+        ∃ a b, Run (termsOf p owner reward number) (fresh p) (ms ++ xs) a ∧
+          Step (termsOf p owner reward number) a (.pay (capOf p.floor)) b ∧
+          PaymentFits (termsOf p owner reward number) a (capOf p.floor) b ∧
+          PanZk.ZkLean.VkRefinement.CircuitSat p.first a.released b.released
+            (wires p.first a.released b.released) ∧
+          ∀ j k, j < rowsOf p.first → wires p.first a.released b.released j k < 2 ^ 64 := by
+  obtain ⟨tail, last, run, all, done, paid, room, each⟩ :=
+    principal_comes_out_bounded hist (fresh_capacity p) rfl (cap_pos p)
+      (fun i n _ a => Nat.add_left_cancel ((exact_pays exact_ i (i + n)).1 a))
+      (fun i => (exact_pays exact_ i _).2 rfl) (Nat.dvd_zero _)
+  refine ⟨tail, last, run, all, done, paid, room, ?_⟩
+  intro xs ys split
+  obtain ⟨a, b, pre, st, fits⟩ := each xs ys split
+  refine ⟨a, b, pre, st, fits, ?_⟩
+  cases st with
+  | pay _ _ _ has =>
+    obtain ⟨product, bound⟩ := payment_bounds pre has
+    have d := direct_first p (by simp [exact_]) product
+    exact direct_wires d (Nat.lt_trans fits.before.1 (by decide)) (Nat.lt_trans bound (by decide))
+      ((exact_pays exact_ _ _).2 rfl)
+
+/-- Whenever principal covers the cap and flexible policies use one row, the owner retains
 a computable 64-bit payment witness regardless of later verifier upgrades. -/
 theorem treasury_owner_can_pay (hist : Run (termsOf p owner reward number) (fresh p) ms s)
-    (hflex : p.flexible = true → p.rows = 1) (hstep : p.unit * p.share < 2 ^ 64)
-    (has : capOf p.floor ≤ s.principal) (room : s.released + capOf p.floor < 2 ^ 64) :
+    (hflex : p.flexible = true → p.rows = 1) (has : capOf p.floor ≤ s.principal) :
     ∃ w s', 0 < w ∧ w ≤ capOf p.floor ∧ Step (termsOf p owner reward number) s (.pay w) s' ∧
       PanZk.ZkLean.VkRefinement.CircuitSat p.first s.released (s.released + w)
         (PanZk.ZkLean.DirectCircuit.wires p.first s.released (s.released + w)) ∧
       ∀ j k, j < PanZk.ZkLean.DirectCircuit.rowsOf p.first →
         PanZk.ZkLean.DirectCircuit.wires p.first s.released (s.released + w) j k < 2 ^ 64 := by
   have eq : capOf p.floor = p.unit * (p.share * p.rows) := PanZk.ZkLean.TreasuryPolicy.cap p
+  obtain ⟨hstep, bound⟩ := payment_bounds hist has
+  have room := Nat.lt_trans bound (by decide : lim < 2 ^ 64)
   rw [eq] at has room ⊢
   exact owner_can_pay hist (initial p) (direct_first p hflex hstep) has room
 
@@ -347,7 +413,7 @@ starting point, with the same policy and owner. -/
 theorem treasury_moves {H : Sponge64} {mem : Heap} {rec : SRec}
     (sem : BookSem contractBook mem (SemSponge H) rec)
     (entry : rec.region = BitVec.ofNat 64 entryId) (ok : rec.status = 0#64)
-    (hist : Run (termsOf p owner reward number) (fresh p) ms s) (small : Small_ s)
+    (hist : Run (termsOf p owner reward number) (fresh p) ms s)
     (before : dgAt rec.carry 0 = Contract.held H s)
     (terms : dgAt rec.carry 4 = (termsOf p owner reward number).hash H) :
     ∃ blocks : List Block64, (∀ x ∈ blocks, TraceQueriedSponge contractBook mem H x rec) ∧
@@ -364,7 +430,7 @@ theorem treasury_moves {H : Sponge64} {mem : Heap} {rec : SRec}
               spineWord mem (mem rec.ret).2 j = x) ∧
           move.agreed H (termsOf p owner reward number) place (Contract.held H s) (Contract.held H next)
             (BitVec.ofInt 64 (move.gain (termsOf p owner reward number) s))) := by
-  obtain ⟨b, q, ev⟩ := contract_moves sem entry ok small before terms
+  obtain ⟨b, q, ev⟩ := contract_moves sem entry ok (treasury_capacity hist).small before terms
   refine ⟨b, q, ev.imp_right ?_⟩
   rintro ⟨move, next, place, st, sz, post, output, agreed⟩
   have run := hist.snoc st
@@ -374,6 +440,7 @@ theorem treasury_moves {H : Sponge64} {mem : Heap} {rec : SRec}
 
 end
 
+#assert_std_axioms fresh_capacity treasury_capacity exact_funding_iff treasury_principal_comes_out_bounded
 #assert_std_axioms effect_of_step treasury_books exact_pays treasury_principal_comes_out treasury_bounty_is_earned direct_first treasury_owner_can_pay treasury_moves
 
 end PanZk.Zkvm.SolanaSquared.Treasury

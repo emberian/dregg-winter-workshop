@@ -244,6 +244,52 @@ fn money_that_nobody_could_take_out_is_not_taken_in() {
     }
 }
 
+/// Repeated deposits and releases keep the original release count. Check the last
+/// installment independently in Rust and in the emitted book, even when the first fits.
+#[test]
+fn funding_reserves_room_for_every_payment() {
+    let terms = terms();
+    let pay = |lamports| Move::Pay { lamports, first: true };
+    let fund = |principal, payment| Move::Fund { principal, bounty: 0, payment };
+    let step = |terms: &Terms, before: &Contract, action: Move, nonce| {
+        let with = matches!(action, Move::Pay { .. }).then_some(PAID);
+        let place = at(terms, before, &action, nonce, with);
+        let (after, _, _) = Leg { terms, before, action: &action, finding: None, place: &place, vk: VK, with }.run().unwrap();
+        after
+    };
+
+    let w = 20_000_000;
+    let c = step(&terms, &terms.fresh(), fund(2 * w, w), 0);
+    let c = step(&terms, &c, pay(w), 1);
+    let mut c = step(&terms, &c, fund(2 * w, w), 2);
+    assert_eq!((c.released, c.principal), (w, 3 * w));
+    for nonce in 3..6 {
+        c = step(&terms, &c, pay(w), nonce);
+    }
+    assert_eq!((c.released, c.principal), (4 * w, 0));
+
+    let one = Wire::Lit(1);
+    let pin = Wire::Wit(0);
+    let first = CircuitDesc { rows: 1, gates: vec![Gate::Mul(one, one, pin), Gate::Add(Wire::Inp, pin, Wire::Out)] };
+    let terms = Terms { first, ..terms };
+    let near = Contract { released: LIMIT - 3, principal: 1, ..terms.fresh() };
+    // Each new principal is a whole number of payments. The next release is always LIMIT - 2.
+    for (add, fits) in [(1, true), (2, false), (3, false)] {
+        let action = fund(add, 1);
+        let place = at(&terms, &near, &action, 5, None);
+        let leg = Leg { terms: &terms, before: &near, action: &action, finding: None, place: &place, vk: VK, with: None };
+        assert_eq!(near.after(&terms, &action).is_ok(), fits, "Rust, adding {add}");
+        // Build the heap without Contract::after so the VM must check this itself.
+        assert_eq!(taken(&leg), fits, "book, adding {add}");
+    }
+    let c = step(&terms, &near, fund(1, 1), 5);
+    let c = step(&terms, &c, pay(1), 6);
+    let c = step(&terms, &c, pay(1), 7);
+    assert_eq!((c.released, c.principal), (LIMIT - 1, 0));
+    let c = step(&terms, &c, Move::Fund { principal: 0, bounty: 1, payment: 0 }, 8);
+    assert_eq!((c.released, c.principal, c.bounty), (LIMIT - 1, 0, 1));
+}
+
 /// The largest treasury that a node opens is funded in the room of a payment's proof, and the proof is one.
 #[test]
 fn money_in_is_proved() {

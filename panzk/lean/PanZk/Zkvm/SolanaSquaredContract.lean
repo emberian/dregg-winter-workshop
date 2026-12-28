@@ -12,8 +12,8 @@ the book here and the hash of its terms, so a closing (`SolanaSquaredClosing`) s
 
 The book is the kernel's (`zkLeanSemBook`, regions `0` to `24`) with six regions after it. One run makes one move:
 
-* `fund`: anybody adds to the principal or the bounty, and neither more than somebody can take out again. The principal comes to a whole number of payments of a size that the circuit in force, or the first one, accepts next. The
-  bounty comes to no more than the prizes for all of the rows that the circuit in force costs;
+* `fund` lets anybody add to the principal or the bounty. When principal comes in, the release counter must have room for all the resulting principal.
+  It must be a whole number of payments of a size that the circuit in force or the first one accepts next. The bounty is capped by what all the rows in force earn.
 * `pay`: the owner takes lamports out of the principal. The gates of the circuit in force, or of the first circuit, are evaluated on the
   wires that the heap has. The two accept the same payments, so an owner who cannot find the wires of a stranger's circuit pays by the first;
 * `improve`: the kernel's regions check a derivation of `Ratchets (Step.mk old new) ∧ f = f`, where `f` are the bits of the account that found it. The book counts the rows of
@@ -383,6 +383,9 @@ def wholeM (q k y released principal : W .u64) (circuit first new newGates : DW)
   requireEqW m.2 zero
   requireEqW m.1 principal
   amountM q
+  -- A single payment fitting would leave later payments unchecked.
+  let last ← released +w principal
+  amountM last
   let after ← released +w q
   acceptM y released after circuit first new newGates
 
