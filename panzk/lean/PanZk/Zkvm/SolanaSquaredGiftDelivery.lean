@@ -16,7 +16,8 @@ namespace PanZk.Zkvm.SolanaSquared.GiftDelivery
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemDsl
 open PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState
-open Book DirectoryFrame (Wire)
+open Book Fold
+open DirectoryFrame (Wire)
 open GiftLeg (Laid twoLegsM noteM shieldSaltM layM openM termsM ofValueM climbM tellM accountM)
 
 set_option autoImplicit false
