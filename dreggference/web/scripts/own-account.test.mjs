@@ -3,13 +3,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { plainly } from "../src/format.ts";
+import { settlementProgress } from "../src/lib/settlement_progress.ts";
 import { PAYMENT_FEE, addressGate, mostOut, swapPrivacySummary } from "../src/lib/own_account.ts";
 import { settledSwap } from "../wallet-ext/src/ledger.ts";
 import { draw } from "../wallet-ext/src/ui.ts";
 
 const storage = () => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k, v) => { m.set(k, v); } }; };
 const V = { vault: "v", instance: "i" };
-const vaultAt = settled => seq => ({ done: settled > seq, seconds: settled > seq ? 0 : 10 });
+const vaultAt = seq => batch => settlementProgress(batch, { vault: { seq } }, true);
 
 test("an address that was settled once stays given out after a reload into an unsettled batch", () => {
   const kept = storage();
@@ -109,4 +110,25 @@ test("long wallet dialogs keep their action row pinned with row answer", () => {
     if (prev === undefined) delete globalThis.document;
     else globalThis.document = prev;
   }
+});
+
+test("proof work describes a wait and only the vault advances settlement", () => {
+  const job = { what: "span", first: 9, last: 11, provers: [0], for_ms: 503369 };
+  const at = (n, v, proving = [job], online = true) => settlementProgress(n, { vault: v, proving }, online);
+  const vault = { seq: 9, frozen: false };
+  assert.deepEqual(at(9, vault), { done: false, progress: "Proof in progress" });
+  assert.equal(at(10, vault).progress, "Proof in progress · 1 earlier batch pending");
+  assert.equal(at(11, vault).progress, "Proof in progress · 2 earlier batches pending");
+  assert.equal(at(12, vault).progress, "Awaiting settlement · 3 earlier batches pending");
+  assert.equal(at(9, vault, []).progress, "Awaiting settlement");
+  assert.equal(at(9, vault, [{ ...job, provers: [] }]).progress, "Awaiting settlement");
+  assert.equal(at(9, { ...vault, frozen: true }).progress, "Vault frozen");
+  assert.equal(at(9, vault, [job], false).progress, "Settlement status unavailable");
+  assert.equal(at(8, vault, [], false).done, true);
+  assert.equal(at(11, { seq: 12 }).done, true);
+  assert.equal(at(0, { seq: 0 }).done, false);
+  for (const bad of [null, { seq: "10" }, { seq: Infinity }, { seq: -1 }, { seq: 11.5 }]) {
+    assert.deepEqual(at(9, bad), { done: false, progress: "Settlement status unavailable" });
+  }
+  assert.equal(at(Number.MAX_SAFE_INTEGER + 1, vault).done, false);
 });

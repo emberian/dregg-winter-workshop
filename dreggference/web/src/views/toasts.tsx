@@ -4,7 +4,7 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import type { Entry } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { clock } from "../explorer";
-import { about, plainly, sol } from "../format";
+import { plainly, sol } from "../format";
 import type { Session } from "../session";
 import { onDevnet } from "./links";
 
@@ -13,8 +13,6 @@ const STAYS = 9_000, MOST = 3;
 
 export function Toasts(p: { chain: Chain; session: Session }) {
   const { chain, session } = p, began = Date.now(), [gone, setGone] = createSignal<ReadonlySet<string>>(new Set()), leaving = new Set<string>();
-  /** The Playground settles on a runtime of ours, and no word here says that it is the public Solana. */
-  const solana = () => onDevnet(chain) ? "Solana" : "This network’s own Solana";
   const drop = (id: string) => setGone(s => new Set(s).add(id));
   const all = createMemo(() => session.view()?.activity ?? []);
   const stage = (e: Entry) => e.status === "failed" ? 0 : e.status !== "done" || e.seq === undefined ? 1
@@ -32,7 +30,7 @@ export function Toasts(p: { chain: Chain; session: Session }) {
       if (entry.status === "working") return clock() - entry.at > 12_000 ? "Still sending. Leave this page open." : "Signing and sending";
       if (entry.seq === undefined) return detail || (entry.offer && !entry.offer.gone ? "Waiting for a clearing batch." : "Done");
       if (step() === 2 && entry.venuePayment) return "In the batch. Waiting for its proof on Solana.";
-      if (step() === 2) return `In the batch. ${solana()} settles it in ${about(chain.settles(Number(entry.seq)).seconds)}`;
+      if (step() === 2) return "In the batch. " + chain.settles(Number(entry.seq)).progress;
       if (entry.exit && !entry.exit.claimed) return "Settled. The payout is on its way";
       return onDevnet(chain) ? "Settled on Solana" : "Settled";
     };

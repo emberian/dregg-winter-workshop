@@ -64,11 +64,12 @@ try {
     const el = selector => root.querySelector(selector);
     const input = (target, value) => { target.value = value; target.dispatchEvent(new Event("input", { bubbles: true })); };
     const net = { flow: { size: "4096", base: "4096", step: "4096" }, rpc: "devnet", sealers: "aa" };
+    const { settlementProgress } = await import("/src/lib/settlement_progress.ts");
     const [batches, advance] = createSignal(1);
     const chain = {
       state: () => ({ of: {}, slot: "1", batches: String(batches()) }), url: () => location.origin, network: () => net,
       link: () => ({ is: "up" }), status: () => ({ settled_by: "proof" }),
-      runs: () => ({ markets: true }), settles: n => ({ done: n < 5, seconds: 1 }), transport: () => undefined,
+      runs: () => ({ markets: true }), settles: n => settlementProgress(n, { vault: { seq: 5 } }, true), transport: () => undefined,
     };
     const calls = [];
     let reply, ledger;
@@ -592,7 +593,7 @@ try {
     const { NetworkList } = await import("/src/views/ledger.tsx");
     const [status, setStatus] = createSignal();
     const explorer = { ...chain, network: () => undefined, link: () => ({ is: "up" }), status,
-      settles: seq => ({ done: status().vault?.seq > seq }) };
+      settles: seq => settlementProgress(seq, status(), true) };
     dispose = render(() => NetworkList({ chain: explorer }), root);
     const update = (certified_seq, seq) => setStatus({ certified_seq, settled_by: "proof", role: "client",
       vault: seq == null ? null : { seq, held_lamports: "0", deposits_waiting: 0 } });
@@ -606,6 +607,19 @@ try {
       update(101, seq);
       check("no settled batch for vault sequence " + seq, !root.innerText.includes("Settled through"));
     }
+    dispose();
+
+    const queued = [{ at: Date.now(), id: "queued", status: "done", seq: "100", detail: "", title: "Withdrawal" }];
+    update(100, 97);
+    dispose = render(() => Toasts({ chain: { ...chain, status, settles: explorer.settles },
+      session: { ...session, view: () => ({ activity: queued }) } }), root);
+    check("pending toast counts earlier batches", root.innerText.includes("3 earlier batches pending") && !root.innerText.includes("seconds"));
+    update(100, 99);
+    check("same toast follows the vault", root.innerText.includes("1 earlier batch pending"));
+    update(100, null);
+    check("missing vault drops old position", root.innerText.includes("Settlement status unavailable") && !root.innerText.includes("earlier batch"));
+    update(100, 101);
+    check("a span can settle the whole queue", root.querySelectorAll(".stages-of i[data-on]").length === 3 && !root.innerText.includes("pending"));
     dispose();
 
     const entries = [{ status: "unconfirmed", detail: "Retry original" }, { offer: {} }, { seq: "5" }, { seq: "4" }];

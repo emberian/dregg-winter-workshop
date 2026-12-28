@@ -545,7 +545,7 @@ export function createSession(chain: Chain) {
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
-    addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : addressGate(localStorage, chain.network(), me()?.address, since(), chain.settles),
+    addressReady: (): { done: boolean; progress?: string } => !ADDRESS_AFTER_SETTLEMENT ? { done: true } : addressGate(localStorage, chain.network(), me()?.address, since(), chain.settles),
     /** The address of the wallet's account here, in hex. */
     accountKey: () => mine().here(),
     /** Whether this browser has the only key of the wallet, and its holder has not said that they have its recovery code. */

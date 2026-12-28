@@ -38,6 +38,3 @@ export const ago = (at: number, now = Date.now()) => { const s = Math.max(0, Mat
 export const lasts = (ms: number) => ms < 9_950 ? (ms / 1000).toFixed(1) + " s" : ms < 90_000 ? Math.round(ms / 1000) + " s" : ms < 5400_000 ? Math.round(ms / 60_000) + " min" : ms < 48 * 3600_000 ? Math.round(ms / 3600_000) + " hours" : Math.round(ms / 86400_000) + " days";
 /** A large count, in three digits. */
 export const round = (n: number | bigint | string) => { const x = Number(n); return x < 1e4 ? count(x) : x < 1e6 ? (x / 1e3).toPrecision(3) + "k" : x < 1e9 ? (x / 1e6).toPrecision(3) + "M" : (x / 1e9).toPrecision(3) + "B"; };
-
-/** About how long, for somebody who waits. */
-export const about = (seconds: number) => seconds < 90 ? `about ${Math.ceil(seconds / 5) * 5} seconds` : `about ${Math.round(seconds / 60)} minutes`;

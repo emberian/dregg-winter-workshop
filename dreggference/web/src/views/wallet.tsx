@@ -7,7 +7,7 @@ import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
 import { type Home, live } from "../explorer";
 import { offerReturns } from "../../wallet-ext/src/book-receipt";
-import { TOKEN, about, ago, base58, count, decimal, lasts, money, plainly, said, short, sol, some, token, units } from "../format";
+import { TOKEN, ago, base58, count, decimal, lasts, money, plainly, said, short, sol, some, token, units } from "../format";
 import type { Me, Session } from "../session";
 import { Code2D, Copy, CopyButton, type Fact, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
 import { took } from "./explorer/batches";
@@ -637,7 +637,7 @@ function Withdraw(p: { chain: Chain; session: Session; gate: Gate }) {
 }
 
 /** Until the account's address may be given out. */
-const NotYet = (p: { session: Session }) => <>Solana has not settled a batch with this account in it yet, {about(p.session.addressReady().seconds)} left. Ask for SOL after that.</>;
+const NotYet = (p: { session: Session }) => <>{p.session.addressReady().progress ?? "Waiting for this account’s first batch"}. You can ask for SOL once the account settles.</>;
 
 function Request(p: { chain: Chain; session: Session; gate: Gate }) {
   const [amount, setAmount] = createSignal(""), [key] = createResource(() => p.session.me()?.address, () => p.session.accountKey());
@@ -661,7 +661,7 @@ function Waiting(p: { chain: Chain; session: Session }) {
     <Rows each={exits()} by={x => x.id}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
       return <li><strong>{x.token ? decimal(BigInt(x.token.amount), x.token.decimals) + " SPL · " + short(base58(x.token.mint)) : sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
-        <Show when={x.settled || at().done} fallback={<small>Waiting for Solana to settle <a href={"#/network/batch/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
+        <Show when={x.settled || at().done} fallback={<small><a href={"#/network/batch/" + x.seq}>Batch {x.seq}</a> · {at().progress}</small>}>
           <small>Batch settled. Awaiting payout.</small></Show></div>
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</Rows>
@@ -688,7 +688,7 @@ function Activity(p: { chain: Chain; session: Session }) {
     if (e.seq === undefined || e.title.startsWith("Paid out")) return "Done";
     if (e.venuePayment) return e.venuePayment.settled ? "Settled on Solana" : "In the batch. Waiting for the proof on Solana";
     const at = p.chain.settles(Number(e.seq));
-    return at.done ? "Settled on Solana" : `Done here. Solana settles it in ${about(at.seconds)}`;
+    return at.done ? "Settled on Solana" : at.progress;
   };
   return <Show when={list().length}><Panel title="Activity"><ul class="rows activity">
     <For each={all() ? list() : list().slice(0, 8)}>{e => <li data-is={e.status}><div><span>{e.title}</span>

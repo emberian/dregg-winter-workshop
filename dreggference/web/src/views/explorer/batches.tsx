@@ -3,7 +3,7 @@
 import { For, Show, createSignal } from "solid-js";
 import type { Chain } from "../../chain";
 import { type Home, type Row, between, explore, live } from "../../explorer";
-import { about, count, lasts, round, some, sol } from "../../format";
+import { count, lasts, round, some, sol } from "../../format";
 import { Facts, Go, bad, doing } from "../../ui";
 import { onDevnet } from "../links";
 import { percent } from "../producers";
@@ -22,7 +22,7 @@ export function Batches(p: { chain: Chain }) {
   const { chain } = p, home = live<Home>(chain, () => ""), [older, setOlder] = createSignal<readonly Row[]>([]);
   const rows = () => { const n = home.value()?.newest ?? [], end = n.at(-1)?.seq ?? 0; return [...n, ...older().filter(r => r.seq < end)]; };
   const more = doing(async () => { const end = rows().at(-1)!.seq, { batches } = await explore<{ batches: Row[] }>(chain, "/batches/" + end); setOlder(o => [...o.filter(r => r.seq >= end), ...batches]); });
-  const waits = (r: Row) => { const f = chain.producers()?.final; return !chain.producers() || (f && r.seq <= f.seq) ? `Settles in ${about(chain.settles(r.seq).seconds)}` : "Not final yet"; };
+  const waits = (r: Row) => { const f = chain.producers()?.final; return !chain.producers() || (f && r.seq <= f.seq) ? chain.settles(r.seq).progress : "Not final yet"; };
   /** What Solana ran and took for each transaction here, over all that the index has read. */
   const each = (h: Home) => { const n = h.totals.transactions; return n > 0 && h.settled >= settled(h) ? { on: Math.round(h.totals.l1_transactions / n), fees: BigInt(h.totals.l1_fees) / BigInt(n) } : undefined; };
   /** How many Solana has settled the vault itself says. The index adds what they cost. */

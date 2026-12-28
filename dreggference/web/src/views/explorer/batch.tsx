@@ -5,7 +5,7 @@ import { For, Match, Show, Switch, createMemo, createResource } from "solid-js";
 import type { Item, Step } from "../../batch";
 import type { Chain, Checked } from "../../chain";
 import { type BatchAt, type OnSolana, between, live, settledBy } from "../../explorer";
-import { about, count, lasts, ms, round, said, size, some, sol } from "../../format";
+import { count, lasts, ms, round, said, size, some, sol } from "../../format";
 import { Copy, type Fact, Facts, Panel, ProvenanceFooter, StageStepper, TheoremChip } from "../../ui";
 import { MadeBy, OrdersOf } from "../producers";
 import { Above, Key, Lines, Reference, Sent, Told, When, Who, seconds } from "./parts";
@@ -38,7 +38,7 @@ function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
   return <Panel title="How it settled" side={<a href="#/network/vault">View vault</a>}>
     <ol class="stages">
       <Step at="0 s" name="Made"><Show when={p.at.made_at} fallback="Signed by ">{at => <><When at={at()} chain={chain} slot={p.at.made_slot} slotMs={p.at.slot_ms} />, signed by </>}</Show>{p.b.signers} of {some(p.at.members, chain.producers() ? "producer" : "committee member")}</Step>
-      <Show when={s()} fallback={<Show when={chain.settles(p.b.seq).done} fallback={<Step name="Waiting">Solana takes batches in order: {about(chain.settles(p.b.seq).seconds)} to go</Step>}><Step name="Settled">The vault has settled this batch. The index has no settlement transaction yet.</Step></Show>}>{s => <>
+      <Show when={s()} fallback={<Show when={chain.settles(p.b.seq).done} fallback={<Step name="Waiting">{chain.settles(p.b.seq).progress}</Step>}><Step name="Settled">The vault has settled this batch. The index has no settlement transaction yet.</Step></Show>}>{s => <>
         <Show when={s().by === "proof"}>
           <Step at={after(s().first_slot)} name="Proof written">{size(s().proof_bytes)} in {some(rows("write").length, "transaction")}</Step>
           <Step at={after(last(rows("check")))} name="Proof checked">{round(units(rows("check")))} compute units in {some(rows("check").length, "transaction")}</Step></Show>
@@ -97,7 +97,7 @@ export function Batch(p: { chain: Chain; seq: number }) {
         { name: "Signed", done: true, detail: some(b().signers, "signature") },
         { name: "Checked here", done: true, detail: "Your browser checked its signatures and all " + size(b().raw.data_hex.length / 2) + " of data in " + ms(b().ms) + "." },
         { name: chain.settles(p.seq).done ? "Settled on Solana" : "Awaiting settlement", done: chain.settles(p.seq).done,
-          detail: chain.settles(p.seq).done ? time() !== undefined ? lasts(time()!) + " after creation" : "Recorded by the vault" : about(chain.settles(p.seq).seconds) + " left" },
+          detail: chain.settles(p.seq).done ? time() !== undefined ? lasts(time()!) + " after creation" : "Recorded by the vault" : chain.settles(p.seq).progress },
       ]} />
       <div class="columns">
         <div class="stack wide"><Panel title="What happened" note="Action labels are inferred from the batch and the current object directory."><For each={b().steps.filter(s => s.items.length)} fallback={<p class="empty">No transactions. The batch only moved the network's clock.</p>}>{s => <div class="step">
