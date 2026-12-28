@@ -323,7 +323,9 @@ A slot here is the ledger's, one a batch: a window is a number of batches and no
 a window, and a fifth waits. A device's key is one tree of 1,022 one-time keys, and the terms name it for good: a wallet takes 1,022 turns in all, each signed try
 counted, also one that missed its slot. With one device lost the other two still pay by `hot` and `standard` up to what is left of `drawdown`, and what the wallet
 holds beyond that stays there, since `cold` takes all three. A freeze and a thaw pay no fee. A wallet pays its one address and nobody else. It has no change of devices: whoever replaces a device opens another
-wallet with the new key and has all three pay into the pinned address, which pays into the new wallet. The guardians and the recovery of
+wallet with the new key and has all three pay into the pinned address, which pays into the new wallet. When the vault is frozen all three devices can
+still take all that is left to the pinned address, each with a key of its tree that no turn uses, if the vault's receipt program knows that withdrawal
+([how](following.md#leave-with-a-wallet-of-three-devices)). The guardians and the recovery of
 [the wallet authority](#testing-the-v2-directory-and-custody) are not this program's, and a network whose vault checks proofs does not take `/custody`.
 
 1. Make the account with `create_account`: `vk` is the bound key of the terms under the port's descriptor, `commitment` that of the first state

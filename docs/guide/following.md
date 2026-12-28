@@ -212,7 +212,21 @@ This is the way for whoever made their account with a passkey, and the short one
 4. Enter the Solana address that is to have the money, and press **Inspect recoverable balances**. The page lists your account, your private notes and the payment links that nobody took, and what the withdrawal costs. It lists apart what it cannot take out.
 5. Press **Sign and withdraw all to Solana** and keep the page open until it says **Withdrawal complete**. If it stops half way, open the page again and press **Resume withdrawal to Solana**, with the same address.
 
-A site that is gone takes its passkeys with it, since a passkey answers on its own site alone. With a recovery code you need no site: the commands above take out the same account and notes. A [wallet of three devices](http-api.md#a-wallet-of-three-devices) does not leave a frozen vault at all: pay it out to its address while the network runs.
+A site that is gone takes its passkeys with it, since a passkey answers on its own site alone. With a recovery code you need no site: the commands above take out the same account and notes.
+
+### Leave with a wallet of three devices
+
+A [wallet of three devices](http-api.md#a-wallet-of-three-devices) leaves by the same page, **Frozen exit**, when all three devices sign. It pays all that is left to the wallet's one address. The vault's receipt program has to know this withdrawal: one that was deployed before it does not, and then the wallet is paid out while the network runs or not at all. The page asks the program first and says so.
+
+1. Have each device's own browser at hand. Its key and the list of what it signed are kept there, and a recovery code alone does not bring them back.
+2. On the device that has the wallet's last state, choose the wallet and press **Inspect three-device withdrawal**. It needs the last settled state too: the copy that the page keeps, the `exit.ssq` file or the address of a follower.
+3. If the vault is not frozen yet and the waiting period is over, press **Permanently freeze this network’s vault**, and wait until Solana has finalized it. That ends the network for everybody.
+4. Press **Sign with this device**, and give the text to the next device, until three have signed.
+5. Anybody with the text and some SOL for fees presses **Withdraw to the fixed payee**. If it stops half way, choose the wallet again and press it again: the devices do not sign again.
+
+A device signs one such withdrawal, ever. If one device key is in two wallets, only one of the two can leave.
+
+With a device lost, the vault still pays turns of one or two devices within the wallet's limits, each shown by a proof of the wallet's program. No page or command makes that withdrawal yet: keep in such a wallet what you would pay out while the network runs.
 
 ### The browser copy
 

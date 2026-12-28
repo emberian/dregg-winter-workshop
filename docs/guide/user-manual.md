@@ -85,7 +85,7 @@ solana-squared deposit --manifest network.toml --payer-key solana.json --to <you
 
 The lamports wait in the vault's queue until a batch takes them in. If none does before the vault is frozen, `reclaim` gives them back to the key that paid, or to the address that `--refund-to` names. **Make the account first**, and check the address. What you sent before is yours when you make the account. What you send to a mistyped address is somebody else's or nobody's.
 
-**A [wallet of three devices](http-api.md#a-wallet-of-three-devices)** requires `programCalls` in `GET /network` to be `true`. Its terms fix the three device keys, spending limits and one Solana payee. One or two devices can pay within their limits. All three can pay beyond those limits. You cannot replace a lost device on this wallet. **Withdraw while the network still settles batches.** The current frozen exit cannot withdraw this wallet, even with all three devices.
+**A [wallet of three devices](http-api.md#a-wallet-of-three-devices)** requires `programCalls` in `GET /network` to be `true`. Its terms fix the three device keys, spending limits and one Solana payee. One or two devices can pay within their limits. All three can pay beyond those limits. You cannot replace a lost device on this wallet. **Withdraw while the network still settles batches.** After the vault is frozen, all three devices together can withdraw all that is left to the wallet's address, if the network's receipt program supports it. Networks deployed before this withdrawal existed do not, and the page tells you before you sign. [How it goes](following.md#leave-with-a-wallet-of-three-devices).
 
 **From Ethereum, without SOL.** You would lock ETH in an escrow with one transaction. A solver makes your deposit on Solana and is paid the ETH, and your wallet moves what arrived into a private note. **This cannot be used.** No escrow is deployed on Ethereum or Base, and no solver runs. The escrow's gate checks a certificate of Solana's validators, and takes the word of one authority for which orders were filled. [Orders from Ethereum](ethereum-orders.md) has the contract and what is proved of it.
 
@@ -241,7 +241,7 @@ Take money out of pools, books, halls, markets, contracts and agents back into y
 3. **In the web wallet**, press **Frozen exit**: it takes out your account, private notes and unclaimed payment links together, also for a passkey ([step by step](following.md#leave-from-the-web-wallet)).
 4. **By command**, `reclaim` takes out a deposit that no batch took, `claim` a settled withdrawal, `escape --address … --to …` an account, `escape --notes` private notes. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone) has every kind of thing and its command.
 
-**What does not leave**: what lies in a pool, a book, a hall, a market, a contract or an agent; a [wallet of three devices](http-api.md#a-wallet-of-three-devices); and a test token. Take those back while batches settle.
+**What does not leave**: what lies in a pool, a book, a hall, a market, a contract or an agent; a [wallet of three devices](following.md#leave-with-a-wallet-of-three-devices) if the network's receipt program is older than that withdrawal, or if a device is lost; and a test token. Take those back while batches settle.
 
 A vault beside a verifier has no step 2: the first `reclaim`, or `escape` of an account, after the time freezes it. `escape --notes` and `--flow-order` need it frozen already. No public network has one.
 

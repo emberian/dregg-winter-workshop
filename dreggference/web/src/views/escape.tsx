@@ -1035,11 +1035,12 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
         </Show>
       </Panel>
 
-      <Show when={!!net()?.escape?.circuit && !net()?.escape?.direct && !session.elsewhere() && session.devices()} keyed fallback={
+      <Show when={session.me() && !!net()?.escape?.circuit && !net()?.escape?.direct && !session.elsewhere() && session.devices()} keyed fallback={
       <Show when={session.wallets().length}>
         <div data-escape-devices="true">
           <Panel title="Wallets of three devices" note="This page cannot take these out.">
-            <p>The vault pays a wallet of three devices only for a turn in a batch that settles. Once the vault is frozen no batch does, and what such a wallet holds stays in the vault. While the network still runs, have the devices pay it out to its address.</p>
+            <p>{session.elsewhere() ? "The wallet is pinned to another network. Pin this one in it to take these out here."
+              : "The vault of this network pays a wallet of three devices only for a turn in a batch that settles. Once it is frozen no batch does, and what such a wallet holds stays there. While the network still runs, have the devices pay it out to its address."}</p>
             <ul class="relations"><For each={session.wallets()}>{k =>
               <li><a href={objectHref({ kind: "devices", address: k.address, of: k })}>{k.name || "Wallet of three devices"}</a><small class="mono">{short(base58(k.address), 6, 6)}, pays {short(base58(k.terms.payee), 5, 5)}</small></li>}</For></ul>
           </Panel>
