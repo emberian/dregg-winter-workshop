@@ -186,6 +186,8 @@ fn orders_clear_and_collect() {
     let small = descriptor(&dir.join("verifier"), "pool5").unwrap();
     let settlement = descriptor(&dir.join("verifier"), "flow_self_settle").unwrap();
     let mut w = prepared.witness(&l, &tx, &amm, &pool, &small, &settlement).unwrap();
+    assert!(std::ptr::eq(prepared.public_evidence(), w.public_evidence()));
+    public::check_retained(w.public_evidence(), notes.scope(), input);
     assert_eq!(w.after, made.after.commitment());
     w.prior.check_accounts(l.root(), l.inbox, w.pool_data).unwrap();
     assert_eq!(w.prior.place.key, CASH);
@@ -247,18 +249,30 @@ fn orders_clear_and_collect() {
     assert_eq!(w.arena[48..52], [0, 0, EPOCH, SEQ]);
     assert_eq!(w.arena[60..64], [0, 1, 99, 0]);
     let mut raw = std::fs::read(dir.join("pool5_flow_orders.semstate")).unwrap();
+    use sha2::{Digest as _, Sha256};
+    const SHA: Hash = [
+        0x28, 0x09, 0x37, 0xd1, 0x96, 0xd2, 0x39, 0xaa, 0x18, 0xe1, 0x27, 0x54, 0x23, 0x30, 0x94, 0x3f,
+        0xaa, 0x5b, 0x0a, 0x7c, 0x80, 0x44, 0xc4, 0x85, 0x02, 0x3c, 0x32, 0xff, 0xc1, 0x41, 0x7c, 0x7f,
+    ];
+    assert_eq!(Sha256::digest(&raw)[..], SHA);
     let book = OrderBook::load(&raw).unwrap();
-    eprintln!("Flow order book digest {:?}", book.0.book_digest());
+    assert_eq!(book.0.book_digest(), &OrderBook::DIGEST);
     raw[408] ^= 1;
     assert!(OrderBook::load(&raw).is_err());
     let order_key = OrderKey::new(&key, &small, &settlement).unwrap();
-    eprintln!("D12 spend {:?}, collection {:?}", small.digest(), settlement.digest());
+    assert_eq!(small.digest(), [3731735714965713502, 13889156757731158735, 11430337069045416060, 3457310022116655125]);
+    assert_eq!(settlement.digest(), [12459678442559242833, 15532659270536301502, 11461026867431774582, 12738480707096362311]);
     assert!(OrderKey::new(&key, &small, &small).is_err());
     assert_eq!(w.terms, order_key.terms());
     let start = std::time::Instant::now();
-    let counts = SemTileCounts::of(&w.execute_orders(book).unwrap());
+    // Independently fixed room for this deterministic pair, never a
+    // registration for arbitrary batches.
+    let counts = SemTileCounts {
+        activations: vec![2, 36120, 314, 1962, 4, 13790, 271534, 958, 6, 2, 1, 2],
+        arena_words: 2_901_678, hash_ops: 12,
+    };
+    assert_eq!(SemTileCounts::of(&w.execute_orders(book).unwrap()), counts);
     eprintln!("two verified Flow orders in {:?}: {counts:?}", start.elapsed());
-    assert_eq!((counts.activations[9], counts.activations[10], counts.activations[11]), (2, 1, 2));
     let mut short_room = counts.clone();
     short_room.activations[9] -= 1;
     assert!(w.prove_orders(book, &short_room, [62; 32]).is_err());
@@ -319,11 +333,30 @@ fn orders_clear_and_collect() {
     // Exercise the real transparent proof, independently checking the
     // predecessor and the order digest computed by prepare_waiting.
     let start = std::time::Instant::now();
-    let proof = w.prove_orders(book, &counts, [63; 32]).unwrap();
+    let mut inspected = false;
+    let mut proof = w.prove_orders_with(book, &counts, [63; 32], |exec, table| {
+        eprintln!("Flow trace {:?} in {} logical words", table.shape, table.layout.words());
+        for seg in table.layout.segments() {
+            let range = table.layout.word_range(table.layout.id(&seg.name).unwrap());
+            eprintln!("Flow segment {} start {} length {}", seg.name, range.start, range.len());
+        }
+        let arena = table.layout.word_range(table.layout.id("arena").unwrap());
+        assert!(exec.arena_words.starts_with(&w.arena));
+        assert!(table.words[arena].starts_with(&exec.arena_words));
+        assert!(table.layout.id("entry").is_some());
+        for region in [0, 9, 10, 11] {
+            assert!(table.region_seg(region).is_some());
+        }
+        inspected = true;
+        Ok(())
+    }).unwrap();
+    assert!(inspected);
     eprintln!("order proof in {:?}, {} bytes", start.elapsed(), proof.proof.to_bytes().len());
     let verify = |pre, digest| order_key.verify(book, &counts, pre, digest, &proof);
     verify(notes.commitment(), prepared.digest()).unwrap();
     assert!(verify(w.after, prepared.digest()).is_err());
     assert!(verify(notes.commitment(), w.after).is_err());
     assert!(order_key.verify(book, &short_room, notes.commitment(), prepared.digest(), &proof).is_err());
+    proof.proof.opening.commitment.root[0] ^= 1;
+    assert!(order_key.verify(book, &counts, notes.commitment(), prepared.digest(), &proof).is_err());
 }

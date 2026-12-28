@@ -8,7 +8,10 @@
 //! chain. It does not discharge the aggregate, account or custody claims.
 
 use super::*;
-use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
+use crate::sem_vm::{
+    SemExecution, SemOutcome, SemPlainTable, SemProveInput, SemProveOptions, SemTileCounts,
+    SemVmProgram, StateAbi,
+};
 use crate::solana_squared::{
     flow_admit::{AdmitStatement, FlowAdmissionProof},
     flow_curve::{FLOW_U_COMPRESSED_BYTES, FLOW_W_COMPRESSED_BYTES, FlowBatchShare, FlowEpochKey,
@@ -22,6 +25,9 @@ use crate::solana_squared::{
 use crate::verifier_machine::Descriptor;
 use dsig_field::keccak::digest50_to_words;
 use panzk_orders::solana_squared::step::{FUEL, chain_from};
+
+mod public;
+pub use public::PublicEvidence;
 
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod fixture;
@@ -107,6 +113,7 @@ impl OpeningInputs<'_> {
 /// Checked, staged state. The public transaction and the venue still have
 /// to match before the order proof can be built.
 pub struct Prepared {
+    evidence: std::sync::Arc<PublicEvidence>,
     made: Made,
     digest: Root,
     opened: OpenedFlow,
@@ -138,10 +145,14 @@ pub fn prepare(notes: &Shielded, batch: FlowBatch, slot: u64, input: OpeningInpu
     {
         return Err("waiting replay differs from the authenticated payment".into());
     }
-    Ok(Prepared { made, digest, opened, slot, epoch: input.epoch, installed: words(&input.installed) })
+    let evidence = input.evidence(notes.scope())?;
+    Ok(Prepared { evidence, made, digest, opened, slot, epoch: input.epoch, installed: words(&input.installed) })
 }
 
 impl Prepared {
+    /// The same verified Chain transcripts and signed replies in admission order.
+    pub fn public_evidence(&self) -> &PublicEvidence { self.evidence.as_ref() }
+
     pub fn made(&self) -> &Made { &self.made }
     pub fn digest(&self) -> Root { self.digest }
     pub fn opened(&self) -> &OpenedFlow { &self.opened }
@@ -354,6 +365,7 @@ fn put_pending(arena: &mut [u64], pending: usize, old: &View) {
 /// Advice for the order subproof and proposed clearing outputs. Only the
 /// predecessor, terms and ordered digest are public in that subproof.
 pub struct Witness {
+    evidence: std::sync::Arc<PublicEvidence>,
     pub prior: Prior,
     pub pool_data: Root,
     pub arena: Vec<u64>,
@@ -458,7 +470,10 @@ impl Prepared {
         outs[..3].copy_from_slice(&[4, money as u64, goods as u64]);
         outs[3..17].copy_from_slice(&place.outs());
         outs[17..].copy_from_slice(&self.installed);
-        Ok(Witness { prior, pool_data, arena, before: old.commitment(), terms, digest, after: new.commitment(), outs })
+        Ok(Witness {
+            evidence: self.evidence.clone(), prior, pool_data, arena, before: old.commitment(),
+            terms, digest, after: new.commitment(), outs,
+        })
     }
 }
 
@@ -520,19 +535,28 @@ impl OrderKey {
 pub struct OrderBook(&'static SemVmProgram);
 
 impl OrderBook {
+    /// Statement identity of the emitted `pool5_flow_orders.semstate` (SVS1).
+    pub const DIGEST: [u8; 48] = [
+        0xa7, 0xef, 0xda, 0xae, 0xe5, 0x06, 0x62, 0x28, 0x94, 0xe4, 0x71, 0xb1,
+        0x93, 0x7d, 0x87, 0xe4, 0x1b, 0x85, 0xfb, 0xc3, 0x22, 0xd1, 0x77, 0x1c,
+        0x39, 0x4d, 0x4e, 0xb0, 0xa4, 0xc5, 0xda, 0x38, 0x06, 0x66, 0x39, 0xe2,
+        0xe1, 0x6b, 0xb2, 0x80, 0x2c, 0x94, 0x77, 0x83, 0x6a, 0xdb, 0xf0, 0xc7,
+    ];
+
     pub fn load(bytes: &[u8]) -> Result<Self, String> {
-        use sha2::{Digest as _, Sha256};
-        const SHA: Hash = [
-            0x28,0x09,0x37,0xd1,0x96,0xd2,0x39,0xaa,0x18,0xe1,0x27,0x54,0x23,0x30,0x94,0x3f,
-            0xaa,0x5b,0x0a,0x7c,0x80,0x44,0xc4,0x85,0x02,0x3c,0x32,0xff,0xc1,0x41,0x7c,0x7f,
-        ];
-        if bytes.len() != 544972 || Sha256::digest(bytes)[..] != SHA {
+        use dsig_field::keccak::{DOMAIN_SEM_BOOK, turboshake256};
+        if bytes.len() != 544972 {
+            return Err("wrong Flow order book size".into());
+        }
+        let mut digest = [0; 48];
+        turboshake256(bytes, DOMAIN_SEM_BOOK, &mut digest);
+        if digest != Self::DIGEST {
             return Err("different Flow order book".into());
         }
         static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
         if let Some(book) = BOOK.get() { return Ok(Self(book)); }
         let book = SemVmProgram::from_lean_state_book_bytes(bytes).map_err(|e| format!("Flow order book: {e:?}"))?;
-        if book.state_abi() != Some(StateAbi { nargs: 4, nouts: 0 }) {
+        if book.book_digest() != &Self::DIGEST || book.state_abi() != Some(StateAbi { nargs: 4, nouts: 0 }) {
             return Err("wrong Flow order book ABI".into());
         }
         Ok(Self(BOOK.get_or_init(|| book)))
@@ -540,6 +564,9 @@ impl OrderBook {
 }
 
 impl Witness {
+    /// The same verified Chain transcripts and signed replies in admission order.
+    pub fn public_evidence(&self) -> &PublicEvidence { self.evidence.as_ref() }
+
     /// Bind a first collection to the precise cleared account and next nonce.
     /// The caller must still verify the payment with the selected receiver.
     pub(crate) fn collection_place(
@@ -599,11 +626,29 @@ impl Witness {
     pub fn prove_orders(
         &self, book: OrderBook, room: &SemTileCounts, seed: Hash,
     ) -> Result<LastWireProof, String> {
-        let exec = self.execute_orders(book)?;
-        if !SemTileCounts::of(&exec).fits(room) {
-            return Err("Flow orders exceed their proof room".into());
-        }
-        LastWireProof::of(book.0, exec, LastOpening::ROOM, room, seed)
-            .map_err(|e| format!("Flow order proof: {e:?}"))
+        self.prove_orders_with(book, room, seed, |_, _| Ok(()))
+    }
+
+    /// Let a parent inspect the exact execution heap and compiled lanes that
+    /// go into this proof, without re-running the VM or copying a large table.
+    /// The inspection is local. Its result is not in the order statement.
+    pub fn prove_orders_with(
+        &self, book: OrderBook, room: &SemTileCounts, seed: Hash,
+        inspect: impl FnOnce(&SemExecution, &SemPlainTable) -> Result<(), String>,
+    ) -> Result<LastWireProof, String> {
+        let program = book.0;
+        let (statement, table) = {
+            let exec = self.execute_orders(book)?;
+            let table = program.assemble_with_room(&exec, room)
+                .map_err(|e| format!("Flow order table: {e:?}"))?;
+            inspect(&exec, &table)?;
+            (exec.statement, table)
+        };
+        let opening = LastOpening::ROOM;
+        let proof = program.prove(
+            SemProveInput::PlainTable { statement: &statement, table },
+            &SemProveOptions::new(opening.policy(), seed),
+        ).map_err(|e| format!("Flow order proof: {e:?}"))?;
+        Ok(LastWireProof { program, statement, proof, opening })
     }
 }
