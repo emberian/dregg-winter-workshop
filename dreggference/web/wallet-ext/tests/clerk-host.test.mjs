@@ -129,3 +129,42 @@ test("historyRead/Write reopens a browser-kept wallet after worker restart inste
   t.after(() => locked.close());
   await assert.rejects(locked.rpc.call("historyRead", [PREFIX, { name: "activity" }]), /The wallet is locked/);
 });
+
+test("a lost reply closes both ends, rejects every pending call and never replays approval", { timeout: 3000 }, async t => {
+  for (const workerFailed of [true, false]) {
+    const { port1, port2 } = new MessageChannel();
+    let release, entered, closed, approves = 0, resets = 0;
+    const pair = new Promise(done => { closed = done; });
+    const blocked = new Promise(done => { release = done; });
+    const ready = new Promise(done => { entered = done; });
+    const first = new ClerkRpc(port1, assert.fail, () => { resets++; });
+    const second = new ClerkRpc(port2, async method => {
+      if (method === "approve") { approves++; entered(); }
+      return blocked;
+    }, () => closed());
+    t.after(() => { first.close(); second.close(); release(); });
+    const pending = Promise.all([first.call("approve"), first.call("overview")].map(job =>
+      assert.rejects(job, e => /could not read a message/.test(e.message) && !e.message.includes("private"))));
+    await ready;
+    const failed = workerFailed ? port2 : port1;
+    failed.dispatchEvent(new MessageEvent("messageerror", { data: "private" }));
+    await Promise.all([pending, pair]);
+    release();
+    await assert.rejects(first.call("approve"), /could not read a message/);
+    await assert.rejects(second.call("ask"), /could not read a message/);
+    assert.deepEqual([approves, resets], [1, 1]);
+  }
+});
+
+test("worker, proof, and idle shutdowns preserve the first cause for the interrupted request", async () => {
+  for (const [cause, reason] of [["proof", /proof worker/], ["worker", /unexpectedly/], ["idle", /inactivity/]]) {
+    const { port1, port2 } = new MessageChannel();
+    const rpc = new ClerkRpc(port1, assert.fail);
+    const pending = assert.rejects(rpc.call("serve"), reason);
+    rpc.close(cause);
+    rpc.close();
+    port2.close();
+    await pending;
+    await assert.rejects(rpc.call("ready"), reason);
+  }
+});

@@ -162,5 +162,5 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
     const next = queue.then(() => dispatch(method, args));
     queue = next.catch(() => {});
     return next;
-  });
+  }, () => clearTimeout(timer));
 }

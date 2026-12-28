@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The embedded wallet keeps its open keys in a dedicated worker. This page hosts its dialogs and ciphertext store.
 import { getWallets } from "@wallet-standard/core";
-import { ClerkRpc } from "./clerk-rpc.ts";
+import { ClerkRpc, type ClerkStop } from "./clerk-rpc.ts";
 import type { StartClerk } from "./clerk-host.ts";
 import type { Answer, DcApiPresentRequest, PublicSession, Wanted } from "./dcapi-core.ts";
 import type { Act, Credential, Policy } from "./credentials.ts";
@@ -152,16 +152,18 @@ export function prepareEmbedded(options: Options): () => Installed {
             try { return await rpc.call("attempt", [id, x], secret instanceof Uint8Array ? [secret.buffer as ArrayBuffer] : []); }
             finally { if (secret instanceof Uint8Array && secret.byteLength) secret.fill(0); }
           });
-          case "expired": close(); return;
+          case "expired": close("idle"); return;
           default: throw new Error("Unknown wallet callback.");
         }
-      });
-      function close() {
-        worker.terminate(); rpc.close(); stopped.close();
+      }, () => close("port"));
+      function close(cause: ClerkStop = "closed") {
+        worker.terminate(); rpc.close(cause); stopped.close();
         if (stop === close) { generation++; dismiss?.(); made = undefined; stop = undefined; }
       }
       stop = close;
-      worker.onerror = worker.onmessageerror = stopped.onmessage = close;
+      worker.onerror = () => close("worker");
+      worker.onmessageerror = () => close("port");
+      stopped.onmessage = () => close("proof");
       try {
         worker.postMessage({ port: channel.port2, wasm, stopped: stopped.name,
           ...(options.prover ? { spends: absolute(options.prover) } : {}),
