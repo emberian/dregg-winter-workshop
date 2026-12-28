@@ -65,7 +65,10 @@ fn both_wallets_collect_joint_collateral_through_the_gateway() {
     let cfg = n.m().genesis_markets.as_ref().unwrap();
     let env = MarketsEnv::of(cfg).unwrap();
     let part = env.bearer_shapes.unwrap()[1];
-    let shape = root(&n.get("/markets")["marginShape"]);
+    let summary = n.get("/markets");
+    assert!(summary["marginShape"].is_string(), "{}", summary["marginUnavailable"]);
+    assert!(summary["marginUnavailable"].is_null());
+    let shape = root(&summary["marginShape"]);
     let epoch_slots = cfg.claims[3].key(env.clmm, &env.chains).unwrap().epoch_slots;
     let deadline = 18;
     let markets = [3, 7].map(|cut| {

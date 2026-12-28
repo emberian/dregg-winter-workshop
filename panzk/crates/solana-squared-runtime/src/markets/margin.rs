@@ -11,7 +11,7 @@ use panzk_zkvm::{
         partition_key::{Basis, MarketKey as PartitionKey, Outcome},
         polytope_margin::{self as cash, Book, PolytopeMarginCert, Settlement,
             settlement::{Destination, Position}},
-        step::{Signature, closing::{Companion, Place, ProgramCall, ProgramPlan}},
+        step::{Signature, closing::{Companion, FixedDemand, Place, ProgramCall, ProgramPlan}},
         venue_circuit::general::{Run, margin_plan::{self as vault, Escrow, UnilateralSide}, partition},
     },
 };
@@ -93,12 +93,20 @@ pub(crate) fn profile(env: &Env) -> Result<Root, String> {
         return Err("margin requires a recursive venues proof network".into());
     }
     let pins = env.markets.as_ref().and_then(|e| e.bearer_shapes).ok_or("no bearer proof keys")?;
-    if pins[1] != core::bearer_descriptor(vault::PARTITION_SHAPE)?.digest()
+    let issuer = core::bearer_descriptor(vault::PARTITION_SHAPE)?;
+    if pins[1] != issuer.digest()
         || pins[3] != core::bearer_descriptor(bearer::NAMES[3])?.digest()
         || env.code_below()?.tree != core::tree_keys()?.digest() {
         return Err("margin proof keys differ from the network's".into());
     }
-    Ok(core::bearer_descriptor(vault::SHAPE)?.digest())
+    let vault = core::bearer_descriptor(vault::SHAPE)?;
+    // A descriptor may be installed but too large for ordinary programs.
+    // Do not offer a wallet an unusable shape before it chooses terms.
+    for desc in [&vault, &issuer] {
+        FixedDemand::ordinary_single_shape(desc)
+            .map_err(|err| format!("The margin proof does not fit this network. {err}"))?;
+    }
+    Ok(vault.digest())
 }
 
 struct Model {

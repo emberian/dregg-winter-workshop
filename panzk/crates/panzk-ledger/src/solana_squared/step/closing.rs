@@ -111,6 +111,25 @@ pub struct ProvenKey {
     pub asset: u64,
 }
 
+impl FixedDemand {
+    /// Fixed limits for one ordinary program with no list of names on
+    /// the wire. This can rule out a profile before a user has chosen
+    /// terms. It grants no registration, placement or proof acceptance.
+    pub fn ordinary_single_shape(desc: &Descriptor) -> Result<(Self, WireBytes), ProgramRefusal> {
+        let program = FixedDemand::of(desc).ok_or(ProgramRefusal::Descriptor)?;
+        if let Some(e) = program.excess(&program_plan::program_room(false)) {
+            return Err(ProgramRefusal::Limit(Scope::Program, e));
+        }
+        let wire = program_call::wire_bounds(desc, 0, false).ok_or(ProgramRefusal::Descriptor)?;
+        if wire.min > ProgramCall::MAX_BYTES {
+            return Err(ProgramRefusal::Limit(Scope::Program, Excess {
+                resource: Resource::WireBytes, required: wire.min, limit: ProgramCall::MAX_BYTES,
+            }));
+        }
+        Ok((program, wire))
+    }
+}
+
 impl ProvenKey {
     /// The key. Nobody signs under it, whatever its shapes are (Lean `provenKey_is_not_one`).
     pub fn vk(&self) -> Root {
@@ -133,16 +152,7 @@ impl ProvenKey {
         if self.shapes != [desc.digest(), RIGHTS_MARK] || book.state_abi() != Some(StateAbi { nargs: 4, nouts: 17 }) {
             return Err(ProgramRefusal::Registry);
         }
-        let program = FixedDemand::of(desc).ok_or(ProgramRefusal::Descriptor)?;
-        if let Some(e) = program.excess(&program_plan::program_room(false)) {
-            return Err(ProgramRefusal::Limit(Scope::Program, e));
-        }
-        let wire = program_call::wire_bounds(desc, 0, false).ok_or(ProgramRefusal::Descriptor)?;
-        if wire.min > ProgramCall::MAX_BYTES {
-            return Err(ProgramRefusal::Limit(Scope::Program, Excess {
-                resource: Resource::WireBytes, required: wire.min, limit: ProgramCall::MAX_BYTES,
-            }));
-        }
+        let (program, wire) = FixedDemand::ordinary_single_shape(desc)?;
         let child = keys.get(CLOSING_KEY).and_then(FixedDemand::of).ok_or(ProgramRefusal::Descriptor)?;
         let cap = room();
         if let Some(e) = program.pair(child, &cap).excess(&cap) {

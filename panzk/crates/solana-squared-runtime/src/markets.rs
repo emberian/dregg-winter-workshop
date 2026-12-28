@@ -1841,7 +1841,9 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             })),
         },
     });
-    page["marginShape"] = json!(margin::profile(env).ok().map(|shape| at(&shape)));
+    let profile = margin::profile(env);
+    page["marginShape"] = json!(profile.as_ref().ok().map(|shape| at(shape)));
+    page["marginUnavailable"] = json!(profile.err());
     page["marginPositions"] = Value::Array(margin::view(env, e, m, &state.ledger));
     page
 }
