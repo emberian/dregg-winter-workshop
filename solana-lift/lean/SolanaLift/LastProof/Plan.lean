@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Tactics.StdAxioms
+import Dsig.Tooth
 
 /-!
 # `SolanaLift.LastProof.Plan` — the shape of a last proof: its opening, its transcript's order, where each part lies
@@ -139,10 +140,9 @@ end Plan
 
 /-! ## The error of a plan
 
-Round by round, in the Johnson regime, with the proved bounds the tree's WHIR schedules use (`JohnsonLinear`: mutual correlated
-agreement of a line, ePrint 2026/2056 Theorem 5.12): for a code of rate `ρ = 2^-e` on `2^D` points and agreement
-`√ρ (1 + 1/(2 m))`, `m ≥ 3`, a list has at most `m / ρ` words and a fold errs with probability at most
-`(8/3) 2^D (m + 1/2)^3 / (ρ |E|)`. All of it is checked in whole numbers. -/
+These checks budget the query, fold, and separation errors in whole numbers.
+`OpeningRbr` compares the exact exceptional count of ePrint 2026/2056 with
+the fold budget for the listed schedules. -/
 
 /-- `⌈√(2^e)⌉`-free form of the query bound: `t` rows that each agree with probability at most `√ρ (1 + 1/(2m))`, after `g` bits of
 grinding, are all in agreement with probability at most `2^-128`: `(1 + 1/(2m))^(2t) 2^(2(128 - g)) ≤ 2^(e t)`. -/
@@ -154,12 +154,26 @@ def foldOk (D e m : Nat) : Bool := 2 ^ 128 * (2 ^ D * (2 * m + 1) ^ 3 * 2 ^ e + 
 /-- The random value of a new table separates its list, and the claims' combination keeps them apart: `l^2 2^dim + l (t + 2) ≤ |E| 2^-128`. -/
 def separateOk (dim e m t : Nat) : Bool := 2 ^ 128 * ((m * 2 ^ e) ^ 2 * 2 ^ dim + m * 2 ^ e * (t + 2)) ≤ prime ^ 6
 
-/-- The level of round `i`, for some `m` of the list. -/
-def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
+/-- Search in increasing order for a list parameter that works for both the
+query and the fold of this word. -/
+def Plan.candidate (p : Plan) (i j : Nat) : Bool :=
+  let m := j + 3
   let r := p.rounds[i]!
+  let e := r.D - (p.n - p.bound (i + 1))
+  queriesOk e m r.t p.grind && foldOk r.D e m
+
+def Plan.listParam (p : Plan) (i : Nat) : Nat :=
+  ((List.range 60).find? (p.candidate i)).getD 0 + 3
+
+/-- Separation at a transition uses the list of the word being committed
+and the query count of the word being folded. The final table is sent in full. -/
+def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
   let dim := p.n - p.bound (i + 1)
-  dim < r.D && (List.range 60).any fun j => let m := j + 3
-    queriesOk (r.D - dim) m r.t p.grind && foldOk r.D (r.D - dim) m && separateOk (dim + r.k) (r.D - dim) m r.t
+  dim < (p.rounds[i]!).D && (List.range 60).any (p.candidate i) &&
+    if i + 1 < p.rounds.length then
+      separateOk dim ((p.rounds[i + 1]!).D - (p.n - p.bound (i + 2)))
+        (p.listParam (i + 1)) (p.rounds[i]!).t
+    else true
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
@@ -195,9 +209,16 @@ theorem plan16_sound : plan16.sound = true := by decide +kernel
 
 def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18]
 
-/-- Every round of every plan errs with probability at most `2^-128`. -/
+/-- The listed plans pass all the numerical error checks. -/
 theorem plans_sound : plans.all Plan.sound = true := by decide +kernel
 
-#assert_std_axioms plan15_sound plan16_sound
+/-- The first word still passes its own tests after changing the next
+round. Its next list would exceed the separation budget. -/
+#tooth tooth_next_list_too_large :
+    let q := { plan18 with rounds := plan18.rounds.set 1 ⟨14, 27, 37, 0, 11⟩ }
+    (List.range 60).any (q.candidate 0) = true ∧ q.roundOk 0 = false := by
+  decide +kernel
+
+#assert_std_axioms plan15_sound plan16_sound plans_sound tooth_next_list_too_large
 
 end SolanaLift.LastProof

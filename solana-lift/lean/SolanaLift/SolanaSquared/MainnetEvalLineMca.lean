@@ -8,7 +8,7 @@ import SolanaLift.LastProof.OpeningRbr
 `settled_ledger_from_calls` takes a `RecordedOpening`. Its field `sound` is the round-by-round
 soundness of the last proof's opening (`Opening.OpeningSound`).
 `OpeningRbr.multiPlan_openingSound_of_lineMca` proves that field for the plan of the recorded
-calls from `OpeningRbr.InterleavedLineMca` at each round's code.
+calls from `OpeningRbr.DktLineMca` at each round's code.
 `RecordedOpening.ofLineMca` builds the record from the recorded calls, the input identifications
 and that statement, and `settled_ledger_from_calls_of_lineMca` is the same conclusion as
 `settled_ledger_from_calls` for it.
@@ -18,7 +18,7 @@ The coins are still drawn ones here, as in `settled_ledger_from_calls`.
 
 namespace SolanaLift.SolanaSquared.Whole
 open SolanaLift.Asm SolanaLift.Vault SolanaLift.LastProof SolanaLift.LastProof.OpeningRun
-open SolanaLift.LastProof.OpeningRbr (InterleavedLineMca roundDim multiPlan_openingSound_of_lineMca)
+open SolanaLift.LastProof.OpeningRbr (DktLineMca roundDim multiPlan_openingSound_of_lineMca)
 open SolanaLift.Vault.Clean (SettleInput wordsAt v3StateRoot v3ConsumedSeq)
 open Dsig.LastProof.Ext Dsig.Piop
 open Dsig.LastProof (cellAt bitE memWord)
@@ -32,7 +32,7 @@ open Trjitt.Sbpf
 set_option autoImplicit false
 
 /-- The record of `settled_ledger_from_calls`, with its field `sound` proved from
-`InterleavedLineMca` at each round of the plan. The other fields are the caller's, as before. -/
+`DktLineMca` at each round of the plan. The other fields are the caller's, as before. -/
 noncomputable def RecordedOpening.ofLineMca
     {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
     (image : MachineCalls.Image p (RecordedOpening.cap R p))
@@ -47,13 +47,13 @@ noncomputable def RecordedOpening.ofLineMca
     (challenges : c.coins = Front.coins p (circuitName p (RecordedOpening.cap R p)) I)
     (messages : c.sent = Front.sent p (circuitName p (RecordedOpening.cap R p)) I)
     (hmca : ∀ i, i < p.rounds.length →
-      InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
         (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i)) :
     RecordedOpening R c p I state base :=
   ⟨image, calls, runs, load, size, cols, fits, statement, padding, challenges, messages,
     multiPlan_openingSound_of_lineMca image.plan hmca⟩
 
-/-- `settled_ledger_from_calls` with the opening's soundness taken from `InterleavedLineMca`:
+/-- `settled_ledger_from_calls` with the opening's soundness taken from `DktLineMca`:
 the same premises about the run, the table, the room, the site and the ledger, and the same
 conclusion, for the record `RecordedOpening.ofLineMca` builds. -/
 theorem settled_ledger_from_calls_of_lineMca
@@ -74,7 +74,7 @@ theorem settled_ledger_from_calls_of_lineMca
     (challenges : c.coins = Front.coins p (circuitName p (RecordedOpening.cap R p)) I)
     (messages : c.sent = Front.sent p (circuitName p (RecordedOpening.cap R p)) I)
     (hmca : ∀ i, i < p.rounds.length →
-      InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
         (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i))
     (binding : ∀ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T →
       ∀ i, i < 2 ^ p.n → T i = c.table i)

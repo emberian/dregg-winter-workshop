@@ -15,8 +15,9 @@ import Dsig.Tooth
 
 Proves `SolanaLift.LastProof.Opening.OpeningSound` for every supported plan (`plans` and `MultiPlan`) over
 `Ext = F_p[X]/(X^6 - 31)`, from mutual correlated agreement of one line of interleaved Reed-Solomon words
-at each round's code, `InterleavedLineMca`. That statement is cited (ePrint 2026/2056, Theorem 5.12 with
-Corollary 7.7 of the September 2026 version); its docstring says how it follows from the paper.
+at each round's code. The cited premise is `DktLineMca` (ePrint 2026/2056, Theorem 5.12 with
+Corollary 7.7 of the September 2026 version). `plans_dkt_count_le` and `lineMca_of_dkt`
+reduce the working bound `InterleavedLineMca` to the exact count.
 
 The proof uses the field structure on the sextic extension, the order of
 the emitted roots and the correspondence between multilinear tables and
@@ -1085,24 +1086,100 @@ def InterleavedLineMut (w : E) (n K a M : Nat) (u0 u1 : Nat → Nat → E) (r : 
           u1 b x = UniPoly.evalCoeffs (U1 b) (ringPow w x)
 
 open Classical in
-/-- **Named coding-theory hypothesis (cited, not proved here).** Mutual correlated agreement of a line
-through two interleaved words, inside the Johnson radius: for any width `M` and any `M` pairs of words
-`(u₀, u₁)` on the `2^D` points `w^x`, at most `2^D (2m + 1)^3 2^(D - dim) / 3` challenges in `S` fail
-`InterleavedLineMut` for the code of degree `< 2^dim` at `johnsonThreshold D (D - dim) m` places
-(`√ρ (1 + 1/(2m))` of them, `ρ = 2^(dim - D)`).
-
-Source: Dao, Kominers, Thaler, ePrint 2026/2056. The statement for one row is Theorem 5.12 of the
-September 2026 version (Theorem 4.4 of the version of 2 November 2026), at degree `2^dim - 1`,
-`ρ₋ = (2^dim - 1) / 2^D`, `A = johnsonThreshold D (D - dim) m`, `η₀ = A / 2^D - √ρ₋`; Corollary 7.7
-(6.6) carries it to interleaved words of every width with the same count. The theorem's closed form
-`8 n t^3 / (3 ρ₋)`, `t = m + 1/2`, exceeds the bound here by the factor `2^dim / (2^dim - 1)`. The bound
-here follows from the theorem's exact count `E_ord^(1)(D, A, n; B_jet, B_Z)`, using a numerical comparison
-at each listed round. This comparison is external in this version. -/
+/-- Working fold budget. The displayed closed form of Theorem 5.12 has
+denominator `3 (2^dim - 1)`. Here we use its exact count via `lineMca_of_dkt`. -/
 def InterleavedLineMca (S : List E) (w : E) (D dim m : Nat) : Prop :=
   ∀ (M : Nat) (u0 u1 : Nat → Nat → E),
     S.countP (fun r => decide (¬ InterleavedLineMut w (2 ^ D) (2 ^ dim)
       (johnsonThreshold D (D - dim) m) M u0 u1 r)) * 3 ≤
       2 ^ D * (2 * m + 1) ^ 3 * 2 ^ (D - dim)
+
+/-! ### The integer form of the DKT exceptional count
+
+Dao, Kominers and Thaler, ePrint 2026/2056, Theorem 5.12 and Corollary 7.7
+(September), Theorem 4.4 and Corollary 6.6 (November 2). Write `d = K - 1`
+for the degree and choose agreement `a = A/n`. Then `η₀ = A/n - √(d/n)`.
+The two tests at `m` and `m-1` below bracket the ceiling of
+`√(dn) / (2 (A - √(dn)))`, with a floor of three. Each jet or Z bound
+is a ceiling minus one, so its lower comparison is strict. -/
+
+def dktParams (n d A m B H : Nat) : Bool :=
+  let s := (2 * m + 1) ^ 2 * n
+  let enough := fun j : Nat => d * n * (2 * j + 1) ^ 2 ≤ 4 * j ^ 2 * A ^ 2
+  decide (1 ≤ d ∧ d + 2 ≤ n ∧ d < A ∧ A ≤ n ∧ d * n < A ^ 2 ∧
+    3 ≤ m ∧ enough m ∧ (m = 3 ∨ ¬ enough (m - 1)) ∧
+    4 * d * B ^ 2 < s ∧ s ≤ 4 * d * (B + 1) ^ 2 ∧
+    12 * d * H < s ∧ s ≤ 12 * d * (H + 1))
+
+def dktPsi (d B : Nat) : Nat :=
+  1 + (2 * d - 1) * (2 * B - 1) + 2 * (B - 2 * d - 1)
+
+/-- `(A - d) B_cf` from (37)–(38) in September, (33)–(34) in November.
+The denominator is cleared before any comparison. -/
+def dktNumerator (n d A B H : Nat) : Nat :=
+  (2 * B - 1) * H * (A - d) + (n - d) * (B + H * dktPsi d B) +
+    (n - d - 1) * B * (A - d)
+
+open Classical in
+/-- Cited interleaved line case of the paper, specialized to the evaluation
+points `w^x` and the alphabet `S`. At the listed parameters `S` enumerates the
+field once, and the points are distinct. The width does not enter the count. -/
+def DktLineMca (S : List E) (w : E) (D dim m : Nat) : Prop :=
+  let n := 2 ^ D
+  let d := 2 ^ dim - 1
+  let A := johnsonThreshold D (D - dim) m
+  S.Nodup → (∀ x, x ∈ S) → PtsInj w n →
+  ∀ j B H, dktParams n d A j B H = true →
+    ∀ (M : Nat) (u0 u1 : Nat → Nat → E),
+      S.countP (fun r => decide (¬ InterleavedLineMut w n (2 ^ dim) A M u0 u1 r)) * (A - d) ≤
+        dktNumerator n d A B H
+
+/-- Compute candidates quickly. `dktCheck` rechecks both sides of each
+ceiling, including the agreement threshold, in integers. -/
+def dktA (D dim m : Nat) : Nat :=
+  Dsig.ConcreteSecurity.Whir.isqrt
+    (((2 * m + 1) ^ 2 * 2 ^ (2 * D) - 1) / ((2 * m) ^ 2 * 2 ^ (D - dim))) + 1
+
+def dktB (n d m : Nat) : Nat :=
+  Dsig.ConcreteSecurity.Whir.isqrt (((2 * m + 1) ^ 2 * n - 1) / (4 * d))
+
+def dktH (n d m : Nat) : Nat := ((2 * m + 1) ^ 2 * n - 1) / (12 * d)
+
+def dktCheck (D dim m : Nat) : Bool :=
+  let n := 2 ^ D
+  let d := 2 ^ dim - 1
+  let A := dktA D dim m
+  let B := dktB n d m
+  let H := dktH n d m
+  let f := fun x : Nat => x ^ 2 * (2 * m) ^ 2 * 2 ^ (D - dim)
+  let target := (2 * m + 1) ^ 2 * 2 ^ (2 * D)
+  decide (1 ≤ m ∧ f (A - 1) < target ∧ target ≤ f A ∧ d < A ∧
+    dktParams n d A m B H = true ∧
+    3 * dktNumerator n d A B H ≤ n * (2 * m + 1) ^ 3 * 2 ^ (D - dim) * (A - d))
+
+omit [DecidableEq E] in
+/-- Exact count to the fold budget, including the identification of the
+computed threshold with the least integer used by the decoding proof. -/
+theorem lineMca_of_dkt {S : List E} {w : E} {D dim m : Nat}
+    (hS : S.Nodup) (hall : ∀ x, x ∈ S) (hinj : PtsInj w (2 ^ D))
+    (checked : dktCheck D dim m = true) (paper : DktLineMca S w D dim m) :
+    InterleavedLineMca S w D dim m := by
+  unfold dktCheck at checked
+  simp only [decide_eq_true_eq] at checked
+  obtain ⟨hm, lo, hi, gap, params, budget⟩ := checked
+  have upper := (johnsonThreshold_iff D (D - dim) m hm _).mpr hi
+  have lower := Nat.not_le.mpr lo
+  have strict : ¬ johnsonThreshold D (D - dim) m ≤ dktA D dim m - 1 :=
+    fun h => lower ((johnsonThreshold_iff D (D - dim) m hm _).mp h)
+  have eq : johnsonThreshold D (D - dim) m = dktA D dim m :=
+    Nat.le_antisymm upper (Nat.le_of_not_lt fun h => strict (by omega))
+  specialize paper hS hall hinj
+  unfold InterleavedLineMca
+  rw [eq] at paper ⊢
+  intro M u0 u1
+  apply Nat.le_of_mul_le_mul_right _ (Nat.sub_pos_of_lt gap)
+  rw [Nat.mul_comm _ 3, Nat.mul_assoc]
+  exact Nat.le_trans (Nat.mul_le_mul_left 3 (paper _ _ _ params M u0 u1)) budget
 
 omit [DecidableEq E] in
 /-- Zero words satisfy `InterleavedLineMut` at every challenge: the predicate can hold. -/
@@ -2657,26 +2734,47 @@ theorem multiPlan_planRbrOk {p : Plan} (hp : MultiPlan p) :
   rw [eq]
   exact ⟨hok.nodup, hok.roundsPos, hok.varsEq, hok.dimLtD, hok.msPos, hok.ptsInj⟩
 
+/-- Kernel check of the ceiling certificates and the cross-multiplied
+exceptional count for every round of every listed schedule. -/
+theorem plans_dkt_count_le (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
+    dktCheck (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i) = true := by
+  have hall : plans.all (fun q => (List.range q.rounds.length).all fun j =>
+      dktCheck (q.rounds[j]!).D (roundDim q j) (Opening.msOf q j)) = true := by
+    decide +kernel
+  exact List.all_eq_true.mp (List.all_eq_true.mp hall p hp) i (List.mem_range.mpr hi)
+
+/-- The exact interleaved count suffices for each fold of each listed plan. -/
+theorem plans_lineMca_of_dkt (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length)
+    (h : DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i)) :
+    InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i) :=
+  lineMca_of_dkt Opening.alphabet_nodup Opening.mem_alphabet ((plans_planRbrOk p hp).ptsInj i hi)
+    (plans_dkt_count_le p hp i hi) h
+
 /-- **Main instantiation for every supported plan `p ∈ plans`:**
 discharges `Opening.OpeningSound p Opening.alphabet OracleView.roots (Opening.msOf p) False`
-from `InterleavedLineMca` at each round alone. -/
+from `DktLineMca` at each round alone. -/
 theorem plans_openingSound_of_lineMca (p : Plan) (hp : p ∈ plans)
     (hmca : ∀ i, i < p.rounds.length →
-      InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
         (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i)) :
     Opening.OpeningSound p Opening.alphabet OracleView.roots (Opening.msOf p) False :=
   openingSound_of_lineMca p Opening.alphabet OracleView.roots (Opening.msOf p)
-    (plans_planRbrOk p hp) hmca
+    (plans_planRbrOk p hp) (fun i hi => plans_lineMca_of_dkt p hp i hi (hmca i hi))
 
 /-- **Main instantiation for every `MultiPlan p` (the plans `RecordedOpening` runs on):**
-discharges `RecordedOpening.sound` from `InterleavedLineMca` alone. -/
+discharges `RecordedOpening.sound` from `DktLineMca` alone. -/
 theorem multiPlan_openingSound_of_lineMca {p : Plan} (hp : MultiPlan p)
     (hmca : ∀ i, i < p.rounds.length →
-      InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
         (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i)) :
     Opening.OpeningSound p Opening.alphabet OracleView.roots (Opening.msOf p) False :=
-  openingSound_of_lineMca p Opening.alphabet OracleView.roots (Opening.msOf p)
-    (multiPlan_planRbrOk hp) hmca
+  by
+    obtain ⟨q, hq, eq⟩ := hp
+    have mem : q ∈ plans := List.mem_append_right [plan6, plan7, plan8] hq
+    rw [eq] at hmca ⊢
+    exact plans_openingSound_of_lineMca q mem hmca
 
 open Dsig.LastProof (Fits weightH combine valuesH truthsH CoinsH SentH Limbs) in
 /-- For a fixed claim, choose the bad sets before reading the transcript.
@@ -2684,7 +2782,7 @@ The result gives both the exact count and the equation of the combined
 claim with a close table when the opening succeeds outside those sets. -/
 theorem opened_of_lineMca (p : Plan) (hp : p ∈ plans)
     (hmca : ∀ i, i < p.rounds.length →
-      InterleavedLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
+      DktLineMca Opening.alphabet (OracleView.roots (p.rounds[i]!).D)
         (p.rounds[i]!).D (roundDim p i) (Opening.msOf p i))
     {pub : Nat → Limbs} {c : CoinsH Ext} (sent : SentH Ext) (hf : Fits p.k p.nch p.cols c)
     (f0 : Nat → List Ext) :
@@ -2704,7 +2802,7 @@ theorem opened_of_lineMca (p : Plan) (hp : p ∈ plans)
 
 /-- `InterleavedLineMut` is false of a word that is no codeword, joined to the zero word, at `r = 1`:
 the fold is the zero codeword on `S = [0, 1]`, and `u₀` takes the values `1` and `0` there, which no
-constant does. So some challenges are exceptional, and `InterleavedLineMca` bounds a set that is not
+constant does. So some challenges are exceptional, and `DktLineMca` bounds a set that is not
 always empty. -/
 #tooth tooth_lineMut_refuses :
     ¬ InterleavedLineMut (OracleView.roots 2) (2 ^ 2) (2 ^ 0) 2 1
@@ -2747,6 +2845,9 @@ end SolanaLift.LastProof.OpeningRbr
   SolanaLift.LastProof.OpeningRbr.interleavedLineMut_zero
   SolanaLift.LastProof.OpeningRbr.interleaved_lift_fold
   SolanaLift.LastProof.OpeningRbr.openingSound_of_lineMca
+  SolanaLift.LastProof.OpeningRbr.lineMca_of_dkt
+  SolanaLift.LastProof.OpeningRbr.plans_dkt_count_le
+  SolanaLift.LastProof.OpeningRbr.plans_lineMca_of_dkt
   SolanaLift.LastProof.OpeningRbr.plans_planRbrOk
   SolanaLift.LastProof.OpeningRbr.multiPlan_planRbrOk
   SolanaLift.LastProof.OpeningRbr.plans_openingSound_of_lineMca

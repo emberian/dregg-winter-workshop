@@ -43,8 +43,8 @@ claim true of a table the word is close to, or drew a bad coin, or the trees had
 **What is proved.**
 * `query_term`: where a word agrees with no close table on more than the Johnson fraction of places, the query coins that
   pass the proof of work and land every place in the agreement are at most `2^-128` of all, from `queriesOk` alone.
-* `plans_terms` supplies one list parameter for all three checks in each supported round.
-  `msOf` computes the first common witness. `phase_count` applies all three checks to
+* `plans_terms` supplies the common query and fold parameter. Separation uses the next word's
+  parameter (`plans_next_sep`). `phase_count` applies all three checks to
   the actual challenge space, enumerating each element of the field exactly once.
 * `opened_of_opening`: with the hypothesis and an oracle-accepted opening of the combined claim `combine γ (valuesH …)` with the
   weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn.
@@ -292,30 +292,21 @@ theorem separation_bound_of_separateOk (dim e m t : Nat) (h : separateOk dim e m
     2 ^ 128 * ((m * 2 ^ e) ^ 2 * 2 ^ dim + m * 2 ^ e * (t + 2)) ≤ prime ^ 6 := by
   simpa [separateOk] using h
 
-private def candidate (p : Plan) (i j : Nat) : Bool :=
-  let m := j + 3
-  let r := p.rounds[i]!
-  queriesOk (roundE p i) m r.t p.grind && foldOk r.D (roundE p i) m &&
-    separateOk (p.n - p.bound (i + 1) + r.k) (roundE p i) m r.t
+/-- Use exactly the list parameter selected by the plan. -/
+def msOf (p : Plan) (i : Nat) : Nat := p.listParam i
 
-/-- The first common witness of the plan's three tests, in the same order as
-`Plan.roundOk`. The fallback is unreachable for every phase of a supported plan. -/
-def msOf (p : Plan) (i : Nat) : Nat :=
-  ((List.range 60).find? (candidate p i)).getD 0 + 3
-
-/-- Each supported round has all three bounds at the *same computed* parameter. -/
+/-- The actual query and fold witness. -/
 theorem msOf_spec (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
     3 ≤ msOf p i ∧ msOf p i ≤ 62 ∧
       queriesOk (roundE p i) (msOf p i) (p.rounds[i]!).t p.grind = true ∧
-      foldOk (p.rounds[i]!).D (roundE p i) (msOf p i) = true ∧
-      separateOk (p.n - p.bound (i + 1) + (p.rounds[i]!).k) (roundE p i) (msOf p i) (p.rounds[i]!).t = true := by
+      foldOk (p.rounds[i]!).D (roundE p i) (msOf p i) = true := by
   have hs : p.sound = true := List.all_eq_true.mp plans_sound p hp
   simp only [Plan.sound, Bool.and_eq_true, List.all_eq_true] at hs
   have hw := hs.2 i (List.mem_range.mpr hi)
   simp only [Plan.roundOk, Bool.and_eq_true] at hw
-  have hr : (List.range 60).any (candidate p i) = true := hw.2
-  unfold msOf
-  cases h : (List.range 60).find? (candidate p i) with
+  have hr : (List.range 60).any (p.candidate i) = true := hw.1.2
+  unfold msOf Plan.listParam
+  cases h : (List.range 60).find? (p.candidate i) with
   | none =>
     obtain ⟨j, hj, good⟩ := List.any_eq_true.mp hr
     have := List.find?_eq_none.mp h j hj
@@ -323,28 +314,27 @@ theorem msOf_spec (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.len
   | some j =>
     have hj := List.mem_range.mp (List.mem_of_find?_eq_some h)
     have good := List.find?_some h
-    simp only [candidate, Bool.and_eq_true] at good
+    simp only [Plan.candidate, Bool.and_eq_true] at good
     simp only [Option.getD_some]
-    exact ⟨by omega, by omega, good.1.1, good.1.2, good.2⟩
+    exact ⟨by omega, by omega, good⟩
 
-/-- Every supported round has a common witness for its three tests. -/
 theorem plans_terms (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length) :
-    ∃ m, 3 ≤ m ∧ queriesOk ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m (p.rounds[i]!).t p.grind = true ∧
-      foldOk (p.rounds[i]!).D ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m = true ∧
-      separateOk (p.n - p.bound (i + 1) + (p.rounds[i]!).k) ((p.rounds[i]!).D - (p.n - p.bound (i + 1))) m
-        (p.rounds[i]!).t = true := by
+    ∃ m, 3 ≤ m ∧ queriesOk (roundE p i) m (p.rounds[i]!).t p.grind = true ∧
+      foldOk (p.rounds[i]!).D (roundE p i) m = true := by
   obtain ⟨hm, _, h⟩ := msOf_spec p hp i hi
   exact ⟨msOf p i, hm, h⟩
 
-/-- For every round transition `i → i + 1` in a supported plan, the next round's list size
-`msOf p (i + 1) * 2^(roundE p (i + 1))` meets the `2^-128` OOD and batching separation bound
-against round `i`'s `t_i` queries and `p.n - p.bound (i + 1)` remaining variables. -/
-theorem plans_next_sep (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i + 1 < p.rounds.length) :
+/-- The separation check follows from `Plan.sound` for any schedule. -/
+theorem next_sep_of_sound (p : Plan) (hs : p.sound = true) (i : Nat) (hi : i + 1 < p.rounds.length) :
     separateOk (p.n - p.bound (i + 1)) (roundE p (i + 1)) (msOf p (i + 1)) (p.rounds[i]!).t = true := by
-  have hall : plans.all (fun q => (List.range (q.rounds.length - 1)).all fun j =>
-      separateOk (q.n - q.bound (j + 1)) (roundE q (j + 1)) (msOf q (j + 1)) (q.rounds[j]!).t) = true := by
-    decide +kernel
-  exact List.all_eq_true.mp (List.all_eq_true.mp hall p hp) i (List.mem_range.mpr (by omega))
+  simp only [Plan.sound, Bool.and_eq_true, List.all_eq_true] at hs
+  have hw := hs.2 i (List.mem_range.mpr (by omega))
+  simp only [Plan.roundOk, Bool.and_eq_true, ite_eq_left hi] at hw
+  exact hw.2
+
+theorem plans_next_sep (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i + 1 < p.rounds.length) :
+    separateOk (p.n - p.bound (i + 1)) (roundE p (i + 1)) (msOf p (i + 1)) (p.rounds[i]!).t = true :=
+  next_sep_of_sound p (List.all_eq_true.mp plans_sound p hp) i hi
 
 /-- A single list parameter for the query test, the number of bad fold coins
 and the *sum* of the bad out-of-domain and batching coin counts (using round `i + 1`'s list size).
@@ -358,7 +348,7 @@ theorem plans_phase_counts {E : Type} (p : Plan) (hp : p ∈ plans) (i : Nat)
         (i + 1 < p.rounds.length →
           ∀ ood gam, PhaseBound p S ms (.ood i) ood → PhaseBound p S ms (.gam i) gam →
             2 ^ 128 * ((coinsOf p S (.ood i)).countP ood + (coinsOf p S (.gam i)).countP gam) ≤ prime ^ 6) := by
-  obtain ⟨m, hm, hq, hf, _⟩ := plans_terms p hp i hi
+  obtain ⟨m, hm, hq, hf⟩ := plans_terms p hp i hi
   refine ⟨m, hm, hq, fun ms he he1 => ⟨?_, ?_⟩⟩
   · intro j bad hb
     have h := fold_bound_of_foldOk _ (roundE p i) _ hf
@@ -431,7 +421,7 @@ private theorem round_phase_count (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : 
       ph = .query i ∨ (i + 1 < p.rounds.length ∧ ph = .gam i))
     (bad : Coin Ext → Bool) (hb : PhaseBound p alphabet (msOf p) ph bad) :
     2 ^ 128 * (coinsOf p alphabet ph).countP bad ≤ (coinsOf p alphabet ph).length := by
-  obtain ⟨hm, _, hq, hf, _⟩ := msOf_spec p hp i hi
+  obtain ⟨hm, _, hq, hf⟩ := msOf_spec p hp i hi
   rcases hph with ⟨j, rfl⟩ | ⟨hi1, rfl⟩ | rfl | ⟨hi1, rfl⟩
   · have fold := fold_bound_of_foldOk _ _ _ hf
     simp only [PhaseBound, coinsOf] at hb
@@ -578,6 +568,7 @@ end SolanaLift.LastProof.Opening
   SolanaLift.LastProof.Opening.separation_bound_of_separateOk SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
   SolanaLift.LastProof.Opening.plans_phase_counts SolanaLift.LastProof.Opening.tooth_extra_phase
 #assert_std_axioms SolanaLift.LastProof.Opening.msOf_spec SolanaLift.LastProof.Opening.plans_next_sep
+  SolanaLift.LastProof.Opening.next_sep_of_sound
   SolanaLift.LastProof.Opening.alphabet_length
   SolanaLift.LastProof.Opening.alphabet_nodup SolanaLift.LastProof.Opening.mem_alphabet
   SolanaLift.LastProof.Opening.phase_count SolanaLift.LastProof.Opening.tooth_all_bad
