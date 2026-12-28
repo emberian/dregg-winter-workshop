@@ -223,6 +223,37 @@ change even for the same batch count. Verification takes about 2.83 million
 units at every size. What grows is the settlement call, by about 3,500 units for
 each consumed inbox record between 8 and 64 batches.
 
+#### Catching up after the settlement prover restarts
+
+If five deposit batches are already certified, proving them together can
+reduce the fee per batch. The first deposit then waits for the whole proof.
+In the [nine-process test](../../panzk/crates/solana-squared-node/tests/custody_live_batch/backlog.rs),
+an outside prover kept certification going while the network prover was
+offline. Each run began on a fresh LiteSVM network. Restarting the network
+prover settled the entire backlog in one proof. The timer starts at restart
+and stops when the vault has taken every deposit and its state matches the
+last certified header.
+
+| Batches waiting | Transactions | Compute units | Fees (lamports) | Lamports per batch | Seconds after restart |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 73 | 2,846,588 | 365,000 | 365,000 | 102.16 |
+| 2 | 74 | 2,853,073 | 370,000 | 185,000 | 130.97 |
+| 4 | 73 | 2,858,752 | 365,000 | 91,250 | 221.81 |
+| 5 | 74 | 2,855,763 | 370,000 | 74,000 | 288.18 |
+| 8 | 74 | 2,870,174 | 370,000 | 46,250 | 399.25 |
+
+These are the settlement worker’s fees through receipt cleanup. Deposits,
+priority fees and rent are excluded. Peak resident memory of that process
+ranged from 17.19 to 17.25 GiB. A one-batch run still needed more than 17 GiB.
+Leave room for the other processes when sizing a host.
+
+Measurements are from 28 December 2026 on a shared CPU host
+(`dregg-burst-1`, eight Rayon threads), one run per size, at `6acbd6058717`
+with the approval change from `5a72510cb9`. These runs used the verifier
+keys from before `48ec488bfb`, deposits only and no committee change.
+The five-batch case is the registered test. The other rows ran the same
+test body with the indicated batch count.
+
 ## A node went down
 
 Start it again. It reads its log and goes on. Nothing has to be repaired by hand, and nothing in `wal/` should be deleted.
