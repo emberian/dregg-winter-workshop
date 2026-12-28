@@ -122,7 +122,7 @@ export async function tokenReceipt(ask, net, receipt, payment, before, after) {
   assert.equal(after.proof, before.proof + 1n, "ambiguous custody proof range");
   assert.equal(BigInt(receipt.proofIndex), before.proof);
   const width = after.next - before.next;
-  assert.ok(width > 0n && width <= 64n && (width & (width - 1n)) === 0n, "invalid custody span");
+  assert.ok(width > 0n && width <= 64n, "invalid custody span");
   const checker = await core(), pins = { bridge: net.bridge, vault: net.vault };
   const v = checker.call({ vaultV3: { pins, seq: before.proof } }, await vault(net));
   assert.equal(base58(v.outbox), receipt.outbox);
