@@ -231,13 +231,10 @@ impl Shown {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
-        if env.proves_claims() {
-            return Ok(None);
-        }
         let inside = crate::core::taken_in(proofs).collect::<Vec<_>>();
         for group in crate::core::inside(&inside)? {
             if let crate::core::Inside::Issue(at, issue) = group {
-                if !env.proved || !env.venues || env.code_below().is_err() { return Err("rights need a recursive venues root".into()); }
+                if !env.proved || !(env.venues || env.proves_claims()) || env.code_below().is_err() { return Err("rights need a recursive venues root".into()); }
                 issue.checked(&env.inst, &claims[at..at + issue.count()])?;
             }
         }
@@ -293,9 +290,12 @@ impl Shown {
                 t.check_node(claim)?;
             }
         }
-        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !crate::core::is_taken_in(c.1) && !matches!(c.1, Proof::Mosaic(_))).map(|(c, p)| (c.clone(), p.clone())).unzip();
-        if claims.is_empty() {
+        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !crate::core::is_taken_in(c.1) && !matches!(c.1, Proof::Mosaic(_)) && !env.is_posted(c.0)).map(|(c, p)| (c.clone(), p.clone())).unzip();
+        if claims.is_empty() || env.proves_claims() && matches!(claims[..], [Claim::Stuck { .. }]) {
             return Ok(None);
+        }
+        if env.proves_claims() {
+            return Err("a claim that neither a closing nor the proof of a run takes in, and this vault is shown none".into());
         }
         let s = script(&env.world, &env.of, &claims, &proofs, &Default::default())?;
         Self::made(env, &env.of, &env.instance, &s).map(Some)

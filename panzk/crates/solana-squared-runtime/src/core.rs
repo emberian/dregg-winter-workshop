@@ -4031,7 +4031,8 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
         return Err("a device needs a build with the vulkan feature".into());
     }
     if manifest.execution.custody_room() {
-        return custody::check_prover(manifest, role, gpu);
+        custody::check_prover(manifest, role, gpu)?;
+        return if manifest.execution.custody_span() { check_shapes(manifest) } else { Ok(()) };
     }
     let key = if role == RoleKind::Sequencer { vault_key(manifest)? } else { l1_key(manifest, crate::l1::room_name(room))? };
     is_key_of(room, &key[0])?;
@@ -4047,44 +4048,50 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
         if manifest.execution.tree()? != Some(tree_keys()?.digest()) {
             return Err("this program folds under other keys than the network's: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
         }
-        if let Some(pins) = manifest.genesis_markets.as_ref().and_then(|m| m.proof_shapes)
-            && pins != proved_venue_shapes()?
+        check_shapes(manifest)?;
+    }
+    Ok(())
+}
+
+/// That this build proves what the closings of the network's batches take in, in the shapes that the network names.
+fn check_shapes(manifest: &NetworkManifest) -> Result<(), String> {
+    if let Some(pins) = manifest.genesis_markets.as_ref().and_then(|m| m.proof_shapes)
+        && pins != proved_venue_shapes()?
+    {
+        return Err("this build cannot prove the network's concentrated pool and order book".into());
+    }
+    if let Some(p) = manifest.genesis_pool.as_ref().and_then(|p| p.proved.as_ref())
+        && decode_hex_exact::<32>("shape_hex", &p.shape_hex)? != crate::book::address_of(&proved_pool_shape()?.digest())
+    {
+        return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
+    }
+    if let Some(c) = &manifest.genesis_credentials {
+        let cd = decode_hex_exact::<32>("cred_desc_hex", &c.cred_desc_hex)?;
+        let ws = decode_hex_exact::<32>("word_shape_hex", &c.word_shape_hex)?;
+        let as_ = decode_hex_exact::<32>("act_shape_hex", &c.act_shape_hex)?;
+        let ps = decode_hex_exact::<32>("pass_shape_hex", &c.pass_shape_hex)?;
+        let word = credential_word_descriptor()?.digest();
+        let act = credential_leg_descriptor()?.digest();
+        let pass = credential_pass_descriptor()?.digest();
+        if cd != crate::book::address_of(&credential_descriptor()?.digest())
+            || ws != crate::book::address_of(&word)
+            || as_ != crate::book::address_of(&act)
+            || ps != crate::book::address_of(&pass)
         {
-            return Err("this build cannot prove the network's concentrated pool and order book".into());
+            return Err("this build's credential door descriptors do not match the network's manifest".into());
         }
-        if let Some(p) = manifest.genesis_pool.as_ref().and_then(|p| p.proved.as_ref())
-            && decode_hex_exact::<32>("shape_hex", &p.shape_hex)? != crate::book::address_of(&proved_pool_shape()?.digest())
-        {
-            return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
+        closing::ProgramCall::credential_registry(&[word, act, pass])?;
+    }
+    if let Some(shape) = manifest.agent_brain_shape()? {
+        if shape != agent_brain_descriptor()?.digest() {
+            return Err("the network names a different agent brain proof shape".into());
         }
-        if let Some(c) = &manifest.genesis_credentials {
-            let cd = decode_hex_exact::<32>("cred_desc_hex", &c.cred_desc_hex)?;
-            let ws = decode_hex_exact::<32>("word_shape_hex", &c.word_shape_hex)?;
-            let as_ = decode_hex_exact::<32>("act_shape_hex", &c.act_shape_hex)?;
-            let ps = decode_hex_exact::<32>("pass_shape_hex", &c.pass_shape_hex)?;
-            let word = credential_word_descriptor()?.digest();
-            let act = credential_leg_descriptor()?.digest();
-            let pass = credential_pass_descriptor()?.digest();
-            if cd != crate::book::address_of(&credential_descriptor()?.digest())
-                || ws != crate::book::address_of(&word)
-                || as_ != crate::book::address_of(&act)
-                || ps != crate::book::address_of(&pass)
-            {
-                return Err("this build's credential door descriptors do not match the network's manifest".into());
-            }
-            closing::ProgramCall::credential_registry(&[word, act, pass])?;
-        }
-        if let Some(shape) = manifest.agent_brain_shape()? {
-            if shape != agent_brain_descriptor()?.digest() {
-                return Err("the network names a different agent brain proof shape".into());
-            }
-            crate::agent::rebalancer()?;
-        }
-        if let Some(shape) = manifest.agent_shape()?
-            && shape != agent_descriptor()?.digest()
-        {
-            return Err("this build proves an agent's moves in another shape than the network names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
-        }
+        crate::agent::rebalancer()?;
+    }
+    if let Some(shape) = manifest.agent_shape()?
+        && shape != agent_descriptor()?.digest()
+    {
+        return Err("this build proves an agent's moves in another shape than the network names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
     }
     Ok(())
 }

@@ -1761,7 +1761,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         })
         .collect();
     let mut launch = None;
-    if let Some((k,_)) = e.shared.filter(|_| env.proved && !env.custody_room && env.code_below().is_ok()) {
+    if let Some((k,_)) = e.shared.filter(|_| env.proved && !env.closes_nothing() && env.code_below().is_ok()) {
         if let Some(b) = m.shared.as_ref().filter(|_| e.known_shared(&k,m,&state.ledger)) {
             books.push(shared::view(k,b));
         } else if m.shared.is_none() && state.ledger.get(&k).is_none() {

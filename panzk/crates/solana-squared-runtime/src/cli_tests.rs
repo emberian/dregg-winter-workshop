@@ -1922,15 +1922,16 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
     assert_eq!(base.clone().with_programs(true).unwrap(), base);
     assert!(span.custody_span() && !span.takes_roots() && span.tree().unwrap().is_some());
     assert!(matches!(pin_execution(&KeygenRoom::Pinned(span.clone())), Ok((p, None)) if p == span));
-    // A span has the tree for program runs, but its vault cannot take a root of pool orders.
+    // The proof of a span is over closings, which take in the orders of the pool and the markets, the moves of agents and the legs of programs.
     let pooled = generate_cluster_configs(&KeygenOptions {
         custody: true, batch_circuit: Some(batch_circuit), execution: KeygenRoom::Pinned(span.clone()),
         ..small(tmp.path().join("span"))
     }).unwrap();
     let network = NetworkManifest::load(&pooled.network).unwrap();
     assert_eq!(network.execution, span);
-    assert!(network.genesis_pool.as_ref().unwrap().proved.is_none());
-    assert!(network.genesis_markets.is_none() && network.agent_shape().unwrap().is_none());
+    assert!(network.genesis_pool.as_ref().unwrap().proved.is_some());
+    assert!(network.genesis_markets.as_ref().unwrap().proof_shapes.is_some() && network.agent_shape().unwrap().is_some());
+    assert!(network.contract_shapes_hex.is_some() && network.contract_ratchet_hex.is_some());
     crate::book::Env::new(&network, None, &tmp.path().join("reader")).unwrap();
     let digest = "07".repeat(32);
     for (room, root, tree) in [

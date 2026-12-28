@@ -79,7 +79,6 @@ impl StepBudget {
 impl Env {
     pub(super) fn measure(&self, batch: &mut Batch, beside: usize, stage: Stage) -> Result<Option<StepBudget>, Refusal> {
         let Some(room) = &self.room else { return Ok(None) };
-        self.custody_claims(batch.claims()).map_err(Refusal::Other)?;
         let mut used = batch.tile_counts().map_err(|e| Refusal::Other(format!("the ledger refuses it: {e:?}")))?;
         let overflow = || Refusal::Other("proof arena size overflow".into());
         let published_words = beside.checked_mul(4).ok_or_else(overflow)?;
@@ -111,11 +110,14 @@ impl Work {
                 return Err(Refusal::Combination);
             }
         }
+        let shown: Vec<_> = self.proofs.iter().map(Option::as_ref).collect();
+        env.custody_claims(self.batch.claims(), &shown).map_err(Refusal::Other)?;
         let raw = env.measure(&mut self.batch, 0, Stage::Raw)?;
         if self.book.is_empty() { return Ok(inspect(&self.batch, raw)); }
         self.batch.try_append(|batch| {
             let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, batch, &env.bound_names, self.state.seq);
             Err(sealed.map_err(Refusal::Other).and_then(|()| {
+                env.custody_claims(batch.claims(), &shown).map_err(Refusal::Other)?;
                 let step = env.measure(batch, self.book.advice_blocks(), Stage::Published)?;
                 Ok(inspect(batch, step))
             }))

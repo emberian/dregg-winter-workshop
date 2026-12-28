@@ -115,6 +115,7 @@ impl Bus {
                 NodeEffect::MakeKeys(job) => self.queue.push_back((p, NodeIn::KeysMade(job.run().unwrap()))),
                 NodeEffect::RunProverJob(job) => self.queue.push_back((p, NodeIn::ProverFailed { job_id: job.id() })),
                 NodeEffect::WsBroadcast(WsEvent::BatchCertified { seq, .. }) if p == PeerId::Sequencer => self.certified.push(seq),
+                NodeEffect::RpcReply { resp: super::RpcResponse::Err(e), .. } => println!("{:>6} {p:?} answers: {e}", self.now),
                 NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, detail }) => println!("{:>6} {p:?} says {kind}: {detail}", self.now),
                 _ => {}
             }
@@ -581,3 +582,6 @@ mod custody {
         }
     }
 }
+
+#[path = "closings_tests.rs"]
+mod closings_tests;

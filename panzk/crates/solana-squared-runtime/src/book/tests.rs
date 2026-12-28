@@ -861,9 +861,11 @@ fn custody_refuses_a_leg_that_only_the_separate_claim_checker_takes() {
     let vk = vk_of(&desc);
     let key = home_of(&vk, None, &PLAIN, 0);
     let ledger = Ledger::genesis(vec![(key, account(&vk, &PLAIN))], &[]).unwrap();
-    for (room, custody) in [("open", false), ("custody", true)] {
+    let pin = hex::encode([7; 32]);
+    let span = crate::config::KeygenRoom::Pinned(L1ExecutionKind::custody_span_of(&pin).unwrap());
+    // A span is over closings, and there is none for a signature that Solana's own program checks.
+    for (execution, custody, closes) in [(L1ExecutionKind::in_room(format!("open:{pin}")), false, false), (L1ExecutionKind::in_room(format!("custody:{pin}")), true, false), (span, true, true)] {
         let dir = tempfile::tempdir().unwrap();
-        let execution = L1ExecutionKind::in_room(format!("{room}:{}", hex::encode([7; 32])));
         let made = generate_cluster_configs(&KeygenOptions {
             custody, execution, pool: false, max_seqs: 4, ticket_bits: 0, tickets: 0, relays: Some(0),
             ..KeygenOptions::new(dir.path().join("net"))
@@ -880,10 +882,11 @@ fn custody_refuses_a_leg_that_only_the_separate_claim_checker_takes() {
         let [claim @ Claim::Leg { .. }] = b.claims() else { panic!("expected one payment leg") };
         let signature = payer.sign(&wide(&claim.digest(&env.inst).unwrap())).to_bytes();
         let proofs = [Proof::Signed { desc: desc.clone(), signature }];
-        assert!(crate::l1_shown::Shown::of(&env, b.claims(), &proofs).unwrap().is_some());
-        let expected = if custody { Err(CUSTODY_CLAIM.to_owned()) } else { Ok(()) };
-        assert_eq!(env.shows(b.claims(), &proofs), expected);
-        assert_eq!(env.has_room(&mut b, 0), expected);
+        assert_eq!(crate::l1_shown::Shown::of(&env, b.claims(), &proofs).is_ok_and(|s| s.is_some()), !closes);
+        let refused = || Err(CUSTODY_CLAIM.to_owned());
+        assert_eq!(env.shows(b.claims(), &proofs), if custody { refused() } else { Ok(()) });
+        // Where a closing may take the leg in, what shows it is still to come.
+        assert_eq!(env.has_room(&mut b, 0), if custody && !closes { refused() } else { Ok(()) });
     }
 }
 

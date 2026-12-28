@@ -80,7 +80,7 @@ pub(super) fn checked(c: &Common, message: &[u8], lamports: u64) -> Result<Value
 }
 
 pub(crate) fn checked_at(env: &crate::book::Env, s: &crate::book::DeskState, message: &[u8], lamports: u64) -> Result<Value, String> {
-    if !env.proves_claims() {
+    if !env.proves_runs() {
         return Err("this network runs no Solana programs".into());
     }
     let selected = env.posted_at(&s.programs).ok_or("no Solana configuration")?;
@@ -162,7 +162,7 @@ mod span {
     use panzk_zkvm::solana_squared::step::{ProvingTape, Root, Signature};
     use serde::{Deserialize, Serialize};
 
-    use super::super::{SPAN_ROOM, prove_span, sem_vm_dir, tree_keys};
+    use super::super::{SPAN_ROOM, is_taken_in, prove_span, sem_vm_dir, taken_in, tree_keys};
     use super::*;
     use crate::book::{Assembled, DeskState, deployments::Deployments};
     use crate::config::NetworkManifest;
@@ -173,7 +173,18 @@ mod span {
     use crate::quorum_seat::Settlement;
     use crate::wire;
 
-    /// A batch of a span: its tape, and for each claim, in order, the message that ran and what it ran on.
+    /// The claims of `tape` that messages of Solana's queue left, with their places and what shows each. A closing takes in the others ([`prove_span`]).
+    fn runs_alone(tape: &ProvingTape, proofs: &[Proof]) -> Result<(Vec<usize>, ProvingTape, Vec<Proof>), String> {
+        if proofs.len() != tape.claims.len() {
+            return Err(format!("{} proofs of {} claims: something in the batch nothing shows", proofs.len(), tape.claims.len()));
+        }
+        let at: Vec<usize> = (0..proofs.len()).filter(|i| !is_taken_in(&proofs[*i])).collect();
+        let mut of = tape.clone();
+        of.claims = at.iter().map(|i| tape.claims[*i].clone()).collect();
+        Ok((at.clone(), of, at.iter().map(|i| proofs[*i].clone()).collect()))
+    }
+
+    /// A batch of a span: its tape, and for each claim, in order, the message that ran and what it ran on, or the proof that a closing takes in.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     struct Part {
         tape_hex: String,
@@ -206,6 +217,12 @@ mod span {
     }
 
     impl Part {
+        fn proofs(&self) -> Result<Vec<Proof>, String> {
+            self.runs_hex.iter().map(|p| {
+                wire::decode_claim_proof(&hex::decode(p).map_err(why)?).ok_or_else(|| "not what shows a claim".to_string())
+            }).collect()
+        }
+
         fn new(profile: Profile, genesis: &Chain, ledger: &Ledger, files: &Deployments, tape: &ProvingTape, proofs: &[Proof]) -> Result<Self, String> {
             let programs = if profile.has_pair(proofs) {
                 if ledger.root() != tape.pre { return Err("expected the initial ledger of the pair batch".into()); }
@@ -218,7 +235,8 @@ mod span {
                 Programs::refund(genesis, tape, proofs)?;
                 Vec::new()
             } else {
-                program_witness::collect(genesis, ledger, tape, proofs, |k| files.get(k).map(|p| p.elf.as_slice()))?
+                let (_, tape, proofs) = runs_alone(tape, proofs)?;
+                program_witness::collect(genesis, ledger, &tape, &proofs, |k| files.get(k).map(|p| p.elf.as_slice()))?
             };
             let runs_hex = proofs.iter().map(|p| wire::encode_claim_proof(p).map(hex::encode)).collect::<Result<_, _>>()?;
             Ok(Self {
@@ -341,9 +359,7 @@ mod span {
             if tape.inst != *inst || part.runs_hex.len() != tape.claims.len() {
                 return Err("a batch of another ledger, or a claim that nothing shows".into());
             }
-            let proofs = part.runs_hex.iter().map(|p| {
-                wire::decode_claim_proof(&hex::decode(p).map_err(why)?).ok_or_else(|| "not what shows a claim".to_string())
-            }).collect::<Result<Vec<_>, String>>()?;
+            let proofs = part.proofs()?;
             if tape.claims.iter().any(|c| matches!(c, Claim::Stuck { .. })) {
                 if !part.programs.is_empty() {
                     return Err("a posted refund cannot use deployment witnesses".into());
@@ -357,8 +373,9 @@ mod span {
                 return Ok((programs, vec![(0, run)]));
             }
             let witnesses = part.programs.iter().map(Program::decode).collect::<Result<Vec<_>, _>>()?;
-            let programs = program_witness::check(genesis, tape, &proofs, &witnesses)?;
-            let runs = tape.claims.iter().zip(&proofs).enumerate().map(|(i, (claim, p))| {
+            let (at, of, proofs) = runs_alone(tape, &proofs)?;
+            let programs = program_witness::check(genesis, &of, &proofs, &witnesses)?;
+            let runs = at.into_iter().zip(of.claims.iter().zip(&proofs)).map(|(i, (claim, p))| {
                 let Proof::Solana(p) = p else { return Err(format!("claim {i}: no execution of a program shows it")) };
                 Ok((i, shows(programs.chain(), claim, p).map_err(|e| format!("claim {i}: {e}"))?))
             }).collect::<Result<_, String>>()?;
@@ -367,10 +384,15 @@ mod span {
 
         /// The proof of one batch, with none of its claims left.
         fn child(profile: Profile, tape: &ProvingTape, part: &Part, programs: &Programs, runs: &[(usize, PostedRun)], inst: &Root, gpu: bool) -> Result<Child, String> {
-            let step = prove_span(tape, SPAN_ROOM, &[], gpu)?;
+            // The closings go first. What they leave are the runs, in their order.
+            let proofs = part.proofs()?;
+            let shown: Vec<(usize, &Proof)> = taken_in(&proofs).collect();
+            let step = prove_span(tape, SPAN_ROOM, &shown, gpu)?;
             if runs.is_empty() {
                 return Ok(step);
             }
+            let claims: Vec<Claim> = runs.iter().map(|(i, _)| tape.claims.get(*i).cloned().ok_or("a run of no claim")).collect::<Result<_, _>>()?;
+            let runs: Vec<(usize, PostedRun)> = runs.iter().enumerate().map(|(i, (_, r))| (i, r.clone())).collect();
             // These proofs hide nothing: the seed is of what they prove, so that a prover that lost them makes the same again.
             let of = blake3::hash(part.tape_hex.as_bytes());
             let mut n = 0u64;
@@ -378,7 +400,7 @@ mod span {
                 n += 1;
                 *blake3::Hasher::new_derive_key("solana-squared-node execution proof seed v1").update(of.as_bytes()).update(&n.to_le_bytes()).finalize().as_bytes()
             };
-            let child = profile.close(&*tree_keys()?, programs, inst, &tape.claims, step, runs, entropy)?;
+            let child = profile.close(&*tree_keys()?, programs, inst, &claims, step, &runs, entropy)?;
             child.holds()?;
             Ok(child)
         }

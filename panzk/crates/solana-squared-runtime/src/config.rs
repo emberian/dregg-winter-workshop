@@ -168,9 +168,9 @@ impl L1ExecutionKind {
         decode_hex_exact::<32>("execution.tree", tree).map(|b| Some(dsig_solana_wire::claim_run::dg(&b)))
     }
 
-    /// A program proof needs the recursive root and its registered tree.
+    /// Whether the proof that the vault takes can have the proofs of a batch's claims in it: a root's, and that of a custody span, are over closings under the keys that `tree` names.
     pub fn program_calls(&self) -> bool {
-        matches!(self, Self::L1ZkProof { root: Some(_), tree: Some(_), .. })
+        matches!(self, Self::L1ZkProof { root: Some(_), tree: Some(_), .. }) || self.custody_span()
     }
 
     /// Whether a batch may settle here by its closing, with no root over it.

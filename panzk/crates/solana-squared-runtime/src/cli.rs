@@ -2083,7 +2083,7 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_p
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
     let mut pool = has_pool.then_some(pool);
     // A pool whose orders a batch's proof takes in, where the vault takes roots: L1 has no other way to know of them.
-    if let Some(p) = &mut pool && manifest.execution.takes_roots() {
+    if let Some(p) = &mut pool && manifest.execution.program_calls() {
         let shape = crate::core::proved_pool_shape()?.digest();
         let of = |n: u64| n / PROVED_PART;
         p.proved = Some(ProvedPoolConfig { address_hex: hex::encode(PROVED_POOL), shape_hex: hex::encode(crate::book::address_of(&shape)), lamports: of(p.pool_lamports), tokens: of(p.pool_tokens) });
@@ -2235,14 +2235,14 @@ fn generate_profile(o: &KeygenOptions, rich: bool, defer_flow: bool, directory_p
     manifest.genesis_markets = markets;
     // Check the completed manifest against the namespace and vault, as a node will at startup.
     manifest.step_chain()?;
+    if (derived.is_some() || manifest.execution.custody_span()) && manifest.execution.program_calls() {
+        let pc = crate::book::ProvenContractEnv::load(&crate::book::statements_dir())
+            .map_err(|e| format!("provenContracts/provenTreasuries pins: {e}"))?;
+        manifest.contract_shapes_hex = Some(crate::book::ProvenContractEnv::encode_shapes(&pc.shapes));
+        manifest.contract_ratchet_hex = Some(crate::book::ProvenContractEnv::encode_statement(&pc.statement));
+    }
     if let Some(keys) = derived {
         keys.write(&dir)?;
-        if manifest.execution.program_calls() {
-            let pc = crate::book::ProvenContractEnv::load(&crate::book::statements_dir())
-                .map_err(|e| format!("provenContracts/provenTreasuries pins: {e}"))?;
-            manifest.contract_shapes_hex = Some(crate::book::ProvenContractEnv::encode_shapes(&pc.shapes));
-            manifest.contract_ratchet_hex = Some(crate::book::ProvenContractEnv::encode_statement(&pc.statement));
-        }
     }
     // The members' keys that sealed entries of L1's queue are sealed to in the first epoch. The vault is opened with their hash, and hands over to the next epoch's with each committee.
     let mut epoch_key_hash = [0; 32];

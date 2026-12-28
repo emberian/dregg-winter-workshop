@@ -494,7 +494,7 @@ impl Env {
         }
         m.takes_agents()?;
         (world.agents.shape, world.agents.brain_shape) = (m.agent_shape()?, m.agent_brain_shape()?);
-        if world.market.is_some() && !m.execution.takes_roots() {
+        if world.market.is_some() && !m.execution.program_calls() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
         }
         let has = |p: &Path| p.join(STATEMENTS[0]).is_file();
@@ -576,9 +576,9 @@ impl Env {
                 crate::l1::room_name(room).to_owned()
             },
             room: match &m.execution {
-                // A posted call is proved by prove_child. Only the recursive open room
-                // includes its credit and account writes. Keep the standalone key unchanged.
-                _ if posted_deployments => {
+                // Every batch of a span is proved by prove_child. Only the recursive open room
+                // includes the credit and account writes of a posted call. Keep the standalone key unchanged.
+                _ if m.execution.custody_span() => {
                     let room = panzk_zkvm::solana_squared::step::fold::room(crate::core::SPAN_ROOM).ok_or("missing recursive room")?;
                     Some(room.counts().map_err(why)?)
                 }
@@ -678,7 +678,7 @@ impl Env {
     /// Whether an order `a` leaves legs that somebody can show whoever settles this network's batches. It is asked of an order that everybody sees and of one that an envelope held.
     fn trades_here(&self, a: &MempoolAction) -> Result<(), String> {
         match a {
-            MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.custody_room => Err(CUSTODY_CLAIM.into()),
+            MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.closes_nothing() => Err(CUSTODY_CLAIM.into()),
             // It is cleared inside the batch ([`Draft::pay_flow`]), where nothing asks [`Self::shows`] any more, so it is refused before it is taken.
             MempoolAction::FlowCurveOrder { .. } if self.claimless && self.pool.as_ref().is_some_and(|p| !p.shielded.on_l1()) => Err(NOTES_UNSHOWN.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.claimless && !self.proved => Err(CLAIMLESS.into()),
@@ -738,9 +738,23 @@ impl Env {
         self.solana.is_some() && !self.proved
     }
 
-    /// A refund has its own execution proof. The sequencer retries shorter
+    /// Whether the vault's proof is of the step book's run alone, so that no batch may leave a claim. That of a custody span is over the closings of its batches.
+    pub(crate) fn closes_nothing(&self) -> bool {
+        self.custody_room && self.below.is_none()
+    }
+
+    /// Whether `claim` is of a message that Solana's queue brought, which the prover runs again.
+    pub(crate) fn is_posted(&self, claim: &Claim) -> bool {
+        self.proves_runs && matches!(claim, Claim::Evidence { items, .. } if items.first() == Some(&EvItem::Posted))
+    }
+
+    /// Whether the proof of this custody vault leaves none of `claims`: Solana is shown none. `proofs` has what shows each, `None` where only the maker of the batch has
+    /// that yet. An account of private notes is never such a one. A refund has its own execution proof. The sequencer retries shorter
     /// inbox prefixes when another execution would share this batch.
-    fn custody_claims(&self, claims: &[Claim]) -> Result<(), String> {
+    fn custody_claims(&self, claims: &[Claim], proofs: &[Option<&Proof>]) -> Result<(), String> {
+        if !self.custody_room {
+            return Ok(());
+        }
         if self.execution_profile.paired() && claims.len() > 1 {
             return Err("the paired rehearsal needs a separate batch for each execution".into());
         }
@@ -749,13 +763,24 @@ impl Env {
         {
             return Ok(());
         }
-        let proved = |c: &Claim| self.proves_runs && matches!(c, Claim::Evidence { items, .. } if items.first() == Some(&EvItem::Posted));
-        if self.custody_room && !claims.iter().all(proved) { Err(CUSTODY_CLAIM.into()) } else { Ok(()) }
+        let notes = self.pool.as_ref().map(|p| p.notes);
+        let closed = |(i, c): (usize, &Claim)| {
+            self.is_posted(c) || self.below.is_some() && match proofs.get(i).copied().flatten() {
+                Some(p) => crate::core::is_taken_in(p),
+                None => matches!(c, Claim::Leg { key, .. } if Some(*key) != notes),
+            }
+        };
+        if claims.iter().enumerate().all(closed) { Ok(()) } else { Err(CUSTODY_CLAIM.into()) }
+    }
+
+    /// Whether the ledger runs the messages of Solana's queue, each with a proof.
+    pub(crate) fn proves_runs(&self) -> bool {
+        self.proves_runs
     }
 
     /// Whether all claims of this ledger's batches are inside its last proof, which leaves L1 none to be shown.
     pub(crate) fn proves_claims(&self) -> bool {
-        self.proves_runs
+        self.custody_room && !self.closes_nothing()
     }
 
     /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
@@ -766,7 +791,7 @@ impl Env {
         if !self.proved {
             return Err(CLAIMLESS.into());
         }
-        self.custody_claims(claims)?;
+        self.custody_claims(claims, &proofs.iter().map(Some).collect::<Vec<_>>())?;
         let shown = crate::l1_shown::Shown::and_over(self, claims, proofs).map_err(|e| format!("L1 cannot be shown it: {e}"))?;
         if shown.is_none_or(|s| s.1 == 0) {
             return Ok(());
@@ -897,6 +922,7 @@ impl Env {
 
     /// The extra blocks are unreferenced advice. Each adds four arena words.
     pub(crate) fn has_room(&self, batch: &mut Batch, beside: usize) -> Result<(), String> {
+        self.custody_claims(batch.claims(), &[])?;
         self.measure(batch, beside, plan::Stage::Raw).map(drop).map_err(plan::Refusal::message)
     }
 
@@ -4415,7 +4441,7 @@ impl Work {
                 Ok(json!({ "prize": dec(gain.unsigned_abs()) }))
             }
             MempoolAction::KernelBountyCreate { terms_hex, slbc_hex, slrn_hex } => {
-                if env.proved && env.custody_room {
+                if env.proved && env.closes_nothing() {
                     return Err("a proved kernel bounty requires a recursive proof vault".into());
                 }
                 let raw = unhex("a kernel contract's terms", terms_hex)?;
@@ -4448,7 +4474,7 @@ impl Work {
                 let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
                 let bound = self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t));
                 if bound {
-                    if !env.proved || env.custody_room {
+                    if !env.proved || env.closes_nothing() {
                         return Err("a proved kernel bounty requires a recursive proof vault".into());
                     }
                     let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
@@ -4489,7 +4515,7 @@ impl Work {
                 let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
                 let bound = self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t));
                 if bound {
-                    if !env.proved || env.custody_room {
+                    if !env.proved || env.closes_nothing() {
                         return Err("a proved kernel bounty requires a recursive proof vault".into());
                     }
                     let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
@@ -5051,7 +5077,7 @@ impl Work {
             let (theirs, proof, _) = self.kernel_contract(address, action, salt, KernelPayout::Above, Some(signature))?;
             return self.run(&Transaction { salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof]);
         }
-        if !env.proved || env.custody_room {
+        if !env.proved || env.closes_nothing() {
             return Err("a proved kernel bounty requires a recursive proof vault".into());
         }
         use panzk_zkvm::solana_squared::bounty::port::{Entry, signer_home};
@@ -5680,7 +5706,7 @@ impl Draft {
                 goes_on = tried(env, &mut w, |env, w| w.resolve(env)).is_ok();
             }
             goes_on |= env.markets.as_ref().zip(w.state.markets.as_ref()).is_some_and(|(e, m)| m.waits(e, w.slot()));
-        } else if env.proved && !env.custody_room && crate::claims::finality::waits(&w) {
+        } else if env.proved && !env.closes_nothing() && crate::claims::finality::waits(&w) {
             if w.isolated(|then| crate::claims::finality::due(then, env)).is_ok_and(|b| b) {
                 goes_on = tried(env, &mut w, |env, w| crate::claims::finality::due(w, env)).is_ok();
             }
@@ -6886,7 +6912,7 @@ fn tried_with<R, T: Clone>(
             let ([pending], [claim], [None]) = (alone.finality.as_slice(), alone.batch.claims(), alone.proofs.as_slice()) else {
                 return Err("unexpected claims alongside a finality action".into());
             };
-            env.custody_claims(alone.batch.claims())?;
+            env.custody_claims(alone.batch.claims(), &[])?;
             env.code_below()?;
             if !env.proved || !alone.recursive || !pending.matches(0, claim) {
                 return Err("a finality proof for another action".into());
@@ -6899,7 +6925,7 @@ fn tried_with<R, T: Clone>(
         // checked their room bounds; any companion leg (e.g. sponsor's Signed
         // leg in KernelBountyFund) is checked by env.shows + all_shown here.
         if !alone.kernel_bounty.is_empty() {
-            env.custody_claims(alone.batch.claims())?;
+            env.custody_claims(alone.batch.claims(), &alone.shown())?;
             env.code_below()?;
             if !env.proved || !alone.recursive {
                 return Err("a kernel bounty proof for another action".into());
@@ -7296,8 +7322,6 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None, &Idle::default()));
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
-    // Include claims introduced outside an individual action trial before the seats see a header.
-    env.custody_claims(made.batch.claims())?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
@@ -7788,6 +7812,8 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     }
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
+    // Include claims introduced outside an individual action trial before the seats see a header.
+    env.custody_claims(&tape.claims, &proofs.iter().map(Option::as_ref).collect::<Vec<_>>())?;
     let proofs = finish_proofs(prove, env.venues, recursive, &mut tape, proofs)?;
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
