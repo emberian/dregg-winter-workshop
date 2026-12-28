@@ -78,10 +78,13 @@ fn campaign(members: u32, batches: u64) {
     let mut roles = BTreeMap::new();
     let (mut request, mut receipt, mut state) = (0, 0, 0);
     let start = Instant::now();
-    assert_eq!(n.still().0, 0);
+    // The setup of the directory of names is a batch of its own, before any of these.
+    let first = n.still().0;
+    assert!(first <= 1, "{first} batches of a network that nobody used");
+    let batches = first + batches;
     sample(&n, &mut roles);
     let mut last = None;
-    for seq in 0..batches {
+    for seq in first..batches {
         if seq >= WINDOW {
             until("room for the next batch", || (n.see().seq > seq - WINDOW).then_some(()));
         }
@@ -102,7 +105,7 @@ fn campaign(members: u32, batches: u64) {
         sample(&n, &mut roles);
         let progress = exchange(&format!("{}/state", n.gateway), None, 2 * MIB, &mut state);
         let observed = num(&progress["batches"]);
-        if seq < 3 || (seq + 1) % 25 == 0 {
+        if seq < first + 3 || (seq + 1) % 25 == 0 {
             println!("{members} seats: submitted {}, settled {}, gateway {observed}, elapsed {:.1?}", seq + 1, n.see().seq, start.elapsed());
         }
     }
