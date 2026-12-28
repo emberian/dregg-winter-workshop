@@ -31,7 +31,7 @@ private theorem inner_sponge {mem : Heap} {sp : SpongeRel} {r : SRec} (hp : IsPe
     obtain ⟨src, hm, hi, hc, rs, ret, _, st, hf, env⟩ := runs
     have hmem : spongeSrc ∈ book.srcs := List.mem_cons_of_mem _ (List.mem_cons_self ..)
     have he := uniqueRegionIds_eq_of_bv hu src hm spongeSrc hmem
-      (by rw [hi, hr, spongeSrc, PublicHttps.regionC_id])
+      (by rw [hi, hr, show spongeSrc.regionId = 1 from rfl])
     subst src
     rw [← ret]
     refine sponge_region hp K rfl mem r.arg0 r.arg1 r.fuelIn r.carry rs hc (st.trans ok) ?_
