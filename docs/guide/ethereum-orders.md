@@ -19,6 +19,18 @@ For an ERC-20 order the recipient calls `NamedCrosschainInvoice::issue_token` wi
 
 The companion token escrow and the delivery contract of the way back are Solidity implementations. The Lean theorem below covers the native escrow. The integration test uses a six-decimal test token. Check the actual asset, proxy and transfer behavior before choosing a token.
 
+## Check a private note in the receiving wallet
+
+On a proof network, open **Private bridge desk**, select **Pay @handle or @org/pay** as the destination and choose **Build a bridge invoice**. Use your own public `@handle` and **New preview**. Enter the agreed route, billing pin, maker, refund address, amount, landing fee and source expiry. Compare the directory owner, payment address digest, net SOL and fee with your agreement. Choose **Save my note request**. Only a wallet that can open the note can save it. The request stays encrypted in this browser.
+
+The preview sends nothing. Obtain the separate billing signature and verify the deployment independently before funding. The private solver request contains the opening and discovery record. Keep it private and copy it before closing the preview if you need it for the solver.
+
+After reopening the same wallet, return to the drawer and expand **Check saved note**. Enter your independently trusted Solana RPC for the pinned network and the batch number the solver reported for `LandNote`. Choose **Check note credit**. The node sees which box you check. This requires a direct connection.
+
+A verified credit means this wallet can open the exact native note from the first use of the box. The check requires the original handle, owner, record version, payment key and notes account. It checks both legs and the fee against the batch and opens the box under the finalized vault. A reused box, changed directory entry, missing record or unavailable history leaves the check inconclusive. Check promptly. The V3 reader follows up to 128 later headers and the earlier vault format keeps a limited digest history.
+
+The source expiry applies to the order. A later note check cannot establish when or whether an escrow was funded, filled or settled. The credit also says nothing about whether the note has since been spent.
+
 ## The escrow
 
 `dreggference/lean/Dreggference/Evm/OrderEscrow.lean` is the contract, compiled to EVM bytecode from Lean. `escrow_outcome` is about those bytes: a call that ends well funds a new order with its amount, or closes a funded one and pays once, by a record that its gate knows.
