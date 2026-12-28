@@ -456,6 +456,10 @@ fn certified_rows<'a>(anchor: &Handoff, seq: u64, prev: &[u8; 50], trail: &[u8; 
 #[derive(Default)]
 pub struct Recovered {
     pub ledger: Ledger,
+    /// How many certified batches were replayed to reach the frozen state. It is the least number that
+    /// does. A later batch can leave the same state and inbox, and the vault does not say which one it
+    /// settled last, so this suffices to leave by and is not the vault's history.
+    pub batches: u64,
     pub below: Below,
     pub held: BTreeMap<[u8; 32], Held>,
     /// The files of the programs that were deployed on the ledger, by address.
@@ -952,8 +956,18 @@ async fn fetch(
     Ok((h, rows.finish().map_err(|e| format!("batch {seq}: {e:?}"))?))
 }
 
-/// L1 counts settlements from one. Headers count from zero. No post-freeze
-/// certificate can advance this loop, even if all peers offer one.
+/// The least and the most batches that the vault's settlements can cover. A custody vault counts
+/// settlements, and each is of one batch or of several of one epoch, whose committee signs it. Any
+/// other vault counts batches.
+fn covered(m: &NetworkManifest, settlements: u64) -> std::ops::RangeInclusive<u64> {
+    let shares = m.vault_shares();
+    let each = if m.custody.is_some() { shares.first.max(shares.each) } else { 1 };
+    settlements..=settlements.saturating_mul(each)
+}
+
+/// Replay certified batches from genesis to the first that leaves the frozen state and inbox, and ask
+/// for none after it. The vault's own count is of settlements ([`covered`]), so it only bounds how many
+/// batches that takes. A certificate from after the freeze advances nothing.
 pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1VaultSnapshot, peers: &[String]) -> Result<Recovered, String> {
     if !vault.frozen {
         return Err("the vault has not frozen".into());
@@ -976,7 +990,17 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
         .build()
         .map_err(|e| e.to_string())?;
     let (mut trail, mut inbox_chain) = ([0; 32], [0; 32]);
-    for seq in 0..vault.seq {
+    let covered = covered(m, vault.seq);
+    let frozen = |l: &Ledger| l.commitment().as_slice() == vault.state && l.inbox == vault.inbox;
+    while state.batches < *covered.start() || !frozen(&state.ledger) {
+        let seq = state.batches;
+        // What was taken from the inbox stays taken, so past the vault's count no batch leaves its state.
+        if state.ledger.inbox > vault.inbox {
+            return Err(format!("recovered ledger differs from the frozen vault: {seq} batches take more from the inbox than it settled"));
+        }
+        if seq >= *covered.end() {
+            return Err(format!("recovered ledger differs from the frozen vault after {seq} batches, the most that {} settlements cover", vault.seq));
+        }
         let (h, data) = runtime.block_on(fetch(
             &client,
             peers,
@@ -985,7 +1009,7 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
             seq,
             &state.ledger.commitment(),
             &trail,
-        ))?;
+        )).map_err(|e| format!("the frozen state is not reached: {e}"))?;
         let (deposits, exits) = flows_of(&data).ok_or("invalid recovered crossings")?;
         let images = accounts_of(&data).ok_or("invalid recovered account images")?;
         let at = Place {
@@ -1027,9 +1051,7 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
         state.held.extend(images);
         state.held.retain(|k, h| state.ledger.data_of(&key_of(k)) == Some(h.digest()));
         (trail, inbox_chain) = (h.leaves(&HostKeccak256), h.inbox_chain);
-    }
-    if state.ledger.commitment().as_slice() != vault.state || state.ledger.inbox != vault.inbox {
-        return Err("recovered ledger differs from the frozen vault".into());
+        state.batches += 1;
     }
     if let Some(tree) = m.execution.tree()? {
         Kept::hold(&state.below, &state.ledger, &Code { tree })?;

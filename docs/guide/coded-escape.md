@@ -25,9 +25,13 @@ contains the 32-byte money owner's key, the 32-byte guard and the raw
 authorize the withdrawal. In the browser, **Frozen exit** (`#/you/escape`) takes out SOL, bridged tokens, private notes and payment links with one light client left. With every node off it does so from `exit.ssq`, the file that a [follower](following.md) leaves in its directory when the vault freezes, or when it is started again after that.
 
 The client checks handovers and stake signatures from the pinned committee,
-reconstructs each batch from zero up to the frozen batch count exclusive,
-and replays the step tape against each header. It checks both the final root
-and the number of inbox entries consumed on L1. A note or order also needs
+reconstructs the batches from zero on, and replays the step tape against each
+header. It stops at the first batch that leaves the frozen root and the number
+of inbox entries consumed on L1. The vault counts settlements, and one can be
+of several batches, so its count only says that there were at least as many
+batches. If a later batch left the same root and inbox, the vault does not say
+which of them it settled last. The recovered state is enough to leave by, and
+is no proof of the vault's history. A note or order also needs
 the account's matching history. The `SSQEXIT2` blocks carry what each batch
 changed: additions to the note history, encrypted records, the roots that came
 and went, the reserve, changed pending clearings and what was done in the
