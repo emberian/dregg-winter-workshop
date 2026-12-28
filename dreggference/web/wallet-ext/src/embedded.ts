@@ -15,6 +15,7 @@ import { button, draw, el } from "./ui.ts";
 
 import { type BlindEvaluation, type Network, type PageRequest, type Store } from "./wallet.ts";
 import { encode } from "./wire.ts";
+import { dropOrders, isOrder, keepOrder, readOrder } from "./order-store.ts";
 
 const PREFIX = "solana2-cipherclerk/2/";
 
@@ -134,8 +135,8 @@ export function prepareEmbedded(options: Options): () => Installed {
         switch (method) {
           case "historyGet": return JSON.parse(localStorage.getItem(String(arg)) ?? "null") ?? undefined;
           case "historySet": return localStorage.setItem(String(arg), JSON.stringify(details));
-          case "get": return JSON.parse(localStorage.getItem(PREFIX + String(arg)) ?? "null") ?? undefined;
-          case "set": return localStorage.setItem(PREFIX + String(arg), JSON.stringify(details));
+          case "get": if (isOrder(String(arg))) return readOrder(PREFIX + String(arg)); return JSON.parse(localStorage.getItem(PREFIX + String(arg)) ?? "null") ?? undefined;
+          case "set": if (isOrder(String(arg))) return keepOrder(PREFIX + String(arg), details); return localStorage.setItem(PREFIX + String(arg), JSON.stringify(details));
           case "assert": return signAssertion(arg as Uint8Array<ArrayBuffer>, details as Uint8Array<ArrayBuffer>);
           case "blindRequest": {
             const evaluate = evaluations.get(String(arg));
@@ -266,6 +267,7 @@ export function prepareEmbedded(options: Options): () => Installed {
       if (stop) stop(); else { generation++; dismiss?.(); }
       made = undefined;
       for (const k of Object.keys(localStorage)) if (k.startsWith(PREFIX) && k !== PREFIX + "signed" && k !== PREFIX + "oneTime") localStorage.removeItem(k);
+      await dropOrders();
     },
   };
   const credentials: CredentialProver = {

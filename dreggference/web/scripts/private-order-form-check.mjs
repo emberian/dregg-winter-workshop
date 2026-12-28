@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // After each batch the page counts private orders as unavailable until its light client has the batch too. The form of a private order stays through that,
 // with what was typed and with what came of an order that was under way; it sends nothing meanwhile. An offer whose wait ran out says that it is being sent at once, and why not.
+import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "vite";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
@@ -90,4 +91,37 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
   });
   for (const why of passed) t.diagnostic(why);
   if (errors.length) throw errors[0];
+});
+
+test("the wallet in the page keeps several signed orders, which `localStorage` does not hold", async t => {
+  const server = await createServer({ optimizeDeps: { include: ["@wallet-standard/core"] }, server: { port: 0, strictPort: false, host: "127.0.0.1", hmr: false } });
+  t.after(() => server.close());
+  await server.listen();
+  const origin = "http://127.0.0.1:" + server.httpServer.address().port, browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext(), page = await context.newPage();
+  await context.route(origin + "/test", route => route.fulfill({ contentType: "text/html", body: "<main></main>" }));
+  await page.goto(origin + "/test");
+  const at = "/wallet-ext/src/order-store.ts", old = "solana2-cipherclerk/2/pending-flow/old";
+  const kept = await page.evaluate(async ([at, old]) => {
+    const { isOrder, keepOrder, readOrder } = await import(at), order = n => ({ iv: "iv" + n, ciphertext: String(n).repeat(3_200_000) });
+    let full = false;
+    try { for (const n of [1, 2]) localStorage.setItem("probe" + n, JSON.stringify(order(n))); } catch { full = true; }
+    localStorage.clear();
+    localStorage.setItem(old, JSON.stringify(order(9)));
+    const before = (await readOrder(old)).iv;
+    await keepOrder(old, order(8));
+    for (const n of [1, 2, 3]) await keepOrder("solana2-cipherclerk/2/pending-flow/" + n, order(n));
+    return { full, before, left: Object.keys(localStorage), routes: [isOrder("pending-flow/1"), isOrder("activity"), isOrder("vault"), isOrder("flow-receipts/1")] };
+  }, [at, old]);
+  assert.deepEqual(kept, { full: true, before: "iv9", left: [], routes: [true, false, false, false] });
+  // Another page of the site reads what this one kept, and nothing once the wallet is removed.
+  const next = await context.newPage();
+  await next.goto(origin + "/test");
+  assert.deepEqual(await next.evaluate(async ([at, old]) => {
+    const { dropOrders, readOrder } = await import(at), all = [old, ...[1, 2, 3].map(n => "solana2-cipherclerk/2/pending-flow/" + n)];
+    const there = await Promise.all(all.map(async k => { const v = await readOrder(k); return [v.iv, v.ciphertext.length]; }));
+    await dropOrders();
+    return { there, after: await Promise.all(all.map(k => readOrder(k))).then(l => l.every(v => v === undefined)) };
+  }, [at, old]), { there: [["iv8", 3_200_000], ["iv1", 3_200_000], ["iv2", 3_200_000], ["iv3", 3_200_000]], after: true });
 });
