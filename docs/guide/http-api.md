@@ -180,6 +180,22 @@ and can lose entries during a restart. Check the certified notes and
 nullifiers and the L1 vault before counting payouts. A pending owner
 collection, full refund and renewed unspent input are different outcomes.
 
+An included result with `waits: false` and `met: false` can carry one of
+two additional flags. With `rolledBack: true`, the sum opened and the
+clearing rolled back. With `withdrawn: true`, a verified renewal took
+the input before the order entered a sum. Neither flag establishes a
+payout or tells you that the original input is still available. Check
+the certified history and your replacement note before acting.
+
+For `POST /renew`, a front that refuses admission before forwarding
+can return HTTP 429 with exactly `error`, `renewal: "notForwarded"`
+and `retryAfter` in seconds. Keep the original proof and output records.
+Wait at least that long before sending the same bytes to the same
+front. The native client accepts a delay of 1 to 3,600 seconds. It keeps
+checking for the expected replacement in the meantime. If the response
+is lost, forwarded, or lacks the marker, check the original renewal
+against the wallet and ledger. Do not sign another spend on that basis.
+
 | Request | Front | |
 |---|---|---|
 | `POST /focil` | no | Send a signed public action to a committee member. The response names its digest and the first batch and slot for which the member lists it. Where one sequencer makes the batches, a fresh proposal must execute a valid demand unless higher-ranked work excludes it. Where there are several producers, each takes into its next batch what it has heard of, and no vote hangs on it. |
@@ -188,11 +204,11 @@ collection, full refund and renewed unspent input are different outcomes.
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
 | `GET`, `POST /pay/<account>/<lamports>` | yes | A transaction request of [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md): a wallet that scans `solana:https://<host>/node/pay/…` posts `{account}` and has the deposit to sign, in base 64. The faucet's process answers it, and `GET /faucet` says `pay` where it does |
 | `POST /swap/status` | yes | Read the [order response](#following-an-encrypted-order) with the exact receipt. No spend or keeper opening is sent. |
-| `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer is `{pendingSelfSettle: true, escrowCm, clearing_tick, price, size, k_buy, k_sell}`: its owner settles it by `POST /flow-settle`, whenever it likes. `{waits: false, met: false}`: the sum was opened and the venue did not pay for the grains that were left over. Its note is not spent. No note is in [two opened sums](consensus.md#what-a-sum-of-orders-tells), so an order of it is refused until `POST /renew` has made a new note of it: `again` says so, and `openedNotes` of `GET /state` has the nullifiers of all such notes. An error with `in a sum that was opened` says the same of an order whose sum was sealed and not opened in time, and the order that waited beside it has `shut` in the `window` of `/state`. With many producers, whoever takes the order passes it to all the others, for any of them may make the next batch. What opens it (`keeperCap`) is dropped first, except where Solana follows every leg of the private account and a keeper pays the orders |
+| `POST /swap` | yes | An encrypted order for the shielded pool. The committee opens the sum of a batch's orders and never one of them, so an order waits until there is another: `{waits: true, until, met: false}`. When its batch clears the answer is `{pendingSelfSettle: true, escrowCm, clearing_tick, price, size, k_buy, k_sell}`: its owner settles it by `POST /flow-settle`, whenever it likes. `{waits: false, met: false}` reports no trade. See the rollback and withdrawal flags above. No note is in [two opened sums](consensus.md#what-a-sum-of-orders-tells), so an order of it is refused until `POST /renew` has made a new note of it: `again` says so, and `openedNotes` of `GET /state` has the nullifiers of all such notes. An error with `in a sum that was opened` says the same of an order whose sum was sealed and not opened in time, and the order that waited beside it has `shut` in the `window` of `/state`. With many producers, whoever takes the order passes it to all the others, for any of them may make the next batch. What opens it (`keeperCap`) is dropped first, except where Solana follows every leg of the private account and a keeper pays the orders |
 | `POST /exit` | yes | A shielded exit to Solana |
 | `POST /swap/keeper` | yes | Optional on a deferred network. The receiving node keeps the `keeperCap` opening, forwards the rest as `/swap` and submits the payout later. This discloses the terms. For owner collection send `/swap` without the opening. |
 | `POST /flow-settle` | yes | Collect an escrow in `pendingFlowSettles` with `{escrowCm, moneyRecord, goodsRecord, proof}`. Answers `{money, goods}` when the batch is certified. |
-| `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
+| `POST /renew` | yes | Move a shielded note into a replacement for its owner and take back a pending offer. Send `spend`, the replacement record `kept`, and the zero-value record `rest`. All three are required. See the pre-admission refusal rule above. |
 | `POST /consolidate` | yes | Refused where the vault checks proofs itself. Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. |
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
