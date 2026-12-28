@@ -2844,7 +2844,10 @@ impl HttpRpc {
             let mut most = 5;
             let why = match request.send_json(&body) {
                 Ok(r) => {
-                    let mut reply: Value = r.into_json().map_err(|e| format!("{method}: not a JSON reply: {e}"))?;
+                    // Read whole first: a parser on the stream takes it a byte at a time, and every node asks this many times a second.
+                    let mut b = Vec::new();
+                    std::io::Read::read_to_end(&mut r.into_reader(), &mut b).map_err(|e| format!("{method}: {e}"))?;
+                    let mut reply: Value = serde_json::from_slice(&b).map_err(|e| format!("{method}: not a JSON reply: {e}"))?;
                     if let Some(e) = reply.get("error").filter(|e| !e.is_null()) {
                         let text = e["message"].as_str().map_or_else(|| e.to_string(), str::to_owned);
                         // A Solana from before the transactions of 4,096 bytes says only that one is too large.

@@ -307,7 +307,7 @@ pub(crate) fn show_studio(
         ),
         CollectionMove::Transfer(_) => (3u8, &env.descs.move_desc),
     };
-    let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+    let shapes = env.descs.shape_digests;
     let work = cand
         .studio_work(shapes, guest_idx, guest, pending.streams.clone())
         .map_err(|e| format!("bound Studio work: {e:?}"))?;

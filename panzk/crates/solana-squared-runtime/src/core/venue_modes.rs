@@ -229,11 +229,10 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     let b = &env.bound_names;
     if {
         let d = &b.descs;
+        // The keys are the digests of the drawings and the move that were loaded with them.
         d.studio_keys.pin() == b.pins.studio
-            && b.key.shapes.get(4) == Some(&d.shapes[4].digest())
-            && b.key.shapes.get(5) == Some(&d.shapes[5].digest())
-            && d.studio_keys.0[3] == d.move_desc.digest()
-            && d.drawings.iter().enumerate().all(|(i, desc)| d.studio_keys.0[i] == desc.digest())
+            && b.key.shapes.get(4) == Some(&d.shape_digests[4])
+            && b.key.shapes.get(5) == Some(&d.shape_digests[5])
             && d.studio_keys.0.iter().all(|p| *p != [0; 4])
     } {
         add("studio", address_of(&crate::names::account()), programs);

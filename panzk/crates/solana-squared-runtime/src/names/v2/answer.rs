@@ -96,7 +96,7 @@ pub fn open(
     }
     let cert = certificate(&registration, &registration_message(names.here(), &raw), &signature, attestation.as_deref())?;
     let judge = od::NotarylessJudge::with_lease_and_roster(env.home, env.lease, state.receipt_roster()?);
-    let mut answer = Answer::decoded(before, env.pins, env.descs.cred_desc.digest(), &judge, last, &registration, &cert).map_err(err)?;
+    let mut answer = Answer::decoded(before, env.pins, env.descs.cred_digest, &judge, last, &registration, &cert).map_err(err)?;
     answer.meta.mail_root = advance(prior, std::slice::from_ref(last));
     answer.frame.directory = Frame::directory_leaf(&answer.directory, answer.meta.commitment());
     Ok(Opened { id, answer, operation: payload, record: raw, registration, certificate: cert })

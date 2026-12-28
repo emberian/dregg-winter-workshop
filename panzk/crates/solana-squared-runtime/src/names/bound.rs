@@ -28,9 +28,12 @@ use panzk_zkvm::solana_squared::evidence::Proof;
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::core::installed;
 
-/// The verifiers of the account's six shapes, and of the proofs that those check in turn.
+/// The verifiers of the account's six shapes, and of the proofs that those check in turn. Nothing changes them once they are loaded, and their digests are made then: a digest reads the whole
+/// verifier, and `GET /state` and every edit ask for some.
 pub(crate) struct BoundDescriptors {
     pub shapes: [Descriptor; BOUND_SHAPE_NAMES.len()],
+    pub shape_digests: [Root; BOUND_SHAPE_NAMES.len()],
+    pub cred_digest: Root,
     pub edit_desc: Descriptor,
     pub gate_desc: Descriptor,
     pub cred_desc: Descriptor,
@@ -73,6 +76,8 @@ impl BoundDescriptors {
             drawings[0].digest(), drawings[1].digest(), drawings[2].digest(), move_desc.digest(),
         ]);
         let loaded = Arc::new(Self {
+            shape_digests: shapes.each_ref().map(|d| d.digest()),
+            cred_digest: cred_desc.digest(),
             shapes,
             edit_desc,
             gate_desc,
@@ -246,7 +251,7 @@ impl BoundDirectoryEnv {
             "config": hex32(&frame.config),
             "authority": hex32(&self.pins.authority),
             "dirAuthority": hex32(&self.dir_authority),
-            "credShape": hex32(&self.descs.cred_desc.digest()),
+            "credShape": hex32(&self.descs.cred_digest),
             "editPin": hex32(&self.pins.edit),
             "gatePin": hex32(&self.pins.gate),
             "studioPin": hex32(&self.pins.studio),
@@ -354,7 +359,7 @@ pub(crate) fn prepare_edit(
         let exec = execute_edit_child(
             env.pins,
             env.dir_authority,
-            env.descs.cred_desc.digest(),
+            env.descs.cred_digest,
             binding,
             before_frame,
             after_frame,
@@ -403,7 +408,7 @@ pub(crate) fn show_pending_edit(
     let (child_pre, child_post, child_arena) = build_edit_child_arena(
         env.pins,
         env.dir_authority,
-        env.descs.cred_desc.digest(),
+        env.descs.cred_digest,
         pending.binding,
         pending.before_frame,
         pending.after_frame,
@@ -413,7 +418,7 @@ pub(crate) fn show_pending_edit(
         &pending.witness,
     )
     .map_err(|e| format!("build directory_edit_child arena: {e:?}"))?;
-    let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+    let shapes = env.descs.shape_digests;
     let work = cand
         .edit_work(shapes, &env.descs.edit_desc, child_pre, child_post, child_arena)
         .map_err(|e| format!("bound directory_edit work: {e:?}"))?;
@@ -470,7 +475,7 @@ pub(crate) fn append_directory_seal(
         .map_err(|e| format!("bound directory_seal transaction: {e:?}"))?;
     if prove {
         let claim = batch.claims().last().ok_or("missing directory_seal claim")?;
-        let shapes = std::array::from_fn(|i| env.descs.shapes[i].digest());
+        let shapes = env.descs.shape_digests;
         let work = cand
             .seal_work(shapes)
             .and_then(|w| if env.joint { w.joint_seal() } else { Ok(w) })
