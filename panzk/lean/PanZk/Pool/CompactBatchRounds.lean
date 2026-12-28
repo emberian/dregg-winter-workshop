@@ -103,7 +103,7 @@ theorem two_logged_receipts_agree (ok : Legal b bad expired h n)
   · exact later_polka_agrees ok few cx le hs (receipt_has_polka ok few hs cy)
   · exact (later_polka_agrees ok few cy le hr (receipt_has_polka ok few hr cx)).symm
 
-private theorem latest (P : Nat → Prop) (n : Nat) :
+theorem latest (P : Nat → Prop) (n : Nat) :
     (∀ k < n, ¬P k) ∨ ∃ r < n, P r ∧ ∀ k < n, P k → k ≤ r := by
   induction n with
   | zero => left; omega
@@ -222,19 +222,18 @@ structure Completed (b : Batch) (bad : Nat → Bool) (expired : Nat → Prop)
   receipt : quorum b bad (advance h n bad p n).commits (decideBatch b p)
   unique : ∀ k < n+1, ∀ z, quorum b bad (advance h n bad p k).commits z → z = decideBatch b p
 
-theorem new_leader_finishes (ok : Legal b bad expired h n) (free : unusedFrom h n)
-    (few : (b.seats.filter bad).length ≤ b.faults)
-    (monotone : ∀ r < n, expired r → expired n)
-    (fresh : ∃ p, admissible b expired n p) :
-    ∃ p, Completed b bad expired h n p := by
-  obtain ⟨p,good,allowed⟩ := leader_can_choose ok few monotone fresh
+theorem complete_permitted (ok : Legal b bad expired h n) (free : unusedFrom h n)
+    (few : (b.seats.filter bad).length ≤ b.faults) {p : Proposal}
+    (good : admissible b expired n p)
+    (allowed : ∀ i ∈ b.seats, bad i = false → permits b bad h i n (decideBatch b p)) :
+    Completed b bad expired h n p := by
   have extended := extension_legal ok few good allowed
   have cert : quorum b bad (advance h n bad p n).commits (decideBatch b p) := by
     simpa [advance] using delivered_quorum few p
   have old : ∀ k < n, prepare h n bad p k = h k := by
     intro k hk
     simp [prepare, Nat.ne_of_lt hk]
-  refine ⟨p, ?_, ?_, ?_, ?_, extended, ?_, cert,
+  refine ⟨?_, ?_, ?_, ?_, extended, ?_, cert,
     fun k hk _ q => two_logged_receipts_agree extended few hk (by omega) q cert⟩
   · intro k i a
     by_cases eq : k = n
@@ -267,6 +266,14 @@ theorem new_leader_finishes (ok : Legal b bad expired h n) (free : unusedFrom h 
     by_cases eq : k = n <;> simp [eq, prepare, advance, emptyBallots]
   · intro k hk
     simpa [advance, show k ≠ n by omega] using free k (by omega)
+
+theorem new_leader_finishes (ok : Legal b bad expired h n) (free : unusedFrom h n)
+    (few : (b.seats.filter bad).length ≤ b.faults)
+    (monotone : ∀ r < n, expired r → expired n)
+    (fresh : ∃ p, admissible b expired n p) :
+    ∃ p, Completed b bad expired h n p := by
+  obtain ⟨p,good,allowed⟩ := leader_can_choose ok few monotone fresh
+  exact ⟨p, complete_permitted ok free few good allowed⟩
 
 theorem after_timeout (ok : Legal b bad expired h n) (free : unusedFrom h n)
     (few : (b.seats.filter bad).length ≤ b.faults) (elapsed : expired n) :
