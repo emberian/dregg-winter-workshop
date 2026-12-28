@@ -8,6 +8,7 @@
 //! A word forbids nothing, and nobody needs one. Of whoever gives it and does not settle the others wait for a time, once, and then go by its words no more for many batches. So with every word a lie, or none, each batch is
 //! settled as if there were none: whoever has its proof settles it.
 
+use super::roots::L1;
 use std::collections::BTreeMap;
 
 use dsig_solana_wire::bridge_vault::MOST_AT_ONCE;
@@ -37,6 +38,15 @@ struct Void {
     until: u64,
 }
 
+/// The producer we currently wait for at the front of L1's queue.
+#[derive(Clone, Copy)]
+struct Turn {
+    by: u32,
+    at_ms: u64,
+    /// Since when this same check has been under way here, if it has begun.
+    since_ms: Option<u64>,
+}
+
 pub(super) struct Settlers {
     /// This producer among all, by their numbers.
     place: (u32, u32),
@@ -48,7 +58,7 @@ pub(super) struct Settlers {
     next: u64,
     left: BTreeMap<u32, u64>,
     /// To whom it was left at the last look, and when that was.
-    looked: Option<(u32, u64)>,
+    looked: Option<Turn>,
     /// What a settlement of this producer's own takes.
     took: [u64; 2],
     /// Up to where each has said last that it settled.
@@ -77,6 +87,9 @@ impl Settlers {
     fn gives(&mut self, by: u32, first: u64, last: u64, begun: bool) -> bool {
         let was = self.words.get(&(first, by)).copied();
         let word = Word { last, begun: begun || was.is_some_and(|w| w.last == last && w.begun) };
+        if was != Some(word) && first == self.next && let Some(turn) = self.looked.as_mut().filter(|t| t.by == by) {
+            turn.since_ms = None;
+        }
         self.words.insert((first, by), word);
         was != Some(word)
     }
@@ -118,12 +131,16 @@ impl Settlers {
     pub fn leaves(&mut self, first: u64, maker: u32, long: bool, now_ms: u64) -> Option<(u32, u64)> {
         self.settled(first);
         let time = self.time(long);
-        if let Some((by, at)) = self.looked.take() {
-            *self.left.entry(by).or_default() += now_ms.saturating_sub(at);
+        let previous = self.looked.take();
+        if let Some(turn) = previous {
+            *self.left.entry(turn.by).or_default() += now_ms.saturating_sub(turn.at_ms);
         }
         while let Some((by, last)) = self.best(first, maker, &[]).filter(|b| b.0 != self.place.0) {
             if *self.left.entry(by).or_default() < time {
-                self.looked = Some((by, now_ms));
+                let since_ms = self.words[&(first, by)].begun.then(|| {
+                    previous.filter(|t| t.by == by).and_then(|t| t.since_ms).unwrap_or(now_ms)
+                });
+                self.looked = Some(Turn { by, at_ms: now_ms, since_ms });
                 return Some((by, last));
             }
             let v = self.void.entry(by).or_insert(Void { times: 0, until: 0 });
@@ -142,6 +159,18 @@ impl Settlers {
     /// Up to where another settles from the batch `seq` on, if one has said that it does.
     pub fn past(&self, seq: u64) -> Option<u64> {
         self.words.range(..=(seq, u32::MAX)).filter(|(k, w)| k.1 != self.place.0 && seq <= w.last && self.is_believed(k.1)).map(|w| w.1.last).max()
+    }
+
+    /// Time left before the next direct proof is needed. Count time already spent on
+    /// the peer's check only for its immediate successor. A promise farther down
+    /// the queue can still be overtaken, and has not begun at the frontier.
+    pub fn for_direct(&self, mut at: L1, now_ms: u64) -> L1 {
+        if let Some(Turn { by, since_ms: Some(since), .. }) = self.looked
+            && self.words.get(&(self.next, by)).is_some_and(|w| w.last.checked_add(1) == Some(at.next))
+        {
+            at.busy_ms = at.busy_ms.saturating_sub(now_ms.saturating_sub(since));
+        }
+        at
     }
 
     /// Whether others have said that they settle all of the batches `first` to `last`, so that no proof of them is needed here.
@@ -174,6 +203,55 @@ impl Settlers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_direct_proof_comes_due_while_a_peer_settles() {
+        let mut s = Settlers::new((2, 5));
+        let waiting = L1 { next: 17, busy_ms: 4_625 };
+        s.hear(0, 15, 16, false);
+        assert_eq!(s.leaves(15, 0, false, 60_000), Some((0, 16)));
+        assert_eq!(s.for_direct(waiting, 70_000).busy_ms, 4_625, "only a promise");
+        s.hear(0, 15, 16, true);
+        assert_eq!(s.leaves(15, 0, false, 70_000), Some((0, 16)));
+        s.hear(0, 15, 16, false);
+        s.hear(0, 15, 16, true);
+        assert_eq!(s.leaves(15, 0, false, 70_250), Some((0, 16)));
+        let due = s.for_direct(waiting, 70_500);
+        assert_eq!((due.next, due.busy_ms), (17, 4_125), "repeated words must not restart a check");
+        assert_eq!(s.for_direct(waiting, 75_000).busy_ms, 0);
+        s.hear(1, 17, 17, false);
+        let later = L1 { next: 18, busy_ms: 9_250 };
+        assert_eq!(s.for_direct(later, 75_000).busy_ms, 9_250);
+        s.hear(3, 15, 18, false);
+        assert_eq!(s.past(15), Some(18));
+        assert_eq!(s.for_direct(L1 { next: 19, ..waiting }, 75_000).busy_ms, 4_625);
+        s.hear(0, 15, 15, true);
+        assert_eq!(s.for_direct(L1 { next: 16, ..waiting }, 75_000).busy_ms, 4_625);
+        s.settled(17);
+        assert_eq!(s.for_direct(waiting, 78_050).busy_ms, 4_625);
+    }
+
+    #[test]
+    fn changing_settlers_restarts_the_estimate_but_not_the_timeout() {
+        let mut s = Settlers::new((2, 5));
+        let limit = s.time(false);
+        let waiting = L1 { next: 17, busy_ms: 4_625 };
+        s.hear(1, 15, 16, true);
+        assert_eq!(s.leaves(15, 0, false, 0), Some((1, 16)));
+        assert_eq!(s.for_direct(waiting, 500).busy_ms, 4_125);
+        // The maker now begins, then disappears.
+        s.hear(0, 15, 16, true);
+        assert_eq!(s.leaves(15, 0, false, 500), Some((0, 16)));
+        assert_eq!(s.for_direct(waiting, 600).busy_ms, 4_525);
+        s.hear(0, 15, 16, true);
+        assert_eq!(s.leaves(15, 0, false, 500 + limit), Some((1, 16)));
+        assert_eq!(s.for_direct(waiting, 550 + limit).busy_ms, 4_575);
+        s.hear(0, 15, 18, true);
+        assert_eq!(s.past(15), Some(16), "the maker ran out of time");
+        assert_eq!(s.leaves(15, 0, false, 2 * limit), None);
+        assert_eq!(s.for_direct(waiting, 2 * limit).busy_ms, 4_625);
+        assert!(!s.have(15, 16));
+    }
 
     /// Liars, however many, cost each batch no more than their one time each, and none of the batches after it.
     #[test]

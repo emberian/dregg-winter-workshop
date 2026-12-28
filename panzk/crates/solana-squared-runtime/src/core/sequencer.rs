@@ -4587,6 +4587,10 @@ impl Sequencer {
         if direct {
             r.direct = idle::Idle::direct(c, r.most());
             r.free(|n| self.behind.get(&n).is_some_and(|q| self.idle.leaves(n, q)));
+            // Only the maker can use the time already spent by a peer to prove a
+            // certified tail sooner. Leave groups and standby turns on their usual clock.
+            let tail = self.behind.last_key_value().is_some_and(|(&n, q)| n == at.next && q.until_ms.is_none() && q.cert.is_some());
+            let at = if tail { self.settlers.for_direct(at, now) } else { at };
             self.idle.plan(c, r, &self.behind, at, |t| self.lent.get(t).is_some_and(|l| l.own.is_some()), &mut all);
         }
         for (seq, q) in self.behind.iter().filter(|(n, q)| mine(q) && (!direct || self.idle.leaves(**n, q))) {
