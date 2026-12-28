@@ -2934,6 +2934,9 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
 /// time spent waiting on a known, certified setup batch to settle locally.
 /// The registration, replication and liveness checks are unchanged.
 pub fn localnet_up_with_directory_limit(o: &LocalnetOptions, limit: Duration) -> Result<LocalnetHandle, String> {
+    // As `run_cli` does, for whoever calls this without it, as a test: the thread that deals the keys would be pinned to one core, and every node that it starts is where it is. A caller that has
+    // computed on this thread before is pinned already, and does that on another.
+    dsig_field::par::configure(None, false);
     // Validate an explicit `--program` path before creating any files or directories.
     let explicit_program = o.program.as_deref().map(canonical).transpose()?;
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {

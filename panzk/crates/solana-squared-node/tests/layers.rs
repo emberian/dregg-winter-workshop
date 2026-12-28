@@ -55,13 +55,24 @@ impl Net {
     }
 }
 
+/// The processors that a process may run on, as Linux says them.
+fn processors(pid: &str) -> String {
+    let said = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    said.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap_or_default().trim().into()
+}
+
 fn up() -> (tempfile::TempDir, Net) {
     let base_port = ports::free_ports();
     let dir = tempfile::tempdir().unwrap();
     let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
     let o = LocalnetOptions { base_port, layers: Some(counter), binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"))), ..LocalnetOptions::new(dir.path().join("net")) };
     let t = Instant::now();
+    let mine = processors("self");
     let net = Net(localnet_up(&o).unwrap());
+    // On one core the directory's setup takes longer than anybody waits for it.
+    for p in solana_squared_node::cli::localnet_status(&net.0.dir).unwrap() {
+        assert_eq!(processors(&p.pid.expect("it runs").to_string()), mine, "{} is not on all the processors that this test has", p.name);
+    }
     println!("up in {:.2?}", t.elapsed());
     (dir, net)
 }
