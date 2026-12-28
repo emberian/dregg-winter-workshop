@@ -526,3 +526,202 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     n.still();
     c.stands(&n);
 }
+
+/// The owner keeps the manifest, address, wallet seed and signing journal at funding.
+/// No live owner or cached opening survives the improvement and committee handover.
+/// The independent follower retains the public history. The final escape has only
+/// its saved account page, a fee payer, the returned wallet and the frozen L1.
+#[test]
+fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
+    use super::follow::{Follower, key_file};
+    use sha2::{Digest as _, Sha256};
+    use solana_squared_node::{config::write_private, holder::Holder};
+    use std::fs;
+
+    const EPOCH: u64 = 9;
+    const PRIZE: u64 = 6 * REWARD;
+    let n = Net::with(|o| {
+        o.pool = false;
+        o.provers = 1;
+        o.relays = Some(0);
+        o.first_epoch = Some(EPOCH);
+        o.max_seqs = 64;
+        o.ticket_bits = 0;
+    });
+    let anchor = n.m().handoff().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    let manifest = backup.path().join("network.toml");
+    n.m().for_strangers().save(&manifest).unwrap();
+    let manifest_hash = hex::encode(Sha256::digest(fs::read(&manifest).unwrap()));
+    let network = manifest.to_str().unwrap();
+    let artifact_dir = artifacts();
+    let local = artifact_dir.to_str().unwrap();
+    let client = |args: &[&str]| {
+        let (ok, said) = n.tool(args);
+        assert!(ok, "{args:?}: {said}");
+        said
+    };
+    let settled = |said: String, create: bool| {
+        let receipt = serde_json::Deserializer::from_str(&said).into_iter::<Value>().next().unwrap().unwrap();
+        let seq = num(if create { &receipt["receipt"]["seq"] } else { &receipt["seq"] });
+        until("treasury transaction to settle", || (n.see().seq > seq).then_some(()));
+        n.still()
+    };
+    let account = |who: Root, from: &str, path: &Path| {
+        let address = Pubkey::new_from_array(address_of(&who)).to_string();
+        let page = client(&["account", "--manifest", network, "--address", &address, "--from", from]);
+        fs::write(path, page).unwrap();
+    };
+
+    // Each owner command is a new CLI process. Keep the original artifacts and
+    // manifests fixed even when the active circuit and the signing epoch change.
+    let (mine, contract_key) = {
+        let original = tempfile::tempdir().unwrap();
+        let file = key_file(original.path(), &user(51));
+        let owner = Holder::load(Path::new(&file), &n.inst).unwrap();
+        n.act(|_| MempoolAction::CreateAccount {
+            vk: owner.first, commitment: COMMITMENT, number: 0, signer_pubkey_hex: None,
+        });
+        owner.opened().unwrap();
+        let mine = owner.account;
+        n.deposit(&address_of(&mine), PAYS + PRIZE);
+        let terms = Terms {
+            owner: mine, first: pays(5, 4), reward: REWARD, number: 0,
+            statement: ProvenContractEnv::load_strict(&artifact_dir).unwrap().statement,
+        };
+        let shapes = ProvenContractEnv::load_strict(&artifact_dir).unwrap().shapes;
+        let key = home_of(&terms.key(shapes).bound_vk(), None, &terms.fresh().commitment(), 0);
+        settled(client(&["treasury", "create", "--network", network, "--artifacts", local,
+                 "--owner", &hex_of(&mine), "--reward", &REWARD.to_string()]), true);
+        settled(client(&["treasury", "fund", "--network", network, "--artifacts", local,
+                 "--key", &file, "--treasury", &hex_of(&key),
+                 "--principal", &PAYS.to_string(), "--bounty", &PRIZE.to_string()]), false);
+        let funded = n.shown(&key);
+        assert_eq!((funded.nonce, funded.lamports, n.shown(&mine).lamports), (1, PAYS + PRIZE, 0));
+        let old = terms.fresh().after(&terms, &Move::Fund {
+            principal: PAYS, payment: PAYS, bounty: PRIZE,
+        }).unwrap().0;
+        assert_eq!(funded.account.as_vk().unwrap().commitment, wide(&old.commitment()));
+        account(mine, &n.gateway, &backup.path().join("stale.json"));
+        write_private(&backup.path().join("owner.key"), &fs::read(&file).unwrap()).unwrap();
+        write_private(&backup.path().join("owner.key.signed"), &fs::read(format!("{file}.signed")).unwrap()).unwrap();
+        (mine, key)
+    };
+    let address = hex_of(&contract_key);
+    {
+        let finder = Keys::new([0x56; 32]);
+        let theirs = home_of(&finder.vk(), None, &COMMITMENT, 0);
+        n.act(|_| MempoolAction::CreateAccount {
+            vk: finder.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None,
+        });
+        // Read the same opening that is available to an unaffiliated finder.
+        let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+        let row = state["provenContracts"].as_array().unwrap().iter().find(|v| v["address"] == address).unwrap();
+        let bytes = unhex(&row["opening"]);
+        let pinned = ProvenContractEnv::load_strict(&artifact_dir).unwrap();
+        let mut opening = &bytes[64..];
+        let terms = contract::read_terms(&mut opening).unwrap();
+        let now = contract::read_contract(&mut opening).unwrap();
+        assert!(opening.is_empty());
+        let path = artifact_dir.join("sem_vm/verifier");
+        let mut c = Known {
+            shapes: [contract::PLAIN, contract::BETTER].map(|name| descriptor(&path, name).unwrap()),
+            shape_digests: pinned.shapes, terms, key: contract_key, address_hex: address.clone(), now,
+        };
+        c.stands(&n);
+        let finding = Finding::read(&artifact_dir, FIRST_FOLD, &theirs).unwrap();
+        let improve = Move::Improve { next: pays(10, 2) };
+        let (_, slot) = n.still();
+        let (improved, gain, change) = c.move_action(&n, improve, &finder, theirs, Some(&finding), slot, [42; 32]);
+        assert_eq!(gain, -(PRIZE as i64));
+        let before = n.see();
+        assert_eq!(before.roster.to_handoff().unwrap().epoch, anchor.epoch);
+        let seq = act_at(&n, "/improve", |at| {
+            assert_eq!(at, slot, "the same improvement proof must be submitted");
+            change.clone()
+        });
+        assert!(seq < EPOCH);
+        c.now = improved;
+        c.stands(&n);
+        assert_eq!((c.now.circuit.rows, c.now.principal, c.now.bounty), (2, PAYS, 0));
+        assert_eq!(n.shown(&theirs).lamports, PRIZE);
+        refused_at(&n, "/improve", "a paid improvement replayed", |_| change.clone());
+        assert_eq!(n.shown(&theirs).lamports, PRIZE);
+    }
+
+    // Drive the remaining epoch with unrelated deposits. The owner does not
+    // have to sign or supply a witness, even for the handover.
+    for _ in 0..EPOCH {
+        if n.see().roster.to_handoff().unwrap().epoch > anchor.epoch { break; }
+        n.deposit(&addr(&user(83)), RENT);
+    }
+    let rotated = until("handover settled on L1", || {
+        let h = n.see().roster.to_handoff().unwrap();
+        (h.epoch > anchor.epoch).then_some(h)
+    });
+    assert!(n.m().is_with(&rotated) && rotated.prev_closing_batch != [0; 32]);
+    assert_eq!(rotated.epoch, anchor.epoch + 1);
+    assert_eq!(n.shown(&mine).lamports, 0);
+    assert_eq!(n.shown(&contract_key).lamports, PAYS);
+
+    // Restore in a fresh directory. Only old material and the public endpoint
+    // reach the CLI. It reopens the current contract and uses the original rule.
+    let restored = tempfile::tempdir().unwrap();
+    for name in ["owner.key", "owner.key.signed", "network.toml"] {
+        write_private(&restored.path().join(name), &fs::read(backup.path().join(name)).unwrap()).unwrap();
+    }
+    let key = restored.path().join("owner.key");
+    let manifest2 = restored.path().join("network.toml");
+    let pay = |amount: u64| n.tool(&[
+        "treasury", "pay", "--network", manifest2.to_str().unwrap(), "--artifacts", local,
+        "--treasury", &address, "--key", key.to_str().unwrap(), "--first", "--lamports", &amount.to_string(),
+    ]);
+    let (ok, why) = pay(PAYS - 1);
+    assert!(!ok && why.contains("pays exactly"), "wrong amount: {why}");
+    let (ok, said) = pay(PAYS);
+    assert!(ok, "{said}");
+    let (end, _) = settled(said, false);
+    let spent = n.shown(&contract_key);
+    assert_eq!((spent.nonce, spent.lamports, n.shown(&mine).lamports), (3, 0, PAYS));
+    let (ok, why) = pay(PAYS);
+    assert!(!ok && why.contains("principal is smaller"), "repeat release: {why}");
+    assert_eq!(n.still().0, end);
+
+    // A new follower syncs from the original manifest only after the payout.
+    let keep = tempfile::tempdir().unwrap();
+    let f = Follower::pinned(&[&n.gateway], keep.path(), &manifest, &manifest_hash, "512M");
+    f.has(end);
+    for service in &n.of.processes {
+        if !matches!(service.name.as_str(), "l1-server" | "l1") {
+            n.of.kill(&service.name).unwrap();
+        }
+    }
+    let home = addr(&user(88));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let was = n.l1.balance(&home).unwrap();
+    let fees = user(89);
+    n.l1.airdrop_rpc(&addr(&fees), 5_000_000_000).unwrap();
+    let payer = key_file(restored.path(), &fees);
+    let h = n.see();
+    n.l1.warp_slots_rpc(h.lease_slots + h.wind_slots + 1).unwrap();
+    client(&["wind-out", "--manifest", network, "--payer-key", &payer]);
+    until("follower sees frozen state", || (f.get("/status").unwrap()["vault"]["frozen"] == true).then_some(()));
+    let page = restored.path().join("settled.json");
+    account(mine, &f.url, &page);
+    drop(f);
+    let leave = |source: &Path| n.tool(&[
+        "escape", "--manifest", network, "--payer-key", &payer,
+        "--address", &Pubkey::new_from_array(address_of(&mine)).to_string(),
+        "--to", &Pubkey::new_from_array(home).to_string(), "--one-time-key", key.to_str().unwrap(),
+        "--kept", source.to_str().unwrap(),
+    ]);
+    let (ok, why) = leave(&backup.path().join("stale.json"));
+    assert!(!ok && why.contains("vault ended in another state"), "{why}");
+    assert_eq!(n.l1.balance(&home).unwrap(), was);
+    let (ok, said) = leave(&page);
+    assert!(ok, "{said}");
+    assert_eq!(n.l1.balance(&home).unwrap(), was + PAYS);
+    let (ok, why) = leave(&page);
+    assert!(!ok && why.contains("already paid by this vault"), "{why}");
+    assert_eq!(n.l1.balance(&home).unwrap(), was + PAYS);
+}

@@ -1,0 +1,1 @@
+offline-treasury	solana-squared-node	test:multi_node_e2e	-	bounty::an_offline_owner_keeps_the_original_payment_across_handover_and_freeze	heavy	GATE_GB=48 DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture --test-threads=1
