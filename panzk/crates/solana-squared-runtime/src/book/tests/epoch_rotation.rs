@@ -437,7 +437,12 @@ fn run_network() {
     let pins = m.custody.as_mut().unwrap();
     pins.batch_circuit = circuit.key_id(|b| Sha256::digest(b).into());
     pins.escape_circuit = [71; 32];
+    // Keygen describes standalone forced windows. This vault opens
+    // with the coupled preimage from Plan, including the Flow deal.
+    // Mixing the two descriptions must fail before startup.
     pins.epoch_key_hash = rotations[0].epoch_key_hash;
+    assert!(m.first_windows().is_err());
+    m.forced_windows = None;
     // All participants start with the same finalized manifest.
     let mut sequencer = Env::new(&m, None, &made.keys_dir).unwrap();
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
