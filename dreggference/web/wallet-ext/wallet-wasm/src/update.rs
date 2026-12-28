@@ -653,7 +653,7 @@ impl Update {
                     warn("Public account link", "Paying from your public Solana² account permanently links this account to the handle in the batch."),
                 ],
             ),
-            What::Margin(m) => m.read(me, n, fee),
+            What::Margin(m) => m.effects(me, n, fee),
             What::Venue { venue, cash, asset, tokens, rights, .. } => {
                 let mut e = vec![info("Venue", account(&solana_key(&venue.0), &me.public_key.0))];
                 if cash.0 != 0 {

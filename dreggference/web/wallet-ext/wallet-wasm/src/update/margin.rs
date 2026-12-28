@@ -72,7 +72,7 @@ impl Margin {
         Ok(())
     }
 
-    pub(super) fn read(&self, me: &Account, n: String, fee: Effect) -> (&'static str, Vec<Effect>) {
+    pub(super) fn effects(&self, me: &Account, n: String, fee: Effect) -> (&'static str, Vec<Effect>) {
         let at = |k: H32| account(&solana_key(&k.0), &me.public_key.0);
         let escrow = info("Escrow", at(self.escrow()));
         match self {
