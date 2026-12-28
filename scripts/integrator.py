@@ -425,7 +425,7 @@ def step_once(who, name, cmd, logf, mem, limit, cwd, env, slot, jobs, weight, un
                 if asked:
                     AHEAD.setdefault(unit, (time.time(), top))
             if who == "tests":                       # its line in the verdict says how many gates are to go
-                if TESTS[0].over():
+                if not getattr(PRESSING, "required", False) and TESTS[0].over():
                     AHEAD.pop(unit, None)
                     raise TimeUp
             else:
@@ -1946,7 +1946,7 @@ FIRST_NETWORK = "directory-settlement"
 
 def every_batch(g):
     """These rows exercise settlement. Reusing a green or replacing a waiting run can hide
-    an entire broken release. Feature-specific rows run when their feature set is built."""
+    an entire broken release. Their feature builds follow the same commit."""
     return not g.get("request") and (
         g.get("target") == "test:custody_live_batch"
         or g.get("lane") in (FIRST_NETWORK, "directory-l1-proof", "credential-door", "deployed-programs"))
@@ -2161,8 +2161,8 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
                                "sincebatch": old.get("sincebatch", batch) if keep else batch, "ranat": time.time(), "begun": begun or 0, "older": g.get("older", ""), **res}
         # A build error in this batch must neither cancel older runnable settlement
         # tests nor turn green when one of those finishes.
-        if every_batch(g) and exesha is None and old.get("queued"):
-            S["gates"][g["id"]].update(queued=old["queued"], begun=time.time())
+        if every_batch(g) and exesha is None:
+            S["gates"][g["id"]].update(queued=old.get("queued", False), begun=time.time())
         if bad and old.get("stands"):
             S["gates"][g["id"]]["stands"] = True
         if not bad:
@@ -2255,6 +2255,14 @@ RED_S = 3600                 # what is built apart, and seldom, is built again t
 
 def not_green(gid):
     return S["gates"].get(gid, {}).get("status") not in ("green", "never-run", None)
+
+
+def followups(gates, commit):
+    """Build each settlement feature set separately on the commit of this batch.
+    Keep the work in S["then"] across a graceful restart, ahead of age-based rotation."""
+    features = sorted({f"{g['crate']} {g['features']}" for g in gates if g["features"] and every_batch(g)})
+    required = [["settlement", commit, k] for k in features]
+    return ["checks", *required, "alone", "features"] if LIGHT_PART else required
 
 
 def due_set():
@@ -2350,6 +2358,13 @@ def batch_loop():
                 doing("batch", "waiting for requests, or for the tests to end")
                 TESTS[0].join(5)
                 continue
+            if then and isinstance(then[0], list):
+                _, at, k = then[0]
+                ensure(at)
+                if batch(at, wide=k):
+                    S["wide"][k] = time.time()
+                    then.pop(0)
+                continue
             if then and then[0] == "features":                   # one set after each batch
                 then.pop(0)
                 k = due_set()
@@ -2404,7 +2419,6 @@ def batch_loop():
             first = True
             if batch(pick):
                 last = pick
-                then[:] = ["checks", "alone", "features"] if LIGHT_PART else []
         except Exception:
             log("batch: " + traceback.format_exc()[-2500:])
             doing("batch", "failed; see runner.log")
@@ -2469,8 +2483,8 @@ def batch_of(c, wide, asked, alone):
             del S["gates"][k]
     for g, why in bad if LIGHT_PART else []:
         record(g, {"status": "bad-row", "note": why, "log": "", "secs": 0, "peak": 0}, c, bid, None, 0)
-    # A feature set rebuilds its crate and what it depends on, so its gates have a batch of their own, at
-    # most once in FEATURES_S, beside the heavy gates of the last batch.
+    # A feature set rebuilds its crate and dependencies in a separate batch.
+    # Schedule settlement features every time and the others by age.
     # hbox takes what needs its memory, its GPU or its /tank; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
     # A browser can be on either side of the pool. Only enable the tools link on the
@@ -2491,6 +2505,7 @@ def batch_of(c, wide, asked, alone):
                 S["gates"].setdefault(g["id"], never(g, c, bid))
     confirm(good)
     crates = {g["crate"] for g in good if g["manifest"] == "Cargo.toml" and not g.get("request")}
+    following = None if wide or alone or asked else followups(good, c)
     good = [g for g in good if g.get("request")] if asked else [
         g for g in good if (not (wide or alone or g["crate"].startswith("path:")) if g.get("request") else (f"{g['crate']} {g['features']}" if g["features"] else None) == wide
                             and (not LIGHT_PART or g["crate"].startswith("path:") == alone))]
@@ -2513,7 +2528,9 @@ def batch_of(c, wide, asked, alone):
             break
         tip = fetch() if asked else aim(fetch())     # what a lane asked is of the tip, and is never left for the older commit that the batches judge
         moved = changed(c, tip) if tip != c else []
-        if any(under(p, ws.closure(n)) for n in libs if n in ws.member for p in moved or []):
+        # A required feature build is tied to a specific batch. Report its compile
+        # failure there even when a newer commit has changed the failing library.
+        if not (wide and any(map(every_batch, good))) and any(under(p, ws.closure(n)) for n in libs if n in ws.member for p in moved or []):
             log(f"batch {bid} {c[:9]}: left for {tip[:9]}, which changes {', '.join(sorted(libs))}, not compiling here")
             return
         healed = heal(src, c, libs, ws, d, rnd, swaps)
@@ -2683,6 +2700,7 @@ def batch_of(c, wide, asked, alone):
         i, gs = i_gs
         got = {}
         required = any(map(every_batch, gs))
+        PRESSING.required = required
         PRESSING.on = required or pressing(gs)
         if not required and over():
             queue_up(gs)
@@ -2697,8 +2715,15 @@ def batch_of(c, wide, asked, alone):
                 res = res or (required or not over()) and MEMORY.run(
                     g["id"], lambda cap: run_gate(src, g, g["exes"], cap, limit, d / f"gate-{i:03d}-{n}-{g['name']}.log", "tests", 4, view.at / "sbf", view),
                     says(g["line"], 2300) if required else 2300)
-            except TimeUp:
-                res = None
+            except Exception as error:
+                if isinstance(error, TimeUp) and not required:
+                    queue_up([g])
+                    continue
+                if not required:
+                    raise
+                log("settlement: " + traceback.format_exc()[-1500:])
+                res = dict(status="red", secs=0, peak=0, note=f"worker error: {error}"[:240],
+                           log=str(LOOP / "runner.log"), why=[])
             if not res:
                 queue_up([g])
                 continue
@@ -2723,6 +2748,7 @@ def batch_of(c, wide, asked, alone):
                         res["behind"] = behind
                         lagging(g, res, behind)
                     record(g, res, c, bid, g["sha"], seq, t0)
+                tests.required.discard(g["id"])
                 left[0] -= 1
             save(every=15)                   # who reads the state has each result while the batch still runs
             doing("tests", f"testing {c[:9]}: {left[0]} of {len(light)} light gates to go, in {len(work)} runs")
@@ -2745,6 +2771,9 @@ def batch_of(c, wide, asked, alone):
         doing("tests", "idle")
     tests = threading.Thread(target=finish, daemon=True)
     tests.left, tests.over = left, over
+    tests.required = {g["id"] for g in light if every_batch(g)}
+    if following is not None:
+        S["then"][:] = following
     TESTS[0] = tests
     tests.start()
     return True
@@ -2768,7 +2797,8 @@ STRAGGLERS = 4               # so few gates left do not hold the next batch: the
 
 
 def testing():
-    return bool(TESTS[0] and TESTS[0].is_alive() and TESTS[0].left[0] > STRAGGLERS)
+    t = TESTS[0]
+    return bool(t and t.is_alive() and (t.left[0] > STRAGGLERS or t.required))
 
 
 RUNNING = set()              # directories of HEAVY_BINS in use
@@ -2931,7 +2961,9 @@ def settled(gid, j, res):
             if j.get("behind") and res["status"] != "green":
                 res["behind"] = j["behind"]
                 lagging(j, res, j["behind"])
-            record(j, res, j["commit"], j["batch"], j["sha"], j["seq"], j.get("queued_at"))
+            # Pending settlement jobs from before queued_at predate any new build result.
+            begun = j.get("queued_at", 1 if every_batch(j) else None)
+            record(j, res, j["commit"], j["batch"], j["sha"], j["seq"], begun)
             S["gates"][gid].update(queued=newer, ranat=time.time())
     save()
 
@@ -3071,6 +3103,7 @@ def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
     while True:
+        taken = None
         try:
             if NEXT.exists():
                 doing(who, "begins nothing: a new version of this loop takes over when the gates that run have ended")
@@ -3118,6 +3151,7 @@ def slow_loop(who, heavy):
                 if not j or j["own"] in RUNNING or not FORGE and len(RUNNING - AWAY_OWN.keys()) != beside:         # another worker took one meanwhile
                     continue
                 RUNNING.add(j["own"])
+                taken = j["own"]
                 BEGUN[:] = BEGUN[-20:] + [(time.time(), own_gb, j["own"])]
                 if WANT["gid"] == gid and time.time() < WANT["until"]:
                     WANT["until"] = time.time()
@@ -3139,7 +3173,7 @@ def slow_loop(who, heavy):
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy or j.get("target") == "browser" else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
                                 takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
             res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, says(j["line"], HEAVY_GUESS if heavy else 2300))
-            if LIGHT_PART and res["status"] == "oom" and j.get("target") != "browser":  # the other worker may have no browser
+            if LIGHT_PART and res["status"] == "oom" and not every_batch(j) and j.get("target") != "browser":  # the other worker may have no browser
                 ends(gid, j["commit"], res)
                 shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
                 with LOCK:
@@ -3157,6 +3191,15 @@ def slow_loop(who, heavy):
                 continue
             settled(gid, j, res)
         except Exception:
+            # An exception after selection must not strand this gate or block a
+            # graceful restart. Only release the job this worker actually took.
+            with LOCK:
+                if taken is not None and taken in RUNNING:
+                    RUNNING.remove(taken)
+                    run = S["runs"].get(gid, {})
+                    attempt = run.pop("now", None)
+                    if attempt:
+                        run["cut"] = (run["cut"] + [[*attempt[:2], "worker error, see runner.log"]])[-20:]
             log("slow: " + traceback.format_exc()[-1500:])
             time.sleep(30)
 

@@ -322,6 +322,27 @@ class Settlement(unittest.TestCase):
             self.assertFalse(I.every_batch(other))
             self.assertFalse(I.every_batch(smoke | {"request": "once"}))
 
+    def test_settlement_features_follow_their_batch_once_and_survive_restart(self):
+        gpu = self.gate("custody", "test:custody_live_batch") | dict(features="vulkan")
+        loader = self.gate("deployed-programs", kind="light") | dict(features="sbpf-loader")
+        other = self.gate("ordinary") | dict(features="extra")
+        with patch.object(I, "LIGHT_PART", False):
+            todo = I.followups([gpu, gpu, other, loader | dict(request="once")], "old")
+            self.assertEqual(json.loads(json.dumps(todo)), [["settlement", "old", "c vulkan"]])
+        with patch.object(I, "LIGHT_PART", True):
+            self.assertEqual(I.followups([loader, other], "batch"),
+                             ["checks", ["settlement", "batch", "c sbpf-loader"], "alone", "features"])
+
+    def test_settlement_cannot_be_left_as_a_straggler(self):
+        class Thread:
+            left, required = [1], {"settlement"}
+            def is_alive(self):
+                return True
+        with patch.object(I, "TESTS", [Thread()]):
+            self.assertTrue(I.testing())
+            I.TESTS[0].required.clear()
+            self.assertFalse(I.testing())
+
     def test_heavy_settlement_precedes_age_and_manual_priority(self):
         def rank(g, at):
             return I.slow_order(dict(line=g["line"], status="green", queued=g | dict(queued_at=at)), ["other"])
@@ -337,13 +358,33 @@ class Settlement(unittest.TestCase):
                 patch.object(I, "HEAVY_BINS", Path(tmp)), patch.dict(I.S, gates={}, runs={}):
             g = self.gate("directory-l1-proof")
             gid = g["id"]
-            j = g | dict(own="old", commit="old", batch="1", seq=0, queued_at=1)
+            # An existing queue at rollout has no queued_at field.
+            j = g | dict(own="old", commit="old", batch="1", seq=0)
             I.S["gates"][gid] = I.never(g, "old", "1") | dict(queued=j)
             I.record(g, dict(status="build-red", secs=0, peak=0), "new", "2", None, 0)
             self.assertEqual(I.pending(I.S["gates"][gid]), [j])
             I.settled(gid, j, dict(status="green", secs=1, peak=10, log="ok"))
             self.assertEqual(I.S["gates"][gid]["status"], "build-red")
             self.assertFalse(I.S["gates"][gid]["queued"])
+
+    def test_slow_worker_exception_releases_only_its_own_job_for_retry(self):
+        g = self.gate("credential-door")
+        gid = g["id"]
+        j = g | dict(own=gid + "-one", commit="a", batch="1", seq=0, tree="a", cmd="fixture")
+        x = I.never(g, "a", "1") | dict(queued=j)
+        with tempfile.TemporaryDirectory() as d, patch.dict(I.S, gates={gid: x}, runs={}, need={}), \
+                patch.multiple(I, LOOP=Path(d), NEXT=Path(d) / "next", RUNNING={"another"}, BEGUN=[],
+                               BUSY=set(), FORGE=True, BOX=False, LIGHT_BOX=False, WANT={"until": 0, "gid": ""}), \
+                patch.object(I, "crowded", return_value=False), patch.object(I, "only_away", return_value=False), patch.object(I, "save"), patch.object(I, "log"), \
+                patch.object(I, "doing"), patch.object(I, "run_gate", side_effect=OSError("fixture")) as run, \
+                patch.object(I.time, "sleep", side_effect=StopIteration):
+            for tries in (1, 2):
+                with self.assertRaises(StopIteration):
+                    I.slow_loop("worker", True)
+                self.assertEqual(run.call_count, tries)
+                self.assertEqual(I.RUNNING, {"another"})
+                self.assertNotIn("now", I.S["runs"][gid])
+                self.assertIs(x["queued"], j)
 
     def test_three_batches_keep_their_programs_even_with_the_same_test_binary(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(I, "save"), patch.object(I, "RUNNING", set()), \
