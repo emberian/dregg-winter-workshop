@@ -111,6 +111,18 @@ def Claim.factBlocks (c : Claim) (H : Comp) (P : Permutation) (t : Terms) (p : P
   [commitD50 H c.name, commitD50 H (c.statement H P t p), c.identity]
 def Claim.fact (c : Claim) (H : Comp) (P : Permutation) (t : Terms) (p : Payee) : Dg := chain H (c.factBlocks H P t p)
 
+/-- The compression query of a 50-byte value, including its final limb. -/
+def commitAsked (Q : Asked) (d : D50) : Prop :=
+  Q ⟨d.a, d.b, d.c, d.d⟩ ⟨d.e, d.f, d.g, 0#64⟩
+
+/-- The receiver needs both inner queries as well as the chain to identify
+the exact name and registration from its settled root. The approval program
+itself asks all three. -/
+structure Claim.AskedIn (c : Claim) (H : Comp) (Q : Asked) (P : Permutation) (t : Terms) (p : Payee) : Prop where
+  name : commitAsked Q c.name
+  statement : commitAsked Q (c.statement H P t p)
+  chain : ChainIn H Q Dg.zero (c.factBlocks H P t p)
+
 /-- The parts of the directory's authority that a registration of a web name is not told: the credential shape, the treasury, the lease,
 the roster of the naming seats, the web policy's five blocks, and the name of the receiver of web names. -/
 structure Authority where
@@ -152,7 +164,7 @@ def Shows (H : Comp) (Q : Asked) (P : Permutation) (C : SRec → Prop) (mem : He
       TwoLegsIn H Q (Stage.open_.leaf H t) payer at_.key
   | .approve t p => at_.slot.toNat < t.expires.toNat ∧ IsOf P p.note t.value ∧ ∃ (c : Claim) (u : Authority) (base : Word),
       (t.policy = H c.identity c.salt ∧ Q c.identity c.salt) ∧
-      auth = chain H (u.blocks H c.toprf c.home) ∧ u.AskedIn H Q c.toprf c.home ∧ ChainIn H Q Dg.zero (c.factBlocks H P t p) ∧
+      auth = chain H (u.blocks H c.toprf c.home) ∧ u.AskedIn H Q c.toprf c.home ∧ c.AskedIn H Q P t p ∧
       Answers C mem base u.web config Dg.zero (c.fact H P t p)
   | .graduate t p => ((∃ seed, t.lock = H seed t.id ∧ Q seed t.id) ∨ t.expires.toNat ≤ at_.slot.toNat) ∧ Pays H Q P at_ t p.note
   | .refund t => t.expires.toNat ≤ at_.slot.toNat ∧ Pays H Q P at_ t t.back
@@ -808,9 +820,9 @@ theorem approveM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len :
   intro stmt n₁₀ _ _ ⟨l₁₀, hstmt, estmt, _⟩
   have hx₁₀ := hx₉.mono l₁₀
   refine (commitD50M_bwp hs (hx₁₀.node 34) hx₁₀.zero hx.is0).step ?_
-  intro cn n₁₁ _ _ ⟨l₁₁, hcn, ecn, _⟩
+  intro cn n₁₁ _ _ ⟨l₁₁, hcn, ecn, qname⟩
   refine (commitD50M_bwp hs (hstmt.mono l₁₁) (Nat.lt_of_lt_of_le hx₁₀.zero l₁₁) hx.is0).step ?_
-  intro cs n₁₂ _ _ ⟨l₁₂, hcs, ecs, _⟩
+  intro cs n₁₂ _ _ ⟨l₁₂, hcs, ecs, qstmt⟩
   have hx₁₂ := hx₁₀.mono (show n₁₀ ≤ n₁₂ by omega)
   refine (chain0_bwp hs hx₁₂ [cn, cs, x.b 32] ?_).step ?_
   · intro y hy
@@ -837,12 +849,16 @@ theorem approveM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len :
   have blocks : [cn, cs, x.b 32].map (DW.v V) = c.factBlocks H P (x.terms V) (x.payee V) := by
     simp only [List.map_cons, List.map_nil, ecn, ecs, estmt, e3, enext]
     rfl
+  change commitAsked Q (stmt.val V) at qstmt
+  rw [estmt, e3, enext] at qstmt
   rw [blocks] at efact qfact
+  have queries : c.AskedIn H Q P (x.terms V) (x.payee V) :=
+    ⟨qname, qstmt, qfact⟩
   rw [efact] at ans
   refine ⟨x.account V ((dwAt 6).v V), x.place V, .approve (x.terms V) (x.payee V), (x.b 3).v V, root.v V, V x.held.id,
     { kind := rfl, opened := rfl, terms := ⟨_, _, _, op.terms, op.termsIn⟩, names := rfl, before := op.pre, after := after.trans epost,
       asked := op.asked, asked' := qpost, outs := ?_, path := ⟨path, plen, p, q⟩, blocks := qt, found := qprior, left := qnext,
-      moves := rfl, shows := ⟨early rfl, is_of, c, x.authority V, V (x.w 10).id, ⟨((epol rfl).1.symm.trans (spol rfl)).symm, (epol rfl).2⟩, eauth, qauth, qfact, ans⟩ }⟩
+      moves := rfl, shows := ⟨early rfl, is_of, c, x.authority V, V (x.w 10).id, ⟨((epol rfl).1.symm.trans (spol rfl)).symm, (epol rfl).2⟩, eauth, qauth, queries, ans⟩ }⟩
   rw [outs, hx.is0]; rfl
 
 theorem entryM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25) (k : Kind)
@@ -965,7 +981,7 @@ theorem Run.approval {dom : UInt8} {P : Permutation} {mem : Heap} {pre config : 
     (r : Run H Q P (fun c => BookSem (book .approve) mem (realSponge 12 dom) c) mem .approve pre config ret a at_ (.approve t p) auth root held)
     {v : Authority} {toprf home : D50} (opened : auth = chain H (v.blocks H toprf home)) (asked : v.AskedIn H Q toprf home)
     (D : List Word) (c : Child) (desc : describes D c = true) (pin : v.web = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
-    ∃ (claim : Claim) (base : Word), (t.policy = H claim.identity claim.salt ∧ Q claim.identity claim.salt) ∧
+    ∃ (claim : Claim) (base : Word), claim.AskedIn H Q P t p ∧ (t.policy = H claim.identity claim.salt ∧ Q claim.identity claim.salt) ∧
       commitD50 H claim.toprf = commitD50 H toprf ∧ commitD50 H claim.home = commitD50 H home ∧
       ((readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
         ∃ S : Streams, IsProof c S ∧
@@ -973,9 +989,9 @@ theorem Run.approval {dom : UInt8} {P : Permutation} {mem : Heap} {pre config : 
           dgS (Closing.outOf mem base) (nameWords + instAt) = config ∧
           dgS (Closing.outOf mem base) (nameWords + preAt) = Dg.zero ∧
           dgS (Closing.outOf mem base) (nameWords + settledAt) = claim.fact H P t p) := by
-  obtain ⟨_, _, claim, u, base, policy, e, a, _, ans⟩ := r.shows
+  obtain ⟨_, _, claim, u, base, policy, e, a, queries, ans⟩ := r.shows
   obtain ⟨w, t, h⟩ := Authority.pins nb a asked (e.symm.trans opened)
-  exact ⟨claim, base, policy, t, h, receiver_proof approve_is_machine ans D c desc (w.trans pin)⟩
+  exact ⟨claim, base, queries, policy, t, h, receiver_proof approve_is_machine ans D c desc (w.trans pin)⟩
 
 /-- **The approved claim is of the web account that the sender meant**: whoever opened the policy, as the sender did, opened it to the identity
 that the receiver's proof is of. -/
@@ -983,9 +999,9 @@ theorem Run.for_whom {P : Permutation} {C : SRec → Prop} {mem : Heap} {pre con
     {t : Terms} {p : Payee} {auth root : Dg} {held : Word} (nb : ¬ Book.Broken H Q)
     (r : Run H Q P C mem .approve pre config ret a at_ (.approve t p) auth root held) {identity salt : Dg}
     (meant : t.policy = H identity salt) (asked : Q identity salt) :
-    ∃ (c : Claim) (web : Dg) (base : Word), c.identity = identity ∧ Answers C mem base web config Dg.zero (c.fact H P t p) := by
-  obtain ⟨_, _, c, u, base, ⟨e, q⟩, _, _, _, ans⟩ := r.shows
-  exact ⟨c, u.web, base, (block_inj nb q asked (e.symm.trans meant)).1, ans⟩
+    ∃ (c : Claim) (web : Dg) (base : Word), c.identity = identity ∧ c.AskedIn H Q P t p ∧ Answers C mem base web config Dg.zero (c.fact H P t p) := by
+  obtain ⟨_, _, c, u, base, ⟨e, q⟩, _, _, queries, ans⟩ := r.shows
+  exact ⟨c, u.web, base, (block_inj nb q asked (e.symm.trans meant)).1, queries, ans⟩
 
 /-- A run is one `GiftBoard.Taken`, so that `Acts.pays_once` and `Acts.books` are of any batches of them. -/
 theorem Run.taken {P : Permutation} {C : SRec → Prop} {mem : Heap} {k : Kind} {pre config : Dg} {ret : Word} {a : Account} {at_ : Place} {act : Act}
