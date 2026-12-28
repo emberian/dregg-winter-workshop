@@ -214,7 +214,8 @@ fn signed_step_closes_the_shield_once() {
     let mut batch = Batch::new(INST, initial.ledger());
     for _ in 0..SLOT { batch.tick(); }
     let debit = Moves { lamports: -credit().lamports, asset: credit().asset, amount: -credit().amount };
-    let message = batch.leg_digest(&f.place().tx, &PAYER, &ZERO, &debit).unwrap();
+    let tx_id = f.place().tx;
+    let message = batch.leg_digest(&tx_id, &PAYER, &ZERO, &debit).unwrap();
     let auth = Auth::Signed(payer.sign(PAYER_NONCE, &message).unwrap());
     let tx = Transaction {
         salt: f.salt,
@@ -276,7 +277,7 @@ fn signed_step_closes_the_shield_once() {
     assert_eq!(notes.port, [(NATIVE, 41), (credit().asset, 73)]);
     assert_eq!(notes.commitment, panzk_zkvm::solana_squared::step::wide(&f.after));
     assert_eq!(notes.vk, panzk_zkvm::solana_squared::step::wide(&k.bound_vk()));
-    assert!(ledger.is_done(&f.place().tx));
+    assert!(ledger.is_done(&tx_id));
     assert_eq!(step.claims, [claim.digest(&INST).unwrap()]);
     let close = |shows: &[Shown<'_>]| closing_book().run(&INST, &keys, &step, shows);
     let shown = Shown::Bound(&claim, &leg);
