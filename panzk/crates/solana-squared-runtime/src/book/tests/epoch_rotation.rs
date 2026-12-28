@@ -651,3 +651,35 @@ fn run_network() {
     assert_eq!(behind.pool.as_ref().unwrap().flow_checks.as_ref(), Some(&plans[2].keys.checks));
     Plan::gone(&away.files[..3], true);
 }
+
+// The producer fixture needs the initial coupled deal only. Use this
+// test's normal binding and in-memory vault read at each restart. No
+// registration, transition, proof of settlement or member local escapes.
+impl crate::cli::GeneratedCluster {
+    pub(crate) fn owner_genesis(&self) -> (NetworkManifest, impl Fn(&mut Env) -> Result<(), String>) {
+        let mut m = self.manifest.clone();
+        let dir = &self.keys_dir;
+        let first = Tickets::of(&m).unwrap().unwrap();
+        let env = Env::new(&m, None, dir).unwrap();
+        let owners = (0..4).map(|i| load_ed25519_signing_key(dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let pin = std::fs::read_to_string(dir.with_file_name("flow.digest")).unwrap();
+        let pin = crate::config::decode_hex_exact("flow.digest", &pin).unwrap();
+        let zero = Public::from_bytes(pin, &std::fs::read(dir.with_file_name("flow.public")).unwrap()).unwrap();
+        let genesis = (0..4).map(|i| {
+            FlowSeatSecret::from_bytes(&std::fs::read(dir.join(format!("committee-{i}.flow.key"))).unwrap()).unwrap()
+        }).collect();
+        let plan = Plan::new(&env, &first, dir, 0, owners, &zero, genesis);
+        let pins = m.custody.as_mut().unwrap();
+        assert_eq!(pins.batch_circuit, m.execution.keys().unwrap()[0]);
+        pins.epoch_key_hash = plan.rotation().epoch_key_hash;
+        m.forced_windows = None;
+        let l = crate::cli::bootstrap_l1(&m, vault_program::LEAN, dir).unwrap();
+        let state = DeskState::genesis(&env, &m).unwrap();
+        let keys = plan.keys;
+        let windows = plan.windows;
+        (m, move |env| {
+            let epoch = keys.clone().bind(env, &state, &first, L1WindowEpoch::new(windows.clone()).unwrap())?;
+            env.start_custody(&l, epoch, vec![])
+        })
+    }
+}

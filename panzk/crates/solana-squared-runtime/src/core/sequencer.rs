@@ -44,6 +44,8 @@ use super::producers::{Draws, Making, proposed_by};
 use super::shelf::Shelf;
 use super::roots::{self, Halves, Roots, Task};
 
+#[path = "flow_evidence.rs"]
+mod flow_evidence;
 #[path = "flow_recovery.rs"]
 mod flow_recovery;
 use flow_recovery::Replies;
@@ -520,7 +522,7 @@ struct Sealed {
     told: BTreeSet<u16>,
     /// Indexed by physical member. Each entry is its entire verified
     /// range, so a seat number can never mark another member as answered.
-    shares: BTreeMap<u32, Vec<FlowBatchShare>>,
+    shares: BTreeMap<u32, flow_evidence::Contribution>,
     given: BTreeMap<u32, Vec<Release>>,
     opening: TicketOpenings,
     /// Zero-depth-leak clamped price-only clearing state (when `PoolEnv::zero_leak_clearing == true`).
@@ -668,7 +670,7 @@ impl Sealed {
     }
 
     fn share_count(&self) -> usize {
-        self.shares.values().map(Vec::len).sum()
+        self.shares.values().map(|x| x.rows.len()).sum()
     }
 
     /// Whether member `i` has answered with all that it has to give.
@@ -1081,6 +1083,7 @@ pub(super) struct Sequencer {
     summed: BTreeSet<[u8; 32]>,
     /// Earlier RPC replies from the most recent sum in our settled log.
     previous_sum: Replies,
+    flow_evidence: Option<flow_evidence::Journal>,
     opened_tickets: BTreeSet<Ticket>,
     /// The tickets that it gives, the members' keys of those asked for, and who asked when.
     stock: Stock,
@@ -1291,6 +1294,7 @@ impl Sequencer {
             shares_fees: cfg.provers_share_fees.then_some(cfg.prices.seat_bps),
             desk: None,
             open,
+            flow_evidence: flow_evidence::Journal::for_owner(&c.env, &cfg.wal_dir, head.seq)?,
             head,
             last,
             resume,
@@ -2388,7 +2392,8 @@ impl Sequencer {
             s.seal = quorum;
         }
         if let Some(rows) = rows {
-            s.shares.entry(member).or_insert(rows);
+            // A duplicate must never replace just the proofs of a retained response.
+            s.shares.entry(member).or_insert_with(|| flow_evidence::Contribution::new(&c.env, rows, g.proof));
         }
         if let Some(raw) = g.tickets.as_deref().filter(|_| !s.of.envelopes.is_empty()) {
             let all = tickets::decode_releases(raw).ok_or("not tickets' keys")?;
@@ -2402,7 +2407,7 @@ impl Sequencer {
     }
 
     /// The members' shares that open the sum of the orders of batch `seq`, if enough are here.
-    fn opens_sum(c: &Common, s: &Sealed, seq: u64) -> Result<Option<Vec<wire::HexBytes>>, String> {
+    fn opens_sum(c: &Common, s: &Sealed, seq: u64, prior: Option<&[u32]>) -> Result<Option<Vec<wire::HexBytes>>, String> {
         let Some(sum) = &s.of.sum else { return Ok(None) };
         let deal = c.flow_at(seq, true)?;
         let degree = deal.key.sharing_degree();
@@ -2412,10 +2417,17 @@ impl Sequencer {
         // A seal alone says nothing about which members gave usable rows.
         // Reweigh those owners exactly once, even if the table has moved.
         let by = c.sealers(c.header_before(seq))?;
-        if !by.reached(s.shares.keys().copied()) {
+        // An interrupted owner proof already selected whole replies. Wait for
+        // those exact members again, even if a different quorum replies first.
+        let members: Vec<_> = match prior {
+            Some(ids) if ids.iter().any(|i| !s.shares.contains_key(i)) => return Ok(None),
+            Some(ids) => ids.to_vec(),
+            None => s.shares.keys().copied().collect(),
+        };
+        if !by.reached(members.iter().copied()) {
             return Ok(None);
         }
-        let rows: Vec<_> = s.shares.values().flatten().cloned().collect();
+        let rows: Vec<_> = members.iter().flat_map(|i| &s.shares[i].rows).cloned().collect();
         let opens = |l: &[FlowBatchShare]| reconstruct_excess_demand(deal.key, sum, seq, l).is_ok();
         let shares = if deal.proofs(seq)?.is_some() {
             // Use every checked row, including rows past the threshold.
@@ -3877,6 +3889,9 @@ impl Sequencer {
             None => self.cut(c, wal, &state, beside(&None, None)?)?,
         }
         (self.head, self.open) = (state, 0);
+        if let Some(journal) = &mut self.flow_evidence {
+            journal.forget_before(seq)?;
+        }
         out.extend(self.follow(c, wal)?);
         Ok(out)
     }
@@ -4116,7 +4131,8 @@ impl Sequencer {
                     public.flow_clearing_hex = Some(cert.to_bytes().into());
                     public.flow_shares_hex.clear();
                 } else {
-                    let Some(shares) = Self::opens_sum(c, s, lane.seq)? else { return Ok(vec![]) };
+                    let prior = self.flow_evidence.as_ref().and_then(|j| j.members(lane.seq));
+                    let Some(shares) = Self::opens_sum(c, s, lane.seq, prior)? else { return Ok(vec![]) };
                     public.flow_shares_hex = shares;
                 }
             }
@@ -4143,6 +4159,13 @@ impl Sequencer {
             // Where the clearing is a function of the sum it is nobody's word.
             public.flow_paid_hex = f.paid.clone().filter(|_| c.env.keeps_caps());
         }
+        // This private receipt cannot stand in for any admission, payment
+        // or settlement proof. It never goes in the public part or a job.
+        if !public.flow_items.is_empty() && c.env.custody_epoch().is_some() && flow_evidence::Journal::owner(&c.env) {
+            let journal = self.flow_evidence.as_mut().ok_or("missing owner Flow evidence store")?;
+            journal.check_opening(c, f, self.head.seq)?;
+        }
+        let public = &mut f.public;
         let (sealed, took) = (f.sealed.is_some(), c.now_ms.saturating_sub(f.round_ms));
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         c.keep_course(lane.seq, super::standing::Course::of(&f.root, &blind));
@@ -5249,6 +5272,9 @@ impl Sequencer {
             }
             if let Some(after) = whole {
                 self.cut(c, wal, &after, by)?;
+            }
+            if let Some(journal) = &mut self.flow_evidence {
+                journal.forget_before(seq.saturating_add(1))?;
             }
         }
         Ok(out)
