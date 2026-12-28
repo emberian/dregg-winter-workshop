@@ -126,6 +126,22 @@ def bookClear (b : BookRow) : Clear :=
     passiveRate b (b.activeBuy - b.activeSell) b.passiveSellLots,
     decide (2 ≤ b.minCrowd ∧ b.minCrowd ≤ b.qualifyingOrders)⟩
 
+/-- Clipping and the crowd rule are consequences of the book's computation.
+Only the tick, price and lot size have to be checked at the row boundary. -/
+theorem bookClear_priced {t : StealthCeilingTerms} {b : BookRow}
+    (tick : b.tick < 128) (price : 0 < b.price) (size : b.size = t.locked.size) :
+    Priced t (bookClear b) := by
+  have cap (x n : Nat) : passiveRate b x n ≤ grains := by
+    unfold passiveRate
+    split
+    · exact Nat.min_le_left _ _
+    · exact Nat.zero_le _
+  refine ⟨tick, price, size, cap _ _, cap _ _, ?_⟩
+  unfold CrowdGuard bookClear
+  simp only [decide_eq_false_iff_not]
+  intro missing
+  simp [passiveRate, missing]
+
 theorem passive_rate_backed (b : BookRow) (excess lots : Nat) :
     lots * passiveRate b excess lots ≤ excess := by
   rw [Nat.mul_comm]
@@ -348,6 +364,57 @@ structure Settlement (m : Market) (tape : List Clear) (height : Nat)
   moneyEq : moneyCm = (moneyOutput m t money).commit
   goodsEq : goodsCm = (goodsOutput m t goods).commit
 
+/-! ### Constructing a close in the arithmetic model
+
+The book and height are inputs. Authentication of the book and consumption of
+the reserved note are separate. Derive the two words, refusing a lossy cast. -/
+
+def checkFunding (t : StealthCeilingTerms) : Bool :=
+  let unit := grains * (if t.order.sell then t.locked.size else limitPrice t)
+  decide (t.order.limitTick.toNat < 128 ∧
+    0 < t.order.lots.toNat ∧ t.order.lots.toNat ≤ maxOrderLots ∧
+    0 < t.maxLotsPerBatch.toNat ∧ t.maxLotsPerBatch.toNat ≤ t.order.lots.toNat ∧
+    t.passiveCowOnly = true ∧ limitPrice t < 2^64 ∧
+    t.order.collateralPerLot.toNat = unit ∧ t.order.escrowAmount.toNat = t.order.lots.toNat * unit)
+
+theorem funded_of_check {t : StealthCeilingTerms} (ok : checkFunding t = true) : Funded t := by
+  unfold checkFunding at ok
+  obtain ⟨tick, lo, hi, pos, cap, mode, fits, unit, amount⟩ := of_decide_eq_true ok
+  exact ⟨tick, ⟨lo, hi⟩, ⟨pos, cap⟩, mode, fits, unit, by rw [amount, principal, Nat.mul_assoc]⟩
+
+def settleBook (t : StealthCeilingTerms) (book : List BookRow) (height : Nat) :
+    Option (Word × Word) :=
+  let n := t.horizonBatches.toNat
+  let tape := book.map bookClear
+  let pay := payout t (runStealthCeiling t tape)
+  if CompactDarkOrder.checkOrderShaped t.order = true ∧ checkFunding t = true ∧
+      n ∈ [8, 16, 64, 256] ∧ tape.length = n ∧
+      tape.map Clear.batch = List.range' t.startBatch.toNat tape.length ∧
+      height = t.startBatch.toNat + n ∧ height < 2^64 ∧
+      book.all (fun b => decide (b.tick < 128 ∧ 0 < b.price ∧ b.size = t.locked.size ∧
+        2 ≤ b.minCrowd)) = true ∧ pay.1 < 2^64 ∧ pay.2 < 2^64 then
+    some (BitVec.ofNat 64 pay.1, BitVec.ofNat 64 pay.2)
+  else none
+
+theorem settleBook_sound (m : Market) {t : StealthCeilingTerms} {book : List BookRow}
+    {height : Nat} {money goods : Word} (ok : settleBook t book height = some (money, goods)) :
+    Settlement m (book.map bookClear) height t.locked (escrow m t).commit
+      (moneyOutput m t money).commit (goodsOutput m t goods).commit t money goods := by
+  unfold settleBook at ok
+  dsimp only at ok
+  split at ok
+  · rename_i valid
+    obtain ⟨shape, fund, horizon, len, ordered, due, _, rows, cash, stock⟩ := valid
+    cases ok
+    refine ⟨OrderTerms.shaped_of_check shape, funded_of_check fund, rfl, rfl,
+      by simpa [ValidHorizon] using horizon, len, ordered, due, ?_, ?_, rfl, rfl⟩
+    · intro c hc
+      obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hc
+      obtain ⟨tick, price, size, _⟩ := of_decide_eq_true (List.all_eq_true.mp rows b hb)
+      exact bookClear_priced tick price size
+    · rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt cash, Nat.mod_eq_of_lt stock]
+  · contradiction
+
 /-- No assumption about the committee. Any accepted alternative intent opens two
 explicit colliding sponge calls. Alternative note openings likewise give the two
 note queries. The separate conservation theorem applies to the exact replay. -/
@@ -553,6 +620,114 @@ theorem close_conserves_both_assets {m : Market} {t : StealthCeilingTerms}
     payout t ((rs.map PrivateSlice.clear).foldl (step t) (initial t)) from ok.replay] at h
   exact h
 
+/-! ### From private active fills and replicated offers to a connected window
+
+The venue supplies the active entries, tick, price and crowd counts. The three
+replicas here are a private witness. This is a cleartext specification, with
+no protocol for delivering shares or authenticating the venue's inputs. -/
+
+structure SliceInput where
+  batch : Nat
+  tick : Nat
+  price : Nat
+  qualifyingOrders : Nat
+  minCrowd : Nat
+  entries : List ActiveEntry
+  sell : TrioWord
+  limit : TrioWord
+  lots : TrioWord
+
+def SliceInput.row (i : SliceInput) (t : StealthCeilingTerms) : BookRow :=
+  ⟨i.batch, i.tick, i.price, t.locked.size,
+    volume i.entries (fun e => if e.sell then 0 else e.grainsFilled),
+    volume i.entries (fun e => if e.sell then e.grainsFilled else 0),
+    if t.order.sell = false ∧ i.price ≤ limitPrice t ∧ i.tick ≤ 64 then i.lots.value else 0,
+    if t.order.sell = true ∧ limitPrice t ≤ i.price ∧ 64 ≤ i.tick then i.lots.value else 0,
+    i.qualifyingOrders, i.minCrowd⟩
+
+def TrioWord.check (w : TrioWord) (x : Nat) : Bool :=
+  decide ((∀ i, w.left i < q1 ∧ w.right i = w.left (i + 1)) ∧ w.value = x)
+
+private def sideBit (t : StealthCeilingTerms) : Nat := if t.order.sell then 1 else 0
+
+def makeSlice (m : Market) (t : StealthCeilingTerms) (s : State) (pre : Nat × Nat)
+    (i : SliceInput) : Option PrivateSlice :=
+  let b := i.row t
+  let next := payout t (step t s (bookClear b))
+  let cash := pre.1 + volume i.entries ActiveEntry.moneyIn + (payout t s).1
+  let goods := pre.2 + volume i.entries ActiveEntry.goodsIn + (payout t s).2
+  let cashOut := volume i.entries ActiveEntry.moneyOut + next.1
+  let goodsOut := volume i.entries ActiveEntry.goodsOut + next.2
+  if i.sell.check (sideBit t) = true ∧
+      i.limit.check t.order.limitTick.toNat = true ∧ i.lots.check (offered t s) = true ∧
+      2 ≤ i.minCrowd ∧ cashOut ≤ cash ∧ goodsOut ≤ goods then
+    some ⟨pre, (cash - cashOut, goods - goodsOut), i.entries, [], (escrow m t).commit,
+      i.batch, i.sell, i.limit, i.lots, b⟩
+  else none
+
+private theorem residual_exact {balance outgoing credit : Nat} (ok : outgoing + credit ≤ balance) :
+    balance = balance - (outgoing + credit) + outgoing + credit := by omega
+
+theorem makeSlice_sound {m : Market} {t : StealthCeilingTerms} {s : State}
+    {pre : Nat × Nat} {i : SliceInput} {r : PrivateSlice} (ok : makeSlice m t s pre i = some r) :
+    SliceCheck m t s r ∧ pre = r.pre := by
+  unfold makeSlice at ok
+  dsimp only at ok
+  split at ok
+  · rename_i valid
+    obtain ⟨side, tick, lots, threshold, cash, goods⟩ := valid
+    simp only [TrioWord.check, decide_eq_true_eq] at side tick lots
+    cases ok
+    exact ⟨⟨rfl, rfl, side, tick, lots, threshold, rfl, rfl, rfl,
+      residual_exact cash, residual_exact goods, rfl, rfl⟩, rfl⟩
+  · contradiction
+
+/-- The next row starts with the balances and remaining quantity computed for
+the previous one. A failed check rejects the whole window. -/
+def makeWindow (m : Market) (t : StealthCeilingTerms) :
+    State → Nat × Nat → List SliceInput → Option (List PrivateSlice × Nat × Nat)
+  | _, pre, [] => some ([], pre)
+  | s, pre, i :: is => do
+    let r ← makeSlice m t s pre i
+    let (rs, post) ← makeWindow m t (step t s r.clear) r.post is
+    return (r :: rs, post)
+
+theorem makeWindow_sound {m : Market} {t : StealthCeilingTerms} {s : State}
+    {pre post : Nat × Nat} {inputs : List SliceInput} {rs : List PrivateSlice}
+    (ok : makeWindow m t s pre inputs = some (rs, post)) :
+    Window m t s rs [] ∧ Connected pre rs post := by
+  induction inputs generalizing s pre rs with
+  | nil =>
+    simp only [makeWindow, Option.some.injEq, Prod.mk.injEq] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    exact ⟨.done _, rfl⟩
+  | cons i is ih =>
+    rw [makeWindow] at ok
+    obtain ⟨r, first, more⟩ := Option.bind_eq_some_iff.mp ok
+    obtain ⟨⟨tail, last⟩, rest, result⟩ := Option.bind_eq_some_iff.mp more
+    change some (r :: tail, last) = some (rs, post) at result
+    cases result
+    obtain ⟨check, head⟩ := makeSlice_sound first
+    obtain ⟨run, chain⟩ := ih rest
+    exact ⟨by simpa only [check.noMint, List.nil_append] using Window.more check run,
+      head, chain⟩
+
+/-- Both assets balance at close, with each passive fill backed by net active
+flow. Neither a balance equation nor a link between batches is an input. -/
+theorem made_window_conserves {m : Market} {t : StealthCeilingTerms} {pre post : Nat × Nat}
+    {inputs : List SliceInput} {rs : List PrivateSlice} {height : Nat} {money goods : Word}
+    (made : makeWindow m t (initial t) pre inputs = some (rs, post))
+    (paid : settleBook t (rs.map PrivateSlice.book) height = some (money, goods)) :
+    BackedWindow t (initial t) rs ∧
+    pre.1 + totals rs ActiveEntry.moneyIn + (if t.order.sell then 0 else t.order.escrowAmount.toNat) =
+      post.1 + totals rs ActiveEntry.moneyOut + money.toNat ∧
+    pre.2 + totals rs ActiveEntry.goodsIn + (if t.order.sell then t.order.escrowAmount.toNat else 0) =
+      post.2 + totals rs ActiveEntry.goodsOut + goods.toNat := by
+  obtain ⟨run, chain⟩ := makeWindow_sound made
+  have close := settleBook_sound m paid
+  rw [List.map_map] at close
+  exact ⟨(window_no_interim_payout run).2, (close_conserves_both_assets run close chain).2⟩
+
 #tooth slice_mint_rejected : ∀ (m : Market) (t : StealthCeilingTerms) (s : State) (r : PrivateSlice)
     (_issued : r.issued ≠ []), ¬ SliceCheck m t s r := by
   intro m t s r issued ok
@@ -583,6 +758,31 @@ theorem one_escrow_window {m : Market} (hm : m.Shaped) {a b : StealthCeilingTerm
     exact .inl ⟨nil, backed, replay, me, ge, by simp [closeOnce, nil], by simp [closeOnce]⟩
   · exact .inr bad
 
+/-- Use the original reservation and the venue's independent book, even if a
+different opening was submitted. The pair returned by replay is the only pair
+issued by the modeled ledger, up to a collision on these particular openings. -/
+theorem made_window_closes_once {m : Market} (hm : m.Shaped) {a b : StealthCeilingTerms}
+    (ha : a.order.Shaped) {book : List BookRow} {height : Nat} {money goods : Word}
+    {inputs : List SliceInput} {pre post : Nat × Nat} {rs : List PrivateSlice}
+    (made : makeWindow m b (initial b) pre inputs = some (rs, post))
+    (rows : rs.map PrivateSlice.book = book) (locked : b.locked = a.locked)
+    (reserved : (escrow m b).commit = (escrow m a).commit)
+    (paid : settleBook b book height = some (money, goods)) :
+    let mc := (moneyOutput m b money).commit
+    let gc := (goodsOutput m b goods).commit
+    (BackedWindow a (initial a) rs ∧
+      (money.toNat, goods.toNat) = payout a (runStealthCeiling a (book.map bookClear)) ∧
+      mc = (moneyOutput m a money).commit ∧ gc = (goodsOutput m a goods).commit ∧
+      closeOnce ⟨some (escrow m a).commit, []⟩ (escrow m a).commit mc gc = some ⟨none, [mc, gc]⟩ ∧
+      (∀ i x y, closeOnce ⟨none, [mc, gc]⟩ i x y = none)) ∨
+    TraceCollision (queries m a ++ queries m b) := by
+  have close := settleBook_sound m paid
+  rw [← rows, List.map_map, locked, reserved] at close
+  rw [← rows, List.map_map]
+  rcases one_escrow_window hm ha (makeWindow_sound made).1 close with good | collision
+  · exact .inl good.2
+  · exact .inr collision
+
 #tooth already_spent_rejected : ∀ (old : List (List Word)) (i x y : List Word),
     closeOnce ⟨none,old⟩ i x y = none := by
   simp [closeOnce]
@@ -591,7 +791,7 @@ theorem one_escrow_window {m : Market} (hm : m.Shaped) {a b : StealthCeilingTerm
 
 The only public words of the witness relation are the old, successor, escrow and order
 digests. The ladder, market and authorized time window are verifier parameters.
-A fresh ledger check consumes the old commitment once. There is no balance or
+A separate ledger check must consume the old commitment once. There is no balance or
 per-order amount field in the public statement.
 -/
 
@@ -614,10 +814,13 @@ def Balances.Shaped (b : Balances) : Prop :=
 def sessionKey (secret : List Word) :=
   hash32Lo [0x44,0x52,0x47,0x4b,0x45,0x59,0x30,0x31] secret
 
+def sessionTag : List UInt8 := [0x44,0x52,0x47,0x53,0x45,0x53,0x53,0x31]
+
+def sessionWords (secret : List Word) (b : Balances) :=
+  sessionKey secret ++ [BitVec.ofNat 64 b.money, BitVec.ofNat 64 b.tokens, BitVec.ofNat 64 b.nonce] ++ b.salt
+
 def sessionCm (secret : List Word) (b : Balances) :=
-  hash32Lo [0x44,0x52,0x47,0x53,0x45,0x53,0x53,0x31]
-    (sessionKey secret ++
-      [BitVec.ofNat 64 b.money, BitVec.ofNat 64 b.tokens, BitVec.ofNat 64 b.nonce] ++ b.salt)
+  hash32Lo sessionTag (sessionWords secret b)
 
 structure PrivateOrder where
   sell : Bool
@@ -715,6 +918,75 @@ theorem session_debit_funds_escrow {l : PriceLadder} {p : SessionPublic} {w : Se
   rw [← ok.table, Nat.mul_add, ← ok.amountBound, ← Nat.add_assoc] at h
   exact ⟨ok.escrowBound, h.symm⟩
 
+/-! A constructor for the formal admission relation. It starts with a compact
+order opening and an old private balance. There is no funded-session circuit
+or running admission path claimed here. In particular this does not check
+membership or spend the old commitment in a ledger. -/
+
+def sessionOrder (o : OrderTerms) : PrivateOrder :=
+  ⟨o.sell, o.limitTick.toNat, o.lots.toNat, o.blinding⟩
+
+def debitSession (b : Balances) (o : PrivateOrder) (unit : Nat) (salt : List Word) : Balances :=
+  let charge := o.lots * (unit + fee o)
+  ⟨b.money - (if o.sell then 0 else charge), b.tokens - (if o.sell then charge else 0),
+   b.nonce + 1, salt⟩
+
+def admitSession (l : PriceLadder) (m : Market) (funded : OrderTerms) (secret salt : List Word)
+    (before : Balances) : Option (SessionPublic × SessionWitness) :=
+  let o := sessionOrder funded
+  let unit := collateral l o
+  let after := debitSession before o unit salt
+  let escrowCm := funded.escrowNote m
+  if CompactDarkOrder.checkOrderShaped funded = true ∧ secret.length = 4 ∧
+      before.money < 2^62 ∧ before.tokens < 2^62 ∧ before.salt.length = 4 ∧
+      before.nonce + 1 < 2^64 ∧ salt.length = 4 ∧ o.tick < 128 ∧
+      1 ≤ o.lots ∧ o.lots ≤ maxOrderLots ∧ 0 < unit ∧ unit + fee o < 2^32 ∧
+      funded.collateralPerLot.toNat = unit ∧ funded.escrowAmount.toNat = o.lots * unit ∧
+      o.lots * (unit + fee o) ≤ available o before ∧ sessionCm secret before ≠ sessionCm secret after then
+    some (⟨m, escrowCm, sessionCm secret before, sessionCm secret after, orderCm o escrowCm⟩,
+      ⟨funded, secret, before, after, o, packOrderQ1 o.sell o.tick o.lots, stepVector o, unit⟩)
+  else none
+
+theorem admitSession_sound {l : PriceLadder} {m : Market} {funded : OrderTerms}
+    {secret salt : List Word} {before : Balances} {p : SessionPublic} {w : SessionWitness}
+    (ok : admitSession l m funded secret salt before = some (p, w)) :
+    PrivateSessionOrderRelation l p w ∧ p.market = m ∧ w.funded = funded ∧
+      w.before = before ∧ w.order = sessionOrder funded := by
+  unfold admitSession at ok
+  dsimp only at ok
+  split at ok
+  · rename_i valid
+    obtain ⟨shape, key, cash, stock, oldSalt, nonce, newSalt, tick, lo, hi, pos, fits,
+      unit, amount, budget, changed⟩ := valid
+    have opening := OrderTerms.shaped_of_check shape
+    cases ok
+    refine ⟨?_, rfl, rfl, rfl, rfl⟩
+    refine ⟨key, ⟨cash, stock, by dsimp only; omega, oldSalt⟩,
+      ⟨Nat.lt_of_le_of_lt (Nat.sub_le _ _) cash, Nat.lt_of_le_of_lt (Nat.sub_le _ _) stock,
+        nonce, newSalt⟩, rfl, rfl, changed, rfl, tick, ⟨lo, hi⟩, opening.blinding, opening,
+      rfl, rfl, rfl, rfl, rfl, unit, amount, rfl, rfl, fun _ => rfl, rfl, ⟨pos, fits⟩, ?_, ?_⟩
+    all_goals
+      apply Nat.sub_add_cancel
+      cases side : (sessionOrder funded).sell <;>
+        simp only [available, side, Bool.false_eq_true, ↓reduceIte] at budget ⊢ <;>
+        first | exact budget | exact Nat.zero_le _
+  · contradiction
+
+theorem admitted_session_funds_escrow {l : PriceLadder} {m : Market} {funded : OrderTerms}
+    {secret salt : List Word} {before : Balances} {p : SessionPublic} {w : SessionWitness}
+    (ok : admitSession l m funded secret salt before = some (p, w)) :
+    p.escrowCm = funded.escrowNote m ∧
+    available (sessionOrder funded) before = available (sessionOrder funded) w.after +
+      funded.escrowAmount.toNat + funded.lots.toNat * fee (sessionOrder funded) ∧
+    before.nonce < w.after.nonce ∧ w.after.nonce < 2^64 := by
+  obtain ⟨rel, market, order, old, side⟩ := admitSession_sound ok
+  obtain ⟨esc, debit⟩ := session_debit_funds_escrow rel
+  obtain ⟨_, _, _, advance, bound, _⟩ := private_session_order_solvency_and_nonce_monotonicity rel
+  rw [market, order] at esc
+  rw [side, old, order] at debit
+  rw [old] at advance
+  exact ⟨esc, debit, advance, bound⟩
+
 #tooth over_budget_rejected : ∀ (l : PriceLadder) (p : SessionPublic) (w : SessionWitness)
     (_bad : available w.order w.before < w.order.lots * collateral l w.order),
     ¬ PrivateSessionOrderRelation l p w := by
@@ -744,6 +1016,81 @@ theorem session_debit_funds_escrow {l : PriceLadder} {p : SessionPublic} {w : Se
   intro h
   have bad : (1 : Nat) = 0 := (h rfl).2
   contradiction
+
+namespace Example
+
+open CompactDarkOrder.Example (buyFull market tag4)
+
+private def terms : StealthCeilingTerms :=
+  ⟨buyFull, 1#64, 7#64, 8#64, true, ⟨fun n => 10 + n, 10⟩⟩
+
+private def replicas (n : Nat) : TrioWord :=
+  let x := fun j : Fin 3 => if j = 0 then n else 0
+  ⟨x, fun j => x (j + 1)⟩
+
+private def crossing (batch : Nat) : SliceInput :=
+  ⟨batch, 60, 70, 2, 2, [⟨true, 256, 0, 17920, 2560, 0⟩],
+    replicas 0, replicas 70, replicas 1⟩
+
+/-- An active seller fills the resting bid. The next seven rows stand idle.
+At 70 instead of 80 per grain, the buyer receives both change and goods. -/
+private def horizon : List SliceInput :=
+  crossing 7 :: (List.range' 8 7).map fun n =>
+    { crossing n with entries := [], lots := replicas 0, qualifyingOrders := 0 }
+
+theorem full_window_pays_change :
+    (do
+      let (rs, post) ← makeWindow market terms (initial terms) (0, 0) horizon
+      let credit ← settleBook terms (rs.map PrivateSlice.book) 15
+      return (post, credit)) = some ((0, 0), 2560#64, 2560#64) := by decide
+
+#tooth one_extra_atom_rejected :
+    (makeSlice market terms (initial terms) (0, 0)
+      { crossing 7 with entries := [⟨true, 256, 0, 17921, 2560, 0⟩] }).isNone := by decide
+
+#tooth repeated_batch_rejected :
+    (settleBook terms (List.replicate 8 ((crossing 7).row terms)) 15).isNone := by decide
+
+#tooth bad_replica_rejected :
+    (makeSlice market terms (initial terms) (0, 0)
+      { crossing 7 with lots := { replicas 1 with right := fun _ => 0 } }).isNone := by decide
+
+/-- At the exact budget (20480 in escrow and 5000 in fees) the buyer gets
+a successor. The only other outcome identifies the two colliding calls. -/
+theorem exact_budget_admits_or_collision (seed : Nat) :
+    let secret := tag4 seed
+    let old : Balances := ⟨25480, 10000, 1, tag4 2⟩
+    let next : Balances := ⟨0, 10000, 2, tag4 1⟩
+    (∃ p w, admitSession terms.locked market buyFull secret (tag4 1) old = some (p, w) ∧
+      PrivateSessionOrderRelation terms.locked p w ∧ w.after = next) ∨
+    TraceCollision [(sessionTag, sessionWords secret old), (sessionTag, sessionWords secret next)] := by
+  intro secret old next
+  by_cases same : sessionCm secret old = sessionCm secret next
+  · right
+    refine TraceCollision.pair (by simp [sessionTag, sessionWords, sessionKey, hash32Lo, old, tag4])
+      (by simp [sessionTag, sessionWords, sessionKey, hash32Lo, next, tag4]) ?_ same
+    intro eq
+    unfold sessionWords at eq
+    rw [List.append_assoc, List.append_assoc] at eq
+    have different := List.append_cancel_left eq
+    exact (by decide : [25480#64, 10000#64, 1#64] ++ tag4 2 ≠
+      [0#64, 10000#64, 2#64] ++ tag4 1) different
+  · left
+    have made : ∃ p w, admitSession terms.locked market buyFull secret (tag4 1) old = some (p, w) ∧
+        w.after = next := by
+      unfold admitSession
+      dsimp only [old]
+      rw [ite_eq_left (by
+        refine ⟨?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, same⟩ <;> decide)]
+      exact ⟨_, _, rfl, rfl⟩
+    obtain ⟨p, w, ok, after⟩ := made
+    exact ⟨p, w, ok, (admitSession_sound ok).1, after⟩
+
+#tooth fee_short_rejected :
+    (admitSession terms.locked market buyFull (tag4 0) (tag4 1) ⟨25479, 10000, 1, tag4 2⟩).isNone := by
+  decide
+
+end Example
 
 /-! ## A clocked window
 
@@ -878,6 +1225,21 @@ end Lifecycle
 end PanZk.Pool.StealthCeilingAndVoleSession
 
 #assert_std_axioms
+  PanZk.Pool.StealthCeilingAndVoleSession.bookClear_priced
+  PanZk.Pool.StealthCeilingAndVoleSession.funded_of_check
+  PanZk.Pool.StealthCeilingAndVoleSession.settleBook_sound
+  PanZk.Pool.StealthCeilingAndVoleSession.makeSlice_sound
+  PanZk.Pool.StealthCeilingAndVoleSession.makeWindow_sound
+  PanZk.Pool.StealthCeilingAndVoleSession.made_window_conserves
+  PanZk.Pool.StealthCeilingAndVoleSession.made_window_closes_once
+  PanZk.Pool.StealthCeilingAndVoleSession.admitSession_sound
+  PanZk.Pool.StealthCeilingAndVoleSession.admitted_session_funds_escrow
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.full_window_pays_change
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.bad_replica_rejected
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.one_extra_atom_rejected
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.repeated_batch_rejected
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.exact_budget_admits_or_collision
+  PanZk.Pool.StealthCeilingAndVoleSession.Example.fee_short_rejected
   PanZk.Pool.StealthCeilingAndVoleSession.Lifecycle.journal_once
   PanZk.Pool.StealthCeilingAndVoleSession.Lifecycle.live_window_ends_once
   PanZk.Pool.StealthCeilingAndVoleSession.Lifecycle.retired_prefix_conserves
