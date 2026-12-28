@@ -3,6 +3,7 @@
 import { For, Match, Show, Switch, createSignal } from "solid-js";
 import type { Crossing as Where, TokenSource } from "../../wallet-ext/src/ledger";
 import { Solana } from "../../wallet-ext/src/node";
+import { acceptsTokenAccounts } from "../../wallet-ext/src/programs";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, size, sol, units } from "../format";
 import { PAYMENT_FEE, mostOut } from "../lib/own_account";
@@ -36,7 +37,10 @@ export function Crossing(p: { chain: Chain; session: Session }) {
   const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
-  const tokens = () => p.chain.network()?.escape?.direct ? p.chain.network()?.bridgedMints ?? [] : [];
+  const tokens = () => {
+    const n = p.chain.network();
+    return n && acceptsTokenAccounts(n) ? n.bridgedMints ?? [] : [];
+  };
   const connected = () => session.me() && !session.elsewhere();
   return <>
     <h1>{tokens().length ? "Move SOL and tokens" : "Move SOL"}</h1>

@@ -1885,8 +1885,8 @@ test("Ledger.#do preserves the action error when recording failure in activity t
 test("a bridged deposit verifies the token account's owner, mint, amount and authority before reporting credit", async () => {
   const { wallet, ledger } = played({ batches: 4 });
   const mint = "ab".repeat(32), ata = "cd".repeat(32), amount = 13_000_000n, program = "ef".repeat(32);
-  let direct = false;
-  wallet.network = async () => ({ ...network, oneTime: true, escape: { direct }, bridgedMints: [{ mint, decimals: 6, asset: "7" }] });
+  let direct = false, solana = null, programs = [];
+  wallet.network = async () => ({ ...network, solana, programs, oneTime: true, escape: { direct }, bridgedMints: [{ mint, decimals: 6, asset: "7" }] });
   const read = wallet.core.call, source = { mint, ata, amount, program };
   let held, sent = 0;
   const prior = [];
@@ -1909,6 +1909,12 @@ test("a bridged deposit verifies the token account's owner, mint, amount and aut
   await assert.rejects(ledger.depositToken(mint, source, send), /registered/);
   direct = true;
   await assert.rejects(ledger.depositToken(PAID, source, send), /registered/);
+  // Registering a mint alone cannot make the recipient ledger accept accounts.
+  await assert.rejects(ledger.depositToken(mint, source, send), /returns incoming token accounts/);
+  solana = network.solana;
+  await assert.rejects(ledger.depositToken(mint, source, send), /returns incoming token accounts/);
+  assert.equal(sent, 0);
+  programs = [program];
   await assert.rejects(ledger.depositToken(mint, { ...source, amount: 0n }, send), /empty/);
   assert.equal(sent, 0);
   // Independent ledger replies for the same fixture, each starting at seq 3.

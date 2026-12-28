@@ -3,6 +3,7 @@
 // account is away. The return always restores that same Solana account.
 import { escapeCall, sendPlanned, type PlannedTx, type TrackedBuffer, type TxSigner } from "./escape.ts";
 import { Solana } from "../wallet-ext/src/node.ts";
+import { acceptsTokenAccounts } from "../wallet-ext/src/programs.ts";
 import type { Network } from "../wallet-ext/src/wallet.ts";
 import { base58, concat, hex } from "../wallet-ext/src/wire.ts";
 
@@ -23,6 +24,7 @@ export async function tokenAddress(network: Network, ownerHex: string, mintHex: 
 }
 
 async function deposit(network: Network, ownerHex: string, mintHex: string) {
+  if (!acceptsTokenAccounts(network)) throw new Error("This network cannot accept token accounts from Solana.");
   const registered = network.bridgedMints?.find(m => m.mint === mintHex);
   if (!registered) throw new Error("Choose a mint registered on this network.");
   const solana = new Solana(network.rpc);

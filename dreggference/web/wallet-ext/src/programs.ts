@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Solana programs on the ledger: what one costs, and the message by which somebody calls one (`panzk_zkvm::solana_squared::{deployed, evidence::message}`).
 import { address32, concat, unhex } from "./wire.ts";
+import type { Network } from "./wallet.ts";
+
+/** A direct deposit moves a whole Solana account. Without a program
+ * chain the ledger returns it, even when the manifest names its mint.
+ * Custody token balances use a separate instruction. */
+export function acceptsTokenAccounts(n: Network): boolean {
+  return n.escape?.direct === true && !!n.solana && n.programs.length > 0;
+}
 
 /** Lamports that a file of `bytes` costs (`dsig_solana_wire::deployed::price`). */
 export const programPrice = (bytes: number): bigint => (128n + BigInt(bytes)) * 6_960n;

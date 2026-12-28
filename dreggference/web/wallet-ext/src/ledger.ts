@@ -24,7 +24,7 @@ import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, 
 import { describeFlow, type FlowOutcome, type Terms as FlowTerms } from "./flow-receipt.ts";
 import { flowPin } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
-import { type CallAccount, callMessage, programPrice } from "./programs.ts";
+import { type CallAccount, acceptsTokenAccounts, callMessage, programPrice } from "./programs.ts";
 import { bookOrder, offerReturns, requireCollection, type Collection, paymentDelta, type BookMovement, type BookSlip } from "./book-receipt.ts";
 import { checkFields, portfolioOrder, type PortfolioIntent } from "./portfolio-order.ts";
 import { marginDelta, marginPayment, signedMargin, type Payment as VenuePayment, type PortfolioReview } from "./portfolio-payment.ts";
@@ -2027,6 +2027,7 @@ export class Ledger {
     return this.#do("Bridged tokens from Solana", async id => {
       const { n, me } = await this.#pinned();
       if (!n.escape?.direct || !n.bridgedMints?.some(m => m.mint === mint)) throw new Error("This mint is not registered on the pinned network.");
+      if (!acceptsTokenAccounts(n)) throw new Error("This network returns incoming token accounts to Solana. No deposit was sent.");
       const { amount, ata, program } = source;
       if (amount <= 0n) throw new Error("The token account is empty.");
       const before = await this.#mine();
