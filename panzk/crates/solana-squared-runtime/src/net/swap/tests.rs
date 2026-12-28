@@ -396,6 +396,15 @@ async fn upstream_busy_cannot_reopen_a_delegated_order() {
 /// Exercise the packet and both receipt stores, without simulating payment.
 #[tokio::test]
 async fn two_received_orders_can_go_unknown_and_later_resolve_independently() {
+    late_no_trade(json!({"waits":false,"met":false,"rolledBack":true})).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_survives_a_saved_snapshot_but_not_a_missing_one() {
+    late_no_trade(json!({"waits":false,"met":false,"withdrawn":true})).await;
+}
+
+async fn late_no_trade(result: Value) {
     async fn poll(packet: &mut Packet, gateway: &Desk, producer: &Desk) -> Observation {
         let id = lookup(&serde_json::to_vec(&json!({"receipt":packet.receipt})).unwrap()).unwrap();
         let (inner, query) = gateway.gateway_query(id).unwrap();
@@ -456,11 +465,10 @@ async fn two_received_orders_can_go_unknown_and_later_resolve_independently() {
     assert!(rx.try_recv().is_err());
 
     // Only an exact late callback can resolve its own side of the pair.
-    let result = json!({"waits":false,"met":false,"rolledBack":true});
     producer.included(pair[1].1, 19, &result);
     // The replayed gateway must preserve the certified no-trade result
     // and the exact receipt. No second submission or payout is implied.
-    let producer = restart(producer, "after-rollback");
+    let producer = restart(producer, "after-no-trade");
     let id = lookup(&serde_json::to_vec(&json!({"receipt":pair[1].0.receipt})).unwrap()).unwrap();
     let (inner, _) = gateway.gateway_query(id).unwrap();
     let (code, answer) = read(producer.progress(inner).answer(inner)).await;
@@ -471,6 +479,14 @@ async fn two_received_orders_can_go_unknown_and_later_resolve_independently() {
     })));
     assert_eq!(poll(&mut pair[0].0, &gateway, &producer).await, Observation::Unknown);
     assert_eq!(poll(&mut pair[1].0, &gateway, &producer).await, Observation::Included { seq: 19, result });
+    // A crash can leave the binding on disk without its latest update.
+    // Neither that snapshot nor a completely empty store licenses a POST.
+    let stale = Desk::open(&saved.path().join("producer"), VAULT);
+    let missing = Desk::open(&saved.path().join("missing"), VAULT);
+    for desk in [stale, missing] {
+        assert_eq!(poll(&mut pair[1].0, &gateway, &desk).await, Observation::Unknown);
+        assert!(pair[1].0.sent());
+    }
     let paid = json!({"money":"01".repeat(32),"goods":"02".repeat(32)});
     producer.included(pair[0].1, 21, &paid);
     assert_eq!(poll(&mut pair[0].0, &gateway, &producer).await, Observation::Included { seq: 21, result: paid });
