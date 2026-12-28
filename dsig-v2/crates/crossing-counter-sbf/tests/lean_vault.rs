@@ -189,6 +189,12 @@ impl Both {
         assert_eq!(rust.is_ok(), lean.is_ok(), "instruction {:?}\nchanged: {:?}\ngiven twice: {:?}\nrust: {}\nlean: {}", ixs.last().unwrap().data, self.changed, given(), said(&rust), said(&lean));
         for k in accounts.iter().map(|a| a.pubkey).chain([self.payer.pubkey(), self.vault]) {
             let [x, y] = [&self.rust, &self.lean].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
+            if let (Some(x), Some(y)) = (&x, &y) {
+                // Where they part, by words of the account.
+                let word = |d: &[u8], i: usize| d.get(8 * i..8 * i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+                let parts: Vec<_> = (0..x.data.len().max(y.data.len()).div_ceil(8)).filter(|&i| word(&x.data, i) != word(&y.data, i)).map(|i| (i, word(&x.data, i), word(&y.data, i))).collect();
+                assert!(parts.is_empty(), "{k}: {} words differ after instruction {}, the first (word, rust, lean): {:x?}", parts.len(), ixs.last().unwrap().data[0], &parts[..parts.len().min(12)]);
+            }
             assert!(x == y, "{k}: rust {x:?}\nlean {y:?}");
         }
         match lean {

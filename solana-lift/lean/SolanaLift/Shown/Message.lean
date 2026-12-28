@@ -278,8 +278,9 @@ def beginF : Stm :=
         put nOwn (at_ bP + lit (8 * iOwner)), put nDat (mem + at_ bPos + 72), put nLenv (h 48), .call fContent, img iWas (at_ nRes),
         put bPos (at_ bPos + 72 + h 56), put bImg (at_ bImg + 1)],
       put bI (at_ bI + 1)]) (lt (at_ bI) (at_ mN)),
+    -- `claim_run` takes a table behind the images, of the accounts that come up from a ledger inside, from `data` to `input`. Here there is none.
     must 810 (eq (at_ bCall) (at_ pCalls)), must 811 (eq (at_ bPos - (lit messageLen + hd hStack + hd hHeap)) (at_ bLenv)),
-    setHd hMessage (at_ mLen), setHd hNext (at_ mBody), setHd hLeft (at_ mIxs), setHd hImages (at_ bImg), setHd hData (lit messageLen + hd hStack + hd hHeap), setHd hInput (at_ bPos), setHd hAt 0,
+    setHd hMessage (at_ mLen), setHd hNext (at_ mBody), setHd hLeft (at_ mIxs), setHd hImages (at_ bImg), setHd hData (at_ bPos), setHd hInput (at_ bPos), setHd hAt 0,
     setHd hTrace 0, setHd hPhase (lit pBefore)]
 def fBegin := fBase + 15
 
