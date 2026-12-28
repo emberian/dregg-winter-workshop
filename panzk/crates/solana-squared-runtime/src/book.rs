@@ -29,6 +29,7 @@ pub mod private_notes;
 pub mod custody;
 pub mod deployments;
 pub mod port;
+pub mod plan;
 pub mod proven_contract;
 pub use proven_contract::{ProvenContract, ProvenContractEnv};
 
@@ -750,11 +751,7 @@ impl Env {
 
     /// The extra blocks are unreferenced advice. Each adds four arena words.
     pub(crate) fn has_room(&self, batch: &mut Batch, beside: usize) -> Result<(), String> {
-        let Some(room) = &self.room else { return Ok(()) };
-        self.custody_claims(batch.claims())?;
-        let mut counts = batch.tile_counts().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
-        counts.arena_words += 4 * beside;
-        if counts.fits(room) { Ok(()) } else { Err(format!("{NO_ROOM} for it in its proof: send it for the next")) }
+        self.measure(batch, beside, plan::Stage::Raw).map(drop).map_err(plan::Refusal::message)
     }
 
     /// Randomness for one use, which `parts` name. It is the same when it is asked for again: a step that waits for the check of a proof is done once more, and has to make that proof.
@@ -3153,17 +3150,21 @@ impl Work {
     /// Put down what a prover makes the proofs of the doors' legs from ([`crate::core::prove_span`]).
     fn show_doors(&mut self, env: &Env) -> Result<(), String> {
         for (idx, prepared) in std::mem::take(&mut self.pending_doors) {
-            let b = &env.doors.as_ref().ok_or("this network has no credentials")?.bound;
-            let shapes = [b.word_shape, b.act_shape, b.pass_shape];
-            let work = match prepared.as_ref() {
-                doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
-                doors::BoundDoorPrepared::Act(c, _) => c.work(shapes),
-                doors::BoundDoorPrepared::Pass(c) => c.work(shapes),
-            };
-            work.check(&env.inst, self.batch.claims().get(idx).ok_or("missing credential claim")?)?;
-            self.set_proof(idx, Proof::Door(Box::new(work)));
+            self.set_proof(idx, self.door_input(env, idx, &prepared)?);
         }
         Ok(())
+    }
+
+    fn door_input(&self, env: &Env, idx: usize, prepared: &doors::BoundDoorPrepared) -> Result<Proof, String> {
+        let b = &env.doors.as_ref().ok_or("this network has no credentials")?.bound;
+        let shapes = [b.word_shape, b.act_shape, b.pass_shape];
+        let work = match prepared {
+            doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
+            doors::BoundDoorPrepared::Act(c, _) => c.work(shapes),
+            doors::BoundDoorPrepared::Pass(c) => c.work(shapes),
+        };
+        work.check(&env.inst, self.batch.claims().get(idx).ok_or("missing credential claim")?)?;
+        Ok(Proof::Door(Box::new(work)))
     }
 
     pub(crate) fn mark_recursive(&mut self) {
@@ -4633,42 +4634,7 @@ impl Work {
 
     /// Whether one proof takes this batch, with what it leaves of its names at its end.
     fn fits(&mut self, env: &Env) -> Result<(), String> {
-        env.checked(|| {
-            if self.first_programs > 1 {
-                return Err(format!("{NO_ROOM} for more than one credential action in a batch: send it for the next batch"));
-            }
-            // Retain the measurement before the temporary seal. The next
-            // action then extends this prefix even when names are present.
-            if env.venues {
-                let shown = self.shown();
-                // A claim without a place, or a place without a claim, would come out where the batch is made for good, and that is after its lock.
-                if shown.len() != self.batch.claims().len() {
-                    return Err("a claim that nothing in the batch shows".into());
-                }
-                let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
-                // Safe across `prove == true`/`false`: `Proof::ProvedPool` requires a sibling
-                // `Some(Proof::Ordered(_))`, deferred `Proof::Proven` sweeps set `self.recursive`,
-                // and the directory's claims are the book's.
-                let recursive = self.recursive
-                    || self.book.moves()
-                    || shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
-                if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
-                    return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
-                }
-            }
-            env.has_room(&mut self.batch, 0)?;
-            if self.book.is_empty() {
-                let extra = self.book.advice_blocks();
-                return if extra == 0 || env.room.is_none() { Ok(()) } else { env.has_room(&mut self.batch, extra) };
-            }
-            // A preview always rolls back, including when the sealed batch fits.
-            self.batch.try_append(|batch| {
-                let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, batch, &env.bound_names, self.state.seq);
-                Err(sealed.and_then(|()| {
-                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.advice_blocks()) }
-                }))
-            }).unwrap_err()
-        })
+        env.checked(|| self.admission(env, |_, _| ()).map_err(plan::Refusal::message))
     }
 
     /// Keep the brain that came with `mind`, which is its key.
@@ -5361,7 +5327,14 @@ impl Draft {
                 return Err(ASKS_A_KEEPER.into());
             }
         }
-        self.apply_item(env, Cow::Owned(item))
+        self.apply_item(env, Cow::Owned(item)).map_err(|e| {
+            if self.capacity(&e) == Some(plan::Capacity::TooLargeAlone) {
+                let why = e.split_once(": send it for the next").map_or(e.as_str(), |(why, _)| why);
+                format!("{why} even on its own in the current configuration")
+            } else {
+                e
+            }
+        })
     }
 
     /// A proposer keeps the items it takes. Replay already has them in

@@ -8,6 +8,7 @@ mod child_tests;
 mod deployment_tests;
 mod directory_l1_proof;
 mod naming;
+mod plan;
 mod port_tests;
 mod doors_tests;
 mod doors_vault;

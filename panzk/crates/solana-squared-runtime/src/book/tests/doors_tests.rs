@@ -344,6 +344,23 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
         sent.prove(claim).unwrap()
     });
     let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&combined.proofs).collect();
+    // Deferred and transmitted inputs must agree on both positions, even
+    // when a producer supplies just one of the two proofs in advance.
+    let calls = [Proof::Proven(Box::new(word_call.clone())), Proof::Proven(Box::new(vote_call.clone()))];
+    let keys = crate::core::tree_keys().unwrap();
+    let mut expected = None;
+    for mask in 0..4 {
+        let pair = [0, 1].map(|i| (i, if mask & (1 << i) == 0 { &combined.proofs[i] } else { &calls[i] }));
+        let steps = crate::core::inside(&pair).unwrap();
+        let plan = crate::core::plan::preflight(steps, &n.t.member.inst, combined.batch.claims(), "small", &keys).unwrap();
+        let positions: Vec<_> = plan.programs.iter().map(|p| (p.at, p.left, p.demand.companion, p.demand.child)).collect();
+        assert_eq!(positions.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(positions, *expected.get_or_insert_with(|| positions.clone()));
+        for (p, call) in plan.programs.iter().zip([&vote_call, &word_call]) {
+            let bytes = call.node_bytes().len();
+            assert!((p.demand.wire.min..=p.demand.wire.max).contains(&bytes));
+        }
+    }
     let closed_span = crate::core::prove_span(&combined.tape, "small", &shown, false).unwrap();
     closed_span.holds().unwrap();
 
@@ -652,4 +669,55 @@ fn a_programs_step_with_a_pass_stays_good_when_the_issuer_speaks_after_it() {
     let q = PublicPart { slot: a.after.tip.slot + 1, inbox: a.after.ledger.inbox, items: vec![speaks.into(), other.into()], ..PublicPart::default() };
     assert!(assemble(&mut n.t.sequencer, &a.after, &q, &[], true).unwrap().results.iter().all(Result::is_ok));
     a.provable(&mut n.t.sequencer, &p).unwrap();
+}
+
+/// The vote needs the issuer update in the ledger, but needs the raw
+/// batch as its proof companion. Reversing either order is observable.
+#[test]
+fn program_plan_keeps_the_word_before_the_vote_in_the_ledger() {
+    use crate::core::{inside, plan::preflight, taken_in, tree_keys, SPAN_ROOM};
+    use panzk_zkvm::solana_squared::step::closing::Companion;
+
+    let mut n = Network::new(false);
+    assert!(n.word(TODAY));
+    assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
+    let word = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY).unwrap().unwrap();
+    let DoorAct::Word { ref word_hex, .. } = word else { unreachable!() };
+    let mut after = n.doors().clone();
+    let issued = crate::doors::Word::from_bytes(&hex::decode(word_hex).unwrap()).unwrap();
+    after.apply(n.t.member.doors.as_ref().unwrap(), &crate::doors::Entry::Word(Box::new(issued))).unwrap();
+    let alice = holder::credential(&n.told(), &after.tree().unwrap(), 0, ALICE.0, ALICE.1);
+    let vote = MempoolAction::Door { act: n.vote(&alice, 0, 23) };
+    let mut draft = Draft::new(&mut n.t.member, &n.t.state, &[]).unwrap();
+    assert!(draft.offer(&mut n.t.member, vote.clone().into()).is_err());
+    draft.offer(&mut n.t.member, MempoolAction::Door { act: word }.into()).unwrap();
+    let word_only = draft.proof_budget(&n.t.member).unwrap();
+    assert_eq!(word_only.programs[0].demand.companion, Companion::Raw);
+    draft.offer(&mut n.t.member, vote.into()).unwrap();
+    let report = draft.proof_budget(&n.t.member).unwrap();
+    assert_eq!(draft.w.pending_doors.len(), 2);
+    let pending = draft.w.pending_doors.pop().unwrap();
+    let incomplete = draft.proof_budget(&n.t.member).unwrap();
+    assert!(incomplete.pending && incomplete.programs.is_empty());
+    draft.w.pending_doors.push(pending);
+    assert_eq!(report.programs.len(), 2);
+    let first = &report.programs[0];
+    let next = &report.programs[1];
+    assert_eq!((first.at, first.left, first.demand.companion), (1, 1, Companion::Raw));
+    assert_eq!((next.at, next.left, next.demand.companion), (0, 0, Companion::Closing));
+    assert!(first.demand.first && !next.demand.first);
+    assert_eq!(word_only.programs[0].demand.program, next.demand.program);
+    assert_ne!(word_only.programs[0].demand.child, next.demand.child);
+    println!("word + vote {:?}", report.programs);
+    draft.w.show_doors(&n.t.member).unwrap();
+    let proofs = draft.w.proofs.into_iter().collect::<Option<Vec<_>>>().unwrap();
+    let shown = taken_in(&proofs).collect::<Vec<_>>();
+    let keys = tree_keys().unwrap();
+    let claims = draft.w.batch.claims();
+    let checked = preflight(inside(&shown).unwrap(), &n.t.member.inst, claims, SPAN_ROOM, &keys).unwrap();
+    assert_eq!(checked.programs[0].demand, first.demand);
+    assert_eq!(checked.programs[1].demand, next.demand);
+    assert!(inside(&[(0, &proofs[1]), (1, &proofs[1])]).is_err());
+    let swapped = [(0, &proofs[1]), (1, &proofs[0])];
+    assert!(preflight(inside(&swapped).unwrap(), &n.t.member.inst, claims, SPAN_ROOM, &keys).is_err());
 }

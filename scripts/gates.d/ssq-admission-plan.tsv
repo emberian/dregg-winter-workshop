@@ -1,0 +1,2 @@
+ssq-admission-plan	solana-squared-runtime	lib	-	book::tests::plan::	light	-	--nocapture --test-threads=1
+ssq-admission-plan	solana-squared-runtime	lib	-	book::tests::doors_tests::program_plan_keeps_the_word_before_the_vote_in_the_ledger	heavy	GATE_GB=16	--exact --nocapture --test-threads=1

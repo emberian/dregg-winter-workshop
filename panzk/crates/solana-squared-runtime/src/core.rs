@@ -36,6 +36,7 @@ pub(crate) mod rounds;
 mod finals;
 mod flow;
 mod observer;
+pub(crate) mod plan;
 mod producers;
 pub(crate) mod roots;
 mod sequencer;
@@ -3505,7 +3506,9 @@ use panzk_zkvm::solana_squared::step::rights_proof::{self, Issue};
 pub(crate) enum Inside<'a> {
     Program(usize, &'a closing::ProgramCall),
     /// A leg of the doors, which [`prove_span`] makes a program's proof of first.
-    Door(&'a closing::credential_door::DoorWork),
+    Door(usize, &'a closing::credential_door::DoorWork),
+    /// Only in a draft, before the producer has made the bound proof.
+    Pending(usize, &'a Descriptor, &'a closing::ProvenKey),
     Issue(usize, &'a Issue),
     /// A move of an agent, which whoever proves the batch proves from what the move is.
     Agent(usize, &'a agent::AgentLeg),
@@ -3556,7 +3559,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
             }
             Proof::ProvedAgent(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Agent(at, l)),
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
-            Proof::Door(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Door(w)),
+            Proof::Door(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Door(at, w)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
@@ -3565,7 +3568,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
     if parts != 0 { return Err("truncated rights issue".into()); }
     if !payments.is_empty() { return Err("root payments without a clearing".into()); }
     if !orders.is_empty() { return Err("orders that no pool's leg follows".into()); }
-    let first_count = all.iter().filter(|x| match x { Inside::Program(_, by) => by.requires_first(), Inside::Door(w) => w.requires_first(), _ => false }).count();
+    let first_count = all.iter().filter(|x| x.phase() == plan::Phase::First).count();
     if first_count > 1 {
         return Err("at most one credential action proof may close per batch".into());
     }
@@ -3577,24 +3580,21 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 /// programs in their order, then the legs of ledgers inside as many per closing as fit together. The other claims keep their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
-    // The proofs of the doors' legs are made here, and not where the batch was: they take minutes.
-    inside(shown)?;
-    let doors = shown.iter().filter_map(|(at, p)| if let Proof::Door(w) = p { Some((*at, w)) } else { None })
-        .map(|(at, w)| Ok((at, Proof::Proven(Box::new(on_device(gpu, || w.prove(claim(at)?))??)))))
-        .collect::<Result<BTreeMap<usize, Proof>, String>>()?;
-    let shown: Vec<(usize, &Proof)> = shown.iter().map(|(at, p)| (*at, doors.get(at).unwrap_or(p))).collect();
-    let inside = inside(&shown)?;
+    let inside = inside(shown)?;
+    let seed = child_seeds(wire::encode_proving_tape(tape));
+    if inside.is_empty() {
+        return on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why);
+    }
+    let keys = tree_keys()?;
+    let plan = plan::preflight(inside, &tape.inst, &tape.claims, room, &keys).map_err(|e| e.to_string())?;
+    let inside = &plan.steps;
     // Reject missing or invalid market children before proving any part of the span.
     enum Authorizations<'a> {
         Orders(&'a [OrderFilled]),
         Payments(signed_orders::Group, &'a [Claim], &'a [PaymentSignature]),
     }
-    let seed = child_seeds(wire::encode_proving_tape(tape));
     let mut traded = Vec::new();
-    for entry in &inside {
-        if let Inside::Program(at, by) = entry {
-            by.check_node(&tape.inst, claim(*at)?)?;
-        }
+    for entry in inside {
         if let Inside::Agent(at, leg) = entry {
             let of = claim(*at)?;
             let shape = agent_descriptor()?;
@@ -3625,87 +3625,77 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
         }
     }
     let mut span = on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why)?;
-    if inside.is_empty() {
-        return Ok(span);
-    }
-    let keys = tree_keys()?;
     let mut left: Vec<usize> = (0..tape.claims.len()).collect();
     let below: Vec<(usize, &ChildLeg)> = inside.iter().filter_map(|x| if let Inside::Below(at, leg) = x { Some((*at, *leg)) } else { None }).collect();
     let mut program_seed = below.len() + 1 + 2 * traded.len();
-    // Close the single `requires_first()` program (e.g. credential action `SSQVC001`) directly
-    // against the raw `small`/`open` batch proof before any traded orders or other programs run.
-    for item in &inside {
-        let Inside::Program(at, by) = item else { continue };
-        if !by.requires_first() {
-            continue;
+    let mut trades = traded.into_iter().enumerate();
+    // Every companion and prefix is the result of the preceding planned
+    // closing. Keep the seed ranges for programs, trades and children disjoint.
+    for item in inside {
+        match *item {
+            Inside::Traded { .. } | Inside::Cleared { .. } => {
+                let (n, (first, count, authorizations, last, tx, leg)) = trades.next().ok_or("missing trade")?;
+                let places = first..=first + count;
+                // The proof of the orders says where their claims are among those that the span still has.
+                let before = left.iter().take_while(|i| **i < first).map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
+                let entropy = seed(below.len() + 2 + 2 * n);
+                let proof = on_device(gpu, || match authorizations {
+                    Authorizations::Orders(orders) => signed_orders::prove(&tape.inst, tx, &chain(&before), orders, entropy),
+                    Authorizations::Payments(group, claims, signatures) => group.prove(&tape.inst, &chain(&before), claims, signatures, entropy),
+                })?.map_err(why)?;
+                let by = OrdersLegs { shape: keys.orders().clone(), proof };
+                let closes: Vec<Closes<'_>> =
+                    left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
+                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
+                left.retain(|i| !places.contains(i));
+            }
+            Inside::Issue(at, issue) => {
+                let end = at.checked_add(issue.count()).ok_or("issue range")?;
+                let claims = tape.claims.get(at..end).ok_or("missing rights claims")?;
+                let (t, key) = issue.checked(&tape.inst, claims)?;
+                let place = left.binary_search(&at).map_err(|_| "missing rights issuer")?;
+                if !left[place..].iter().copied().take(issue.count()).eq(at..end) { return Err("noncontiguous rights claims".into()); }
+                let before = left[..place].iter().map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
+                let proof = on_device(gpu, || rights_proof::prove(&tape.inst, &chain(&before), &t, claims, &[&key],
+                    std::slice::from_ref(&issue.signed), seed(program_seed)))?.map_err(why)?;
+                let by = closing::RightsLegs { claims: issue.count() - 1, shape: keys.rights().clone(), proof };
+                let mut closes = vec![Closes::Left; left.len() - issue.count() + 2];
+                closes[place] = Closes::Transmitted(&claims[0], &issue.program);
+                closes[place+1] = Closes::Rights(&by);
+                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed + 1)))?.map_err(why)?;
+                program_seed += 2;
+                left.drain(place..place + issue.count());
+            }
+            Inside::Program(at, _) | Inside::Door(at, _) | Inside::Agent(at, _) => {
+                let place = left.binary_search(&at).map_err(|_| "missing program claim")?;
+                let of = claim(at)?;
+                let mut closes = vec![Closes::Left; left.len()];
+                let (door, agent);
+                closes[place] = match *item {
+                    Inside::Program(_, call) => Closes::Transmitted(of, call),
+                    Inside::Door(_, work) => {
+                        door = on_device(gpu, || work.prove(of))??;
+                        if door.requires_first() != work.requires_first() {
+                            return Err("credential proof changed its closing position".into());
+                        }
+                        door.check_node(&tape.inst, of)?;
+                        Closes::Transmitted(of, &door)
+                    }
+                    Inside::Agent(_, leg) => {
+                        let (shape, own) = (agent_descriptor()?, seed(program_seed));
+                        program_seed += 1;
+                        agent = on_device(gpu, || leg.prove(&tape.inst, of, (*shape).clone(), own))??;
+                        Closes::Bound(of, &agent)
+                    }
+                    _ => unreachable!(),
+                };
+                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+                program_seed += 1;
+                left.remove(place);
+            }
+            Inside::Pending(..) => return Err("missing program proof".into()),
+            Inside::Below(..) => break, // The existing below prover packs this final group.
         }
-        let place = left.binary_search(at).map_err(|_| "missing program claim")?;
-        let mut closes = vec![Closes::Left; left.len()];
-        closes[place] = Closes::Transmitted(claim(*at)?, by);
-        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
-        program_seed += 1;
-        left.remove(place);
-    }
-    for (n, (first, count, authorizations, last, tx, leg)) in traded.into_iter().enumerate() {
-        let places = first..=first + count;
-        // The proof of the orders says where their claims are among those that the span still has.
-        let before = left.iter().take_while(|i| **i < first).map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
-        let entropy = seed(below.len() + 2 + 2 * n);
-        let proof = on_device(gpu, || match authorizations {
-            Authorizations::Orders(orders) => signed_orders::prove(&tape.inst, tx, &chain(&before), orders, entropy),
-            Authorizations::Payments(group, claims, signatures) => group.prove(&tape.inst, &chain(&before), claims, signatures, entropy),
-        })?.map_err(why)?;
-        let by = OrdersLegs { shape: keys.orders().clone(), proof };
-        let closes: Vec<Closes<'_>> =
-            left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
-        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
-        left.retain(|i| !places.contains(i));
-    }
-    // Consume the issuer and every claim its signed rights proof covers
-    // together. The prefix excludes groups already closed, in claim order.
-    for item in &inside {
-        let Inside::Issue(at, issue) = *item else { continue };
-        let end = at.checked_add(issue.count()).ok_or("issue range")?;
-        let claims = tape.claims.get(at..end).ok_or("missing rights claims")?;
-        let (t, key) = issue.checked(&tape.inst, claims)?;
-        let place = left.binary_search(&at).map_err(|_| "missing rights issuer")?;
-        if !left[place..].iter().copied().take(issue.count()).eq(at..end) { return Err("noncontiguous rights claims".into()); }
-        let before = left[..place].iter().map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
-        let proof = on_device(gpu, || rights_proof::prove(&tape.inst, &chain(&before), &t, claims, &[&key],
-            std::slice::from_ref(&issue.signed), seed(program_seed)))?.map_err(why)?;
-        let by = closing::RightsLegs { claims: issue.count() - 1, shape: keys.rights().clone(), proof };
-        let mut closes = vec![Closes::Left; left.len() - issue.count() + 2];
-        closes[place] = Closes::Transmitted(&claims[0], &issue.program);
-        closes[place+1] = Closes::Rights(&by);
-        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed + 1)))?.map_err(why)?;
-        program_seed += 2;
-        left.drain(place..place + issue.count());
-    }
-    // Each closing consumes one remaining program. Retain the relative order of all
-    // remaining claims, including those that L1 is shown separately.
-    for item in &inside {
-        let at = match item {
-            Inside::Program(at, by) if !by.requires_first() => at,
-            Inside::Agent(at, _) => at,
-            _ => continue,
-        };
-        let place = left.binary_search(at).map_err(|_| "missing program claim")?;
-        let mut closes = vec![Closes::Left; left.len()];
-        let agent = if let Inside::Agent(_, leg) = item {
-            let (of, shape, own) = (claim(*at)?, agent_descriptor()?, seed(program_seed));
-            program_seed += 1;
-            Some(on_device(gpu, || leg.prove(&tape.inst, of, (*shape).clone(), own))??)
-        } else {
-            None
-        };
-        closes[place] = match (item, &agent) {
-            (Inside::Program(_, by), _) => Closes::Transmitted(claim(*at)?, by),
-            (_, Some(leg)) => Closes::Bound(claim(*at)?, leg),
-            _ => return Err("an agent's move without its proof".into()),
-        };
-        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
-        program_seed += 1;
-        left.remove(place);
     }
     let mut pending = Vec::with_capacity(closing::MAX_BELOW);
     let mut done = 0;
