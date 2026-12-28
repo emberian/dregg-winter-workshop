@@ -456,8 +456,19 @@ async fn two_received_orders_can_go_unknown_and_later_resolve_independently() {
     assert!(rx.try_recv().is_err());
 
     // Only an exact late callback can resolve its own side of the pair.
-    let result = json!({"waits":false,"met":false});
+    let result = json!({"waits":false,"met":false,"rolledBack":true});
     producer.included(pair[1].1, 19, &result);
+    // The replayed gateway must preserve the certified no-trade result
+    // and the exact receipt. No second submission or payout is implied.
+    let producer = restart(producer, "after-rollback");
+    let id = lookup(&serde_json::to_vec(&json!({"receipt":pair[1].0.receipt})).unwrap()).unwrap();
+    let (inner, _) = gateway.gateway_query(id).unwrap();
+    let (code, answer) = read(producer.progress(inner).answer(inner)).await;
+    assert_eq!(code, 200);
+    let gateway_reply = forwarded(id, inner, StatusCode::OK, answer.to_string().into());
+    assert_eq!(read(gateway_reply).await, (200, json!({
+        "receipt":pair[1].0.receipt, "state":"included", "seq":"19", "ok":result
+    })));
     assert_eq!(poll(&mut pair[0].0, &gateway, &producer).await, Observation::Unknown);
     assert_eq!(poll(&mut pair[1].0, &gateway, &producer).await, Observation::Included { seq: 19, result });
     let paid = json!({"money":"01".repeat(32),"goods":"02".repeat(32)});
