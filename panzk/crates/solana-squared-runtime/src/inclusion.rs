@@ -423,18 +423,36 @@ mod tests {
     #[cfg(feature = "litesvm-backend")]
     #[test]
     fn only_a_better_order_can_hold_the_listed_account() {
-        use panzk_zkvm::solana_squared::fission::{Ask, Order};
-        use panzk_zkvm::solana_squared::step::wide;
-        let (mut n, user, other) = crate::markets::tests::two();
-        let venue = n.e().clmm;
-        let order = |u: &crate::markets::tests::User, fee, amount| {
-            let owner_key = u.at(0);
-            let nonce = n.state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
-            let o = Order { pool: wide(&venue), asset: n.e().asset, ask: Ask { sell: false, amount, least: 1 }, fee, until: n.slot() };
-            let signature_hex = u.sign(&o.signed_digest(&n.member.inst, &owner_key, nonce));
-            MempoolAction::Market { act: MarketAct::Order {
-                venue, owner_key, signer_pubkey_hex: u.hex(), sell: false, amount, least: 1, limit: None, fee, until: n.slot(), once: None, signature_hex,
-            }}
+        use crate::book::{Entry, PLAIN, address_of, assemble};
+        use panzk_zkvm::solana_squared::{Deposit, solana_key, step::{Keys, home_of, orders}};
+        let dir = tempfile::tempdir().unwrap();
+        let options = crate::cli::KeygenOptions {
+            max_seqs: 4, max_rounds: 1, ticket_bits: 0, execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
+            ..crate::cli::KeygenOptions::new(dir.path().join("net"))
+        };
+        let m = crate::cli::generate_cluster_configs(&options).unwrap().manifest;
+        let mut member = Env::new(&m, None, &dir.path().join("node")).unwrap();
+        let (user, other) = (Keys::new([0x61; 32]), Keys::new([0x62; 32]));
+        let at = |k: &Keys| home_of(&k.vk(), None, &PLAIN, 0);
+        let mut to: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+        to.extend([&user, &other].map(|k| (address_of(&at(k)), 2_000_000_000)));
+        let before = DeskState::genesis(&member, &m).unwrap();
+        let first = PublicPart {
+            slot: before.tip.slot + 1, inbox: before.ledger.inbox, prices: [1, 1, 1_000],
+            deposits: to.iter().map(|(to, n)| Entry { of: Deposit::value(*n, solana_key(to)), brings: vec![] }.to_bytes().into()).collect(),
+            items: [&user, &other].map(|k| MempoolAction::CreateAccount { vk: k.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }.into()).to_vec(),
+            ..Default::default()
+        };
+        let made = assemble(&mut member, &before, &first, &[], false).unwrap();
+        assert!(made.results.iter().all(Result::is_ok), "{:?}", made.results);
+        let state = made.after;
+        let (pool, inst, until) = (member.pool.as_ref().unwrap().proved.unwrap(), member.inst, state.ledger.slot + 1);
+        let order = |k: &Keys, fee, amount| {
+            let owner_key = at(k);
+            let nonce = state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
+            let o = orders::Order { market: pool.at, asset: pool.key.asset, sell: false, amount, least: 1, fee, last: until };
+            let signature_hex = hex::encode(k.sign(nonce, &o.said(&inst, &owner_key, nonce)).unwrap().to_bytes());
+            MempoolAction::FissionOrder { owner_key, signer_pubkey_hex: String::new(), sell: false, amount, least: 1, fee, until, signature_hex }
         };
         let low = order(&user, 500, 100_000_000);
         let high = order(&user, 50_000, 100_000_000);
@@ -442,13 +460,13 @@ mod tests {
         let tie = order(&user, 500, 100_000_001);
         let e = listed(&high).unwrap();
         assert_eq!(e.fee_rate, rate(50_000, usage(&high, e.bytes)));
-        let seq = n.state.seq;
+        let seq = state.seq;
         let mut all = |asked: &[MempoolAction], included: &[MempoolAction]| {
             let (l, a) = list(0, seq - 1, asked);
             let mut lists = Lists::default();
             lists.hear(INST, &keys(), (seq, seq), l, a).unwrap();
-            let p = PublicPart { inbox: n.state.ledger.inbox, items: included.iter().cloned().map(Into::into).collect(), ..Default::default() };
-            lists.check(&mut n.member, Some(&n.state), seq, &p).is_ok()
+            let p = PublicPart { inbox: state.ledger.inbox, items: included.iter().cloned().map(Into::into).collect(), ..Default::default() };
+            lists.check(&mut member, Some(&state), seq, &p).is_ok()
         };
         let mut accepts = |asked: &MempoolAction, included: &[MempoolAction]| all(std::slice::from_ref(asked), included);
         assert!(!accepts(&high, &[]));

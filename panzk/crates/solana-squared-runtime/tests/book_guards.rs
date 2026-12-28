@@ -4,10 +4,7 @@
 //! - M12 (`Draft::order`, live `env.proved`): refuses both wrong-nonce validly-signed
 //!   one-time-key orders and right-nonce invalid-signature orders, while accepting valid
 //!   orders at the account's current nonce.
-//! - M13 (`Draft::trade`, `!env.proved`): refuses both wrong-signer validly-signed
-//!   Ed25519 orders and right-signer invalid-signature orders, while accepting valid
-//!   owner-signed orders.
-//! - M11 (`Draft::trade`, `!env.proved`): refuses both NATIVE and pool-asset balance
+//! - M11 (`Draft::order`, live `env.proved`): refuses both NATIVE and pool-asset balance
 //!   shortfalls at the exact `-1` boundary, while accepting exact-balance buy and sell
 //!   orders.
 //! - M14 (`Work::land`): refuses unfunded and `takes - 1` note boxes at the early
@@ -22,13 +19,9 @@
 use std::path::Path;
 
 use dreggference_wire::pool5::DrgPool5Note;
-use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::evidence::VkDesc;
-use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::note_box::NoteBox;
 use panzk_zkvm::solana_squared::shielded_amm as amm;
-use panzk_zkvm::solana_squared::step::claims::vk_of;
-use panzk_zkvm::solana_squared::step::{Batch, Keys, Root, home_of, narrow, orders, wide};
+use panzk_zkvm::solana_squared::step::{Batch, Keys, Root, home_of, narrow, orders};
 use panzk_zkvm::solana_squared::{Deposit, NATIVE, net, solana_key};
 use solana_squared_runtime::again::EVERY;
 use solana_squared_runtime::book::{
@@ -232,142 +225,24 @@ fn proved_order_refuses_wrong_nonce_and_bad_signature() {
     b_ok.tape.run().unwrap();
 }
 
-/// M13: `Draft::trade` (`!env.proved` Ed25519 AMM order path) must refuse BOTH:
-/// (1) an attacker's valid Ed25519 signature naming the attacker's pubkey against the
-///     victim's `owner_key` (`v.vk != wide(&vk_of(&VkDesc::Signer(signer)))` true,
-///     `!signed_by(...)` false), and
-/// (2) the victim's pubkey with a corrupted Ed25519 signature (`v.vk != ...` false,
-///     `!signed_by(...)` true),
-/// while accepting the victim's genuine signed order.
-#[test]
-fn unproved_trade_refuses_forged_signer_and_bad_signature() {
-    let dir = tempfile::tempdir().unwrap();
-    let m = manifest_with_room(dir.path(), true, "open");
-    let mut env = unproved_env(&m, &dir.path().join("node"));
-    let mut state = DeskState::genesis(&env, &m).unwrap();
-
-    let victim = SigningKey::from_bytes(&[0x21; 32]);
-    let victim_pk = victim.verifying_key().to_bytes();
-    let victim_vk = vk_of(&VkDesc::Signer(victim_pk));
-    let victim_key = home_of(&victim_vk, None, &PLAIN, 0);
-
-    let attacker = SigningKey::from_bytes(&[0x22; 32]);
-    let attacker_pk = attacker.verifying_key().to_bytes();
-
-    let create = MempoolAction::CreateAccount {
-        vk: victim_vk,
-        commitment: PLAIN,
-        number: 0,
-        signer_pubkey_hex: Some(hex::encode(victim_pk)),
-    };
-    let mut deposits = pool_deposits(&m);
-    deposits.push((address_of(&victim_key), 20 * SOL));
-    let setup = run_batch(&mut env, &mut state, &deposits, vec![create]);
-    assert!(setup.results[0].is_ok(), "{:?}", setup.results);
-
-    let pool = env.pool.clone().unwrap();
-    let until = state.ledger.slot + 4;
-    let order = Order {
-        pool: wide(&pool.pool),
-        asset: pool.amm.asset,
-        ask: Ask { sell: false, amount: SOL, least: 1 },
-        fee: FEE,
-        until,
-    };
-    let digest = order.signed_digest(&env.inst, &victim_key, 0);
-    let make_action = |pk: [u8; 32], sig: [u8; 64]| MempoolAction::FissionOrder {
-        owner_key: victim_key,
-        signer_pubkey_hex: hex::encode(pk),
-        sell: false,
-        amount: SOL,
-        least: 1,
-        fee: FEE,
-        until,
-        signature_hex: hex::encode(sig),
-    };
-
-    let bal_before = vk_balances(&state, &victim_key, pool.amm.asset);
-    let pool_before = state.pool.unwrap();
-
-    // 1. Wrong signer (attacker pubkey + valid attacker signature over victim_key's digest).
-    let wrong_signer = make_action(attacker_pk, attacker.sign(&digest).to_bytes());
-    let mut draft = Draft::new(&mut env, &state, &[]).unwrap();
-    let err_wrong_signer = draft
-        .offer(&mut env, PublicItem::from(wrong_signer.clone()))
-        .unwrap_err();
-    assert!(
-        err_wrong_signer.contains("the owner's signature of an order"),
-        "wrong signer must be refused: {err_wrong_signer}"
-    );
-    let b1 = run_batch(&mut env, &mut state, &[], vec![wrong_signer]);
-    assert!(
-        b1.results[0]
-            .as_ref()
-            .is_err_and(|e| e.contains("the owner's signature of an order")),
-        "assemble must refuse wrong signer: {:?}",
-        b1.results
-    );
-    assert_eq!(vk_balances(&state, &victim_key, pool.amm.asset), bal_before);
-    assert_eq!(state.pool.unwrap(), pool_before);
-
-    // 2. Right signer (victim pubkey) + corrupted Ed25519 signature.
-    let mut bad_sig = victim.sign(&digest).to_bytes();
-    bad_sig[0] ^= 0x01;
-    let forged_sig = make_action(victim_pk, bad_sig);
-    let mut draft = Draft::new(&mut env, &state, &[]).unwrap();
-    let err_bad_sig = draft
-        .offer(&mut env, PublicItem::from(forged_sig.clone()))
-        .unwrap_err();
-    assert!(
-        err_bad_sig.contains("the owner's signature of an order"),
-        "bad signature must be refused: {err_bad_sig}"
-    );
-    let b2 = run_batch(&mut env, &mut state, &[], vec![forged_sig]);
-    assert!(
-        b2.results[0]
-            .as_ref()
-            .is_err_and(|e| e.contains("the owner's signature of an order")),
-        "assemble must refuse bad signature: {:?}",
-        b2.results
-    );
-    assert_eq!(vk_balances(&state, &victim_key, pool.amm.asset), bal_before);
-    assert_eq!(state.pool.unwrap(), pool_before);
-
-    // 3. Positive control: victim's genuine signature fills cleanly.
-    let good = make_action(victim_pk, victim.sign(&digest).to_bytes());
-    let mut draft = Draft::new(&mut env, &state, &[]).unwrap();
-    draft.offer(&mut env, PublicItem::from(good.clone())).unwrap();
-    let b_ok = run_batch(&mut env, &mut state, &[], vec![good]);
-    assert!(b_ok.results[0].is_ok(), "{:?}", b_ok.results);
-    let bal_after = vk_balances(&state, &victim_key, pool.amm.asset);
-    assert_eq!(bal_after[0], bal_before[0] - i128::from(SOL + FEE));
-    assert!(bal_after[1] > 0);
-    assert!(state.pool.unwrap().lamports > pool_before.lamports);
-    b_ok.tape.run().unwrap();
-}
-
-/// M11: `Draft::trade` (`!env.proved` Ed25519 AMM order path) must refuse BOTH:
+/// M11: `Draft::order` on a live `env.proved` network must refuse BOTH:
 /// (1) a buy order whose NATIVE requirement (`amount + fee`) exceeds the account's
 ///     NATIVE balance by 1 lamport (without poisoning a valid sibling order in the batch), and
 /// (2) a sell order whose asset requirement (`amount`) exceeds the account's asset
 ///     balance by 1 unit while NATIVE covers `fee`,
 /// while accepting exact-balance buy and sell orders.
 #[test]
-fn unproved_trade_refuses_insufficient_native_and_asset_balance() {
+fn proved_order_refuses_insufficient_native_and_asset_balance() {
     let dir = tempfile::tempdir().unwrap();
-    let m = manifest_with_room(dir.path(), true, "open");
-    let mut env = unproved_env(&m, &dir.path().join("node"));
+    let m = manifest_with_pool(dir.path(), true);
+    let mut env = Env::new(&m, None, &dir.path().join("node")).unwrap();
     let mut state = DeskState::genesis(&env, &m).unwrap();
 
-    let trader = SigningKey::from_bytes(&[0x31; 32]);
-    let trader_pk = trader.verifying_key().to_bytes();
-    let trader_vk = vk_of(&VkDesc::Signer(trader_pk));
-    let trader_key = home_of(&trader_vk, None, &PLAIN, 0);
+    let trader = Keys::new([0x31; 32]);
+    let trader_key = home_of(&trader.vk(), None, &PLAIN, 0);
 
-    let sibling = SigningKey::from_bytes(&[0x32; 32]);
-    let sibling_pk = sibling.verifying_key().to_bytes();
-    let sibling_vk = vk_of(&VkDesc::Signer(sibling_pk));
-    let sibling_key = home_of(&sibling_vk, None, &PLAIN, 0);
+    let sibling = Keys::new([0x32; 32]);
+    let sibling_key = home_of(&sibling.vk(), None, &PLAIN, 0);
 
     let mut deposits = pool_deposits(&m);
     // Exact `-1` NATIVE boundary for a buy of `SOL` with fee `FEE`.
@@ -379,48 +254,41 @@ fn unproved_trade_refuses_insufficient_native_and_asset_balance() {
         &deposits,
         vec![
             MempoolAction::CreateAccount {
-                vk: trader_vk,
+                vk: trader.vk(),
                 commitment: PLAIN,
                 number: 0,
-                signer_pubkey_hex: Some(hex::encode(trader_pk)),
+                signer_pubkey_hex: None,
             },
             MempoolAction::CreateAccount {
-                vk: sibling_vk,
+                vk: sibling.vk(),
                 commitment: PLAIN,
                 number: 0,
-                signer_pubkey_hex: Some(hex::encode(sibling_pk)),
+                signer_pubkey_hex: None,
             },
         ],
     );
     assert!(setup.results.iter().all(Result::is_ok), "{:?}", setup.results);
 
-    let pool = env.pool.clone().unwrap();
+    let pool = env.pool.as_ref().unwrap().proved.unwrap();
     let sign_order = |env: &Env,
                       state: &DeskState,
-                      sk: &SigningKey,
+                      keys: &Keys,
                       owner_key: Root,
                       sell: bool,
                       amount: u64,
                       until: u64| {
-        let pk = sk.verifying_key().to_bytes();
         let nonce = state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
-        let order = Order {
-            pool: wide(&pool.pool),
-            asset: pool.amm.asset,
-            ask: Ask { sell, amount, least: 1 },
-            fee: FEE,
-            until,
-        };
-        let sig = sk.sign(&order.signed_digest(&env.inst, &owner_key, nonce)).to_bytes();
+        let order = orders::Order { market: pool.at, asset: pool.key.asset, sell, amount, least: 1, fee: FEE, last: until };
+        let signature = keys.sign(nonce, &order.said(&env.inst, &owner_key, nonce)).unwrap();
         MempoolAction::FissionOrder {
             owner_key,
-            signer_pubkey_hex: hex::encode(pk),
+            signer_pubkey_hex: String::new(),
             sell,
             amount,
             least: 1,
             fee: FEE,
             until,
-            signature_hex: hex::encode(sig),
+            signature_hex: hex::encode(signature.to_bytes()),
         }
     };
 
@@ -447,14 +315,14 @@ fn unproved_trade_refuses_insufficient_native_and_asset_balance() {
         b1.results
     );
     assert!(b1.results[1].is_ok(), "sibling valid trade must still fill: {:?}", b1.results);
-    assert_eq!(vk_balances(&state, &trader_key, pool.amm.asset), [i128::from(SOL + FEE - 1), 0]);
+    assert_eq!(vk_balances(&state, &trader_key, pool.key.asset), [i128::from(SOL + FEE - 1), 0]);
 
     // 2. Positive control (buy at exact boundary): top up 1 lamport -> exact `SOL + FEE`,
     //    buy fills cleanly and leaves `trader_key` with `tokens > 0` and 0 lamports.
     let exact_buy = sign_order(&env, &state, &trader, trader_key, false, SOL, until);
     let b2 = run_batch(&mut env, &mut state, &[(address_of(&trader_key), 1)], vec![exact_buy]);
     assert!(b2.results[0].is_ok(), "exact-balance buy must succeed: {:?}", b2.results);
-    let [lamports_after_buy, tokens_held] = vk_balances(&state, &trader_key, pool.amm.asset);
+    let [lamports_after_buy, tokens_held] = vk_balances(&state, &trader_key, pool.key.asset);
     assert_eq!(lamports_after_buy, 0);
     assert!(tokens_held > 0);
     let tokens_u64 = u64::try_from(tokens_held).unwrap();
@@ -481,7 +349,7 @@ fn unproved_trade_refuses_insufficient_native_and_asset_balance() {
         "underfunded sell must be refused: {:?}",
         b3.results
     );
-    assert_eq!(vk_balances(&state, &trader_key, pool.amm.asset), [i128::from(FEE), tokens_held]);
+    assert_eq!(vk_balances(&state, &trader_key, pool.key.asset), [i128::from(FEE), tokens_held]);
 
     // 4. Positive control (sell at exact asset & fee boundary): succeeds cleanly.
     let exact_sell = sign_order(&env, &state, &trader, trader_key, true, tokens_u64, until);
@@ -489,7 +357,7 @@ fn unproved_trade_refuses_insufficient_native_and_asset_balance() {
     draft.offer(&mut env, PublicItem::from(exact_sell.clone())).unwrap();
     let b4 = run_batch(&mut env, &mut state, &[], vec![exact_sell]);
     assert!(b4.results[0].is_ok(), "exact-balance sell must succeed: {:?}", b4.results);
-    let [lamports_after_sell, tokens_after_sell] = vk_balances(&state, &trader_key, pool.amm.asset);
+    let [lamports_after_sell, tokens_after_sell] = vk_balances(&state, &trader_key, pool.key.asset);
     assert_eq!(tokens_after_sell, 0);
     assert!(lamports_after_sell > 0);
     b4.tape.run().unwrap();
