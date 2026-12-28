@@ -167,11 +167,17 @@ Where ranges or orders fill their places, the ones that bring most have them. Wh
 
 ### In the wallet
 
-On a market page, open **Portfolio margin** and choose two markets under **Plan a two-market payout**. Enter whole units for each outcome. Negative units pay the claimant, positive units offset that payment, and zero leaves the outcome out. You can compare the scenarios without opening a wallet. **Prompt cover** shows how much you would need if offsets arrived late. Only **At settlement** supports funding.
+Open **Markets → Portfolio margin** on the same network as the other participant. Each of you needs a public Solana² account. The claimant can copy **Your Solana² account** here and give that address to the payer. Keep wallet recovery codes private.
+
+Under **Plan a two-market payout**, choose two different public issuers. To create one, select **Open a public binary market** and choose an enrolled feed. You can open two markets with different cutoffs and deadlines on the same feed. Enter whole units for each outcome. Negative units pay the claimant, positive units offset that payment, and zero leaves the outcome out. You can compare the scenarios without opening a wallet. **Prompt cover** shows how much you would need if offsets arrived late. Only **At settlement** supports funding.
 
 For example, suppose two markets on the same observation each pay 101 lamports per set. Enter −1 for **below 10** in A and −1 for **at or above 20** in B, with zero elsewhere. Separate reserves total 202 lamports. The two selected outcomes cannot both win, but one market can fail while the other wins. If A wins and B fails, B’s second outcome pays 51 lamports. The joint reserve is therefore 152 lamports. If both markets resolve at 25, the claimant gets 101 and you get 51 back.
 
-To fund, choose two open public issuers and enter the other person’s public Solana² account. Select **Check funding**. Review both accounts, the escrow, the last valid slot and the total debit including the 5,000 lamport fee. Approve the same terms in the wallet. If the reply is lost, check **Activity** before trying again. After both outcomes are final, each party can open **Your public positions** on the same tab and choose **Check payment** to collect a positive share.
+1. **Fund.** While both issuers are open, enter the claimant’s Solana² account and select **Check funding**. Verify both accounts, the escrow, the last valid slot and the total debit including the 5,000 lamport fee. Approve those terms. If the reply is lost, use **Check this position** and check **Activity** before trying again.
+2. **Share.** In **Your public positions**, choose **Copy position link** for the escrow you funded. Send that link to the claimant. Anyone can read the position. The link grants no spending authority. Wait for **Settled on Solana** in Activity to confirm your payment.
+3. **Collect.** Open the link on the same network or find the escrow under **Your public positions**. In a fresh browser, restore your own wallet, then reopen the link. Check the escrow and both deadlines. Each unresolved issuer uses its own even split at its deadline. Once both outcomes are final, either person can select **Check payment** and approve their positive share. Collection is free. The other person can collect later, even if you close your browser.
+
+After recovery the wallet may change its signing key before making a payment. A key change leaves your account address and balance unchanged. Review the payment again after each change. A zero share needs no signature.
 
 ### Through the API
 
@@ -179,6 +185,6 @@ On a recursive venues proof network with `marginShape`, select two different ope
 
 Send `POST /markets/quote` a body with `venue` set to `margin` and an `order` containing `owner_key` (the four words of the payer address), `until` (the last slot for the signature), and `action`. For funding, use `do` set to `fund`, `markets` (the two issuer hex addresses in order), `coef` (two rows of two signed integers, in leg order), `claimant` (another public account in hex), `salt` (four fresh words), `fee` and `posted`. Start with zero for `posted` to preview, then repeat with the exact positive amount. Check the keys, terms, fee and debit before signing. The payer receives any refund.
 
-Submit `act` set to `margin`, the same `order` and `signature_hex` to `POST /market`. Track the escrow by `home` in `GET /markets` under `marginPositions`. Wait for settlement. A quote alone does not fund the escrow.
+Submit `act` set to `margin`, the same `order` and `signature_hex` to `POST /market`. Match the returned `home` to `marginPositions[].address` in `GET /markets`. Open `#/markets/portfolio/<home>` using its hex or base58 address. Wait for settlement. A quote alone does not fund the escrow.
 
 After both issuers resolve or reach their deadlines, either beneficiary can quote and sign a fresh order. Use that beneficiary's `owner_key` and an action containing `do` set to `release`, `escrow_hex` and `only` set to `claim` or `refund`. The first payment proves both issuer payouts. A positive remainder stays locked for the other account, which uses the same release API to collect it without another feed reading. Releases charge no fee. A zero share needs no signature. Only posted collateral is payable. Do not send extra funds directly to an escrow.
