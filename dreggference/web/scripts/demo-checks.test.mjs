@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
 import { flowQuote, flowLimit } from "../src/flow-order.ts";
+import { networkOf } from "../wallet-ext/src/wallet.ts";
 import { units } from "../wallet-ext/src/wire.ts";
 import { recordNode, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
 
@@ -63,6 +64,27 @@ test("owner collection must match the pending escrow and both approved commitmen
   }
   assert.throws(() => flowEvidence(order, pending, "test", { request, payout: { ...receipt, money: "other" } }), /collection/);
   assert.throws(() => flowEvidence(order, pending, "test", { request: { ...request, escrowCm: "other" }, payout: receipt }), /collection/);
+});
+
+// The CLI compares generated network shapes. Two keys can have matching lengths
+// and still disagree, and an array can have the right type but no members.
+test("the recorded proof network opens in the wallet with its own bridge, members and tickets", () => {
+  const recorded = JSON.parse(readFileSync(new URL("network.json", import.meta.url), "utf8"));
+  const pin = networkOf(recorded);
+  assert.equal(pin.proved, true);
+  assert.equal(pin.l1Proofs.room, "venues");
+  assert.equal(pin.escape.direct, true);
+  assert.equal(pin.escape.verifier, pin.bridge);
+  assert.equal(pin.members.length, 4);
+  assert.notEqual(pin.relays.first.seat, pin.relays.second.seat);
+  assert.match(pin.tickets, /^[0-9a-f]{64}$/);
+  assert.equal(pin.flow.keeper, pin.sequencer);
+  assert.deepEqual(recorded.flow.proofWindow, { first: "0", endExclusive: "1" });
+  assert.match(recorded.agentShape, /^[0-9a-f]{64}$/);
+  assert.ok(recorded.agentBeacon.roots.length && recorded.agentBeacon.holders.length);
+
+  const other = (pin.bridge[0] === "0" ? "1" : "0") + pin.bridge.slice(1);
+  assert.throws(() => networkOf({ ...recorded, escape: { ...recorded.escape, verifier: other } }), /pinned bridge/);
 });
 
 const execution = { mode: "l1-zk-proof", room: "venues:" + "ab".repeat(32) };
