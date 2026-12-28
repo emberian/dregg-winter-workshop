@@ -1,0 +1,1 @@
+sbpf-pair-replay	panzk-ledger	test:sbpf_evidence_pair	-	paid_pair_execution_only	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture

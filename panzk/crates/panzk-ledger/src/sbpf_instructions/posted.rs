@@ -15,7 +15,7 @@ use crate::{
         step::{Batch, LIMIT, claims, closed::custody_span::span_crossing_of, sbpf_evidence_book::PostedRun},
     },
 };
-use dsig_solana_wire::{bridge_vault::{self as vault, InboxRecordV3}, keccak::HostKeccak256};
+use dsig_solana_wire::{bridge_vault::{self as vault, InboxRecordV3}, claim_run::TOKEN_2022, keccak::HostKeccak256};
 
 /// Trusted context, obtained independently of the submitted record and proofs.
 /// `next` is the vault's commitment just after this entry, not a copy of an
@@ -26,6 +26,36 @@ pub struct InboxLink {
     pub prev: [u8; 32],
     pub next: [u8; 32],
     pub l1_ref_slot: u64,
+}
+
+/// The execution shape shared by the V3 adapter and local book replay.
+/// Parsing the two cursors establishes no inbox link or ledger credit.
+pub(crate) fn pair_cursors(
+    chain: &Chain, message: &[u8], before: &[Image], aside: &Aside,
+) -> Result<[Cursor; 2], String> {
+    if message.len() > vault::MAX_INBOX_V3_PAYLOAD {
+        return Err("oversized V3 payload".into());
+    }
+    let input = Message { chain, message, before, aside };
+    let cursors: [Cursor; 2] = input.cursors()?.try_into().map_err(|_| "expected two top-level instructions")?;
+    input.check_inputs()?;
+    // The pair book projects every key except its single read-only program.
+    // Each invocation has a copied input, without the instructions sysvar.
+    let program = message[cursors[0].program];
+    let n = usize::from(message[3]);
+    let keys = message[4..4 + 32 * n].as_chunks::<32>().0;
+    if !cpi::on_curve(&keys[0]) || aside.marks.contains_key(&keys[0]) {
+        return Err("expected an unmarked wallet payer".into());
+    }
+    // Sysvar1nstructions1111111111111111111111111 (Vault.SealedQueue.instructionsKey).
+    const INSTRUCTIONS: [u64; 4] = [0x66d17b1817d5a706, 0xc0c2fd5504d4da35, 0xa57556218fc624c1, 0x000000085fcbbadb];
+    if message[cursors[1].program] != program || usize::from(program) + usize::from(message[2]) < n
+        || keys[usize::from(program)] == TOKEN_2022
+        || before.len() != n - 1 || keys.iter().any(|key| dg(key) == INSTRUCTIONS)
+    {
+        return Err("expected one read-only program and its ledger accounts".into());
+    }
+    Ok(cursors)
 }
 
 /// A message authorized by the queue. No ledger effects until [Self::append].
@@ -53,27 +83,16 @@ impl<'a> PostedPair<'a> {
             return Err("wrong vault, slot or authenticated inbox link".into());
         }
         if r.kind != vault::INBOX_KIND_FORCED_PUBLIC_TX || r.mint != [0; 32] || r.decimals != 0
-            || !(1..LIMIT).contains(&r.amount) || message.len() > vault::MAX_INBOX_V3_PAYLOAD
-            || r.payload_hash != vault::inbox_payload_hash_v3(&HostKeccak256, message)
+            || !(1..LIMIT).contains(&r.amount)
             || vault::message_signers(message) != Some(&[r.l2_recipient][..])
-            || !cpi::on_curve(&r.l2_recipient) || aside.marks.contains_key(&r.l2_recipient)
         {
             return Err("expected a paid native V3 message of one wallet".into());
         }
-        let input = Message { chain, message, before, aside };
-        let cursors: [Cursor; 2] = input.cursors()?.try_into().map_err(|_| "expected two top-level instructions")?;
-        // The pair book projects every key except its single read-only program.
-        // Each invocation has a copied input, without the instructions sysvar.
-        let program = message[cursors[0].program];
-        let n = usize::from(message[3]);
-        let keys = message[4..4 + 32 * n].as_chunks::<32>().0;
-        // Sysvar1nstructions1111111111111111111111111 (Vault.SealedQueue.instructionsKey).
-        const INSTRUCTIONS: [u64; 4] = [0x66d17b1817d5a706, 0xc0c2fd5504d4da35, 0xa57556218fc624c1, 0x000000085fcbbadb];
-        if message[cursors[1].program] != program || usize::from(program) + usize::from(message[2]) < n
-            || before.len() != n - 1 || keys.iter().any(|key| dg(key) == INSTRUCTIONS)
-        {
-            return Err("expected one read-only program and its ledger accounts".into());
+        let cursors = pair_cursors(chain, message, before, aside)?;
+        if r.payload_hash != vault::inbox_payload_hash_v3(&HostKeccak256, message) {
+            return Err("another V3 payload".into());
         }
+        let input = Message { chain, message, before, aside };
         Ok(Self { input, record, cursors })
     }
 
@@ -156,6 +175,9 @@ impl CheckedPair<'_> {
     /// inputs to the book. The book itself must still run and verify.
     pub fn check_book(&self, run: &PostedRun) -> Result<(), String> {
         let Claim::Evidence { slot, .. } = &self.claim else { return Err("expected evidence".into()) };
+        if run.pair_units() != Some(self.units) {
+            return Err("book replay has different per-instruction units".into());
+        }
         if run.claim(*slot) != self.claim || run.transaction().salt != self.transaction.salt {
             return Err("book replay of another posted claim".into());
         }

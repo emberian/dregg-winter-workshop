@@ -2,13 +2,14 @@
 //! Posted V3 messages over the legacy contiguous input ABI: one instruction of any
 //! program in the chain's name, on any accounts of the ledger. One state child takes a
 //! nonempty contiguous range (`1..=64`) of successful execution claims or one failed call under one
-//! universal verifier key.
+//! universal verifier key. The separate local pair book can also take two
+//! successful instructions of one genesis program as one execution claim.
 //!
 //! A program that somebody deployed on the ledger ([`super::super::deployed`]) is not in the chain's name. The child finds its record in the state that the batch begins with, and says in its outputs
 //! which root that state has. The closing compares it with the first root of the batch it closes (Lean `Closing.firstRootM`), and nothing in a batch changes such a record (`DeployedPrograms.a_program_stays`).
 
 mod failed;
-use crate::sbpf_instructions::posted::CheckedPair;
+use crate::sbpf_instructions::{Cursor, posted::{CheckedPair, pair_cursors}};
 use failed::Failure;
 use std::sync::OnceLock;
 
@@ -434,7 +435,7 @@ struct Invocation {
     sparse: Vec<u64>,
 }
 
-/// An additional instruction is only available from the authenticated V3 adapter.
+/// Only the separate pair book accepts a second instruction.
 /// Each invocation has its own account positions and sparse arena. The net
 /// table is an independently checked projection for the single claim.
 #[derive(Clone, Debug)]
@@ -493,22 +494,32 @@ impl PostedRun {
         Self::walk(chain, msg, before, aside, lawful, failure, None)
     }
 
-    /// Keep the singleton replay path closed to pairs. Only the checked queue
-    /// adapter can request two calls, with the credited images and the exact
-    /// byte cursors it authenticated. Re-execute to obtain both sparse arenas.
+    /// Execute both instructions of one message for the separate local pair book.
+    /// Supply images after credit and before the single fee. Both invocations
+    /// must succeed without recorded calls and preserve owners and lengths.
+    /// This produces advice only. The caller must independently authenticate
+    /// the post and bind the credited images and claim to the ledger.
+    pub fn reexecute_pair(
+        chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside,
+    ) -> Result<Self, String> {
+        let cursors = pair_cursors(chain, msg, before, aside)?;
+        Self::walk(chain, msg, before, aside, true, None, Some(cursors))
+    }
+
+    /// Replay the exact inputs and cursors checked at append, then compare
+    /// both instruction charges, the final images and the posted claim.
     pub fn from_checked_pair(pair: &CheckedPair<'_>) -> Result<Self, String> {
-        let out = Self::walk(pair.chain(), pair.message(), pair.before(), pair.aside(), true, None, Some(pair))?;
+        let out = Self::walk(pair.chain(), pair.message(), pair.before(), pair.aside(), true, None, Some(*pair.cursors()))?;
         pair.check_book(&out)?;
         Ok(out)
     }
 
     fn walk(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside,
-        lawful: bool, failure: Option<Box<Failure>>, pair: Option<&CheckedPair<'_>>) -> Result<Self, String>
+        lawful: bool, failure: Option<Box<Failure>>, pair: Option<[Cursor; 2]>) -> Result<Self, String>
     {
         let instance = opening(chain).map_err(|e| format!("{e:?}"))?.instance();
         let single = if pair.is_none() { Some(Message::read(chain, msg)?) } else { None };
-        // CheckedPair already checked the legacy header, both lengths and
-        // instruction cursors, including the nonempty, distinct key table.
+        // Both pair paths obtain their cursors and distinct key table from pair_cursors.
         let keys = match &single {
             Some(m) => m.keys.as_slice(),
             None => msg[4..4 + 32 * usize::from(msg[3])].as_chunks::<32>().0,
@@ -562,24 +573,23 @@ impl PostedRun {
             input.layout.gaps = program.version() == SbpfVersion::V0;
             input.layout.stack_len = legacy_stack_len(program);
             let (trace, io, exec) = sbpf::execute_sparse_run(&input, program.sparse_image()).map_err(|e| format!("{e:?}"))?;
-            if let Some(pair) = pair {
-                if i >= 2 || io.cu_used != pair.instruction_units()[i] || !sbpf::recorded_calls(&trace).is_empty()
-                    || program.is_native() || msg[pair.cursors()[0].program] as usize != ix.program
-                {
-                    return Err("expected two checked calls to one chain program without a tape".into());
-                }
+            let calls = sbpf::recorded_calls(&trace);
+            if let Some(cursors) = pair && (i >= cursors.len() || io.cu_used > INSTRUCTION_UNITS
+                || !calls.is_empty() || program.is_native() || usize::from(msg[cursors[0].program]) != ix.program)
+            {
+                return Err("expected two calls to one chain program without a tape".into());
             }
             if failure.is_some() {
                 if io.exit_code == 0 {
                     return Err("successful exit cannot be refunded".into());
                 }
-                if !sbpf::recorded_calls(&trace).is_empty() {
+                if !calls.is_empty() {
                     return Err("a failed run with calls".into());
                 }
             } else if io.exit_code != 0 {
                 return Err("a run that fails".into());
             }
-            if sbpf::recorded_calls(&trace).iter().any(|r| !asks_rent(r)) {
+            if calls.iter().any(|r| !asks_rent(r)) {
                 return Err("a run that invokes a program, or asks for more than the rent".into());
             }
             let after = cpi::input_after(&sr, &trace.post_ram);
@@ -651,22 +661,26 @@ impl PostedRun {
         } else {
             evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new(), units: first.io.cu_used }
         };
-        let suffix = if let Some(pair) = pair {
+        let suffix = if let Some(cursors) = pair {
+            // The fee step in evidence::walk uses wrapping arithmetic until
+            // its ports are checked, as in PostedPair::append.
+            crate::solana_slot::partial_zk::check_conservation_steps(&walked.ports)?;
             let second = runs.next().ok_or("missing second invocation")?;
             if first.accounts.len() != keys.len() || second.accounts.len() != keys.len() {
                 return Err("missing pair account".into());
             }
             let mut net = first.accounts.clone();
-            let program = msg[pair.cursors()[0].program] as usize;
-            if program + usize::from(msg[2]) < keys.len() || before.len() + 1 != keys.len() {
-                return Err("expected just one read-only program".into());
-            }
             for (a, b) in net.iter_mut().zip(&second.accounts) {
                 if a.cells.len() != b.cells.len() || a.mark != b.mark || a.later || b.later
                     || a.cells[10][0] != a.cells[10][1] || b.cells[10][0] != b.cells[10][1]
                     || b.cells[9][1] == 0
                 {
                     return Err("expected live, fixed-length pair accounts".into());
+                }
+                // The net account region bounds the endpoints. The join
+                // applies the same bound to the intermediate balance.
+                if [a.cells[9][0], a.cells[9][1], b.cells[9][1]].into_iter().any(|n| n >= 1 << 57) {
+                    return Err("pair balance outside the book's range".into());
                 }
                 // The original length is an invocation-local field in the
                 // upper half of the flags word. Re-serialization clears it.
@@ -686,7 +700,7 @@ impl PostedRun {
                     x[1] = y[1];
                 }
             }
-            let indices_at = pair.cursors().map(|c| c.accounts as u64 + 8);
+            let indices_at = cursors.map(|c| c.accounts as u64 + 8);
             Some(Box::new(Suffix { second, indices_at, net }))
         } else {
             None
@@ -836,6 +850,12 @@ impl PostedRun {
     /// paired invocations have two distinct statements.
     pub fn io(&self) -> Option<&SparsePublicIo> {
         if let Act::Run(r) = &self.act && r.suffix.is_none() { Some(&r.first.io) } else { None }
+    }
+
+    /// Compute units of the two successful invocations, in message order.
+    pub fn pair_units(&self) -> Option<[u64; 2]> {
+        let Act::Run(r) = &self.act else { return None };
+        Some([r.first.io.cu_used, r.suffix.as_ref()?.second.io.cu_used])
     }
 
     pub fn claim(&self, slot: u64) -> Claim {

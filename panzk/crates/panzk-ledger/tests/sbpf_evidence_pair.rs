@@ -91,6 +91,105 @@ fn controls(vm: &SemVmProgram, inst: &Root, exec: &SemExecution) {
     eprintln!("raw VM controls passed, including both calls, intermediate accounts, and EOF");
 }
 
+/// Compare the plain replay to the conventional runtime without generating
+/// any sparse proofs, signing an L2 message or appending a ledger operation.
+#[test]
+fn paid_pair_execution_only() {
+    use panzk_ledger::sbpf_zk_exec::{SbpfVersion::V0, cpi::Program, insn, syscall_number::GET_RENT_SYSVAR};
+
+    let case = Case::new(7);
+    let (chain, msg, before, aside) = (&case.chain, &case.message, &case.before, &case.aside);
+    let replay = |m: &[u8]| PostedRun::reexecute_pair(chain, m, before, aside);
+    let run = replay(msg).unwrap();
+    let (actual, _, walked) = claims::solana_run(
+        chain, msg.clone(), vec![], before.to_vec(), aside, vec![],
+    ).unwrap();
+    assert_eq!(run.pair_units(), Some([328, 130]));
+    assert!(run.io().is_none());
+    run.check_capture(walked.units, 0, &walked.after).unwrap();
+    assert_eq!(run.transaction().salt, dg(&case.record.payload_hash));
+    assert_eq!(run.transaction().writes, actual.writes);
+    assert_eq!((actual.fee, run.transaction().fee, run.after()[0].lamports), (5000, 5000, BALANCE - 5000));
+    assert_eq!(run.after()[1].data, [&before[0].pubkey[..], &7u64.to_le_bytes()].concat());
+    assert!(PostedRun::reexecute(chain, msg, before, aside).is_err());
+    assert!(PostedRun::replay(chain, msg, before, aside, 0).is_err());
+
+    // The first instruction succeeds alone. A second initialization cannot
+    // return that prefix, nor can an incomplete or overlong encoding.
+    let mut prefix = msg[..139].to_vec();
+    prefix[132] = 1;
+    let one = PostedRun::reexecute(chain, &prefix, before, aside).unwrap();
+    assert_eq!(one.pair_units(), None);
+    assert_eq!(one.io().unwrap().cu_used, 328);
+    assert!(replay(&prefix).is_err());
+    let mut twice = msg.clone();
+    twice[145] = 0;
+    assert_eq!(replay(&twice).unwrap_err(), "a run that fails");
+    assert!(replay(&msg[..145]).is_err());
+    let mut trailing = msg.clone();
+    trailing.push(0);
+    assert!(replay(&trailing).is_err());
+    let mut overlong = msg.clone();
+    overlong.splice(144..145, [0x81, 0]);
+    assert_eq!(replay(&overlong).unwrap_err(), "noncanonical instruction length");
+    let mut third = msg.clone();
+    third[132] = 3;
+    third.extend_from_slice(&msg[139..]);
+    assert!(replay(&third).is_err());
+    let mut writable = msg.clone();
+    writable[2] = 0;
+    assert!(replay(&writable).is_err());
+    let mut sysvar = case.clone();
+    let key = solana_address::Address::from_str_const("Sysvar1nstructions1111111111111111111111111").to_bytes();
+    sysvar.message[36..68].copy_from_slice(&key);
+    sysvar.before[1].pubkey = key;
+    sysvar.aside.marks = [(key, 1)].into();
+    assert!(PostedRun::reexecute_pair(chain, &sysvar.message, &sysvar.before, &sysvar.aside).is_err());
+    let mut short = before.clone();
+    short[0].lamports = 4999;
+    assert!(PostedRun::reexecute_pair(chain, msg, &short, aside).is_err());
+    let mut large = before.clone();
+    large[1].lamports = 1 << 57;
+    assert!(PostedRun::reexecute_pair(chain, msg, &large, aside).is_err());
+    let mut marked = aside.clone();
+    marked.marks.insert(before[0].pubkey, 9);
+    assert!(PostedRun::reexecute_pair(chain, msg, before, &marked).is_err());
+    assert!(PostedRun::reexecute_pair(chain, msg, &[before[1].clone(), before[0].clone()], aside).is_err());
+
+    // Keep the lifetime valid when changing the program. These operations
+    // are legal on the first call alone, but outside the pair book.
+    for mut code in [
+        vec![insn::mov64_reg(1, 10), insn::add64_imm(1, -24), insn::syscall(GET_RENT_SYSVAR)],
+        vec![insn::mov64_imm(2, 39), insn::stxdw(V0, 1, 2, 88)], // counter length
+        vec![insn::mov64_imm(2, 1), insn::stxdw(V0, 1, 2, 48)], // counter owner
+    ] {
+        let mut other = chain.clone();
+        code.extend([insn::mov64_imm(0, 0), insn::exit()]);
+        other.programs.deployed[0].1 = Program::new(V0, code, 0, vec![]);
+        let mut pair = msg.clone();
+        pair[100..132].copy_from_slice(&other.lifetime(101));
+        prefix[100..132].copy_from_slice(&pair[100..132]);
+        PostedRun::reexecute(&other, &prefix, before, aside).unwrap();
+        assert!(PostedRun::reexecute_pair(&other, &pair, before, aside).is_err());
+    }
+    // Both addresses name actual genesis code. The second call must use
+    // the very same program index, even if the binaries are identical.
+    let mut two = chain.clone();
+    two.programs.deployed.push(([0xdd; 32], chain.programs.deployed[0].1.clone()));
+    let mut split = msg.clone();
+    split[2..4].copy_from_slice(&[2, 4]);
+    split.splice(100..100, [0xdd; 32]);
+    split[132..164].copy_from_slice(&two.lifetime(101));
+    split[139 + 32] = 3;
+    assert!(PostedRun::reexecute_pair(&two, &split, before, aside).is_err());
+
+    let mut later = chain.clone();
+    later.programs.deployed[0].1 = chain.programs.deployed[0].1.clone().deployed_here();
+    let mut called = msg.clone();
+    called[100..132].copy_from_slice(&later.lifetime(101));
+    assert!(PostedRun::reexecute_pair(&later, &called, before, aside).is_err());
+}
+
 fn concrete(vm: &'static SemVmProgram, production: &SemVmProgram) -> (Batch, SemExecution) {
     let case = Case::new(7);
     let pair = case.pair().unwrap();
@@ -115,7 +214,13 @@ fn concrete(vm: &'static SemVmProgram, production: &SemVmProgram) -> (Batch, Sem
     assert_eq!(batch.ledger().get(&dg(&COUNTER)), first.get(&dg(&COUNTER)));
 
     let checked = pair.append(&mut batch, &proofs).unwrap();
-    let run = PostedRun::from_checked_pair(&checked).unwrap();
+    let verified = PostedRun::from_checked_pair(&checked).unwrap();
+    let run = PostedRun::reexecute_pair(&case.chain, &case.message, &case.before, &case.aside).unwrap();
+    checked.check_book(&run).unwrap();
+    assert_eq!(run.pair_units(), Some(checked.instruction_units()));
+    assert_eq!(run.pair_units(), verified.pair_units());
+    assert_eq!(run.claim(first.slot), verified.claim(first.slot));
+    assert_eq!(run.after(), verified.after());
     assert!(run.io().is_none(), "a pair cannot masquerade as a single execution");
     assert!(run.check_capture(328, 0, run.after()).is_err());
     assert!(PostedRun::reexecute(&case.chain, &case.message, &case.before, &case.aside).is_err());

@@ -154,15 +154,8 @@ impl Message<'_> {
         Ok(out)
     }
 
-    // Only these two internal paths can answer a run. Never expose a callback
-    // that could return arbitrary post-state in place of a checked invocation.
-    fn walk(
-        &self,
-        cursors: &[Cursor],
-        mut run: impl FnMut(usize, &SbpfShardInput, &SparseProgramImage) -> Result<Vec<SparseBoundarySlot>, String>,
-    ) -> Result<Walked, String> {
+    fn check_inputs(&self) -> Result<(), String> {
         let chain = self.chain;
-        opening(chain).map_err(|e| format!("{e:?}"))?;
         if !chain.programs.reserved.native.is_empty() || chain.programs.deployed.iter().any(|(_, p)| p.is_native()) {
             return Err("need a separate opening for a program deployed here".into());
         }
@@ -174,6 +167,19 @@ impl Message<'_> {
         {
             return Err("expected wallet payer and ordered ledger images".into());
         }
+        Ok(())
+    }
+
+    // Only these two internal paths can answer a run. Never expose a callback
+    // that could return arbitrary post-state in place of a checked invocation.
+    fn walk(
+        &self,
+        cursors: &[Cursor],
+        mut run: impl FnMut(usize, &SbpfShardInput, &SparseProgramImage) -> Result<Vec<SparseBoundarySlot>, String>,
+    ) -> Result<Walked, String> {
+        let chain = self.chain;
+        opening(chain).map_err(|e| format!("{e:?}"))?;
+        self.check_inputs()?;
         let mut seen = 0;
         let walked = evidence::walk(chain, self.message, self.before, self.aside, &Default::default(), &mut |i, t, ix| {
             if i != seen || i >= cursors.len() {
