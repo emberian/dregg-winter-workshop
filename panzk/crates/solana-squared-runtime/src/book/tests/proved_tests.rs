@@ -948,14 +948,14 @@ fn a_stranger_puts_no_account_under_the_key_of_a_ledger_inside() {
     let (junk, neighbour) = ([7, 0, 0, 0], Keys::new([77; 32]).vk());
     let a = s.t.batch(&[], vec![create(code.vk(), junk, 0), create(neighbour, PLAIN, 0)], &[]);
     reads(&s, "an account made with another root");
-    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begins with nothing in it")) && a.results[1].is_ok(), "{:?}", a.results);
+    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begin with nothing in it")) && a.results[1].is_ok(), "{:?}", a.results);
     assert!(s.t.state.ledger.get(&home_of(&code.vk(), None, &junk, 0)).is_none() && s.t.state.ledger.get(&home_of(&neighbour, None, &PLAIN, 0)).is_some());
     // One whose own account, with something in it, goes over to that key.
     let by = s.keys[1].changes(&s.at[1], &code.vk(), 0, &inst).unwrap();
     let change = MempoolAction::ChangeKey { account: s.at[1], next: code.vk(), auth_hex: hex::encode(by.to_bytes()), then: None };
     let a = s.t.batch(&[], vec![change], &[]);
     reads(&s, "a change to that key");
-    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begins with nothing in it")), "{:?}", a.results);
+    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begin with nothing in it")), "{:?}", a.results);
     assert_eq!(s.t.state.ledger.get(&s.at[1]).unwrap().as_vk().unwrap().vk, wide(&s.keys[1].vk()));
     // One that pays into an account which the payment makes.
     let (to, slot, salt) = (home_of(&code.vk(), None, &junk, 0), s.t.state.ledger.slot + 1, [9; 4]);
@@ -972,32 +972,11 @@ fn a_stranger_puts_no_account_under_the_key_of_a_ledger_inside() {
     };
     let a = s.t.batch(&[], vec![pay], &[]);
     reads(&s, "a payment that makes one");
-    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begins with nothing in it")), "{:?}", a.results);
+    assert!(a.results[0].as_ref().is_err_and(|e| e.contains("begin with nothing in it")), "{:?}", a.results);
     // Whoever wants a ledger has one still.
     let a = s.t.batch(&[], vec![create(code.vk(), nothing, 0)], &[]);
     assert!(a.results[0].is_ok(), "{:?}", a.results);
     reads(&s, "a ledger of nothing");
-}
-
-/// A state that has such accounts from before reads, and goes on: they are no ledgers, and nobody is told that one is there.
-#[test]
-fn a_state_with_an_account_under_that_key_from_before_reads() {
-    let mut s = Street::new();
-    let (code, inst) = (*s.t.member.code_below().unwrap(), s.t.member.inst);
-    let mut b = Batch::new(inst, &s.t.state.ledger);
-    b.register(code.vk()).unwrap();
-    let made = b.create(code.vk(), None, [7, 0, 0, 0], 0).unwrap();
-    b.change_key(s.at[1], code.vk(), s.keys[1].changes(&s.at[1], &code.vk(), 0, &inst).unwrap()).unwrap();
-    s.t.state.ledger = b.ledger().clone();
-    let bytes = s.t.state.to_bytes();
-    let again = DeskState::from_bytes(&s.t.member, &bytes).unwrap();
-    assert_eq!(again.to_bytes(), bytes);
-    for at in [made, s.at[1]] {
-        assert!(below::Kept::find(&again.ledger, &again.below, &s.t.member.of, &code, &[at]).is_err());
-    }
-    s.t.state = again;
-    let neighbour = MempoolAction::CreateAccount { vk: Keys::new([77; 32]).vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
-    assert!(s.t.batch(&[], vec![neighbour], &[]).results[0].is_ok());
 }
 
 /// A ledger that begins with nothing in it opens by anybody's act and settles. The state after it reads back with what is in the ledger, and does not without: a ledger that has settled is not passed over.
@@ -1018,6 +997,71 @@ fn a_ledger_inside_opens_settles_and_reads_back() {
     assert_eq!((again.below[&account].batches, again.below[&account].ledger.accounts().count()), (1, 2));
     s.t.state.below.clear();
     assert!(DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).is_err_and(|e| e.contains("without its state")));
+}
+
+/// What a stranger can send at the account `to`, which is under the key of a ledger inside: a payment into it, a leg of it in a transaction of several, and a change of its key to the
+/// same. Nobody signs for that key, so each is signed by whoever is at hand.
+fn strangers_acts(s: &Street, to: Root, commitment: Root) -> Vec<MempoolAction> {
+    let (code, inst, slot, salt) = (*s.t.member.code_below().unwrap(), s.t.member.inst, s.t.state.ledger.slot + 1, [9; 4]);
+    let nonce = |k: &Root| s.t.state.ledger.get(k).unwrap().as_vk().unwrap().nonce;
+    let tx = tx_of(&salt, &[], [s.at[0], to].into_iter());
+    let sign = |k: &Keys, key, vk, nonce, commitment, n: i64| {
+        let leg = Claim::Leg { tx, key, commitment, moves: Moves::lamports(n), before: commitment, vk, nonce, slot };
+        hex::encode(k.sign(nonce, &leg.digest(&inst).unwrap()).unwrap().to_bytes())
+    };
+    // Of the generation that the account is in.
+    let stranger = Keys::of_generation([2; 32], nonce(&to) / dsig_solana_wire::ledger_run::GENERATION, 0);
+    let auths = [sign(&s.keys[0], s.at[0], s.keys[0].vk(), nonce(&s.at[0]), PLAIN, -1_000), sign(&stranger, to, code.vk(), nonce(&to), commitment, 1_000)];
+    let pay = MempoolAction::TransferOrExit {
+        salt, from: s.at[0], from_new_commitment: PLAIN, to: Some(to), to_new_commitment: Some(commitment), to_new_vk: None, exit_recipient_hex: None,
+        lamports: 1_000, asset: NATIVE, token_amount: 0, fee: 0, auth_hex: auths.join(","), signer_pubkey_hex: None,
+    };
+    let leg = |account, commitment, lamports, auth: &String| AcrossLeg { account, commitment, lamports, asset: NATIVE, amount: 0, shown: AcrossProof::OneTime(auth.clone()) };
+    let across = MempoolAction::AcrossInstances { salt, legs: vec![leg(s.at[0], PLAIN, -1_000, &auths[0]), leg(to, commitment, 1_000, &auths[1])], fee: 0 };
+    let signed = AcrossLeg {
+        shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(s.house.verifying_key().to_bytes()), signature_hex: hex::encode([7; 64]) }, ..leg(to, commitment, 0, &auths[1])
+    };
+    let alone = MempoolAction::AcrossInstances { salt: [10; 4], legs: vec![signed], fee: 0 };
+    let by = stranger.changes(&to, &code.vk(), nonce(&to), &inst).unwrap();
+    let again = MempoolAction::ChangeKey { account: to, next: code.vk(), auth_hex: hex::encode(by.to_bytes()), then: None };
+    vec![pay, across, alone, again]
+}
+
+/// A ledger inside that opened with nothing in it and settled once.
+fn settled_once(s: &mut Street) -> Root {
+    use crate::below::{Act, Settle};
+    let (code, nothing) = (*s.t.member.code_below().unwrap(), Ledger::default().root());
+    let a = s.t.batch(&[], vec![MempoolAction::CreateAccount { vk: code.vk(), commitment: nothing, number: 0, signer_pubkey_hex: None }], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    let account = home_of(&code.vk(), None, &nothing, 0);
+    let acts = vec![Act::Open { vk: [5; 4], commitment: PLAIN, number: 0 }];
+    let settle = Settle { account, number: 0, entries: vec![], acts, with: vec![], at: 0, fee: 0, proof_hex: Default::default() };
+    let mut b = Batch::new(s.t.member.inst, &s.t.state.ledger);
+    settle.run(&s.t.member.of, &code, &mut b, &mut vec![], &mut s.t.state.below).unwrap();
+    s.t.state.ledger = b.ledger().clone();
+    account
+}
+
+/// Nobody moves the account of a ledger inside but by a proof of what the ledger did, and nobody can give a ledger that settled its own key again. No signature is under that key, neither one
+/// that the step book reads nor one that shows a consent.
+#[test]
+fn nobody_signs_or_consents_for_the_key_of_a_ledger_inside() {
+    let mut s = Street::new();
+    let (code, inst) = (*s.t.member.code_below().unwrap(), s.t.member.inst);
+    let account = settled_once(&mut s);
+    let root = narrow(&s.t.state.ledger.get(&account).unwrap().as_vk().unwrap().commitment).unwrap();
+    let a = s.t.batch(&[], strangers_acts(&s, account, root), &[]);
+    assert!(a.results.iter().all(Result::is_err));
+    assert_eq!(s.t.state.ledger.get(&account).unwrap().as_vk().unwrap().nonce, 1);
+    let mut signed = Batch::new(inst, &s.t.state.ledger);
+    signed.change_key(account, code.vk(), s.keys[1].changes(&account, &code.vk(), 1, &inst).unwrap()).unwrap();
+    assert!(signed.run().is_err());
+    let mut claimed = Batch::new(inst, &s.t.state.ledger);
+    claimed.upgrade(account, code.vk(), Auth::Claimed).unwrap();
+    assert!(matches!(claimed.claims(), [Claim::Consent { vk, .. }] if *vk == code.vk()));
+    let said = panzk_zkvm::solana_squared::step::claims::consent_digest(&inst, &account, &code.vk(), 1);
+    let by = Proof::Signed { desc: VkDesc::Signer(s.house.verifying_key().to_bytes()), signature: s.house.sign(&said).to_bytes() };
+    assert!(stripped(&s.t.member.world, &s.t.member.of, claimed.claims(), &[by]).is_err());
 }
 
 #[test]

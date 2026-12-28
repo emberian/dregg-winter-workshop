@@ -317,6 +317,8 @@ pub struct Batch {
     exits: Vec<Crossing>,
     acts: u64,
     measured: Option<Arc<room::Prefix>>,
+    /// The key of the accounts that are ledgers inside this one ([`child::Code::vk`]), where it takes any.
+    inside: Option<Root>,
 }
 
 impl Batch {
@@ -340,7 +342,28 @@ impl Batch {
             exits: Vec::new(),
             acts: 0,
             measured: None,
+            inside: None,
         }
+    }
+
+    /// The batch of a ledger that takes ledgers inside it, whose accounts have the key `vk`. An account comes under that key with the root of the empty ledger or not at all ([`Self::create`],
+    /// [`Self::upgrade`]). Anyone can name the key and any root, and the program asks nothing of either; but a ledger that nobody has shown is one whose state no node has.
+    pub fn with_ledgers(mut self, vk: Option<Root>) -> Self {
+        self.inside = vk;
+        self
+    }
+
+    /// An empty batch that goes on from where this one is, under the same rules.
+    pub fn apart(&self) -> Self {
+        Self::new(self.inst, &self.ledger).with_ledgers(self.inside)
+    }
+
+    /// Whether an account may come under the key `vk` with the commitment `commitment`.
+    fn may_come(&self, vk: &Root, commitment: &Digest) -> Result<(), StepError> {
+        if self.inside == Some(*vk) && *commitment != wide(&Ledger::default().root()) {
+            return Err(StepError::Shape("a ledger inside this one that does not begin with nothing in it"));
+        }
+        Ok(())
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -680,6 +703,7 @@ impl Batch {
     /// Make an account under the registered key `vk`, and return its address, which is [`home_of`] what it is made of. It has the lamports that came there
     /// before it. That `vk` refines `floor` is a claim.
     pub fn create(&mut self, vk: Root, floor: Option<Root>, commitment: Root, number: u64) -> Result<Root, StepError> {
+        self.may_come(&vk, &wide(&commitment))?;
         let key = home_of(&vk, floor.as_ref(), &commitment, number);
         let was = self.wallet_at(&key)?;
         if !self.ledger.is_registered(&vk) {
@@ -723,6 +747,7 @@ impl Batch {
     pub fn upgrade(&mut self, key: Root, next: Root, auth: Auth) -> Result<(), StepError> {
         let old = self.ledger.get(&key).ok_or(StepError::NoAccount)?;
         let mut v = old.as_vk().ok_or(StepError::NoAccount)?.clone();
+        self.may_come(&next, &v.commitment)?;
         let rec = record(&key, old).ok_or(StepError::Shape("an account"))?;
         let (nonce, how) = (auth.nonce(v.nonce)?, auth.word(v.nonce)?);
         let floor = v.floor.as_ref().and_then(narrow);

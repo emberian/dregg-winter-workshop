@@ -390,14 +390,14 @@ fn verify_below_tree(parent: &Ledger, below: &Below, code: &Code) -> Result<(), 
     Ok(())
 }
 
-/// Whether every child ledger inside `ledger` that has settled is already cached with its committed root. Of an account that came under their key with another root, and never settled, there is no state to have.
+/// Whether every non-empty child ledger account inside `ledger` is already cached with its committed root.
 fn below_complete(ledger: &Ledger, below: &Below, code: &Code) -> bool {
     let vk = code.digest();
     let empty = Ledger::default().root();
     ledger.accounts().all(|(k, a)| {
         let Some(v) = a.as_vk().filter(|v| v.vk == vk) else { return true };
         let Some(want) = narrow(&v.commitment) else { return true };
-        if want == empty || below::as_it_came(ledger, k, v) {
+        if want == empty {
             return true;
         }
         below.get(k).is_some_and(|sub| sub.ledger.root() == want && below_complete(&sub.ledger, &sub.below, code))
@@ -1079,7 +1079,7 @@ impl Follower {
             .filter_map(|(k, a)| {
                 let v = a.as_vk().filter(|v| v.vk == vk)?;
                 let want = narrow(&v.commitment)?;
-                if want == empty || below::as_it_came(&self.at.ledger, k, v) {
+                if want == empty {
                     return None;
                 }
                 let ok = self.below.get(&(*k, want)).is_some_and(|kept| kept.ledger.root() == want && below_complete(&kept.ledger, &kept.below, code));

@@ -616,26 +616,6 @@ fn verify_below_tree_and_take_below_enforce_parent_commitments_and_persist() {
     assert_eq!(below::of_told(&served_inner).unwrap().ledger.root(), grand_kept.ledger.root());
 }
 
-/// Anybody could put an account under the key of a ledger into one that others use, with a root that nobody has the ledger of. A follower keeps the ledger all the same, and asks nobody for the other.
-#[test]
-fn a_follower_keeps_a_ledger_that_a_stranger_put_a_false_one_into() {
-    use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};
-    let w = World::new(&[]);
-    let code = Code { tree: [0x42; 4] };
-    let of = |commitment: Root, nonce| Account::Vk(VkAccount { vk: code.digest(), floor: None, commitment: wide(&commitment), nonce, port: vec![] });
-    let (child_k, junk_k): (Root, Root) = ([0x11, 2, 3, 4], [0x22, 5, 6, 7]);
-    let kept = below::Kept { batches: 1, ledger: Ledger::genesis(vec![(junk_k, of([7, 0, 0, 0], 0))], &[]).unwrap(), below: BTreeMap::new() };
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
-    f.below_code = Some(code);
-    f.at.ledger = Ledger::genesis(vec![(child_k, of(kept.ledger.root(), 1)), (junk_k, of([7, 0, 0, 0], 0))], &[]).unwrap();
-    assert_eq!(f.lacks_below(), vec![child_k]);
-    let top = BTreeMap::from([(child_k, Arc::new(kept))]);
-    let told = below::Kept::find(&f.at.ledger, &top, &f.of, &code, &[child_k]).unwrap().json(&code);
-    assert!(f.take_below(child_k, told).unwrap());
-    assert!(f.lacks_below().is_empty() && f.ledger_below(&[child_k]).is_ok() && f.ledger_below(&[junk_k]).is_err());
-}
-
 #[test]
 fn freeze_with_unsettled_tail_preserves_settled_child_state_and_reloads_from_disk() {
     use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};

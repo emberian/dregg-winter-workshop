@@ -4,7 +4,7 @@
 use dsig_binfield::BinZkProfile;
 
 use super::super::claims::stripped;
-use super::super::{Batch, Keys as Signers, Ledger, account};
+use super::super::{Batch, Keys as Signers, Ledger, StepError, account};
 use super::*;
 use crate::solana_squared::evidence::Proof;
 
@@ -77,4 +77,38 @@ fn a_childs_exits_are_paid_to_whom_they_name() {
     let foreign = Code { tree: [1; 4] };
     assert!(leg(foreign, &good).verify(&w, &of, &foreign.digest(), &st(&KEY, &good)).is_err());
     assert!(leg(code, &good).verify(&World::default(), &of, &code.digest(), &st(&KEY, &good)).is_err());
+}
+
+/// Whatever act makes an account or changes its key, it comes under the key of a ledger inside with the root of the empty ledger alone: with a floor or without one, by a signature or by a claim that somebody
+/// else is to show, in the batch itself and in one that is tried beside it.
+#[test]
+fn an_account_comes_under_the_key_of_a_ledger_with_nothing_in_it() {
+    let (code, nothing, some, floor) = (Code { tree: [2; 4] }, Ledger::default().root(), [7, 0, 0, 0], Some([6; 4]));
+    let (owner, inst) = (Signers::new([7; 32]), [1; 4]);
+    let begun = |keeps: bool| {
+        let mut b = Batch::new(inst, &Ledger::default()).with_ledgers(keeps.then(|| code.vk()));
+        b.register(code.vk()).unwrap();
+        b.register(owner.vk()).unwrap();
+        b
+    };
+    let refused = |r: Result<Root, StepError>| assert!(matches!(r, Err(StepError::Shape(why)) if why.contains("begin with nothing in it")));
+    let mut b = begun(true);
+    for f in [None, floor] {
+        b.create(code.vk(), f, nothing, 0).unwrap();
+        refused(b.create(code.vk(), f, some, 0));
+        refused(b.apart().create(code.vk(), f, some, 0));
+        for n in 0..2 {
+            let (empty, full) = (b.create(owner.vk(), f, nothing, n).unwrap(), b.create(owner.vk(), f, some, n).unwrap());
+            let by = |k: &Root| if n == 0 { Auth::Signed(owner.changes(k, &code.vk(), 0, &inst).unwrap()) } else { Auth::Claimed };
+            b.upgrade(empty, code.vk(), by(&empty)).unwrap();
+            refused(b.upgrade(full, code.vk(), by(&full)).map(|()| full));
+            assert_eq!(b.ledger().get(&full).unwrap().as_vk().unwrap().vk, wide(&owner.vk()));
+        }
+    }
+    // One that has settled does not have its key again, as if it had just come.
+    let settled = b.create(code.vk(), None, nothing, 9).unwrap();
+    b.transaction(&Transaction { legs: vec![StepLeg { key: settled, commitment: some, moves: Moves::default(), auth: Auth::Claimed }], ..Default::default() }).unwrap();
+    refused(b.upgrade(settled, code.vk(), Auth::Claimed).map(|()| settled));
+    // Where no ledger is taken in, that is a key like any other.
+    begun(false).create(code.vk(), None, some, 0).unwrap();
 }
