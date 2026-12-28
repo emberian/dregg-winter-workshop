@@ -838,6 +838,20 @@ def Spent.From (x : Spent) (V : Nat → Word) (mem : Heap) : Prop :=
   x.cm0.v V = dgS S (nameWords + 16) ∧ x.cm1.v V = dgS S (nameWords + 20) ∧
   x.cm2.v V = dgS S (nameWords + 24)
 
+/-- The child pointer returned by region 0 and the five four-word loads
+select the exact commitments and nullifiers that settlement will use. -/
+theorem Spent.of_reads {out base : Wire} {nf0 nf1 cm0 cm1 cm2 : DW}
+    (child : V base.id = (mem 9#64).1)
+    (ptr : V out.id = V base.id + (mem (V base.id + 4#64)).2)
+    (hn0 : nf0.v V = dgS (heapStream mem (V out.id)) (nameWords + 8))
+    (hn1 : nf1.v V = dgS (heapStream mem (V out.id)) (nameWords + 12))
+    (hc0 : cm0.v V = dgS (heapStream mem (V out.id)) (nameWords + 16))
+    (hc1 : cm1.v V = dgS (heapStream mem (V out.id)) (nameWords + 20))
+    (hc2 : cm2.v V = dgS (heapStream mem (V out.id)) (nameWords + 24)) :
+    Spent.From ⟨nf0, nf1, cm0, cm1, cm2⟩ V mem := by
+  rw [child] at ptr
+  simp only [Spent.From, hn0, hn1, hc0, hc1, hc2, ptr, and_self]
+
 set_option maxHeartbeats 6000000 in
 theorem authenticateM_bwp (hp : IsPerm P sponge)
     {tx account inst recipient smallDesc wideDesc pubAsset z : DW}
@@ -959,7 +973,7 @@ theorem authenticateM_bwp (hp : IsPerm P sponge)
   have wm : ∀ x : DW, x.wires.map (fun w => V w.id) = (x.v V).words := fun _ => rfl
   refine ⟨by wlt, ?_, ?_, ?_⟩
   · exact ⟨by dlt, by dlt, by dlt, by dlt, by dlt⟩
-  · simp only [Spent.From, hnf0, hnf1, hcm0, hcm1, hcm2, houtVal, hc9_1, and_self]
+  · exact Spent.of_reads (out := out) (base := childBase) hc9_1 houtVal hnf0 hnf1 hcm0 hcm1 hcm2
   refine {
     childPos := by simpa [hzero, hc9_1] using hchildPos
     childEven := by simpa [hc9_1] using hchEven
@@ -1159,7 +1173,6 @@ theorem transitionM_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     (calls : TxCalls H Q mem C) (htbl : EmptyTableValid P) (hpath : PathCallsChecked P mem C)
     {tx account inst post : DW} {opKind amt0 fee outExit pubOut : Wire}
     {isRenew isExit isSolPay isRightPay : W .mask}
-    (h10 : 10 ≤ n)
     (htx : tx.Lt n) (hacc : account.Lt n) (hinst : inst.Lt n) (hpost : post.Lt n)
     (hop : opKind.id < n) (hamt : amt0.id < n) (hfee : fee.id < n)
     (hoex : outExit.id < n) (hpout : pubOut.id < n)
@@ -1390,7 +1403,7 @@ theorem transitionM_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
 set_option maxHeartbeats 6000000 in
 
 theorem entry_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyTableValid P)
-    (hpath : PathCallsChecked P mem C) (calls : TxCalls H Q mem C) (h10 : 10 ≤ n) :
+    (hpath : PathCallsChecked P mem C) (calls : TxCalls H Q mem C) :
     SemBWP mem sponge C V g true n es entryProg (fun r _ _ =>
       Published mem 0 0 [] (V r.id) ∧ EntryValid H Q P C mem ((dwAt 6).v V) ((dwAt 2).v V)) := by
   unfold entryProg k
@@ -1434,7 +1447,7 @@ theorem entry_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (htbl : EmptyT
   rw [ha6] at hp6
   rw [ha7] at hop
   rw [ha8] at hvals
-  refine (transitionM_bwp hs hp calls htbl hpath (by omega)
+  refine (transitionM_bwp hs hp calls htbl hpath
     (txlt.mono (by omega)) (acclt.mono (by omega)) (instlt.mono (by omega)) (postlt.mono (by omega))
     (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     txe ke ie pe hop.1 hvals.1 hvals.2 htotal
@@ -1491,7 +1504,7 @@ theorem book_entry_sound {r : SRec} (hs : IsComp H Q sponge) (hp : IsPerm P spon
     simp only [dwAt, DW.v, dgAt]
     rw [← carry 0 (by decide), ← carry 1 (by decide), ← carry 2 (by decide), ← carry 3 (by decide)]
   rw [← hargs, ← hpre]
-  exact entry_bwp hs hp htbl (book_path hp) (book_tx hs) (by decide)
+  exact entry_bwp hs hp htbl (book_path hp) (book_tx hs)
 
 /-- `book_entry_sound` of the machine's own permutation. The table of empty roots in the book is that permutation's. -/
 theorem machine_entry_sound {dom : UInt8} {r : SRec} (hs : IsComp H Q (realSponge 12 dom)) (run : BookSem book mem (realSponge 12 dom) r)
@@ -1615,6 +1628,6 @@ theorem book_entry_spent_twice {r : SRec} {hist : List Nat} {G : GState}
 
 end Entry
 
-#assert_std_axioms rightsSaltLoop_trace path_region book_path book_tx rightsM_bwp transitionM_bwp entry_bwp entry_region book_entry_sound machine_entry_sound
+#assert_std_axioms Spent.of_reads rightsSaltLoop_trace path_region book_path book_tx rightsM_bwp transitionM_bwp entry_bwp entry_region book_entry_sound machine_entry_sound
 
 end PanZk.Zkvm.SolanaSquared.MaspLeg

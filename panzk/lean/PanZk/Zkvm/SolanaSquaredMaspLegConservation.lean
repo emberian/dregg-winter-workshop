@@ -272,15 +272,16 @@ def JointCollision (H : Comp) (P : Permutation) (mem : Heap) (os : List RightOwn
   ∃ num up, recAt mem 0#64 = chain H (signedList H P os rs num up) ∧
     Book.Broken H (fun a b => (a,b) ∈ jointInputs H P mem os rs num up)
 
-theorem RightPayment.match_or_collision (pay : RightPayment H Q mem)
-    {os : List RightOwner} {rs : List Row} {inst : Dg} {slot : Word}
-    (signed : Rights H Q P (recAt mem 0#64) inst slot os rs) :
+/-- Compare two *given* transaction openings. Neither vector of changes
+nor either half of the salt block is chosen by the collision alternative. -/
+theorem RightPayment.match_record (pay : RightPayment H Q mem)
+    {os : List RightOwner} {rs : List Row} {num : Word} {up : Dg}
+    (tx : recAt mem 0#64 = chain H (signedList H P os rs num up)) :
     (ownerOf os (ownerIdx mem) = recAt mem 2#64 ∧ rightsOf (ownerIdx mem) rs = debit mem) ∨
-      JointCollision H P mem os rs := by
-  obtain ⟨num, up, tx, _, _, _⟩ := signed.opened
+      Book.Broken H (fun a b => (a,b) ∈ jointInputs H P mem os rs num up) := by
   let q : Asked := fun a b => (a,b) ∈ jointInputs H P mem os rs num up
   by_cases bad : Book.Broken H q
-  · exact .inr ⟨num, up, tx, bad⟩
+  · exact .inr bad
   have all : Covers q (jointInputs H P mem os rs num up) := fun _ _ e => e
   obtain ⟨rest, heads⟩ := all.split
   obtain ⟨rest, signedDebt⟩ := rest.split
@@ -303,6 +304,61 @@ theorem RightPayment.match_or_collision (pay : RightPayment H Q mem)
   exact .inl ⟨by simp [ownerOf, atO, key, pay.mine.1],
     chain_eq bad signedDebt.chain localDebt.chain (dig.trans pay.mine.2)⟩
 
+theorem RightPayment.match_or_collision (pay : RightPayment H Q mem)
+    {os : List RightOwner} {rs : List Row} {inst : Dg} {slot : Word}
+    (signed : Rights H Q P (recAt mem 0#64) inst slot os rs) :
+    (ownerOf os (ownerIdx mem) = recAt mem 2#64 ∧ rightsOf (ownerIdx mem) rs = debit mem) ∨
+      JointCollision H P mem os rs := by
+  obtain ⟨num, up, tx, _, _, _⟩ := signed.opened
+  exact (pay.match_record (P := P) (os := os) (rs := rs) (num := num) (up := up) tx).imp_right
+    fun bad => ⟨num, up, tx, bad⟩
+
+def signedOwners (mem : Heap) : List RightOwner := ownsAt mem (rOwnersAt mem).1 (rOwnersAt mem).2.toNat
+
+/-- Keep the witnesses from the rights entry contract before they are
+hidden behind RightsSaid. All fields below are reads of this receipt. -/
+theorem rights_at_heap (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
+    (sem : BookSem rightsBook mem sponge r) (entry : r.region = 0#64) (ok : r.status = 0#64) :
+    Rights H Q P (rTxAt mem) (dgAt r.carry 4) (rSlotAt mem) (signedOwners mem) (allRows mem) ∧
+    rTxAt mem = chain H (signedList H P (signedOwners mem) (allRows mem) (rNumberAt mem) (rUpAt mem)) ∧
+    (List.range 5).map (spineWord mem (mem r.ret).2) = 0#64 :: (rTxAt mem).words := by
+  obtain ⟨some_, _, headed, salted, started, own⟩ :=
+    (prove_sembook_sound rightsBook 0 rightsBook_anchors_ok sponge (rightsContracts H Q P) (rightsBook_regions hs hp) mem r sem entry ok).2
+  generalize eo : ownsAt mem (rOwnersAt mem).1 (rOwnersAt mem).2.toNat = os at own
+  have len : os.length = (rOwnersAt mem).2.toNat := by rw [← eo, ownsAt_length]
+  have keys : ∀ r ∈ allRows mem, ownerKey mem r.who = ownerOf os r.who := by
+    intro r hr
+    rw [ownerOf, ← eo, ownsAt_get mem _ _ _ (own.cells.owned r hr)]
+    show recAt mem _ = recAt mem _
+    rw [shl_four]
+  have same : cellNames H P mem (allRows mem) = (allRows mem).map fun r => r.key H P (ownerOf os r.who) :=
+    List.map_congr_left fun r hr => by rw [keys r hr]
+  have ends := own.cells.ends
+  have cn := own.cells.named
+  have named := own.named
+  rw [same] at ends cn
+  have salt_ : rSaltAt mem = chain H (saltBlocks H (rNumberAt mem) os (allRows mem)) := own.salted.symm
+  rw [salt_] at salted started named cn ends
+  have tx : rTxAt mem = chain H (signedList H P os (allRows mem) (rNumberAt mem) (rUpAt mem)) := by
+    show _ = chainFrom H (txStart H (chain H (saltBlocks H (rNumberAt mem) os (allRows mem))) (rUpAt mem))
+      (os.map RightOwner.key ++ (allRows mem).map (fun a => a.key H P (ownerOf os a.who)) ++ [rightsHome H])
+    rw [← ends.tx, chainFrom_append, chainFrom_append]; rfl
+  unfold signedOwners
+  rw [eo]
+  refine ⟨⟨⟨rNumberAt mem, rUpAt mem, tx, salted, ⟨headed, own.record⟩, ⟨started, ?_⟩⟩, own.good,
+    by rw [len]; exact (rOwnersAt mem).2.isLt, own.rising,
+    fun a ha => ⟨by rw [len]; exact own.cells.owned a ha, by rw [← keys a ha]; exact own.cells.good a ha⟩,
+    own.cells.sums, ?_⟩, tx, ends.outs⟩
+  · exact ChainIn.append.2 ⟨ChainIn.append.2 ⟨named, cn⟩, by rw [chainFrom_append]; exact ⟨ends.named, trivial⟩⟩
+  · intro e
+    have : (allRows mem).length = (rRowsAt mem).2.toNat := rowsAt_length mem _ _
+    rw [e] at this
+    exact some_ (BitVec.eq_of_toNat_eq this.symm)
+
+/-- Only the two heaps determine the inputs in the failure branch. -/
+def receiptInputs (H : Comp) (P : Permutation) (mem rm : Heap) :=
+  jointInputs H P mem (signedOwners rm) (allRows rm) (rNumberAt rm) (rUpAt rm)
+
 /-- Agreement with the separately accepted rights book is conditional only on
 matching the public transaction and the explicit collision alternative. -/
 theorem book_right_pay (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
@@ -313,8 +369,10 @@ theorem book_right_pay (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     (rid : rr.region = 0#64) (rok : rr.status = 0#64)
     (same : (List.range 5).map (spineWord rm (rm rr.ret).2) = 0#64 :: (recAt mem 0#64).words) :
     Published mem 0 0 [] r.ret ∧
-    ∃ o leg slot os rs, Accounted (d := d) P mem o leg ∧
-      Rights H Q P (recAt mem 0#64) (dgAt rr.carry 4) slot os rs ∧
+    let os := signedOwners rm
+    let rs := allRows rm
+    ∃ o leg, Accounted (d := d) P mem o leg ∧
+      Rights H Q P (recAt mem 0#64) (dgAt rr.carry 4) (rSlotAt rm) os rs ∧
       ((ownerOf os (ownerIdx mem) = recAt mem 2#64 ∧
         rightsOf (ownerIdx mem) rs = debit mem ∧
         (∀ h k, ownerChange (ownerIdx mem) h k rs =
@@ -323,14 +381,17 @@ theorem book_right_pay (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
           then t.after.toInt - t.before.toInt else 0).sum = ((mem 8#64).1.toNat : Int) ∧
         (∀ a, (total a [o.out₀, o.out₁, o.out₂] : Int) - PanZk.Pool.NoteLedger.taken a [o.in₀, o.in₁] =
           if a = noteAsset (rightVk P (home mem) (kind mem)).a then ownerChange (ownerIdx mem) (home mem) (kind mem) rs else 0)) ∨
-       JointCollision H P mem os rs) := by
+       Book.Broken H (fun a b => (a,b) ∈ receiptInputs H P mem rm)) := by
   obtain ⟨pub, v⟩ := book_entry_sound hs hp tbl run id ok
   obtain ⟨o, leg, h⟩ := v.accounted hd sat
-  obtain ⟨tx, _, slot, _, os, rs, hr, _, _, _, _, _, outs⟩ := rightsBook_semantics hs hp rm rr rights rid rok
-  have et : tx = recAt mem 0#64 := dg_of_words (List.cons.inj (outs.symm.trans same)).2
-  subst tx
-  refine ⟨pub, o, leg, slot, os, rs, h, hr, ?_⟩
-  rcases (v.rights op).match_or_collision hr with ⟨own, eq⟩ | bad
+  obtain ⟨hr, tx, outs⟩ := rights_at_heap hs hp rights rid rok
+  have et : rTxAt rm = recAt mem 0#64 := dg_of_words (List.cons.inj (outs.symm.trans same)).2
+  rw [et] at hr tx
+  refine ⟨pub, ?_⟩
+  intro os rs
+  refine ⟨o, leg, h, hr, ?_⟩
+  rcases (v.rights op).match_record (P := P) (os := os) (rs := rs) (num := rNumberAt rm)
+    (up := rUpAt rm) tx with ⟨own, eq⟩ | bad
   · have lt := (v.payGuards (.inr op)).2.1
     unfold amountLimit at lt
     have neg := negative_word (u := (mem 8#64).1) (by omega)
@@ -346,7 +407,7 @@ theorem book_right_pay (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     simp [changeOf, asset, amount, op]
   · exact .inr bad
 
-#assert_std_axioms RightPayment.match_or_collision book_right_pay
+#assert_std_axioms RightPayment.match_record RightPayment.match_or_collision rights_at_heap book_right_pay
 #assert_std_axioms EntryValid.public_layout EntryValid.statement EntryValid.accounted Accounted.balance Accounted.live book_conserves_every_asset
 
 /-! ## The depth-12 bank and the machine's actual compression -/
