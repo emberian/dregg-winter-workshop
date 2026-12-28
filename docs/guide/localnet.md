@@ -57,8 +57,9 @@ Run the next block in Bash from the root of that clone. It generates the files t
   check_source
   node=target/release/solana-squared
   version=$("$node" --version)
-  if [ "$version" != "solana-squared $pin" ]; then
-    echo "Expected solana-squared $pin, got $version" >&2
+  expected="solana-squared $pin"
+  if [ "$version" != "$expected" ]; then
+    echo "Expected $expected, got $version" >&2
     exit 1
   fi
   echo "$version"
