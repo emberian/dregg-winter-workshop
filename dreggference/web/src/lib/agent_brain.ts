@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 /** What `agent_create` takes of an agent with a brain, in the bytes of Rust `agent::{Terms, Mind}::to_bytes`. */
 
+import { type Draft, bytes, prepare } from "./protocol_actions.ts";
 import { settlementMethod } from "../../wallet-ext/src/readiness.ts";
 
 export type AssetCapInput = { asset: bigint; reserve: bigint; epochCap: bigint };
@@ -83,4 +84,15 @@ export function observationWords(price: string, request: bigint): bigint[] {
   if (!/^\d{1,20}$/.test(price) || BigInt(price) >= 1n << 64n) throw new Error("Enter a whole observation between 0 and 18446744073709551615.");
   if (request < 0n || request >= 1n << 62n) throw new Error("The requested amount exceeds the agent limit.");
   return [1n, BigInt(price), request];
+}
+
+/** Both creation forms review exactly the bytes that will be forwarded.
+ * Keep the pin with the request so submit can check it again. */
+export function prepareAgent(draft: Draft, pin: string | undefined) {
+  const request = prepare("agent_create", draft);
+  const mind = bytes(draft.mind_hex, "Mind");
+  if (!mind.startsWith(u64LeHex(1n))) return request;
+  if (!pin || mind !== encodeMindVkHex(pin) || draft.slbc_hex || draft.slrn_hex)
+    throw new Error("Use the installed rebalancer key on a proof network without uploading a verifier.");
+  return { ...request, requestedPin: pin };
 }

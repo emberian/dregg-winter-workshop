@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rebalancerPin, observationWords, encodeBrainTermsHex, encodeMindVkHex, parseAssetCaps } from "../src/lib/agent_brain.ts";
+import { prepareAgent, rebalancerPin, observationWords, encodeBrainTermsHex, encodeMindVkHex, parseAssetCaps } from "../src/lib/agent_brain.ts";
 
 test("encodeMindVkHex encodes tag 1 + 32-byte pin + 18 zero high bytes", () => {
   const pin = "0123456789abcdef".repeat(4);
@@ -70,4 +70,27 @@ test("the first observation puts the requested lamports at word two", () => {
   assert.deepEqual(observationWords("187420000", 100_000n), [1n, 187_420_000n, 100_000n]);
   for (const bad of ["", "1.5", "-1", "18446744073709551616"]) assert.throws(() => observationWords(bad, 1n));
   assert.throws(() => observationWords("1", 1n << 62n));
+});
+
+test("creation forwards the reviewed key without code and binds the review to that pin", () => {
+  const pin = "ab".repeat(32);
+  const terms_hex = encodeBrainTermsHex({
+    least: 5000n, reserve: 1000000n, epochCap: 500000n, epochSlots: 100n, bounty: 5000n,
+    room: 8n, words: 8n, lapse: 3600n, delay: 20n, assetCaps: [],
+    beacon: { depth: 22, roots: ["cd".repeat(32)] },
+  });
+  const mind_hex = encodeMindVkHex(pin);
+  const draft = { terms_hex, mind_hex: mind_hex.toUpperCase(), number: "18446744073709551615" };
+  const reviewed = prepareAgent(draft, pin);
+  assert.equal(reviewed.requestedPin, pin);
+  assert.equal(reviewed.path, "/submit");
+  assert.equal(reviewed.direct, false);
+  assert.ok(reviewed.body.includes(draft.number));
+  const body = JSON.parse(reviewed.body);
+  assert.equal(body.mind_hex, mind_hex);
+  assert.equal(body.brain, null);
+  assert.throws(() => prepareAgent(draft, undefined), /installed/);
+  assert.throws(() => prepareAgent(draft, "ef".repeat(32)), /installed/);
+  assert.throws(() => prepareAgent({ ...draft, slbc_hex: "00", slrn_hex: "01" }, pin), /installed/);
+  assert.equal(prepareAgent({ ...draft, mind_hex: "00".repeat(16) }, undefined).requestedPin, undefined);
 });

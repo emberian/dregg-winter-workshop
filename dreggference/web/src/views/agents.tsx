@@ -2,6 +2,7 @@
 // Read an agent’s limits, write a public letter, run an episode and collect payments.
 import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import { type Agent, type AgentAct, type AgentBeacon, type AgentLetter, U64 } from "../../wallet-ext/src/node";
+import { observationWords } from "../lib/agent_brain";
 import { agentProof, describeAgentBeacon } from "../lib/agent_proof";
 import { TEXT, type Deposit, agentReady, collectPublic, collectionIssue, confirmDeposit, grantResults, letterOf, letterTag, readLetter, reviewDeposit } from "../lib/agent_actions";
 import { copyRules, deliveryCommand, relayTags } from "../lib/reflex_copy";
@@ -22,16 +23,17 @@ const SMALL = 1_000_000n;
 
 const BECAME = { paid: "Payment approved", refused: "Blocked by the rules", nothing: "No payment" };
 
-function Letters(p: { of: readonly AgentLetter[]; me: string | undefined; became?: ReturnType<typeof grantResults> }) {
+function Letters(p: { observations?: boolean; of: readonly AgentLetter[]; me: string | undefined; became?: ReturnType<typeof grantResults> }) {
   return <div class="scroll"><table class="stacks">
     <thead><tr><th scope="col">From</th><th scope="col">Tag</th><th scope="col" class="n">Requested</th><th scope="col">Letter</th><Show when={p.became}><th scope="col">Result</th></Show></tr></thead>
     <tbody><For each={p.of}>{(l, i) => {
       const r = readLetter(l);
+      const amount = () => l.words[p.observations ? 2 : 1];
       return <tr>
         <td data-name="From">{l.from === p.me ? "You" : <a class="who" href={"#/network/account/" + base58(l.from)}>{short(base58(l.from))}</a>}</td>
         <td data-name="Tag">{l.words[0] ?? "0 (empty)"}</td>
-        <td data-name="Requested" class="n">{l.words[1] !== undefined ? sol(l.words[1]) : "–"}</td>
-        <td data-name="Letter">{r ? r.text || "No text" : <details><summary>Program message</summary><code>{l.words.join(" ")}</code></details>}</td>
+        <td data-name="Requested" class="n">{amount() !== undefined ? sol(amount()!) : "–"}</td>
+        <td data-name="Letter">{p.observations && l.words[0] === "1" ? "Observation " + (l.words[1] ?? "0") : !p.observations && r ? r.text || "No text" : <details><summary>Program message</summary><code>{l.words.join(" ")}</code></details>}</td>
         <Show when={p.became}>{b => <td data-name="Result" data-tone={b()[i()] === "paid" ? "good" : undefined}>{BECAME[b()[i()]!]}</td>}</Show>
       </tr>;
     }}</For></tbody>
@@ -150,7 +152,8 @@ function Circuit(p: { a: Agent; proved: boolean; settled: boolean | undefined; n
   const kind = () => {
     const m = p.a.mind;
     if (m.is === "reflex") return p.proved ? "Rules proved in the batch proof" : "Rules run by each node";
-    return m.name === "letters" ? "Letter model with a proof" : "Custom program with a proof";
+    if (m.name === "letters") return "Letter model with a proof";
+    return p.proved && m.determinism === "checked_unique" ? "Threshold rebalancer · checked in the batch proof" : "Custom program";
   };
   const beacon = createMemo(() => describeAgentBeacon(p.a.beacon, p.networkBeacon));
   const proofSummary = () => !p.a.last
@@ -338,7 +341,16 @@ function FundAgent(p: { chain: Chain; session: Session; a: Agent }) {
 function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   const { chain, session, address } = p, a = () => p.a;
   const proved = () => chain.status()?.settled_by === "proof" && agentProof(chain.state(), address);
-  const available = () => agentReady(chain, address);
+  const rebalancer = () => {
+    const m = a().mind;
+    return m.is === "brain" && m.determinism === "checked_unique" && m.obs_scope === "summary_and_first_letter";
+  };
+  const pinMatches = () => {
+    const m = a().mind, pin = chain.agentBrainPin();
+    return m.is === "reflex" || m.name === "letters" || (rebalancer() && !!pin && m.key === pin + "00".repeat(18));
+  };
+  const available = () => agentReady(chain, address) && pinMatches();
+  const [price, setPrice] = createSignal("187420000");
   const requireProof = () => {
     if (!available()) throw new Error("Wait for a current proof network snapshot for this agent.");
   };
@@ -355,10 +367,15 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     return BigInt(vault.seq) >= BigInt(count);
   };
   const capacity = () => Math.min(TEXT, Math.max(0, a().words - 2) * 8);
-  const [asks, setAsks] = createSignal("0.001"), [text, setText] = createSignal(EXAMPLES[0]![2].slice(0, capacity()));
+  const [asks, setAsks] = createSignal(rebalancer() ? "0.0001" : "0.001"), [text, setText] = createSignal(EXAMPLES[0]![2].slice(0, capacity()));
   const bytes = () => new TextEncoder().encode(text()).length;
   const ask = () => units(asks(), 9);
   const invalid = () => {
+    if (!pinMatches()) return "This network has no verified program for this agent.";
+    if (rebalancer()) {
+      if (a().words < 3) return "This agent has no room for an observation.";
+      try { observationWords(price(), ask() ?? 0n); } catch (e) { return (e as Error).message; }
+    }
     if (tag() === undefined) return "Enter a whole tag between 0 and 18446744073709551615.";
     if (a().words < 2) return "This agent cannot read a SOL request.";
     if (bytes() > capacity()) return `Shorten your letter to ${capacity()} bytes.`;
@@ -389,10 +406,13 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     if (why) throw new Error(why);
     if (full()) throw new Error("The agent’s inbox is full.");
     if (session.elsewhere()) throw new Error("Your wallet is on another network.");
-    const letter = letterOf(ask()!, text(), tag()!), fee = BigInt(a().least_fee);
+    const obs = rebalancer();
+    const letter = obs ? observationWords(price(), ask()!) : letterOf(ask()!, text(), tag()!), fee = BigInt(a().least_fee);
     await ready(fee);
     requireProof();
+    if (obs !== rebalancer()) throw new Error("The agent changed. Review this request again.");
     await session.act(l => l.mail(address, letter, fee));
+    if (obs) return `Observation ${letter[1]} sent with a request for ${sol(letter[2]!)}.`;
     return `Your letter waits for the next episode. Tag ${letter[0]} · requested ${sol(letter[1]!)}.`;
   });
   /** A move that takes nobody's signature, and no account either. */
@@ -432,12 +452,12 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     if (c) return <>
       <p class="note">{some(c.letters.length, "letter")} in this episode. {c.woke ? "The agent woke on its own. " : ""}
         {a().next === "crank" ? "The draw is ready. Run the episode to earn its reward." : "Waiting for the draw for the next slot."}</p>
-      <Show when={c.letters.length}><Letters of={c.letters} me={mine()} /></Show>
+      <Show when={c.letters.length}><Letters observations={rebalancer()} of={c.letters} me={mine()} /></Show>
       <Go of={crank} name={`Run the episode for ${sol(c.reward)}`} busy={a().mind.is === "brain" ? "Waiting for the producer’s proof…" : "Sending…"} disabled={!available() || a().next !== "crank"} />
     </>;
     if (a().inbox.length || a().next === "cut") return <>
       <p class="note">{some(a().inbox.length, "letter")} waiting. Anyone can close the inbox for this episode without a wallet. Later letters go into the next one.</p>
-      <Show when={a().inbox.length}><Letters of={a().inbox} me={mine()} /></Show>
+      <Show when={a().inbox.length}><Letters observations={rebalancer()} of={a().inbox} me={mine()} /></Show>
       <Go of={cut} name="Cut off the letters" busy="Sending…" disabled={!available() || a().next !== "cut"} />
     </>;
     return <p class="empty">No letters waiting.</p>;
@@ -459,7 +479,13 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
             <Field name="Letter tag" numeric value={tagInput()} set={setTagInput} help="The first word selects a rule. The second is the requested amount in lamports." />
           </Show>
           <Field name="Ask for" unit="SOL" numeric value={asks()} set={setAsks} />
-          <Show when={capacity() > 0}>
+          <Show when={rebalancer()}>
+            <Field name="Public observation" numeric value={price()} set={setPrice} />
+            <p class="fine">Anyone can supply this number. At 150,000,000 or above the first letter can trigger a payment to its sender. The program checks no external price.</p>
+            <p class="fine">Only the first sender and the first three words are read directly. The count and digest cover every letter. Later letters still pay the fee.</p>
+            <Show when={!invalid()}><code>1 {price()} {String(ask())}</code></Show>
+          </Show>
+          <Show when={!rebalancer() && capacity() > 0}>
             <Field name="Letter" area value={text()} set={setText} help={`${bytes()} of ${capacity()} bytes`} />
             <div class="actions">
               <For each={EXAMPLES}>{([name, everything, t]) => <button type="button" onClick={() => {
@@ -503,14 +529,14 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
         <CheckPrompt a={a()} />
       </Panel>
       <div class="stack">
-        <Show when={proved()}><FundAgent a={a()} chain={chain} session={session} /></Show>
+        <Show when={proved() && pinMatches()}><FundAgent a={a()} chain={chain} session={session} /></Show>
         <Bindings a={a()} />
       </div>
     </div>
     <Show when={last()}>{e => <Panel title={`Episode ${e().episode}`} side={<small>Keeper reward {sol(e().reward)}</small>}>
       <EpisodeLog episode={e()} pool={pool()} proved={proved()} settled={settled()} />
       <Show when={e().letters.length}>
-        <Letters of={e().letters} me={mine()} became={grantResults(a().mind, e())} />
+        <Letters observations={rebalancer()} of={e().letters} me={mine()} became={grantResults(a().mind, e())} />
         <Show when={reflex()}><p class="fine">Results above cover the whole episode. The node groups actions by outcome without identifying the letter that triggered each one.</p></Show>
       </Show>
       <Show when={e().refused.length}><p class="fine">The reserve, spending cap and room for outstanding payments apply to each proposed action.</p></Show>
@@ -570,12 +596,12 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
         {d.deltas.map(x => of(x.asset, x.amount)).join(" and ")} for {d.to === mine() ? "you" : <Copy text={base58(d.to)} what="the address" />}, {count(BigInt(d.last_slot) > slot() ? BigInt(d.last_slot) - slot() : 0n)} blocks left
       </li>}</For></ul>
       <p class="fine">This wallet cannot collect these payments. A payment of two assets together lapses.</p>
-      <details><summary>Collect a single asset in a terminal</summary><code>solana-squared agent collect-asset</code></details>
+      <Show when={!proved()}><details><summary>Collect a single asset in a terminal</summary><code>solana-squared agent collect-asset</code></details></Show>
     </Panel></Show>
     <details class="chapter">
       <summary>How this agent decides and what an episode proves</summary>
       <div class="text">{(() => { const m = a().mind; return m.is === "brain" ? <>
-          <p class="note">{m.name === "letters" ? "A model reads each letter. The block producer runs it and proves its answer." : "A producer proves the program’s answer. If a prompt allows several answers, the producer may choose among them within the spending limits."}</p>
+          <p class="note">{m.name === "letters" ? "A model reads each letter. The block producer runs it and proves its answer." : rebalancer() ? "The installed circuit fixes every output word. Each member checks the proof and replays the payment against the account limits." : "A producer proves the program’s answer. If a prompt allows several answers, the producer may choose among them within the spending limits."}</p>
           <Facts of={[
             ["Verification key", <Copy text={m.key} what="the verification key" />],
             ...(m.name === "letters" && a().memory.length >= 2 ? [["Letters read", a().memory[0]!], ["Accepted by model", a().memory[1]!]] as [string, string][] : []),
@@ -587,7 +613,11 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
         <div class="theorem-chips">
           <TheoremChip name="reserve_never_touched" path="panzk/lean/PanZk/Zkvm/SovereignAgent.lean" />
           <TheoremChip name="episode_output_unique" path="panzk/lean/PanZk/Zkvm/SovereignAgent.lean" />
-          <TheoremChip name="agentBook_sound" path="panzk/lean/PanZk/Zkvm/SovereignBook/Sound.lean" />
+          <Show when={rebalancer()} fallback={<TheoremChip name="agentBook_sound" path="panzk/lean/PanZk/Zkvm/SovereignBook/Sound.lean" />}>
+            <TheoremChip name="brain_state_sound" path="panzk/lean/PanZk/Zkvm/SovereignBrainBook/Sound.lean" />
+            <TheoremChip name="brain_child_hiding_sound" path="panzk/lean/PanZk/Zkvm/SovereignBrainBook/Entry.lean" />
+            <TheoremChip name="circuitBitCausal_unique" path="panzk/lean/PanZk/Zkvm/SovereignRebalancer.lean" />
+          </Show>
           <TheoremChip name="draws_unique" path="panzk/lean/PanZk/Zkvm/SovereignReflex.lean" />
           <TheoremChip name="net_has_one_thought" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
           <TheoremChip name="net_thinks" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
@@ -599,7 +629,9 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     <details class="chapter">
       <summary>Send this letter from a terminal or program</summary>
       <Show when={!invalid()} fallback={<p class="empty">Correct the letter above to generate the command.</p>}>
-        <WireLetter agent={a()} tag={tag()!} ask={ask()!} text={text()} />
+        <Show when={rebalancer()} fallback={<WireLetter agent={a()} tag={tag()!} ask={ask()!} text={text()} />}>
+          <code>solana-squared agent mail --network net/network.toml --agent {address} --key me.seed --lamports {a().least_fee} 1 {price()} {String(ask())}</code>
+        </Show>
       </Show>
       <p class="fine">The mail command pays the letter fee. To run waiting episodes or collect a payment, use the <a href="#/docs/http-api/agents">agent commands</a>.</p>
     </details>

@@ -4,7 +4,8 @@ import { type Receipt, unconfirmed } from "../../wallet-ext/src/node";
 import { ReflexBuilder } from "./reflex_builder";
 import { available, directNode } from "../lib/action_outcome";
 import type { Chain } from "../chain";
-import { base58, said, size, sol } from "../format";
+import { encodeBrainTermsHex, encodeMindVkHex, prepareAgent } from "../lib/agent_brain";
+import { base58, said, size, sol, units } from "../format";
 import { type Action, type Draft, type Target, prepare, titles } from "../lib/protocol_actions";
 import { vaultDescriptor } from "../lib/ledger_objects";
 import { Copy, CopyButton, Field, Panel } from "../ui";
@@ -17,10 +18,8 @@ type Input = readonly [name: string, label: string, type?: "hex" | "words" | "js
 const inputs: Record<Action, readonly Input[]> = {
   agent_create: [
     ["terms_hex", "Agent terms", "hex", "Spending limits, reserve and timing from agent::Terms."],
-    ["mind_hex", "Initial mind", "hex", "Use the encoded reflex rules or brain key from agent::Mind."],
+    ["mind_hex", "Initial mind", "hex", "Use encoded reflex rules or the installed rebalancer key."],
     ["number", "Agent number", "number", "Change this to distinguish agents with identical terms and mind."],
-    ["slbc_hex", "Brain circuit (optional)", "hex", "If the node lacks this brain, include both SLBC and SLRN."],
-    ["slrn_hex", "Brain program (optional)", "hex"],
   ],
   agile_create: [["first_hex", "Initial account and certificate", "hex", "Use agile::First with terms, verifier, state and admission proof."]],
   bounty_create: [["terms_hex", "Contract terms", "hex", "214 bytes from write_bounty_terms, including the owner and reward per row."], ...admission],
@@ -123,9 +122,9 @@ function TransferRows(p: { cross: boolean; set: (value: string) => void }) {
   </>;
 }
 
-type Request = ReturnType<typeof prepare>;
+type Request = ReturnType<typeof prepare> & { requestedPin?: string };
 function Review(p: { chain: Chain; request: Request; draft: Draft; available: string | undefined; descriptor?: string | undefined; edit: () => void }) {
-  const { kind, path, direct, body } = p.request;
+  const { kind, path, direct, body, requestedPin } = p.request;
   const payments: [string, string][] = kind === "treasury_pay" ? JSON.parse(p.draft.payouts!) :
     kind === "bounty_pay" ? [[p.draft.to_hex!, p.draft.lamports!]] : [];
   const funds = p.available;
@@ -133,7 +132,8 @@ function Review(p: { chain: Chain; request: Request; draft: Draft; available: st
   const file = kind + ".json";
   const command = 'curl -fsS -H "Content-Type: application/json" --data-binary @' + file + ' "$NODE' + path + '"';
   const [busy, setBusy] = createSignal(false), [receipt, setReceipt] = createSignal<Receipt>(), [error, setError] = createSignal(""), [pending, setPending] = createSignal(false);
-  const ready = () => (!direct || directNode(p.chain)) && available(p.chain, kind) && network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
+  const ready = () => (!requestedPin || requestedPin === p.chain.agentBrainPin()) &&
+    (!direct || directNode(p.chain)) && available(p.chain, kind) && network && network === p.chain.network() && node === p.chain.url() && funds === p.available && p.chain.link().is === "up" && !p.chain.status()?.vault?.frozen;
   async function send() {
     if (!ready() || busy() || receipt() !== undefined) return;
     setBusy(true); setError("");
@@ -184,7 +184,9 @@ export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; ini
   const waiting = () => !!p.target && p.target.available === undefined;
   function review() {
     if (waiting() || !available(p.chain, kind)) return;
-    try { setRequest(prepare(kind, draft(), p.target)); }
+    try {
+      setRequest(kind === "agent_create" ? prepareAgent(draft(), p.chain.agentBrainPin()) : prepare(kind, draft(), p.target));
+    }
     catch (e) { setError(said(e)); }
   }
   return <Show when={available(p.chain, kind)} fallback={<p class="empty">This action is unavailable on this network.</p>}>
@@ -215,6 +217,41 @@ export function ActionForm(p: { chain: Chain; kind: Action; target?: Target; ini
   </div></Show>;
 }
 
+function Rebalancer(p: { chain: Chain; pin: string }) {
+  const [reserve, setReserve] = createSignal("0.001"), [cap, setCap] = createSignal("0.0005");
+  const [slots, setSlots] = createSignal("100"), [fee, setFee] = createSignal("5000");
+  const [request, setRequest] = createSignal<Request>(), [error, setError] = createSignal("");
+  function review() {
+    try {
+      const beacon = p.chain.agentBeacon(), least = fee().trim(), epoch = slots().trim();
+      if (!beacon || p.pin !== p.chain.agentBrainPin()) throw new Error("The network or its beacon changed.");
+      const min = units(reserve(), 9), max = units(cap(), 9);
+      if (min === undefined || max === undefined) throw new Error("Enter SOL with at most nine decimal places.");
+      if (!/^\d+$/.test(least) || !/^\d+$/.test(epoch) || !BigInt(epoch)) throw new Error("Use whole lamports and at least one slot.");
+      const terms_hex = encodeBrainTermsHex({ least: BigInt(least), reserve: min, epochCap: max, epochSlots: BigInt(epoch),
+        bounty: BigInt(least), room: 8n, words: 8n, lapse: 3600n, delay: 20n, assetCaps: [], beacon });
+      setRequest(prepareAgent({ terms_hex, mind_hex: encodeMindVkHex(p.pin),
+        number: String(crypto.getRandomValues(new BigUint64Array(1))[0]!) }, p.pin));
+      setError("");
+    } catch (e) { setError(said(e)); }
+  }
+  return <Panel title="Threshold rebalancer" note="The first sender supplies a public observation. Anyone can enter a value of 150,000,000 or more and request SOL within the limits below.">
+    <p>Each episode reads the first letter’s first three words. Later letters count toward the keeper reward. The account starts empty. Funding is permanent.</p>
+    <p class="fine">These public terms cover SOL only. Requests for the two other assets are blocked. Each episode takes up to 8 letters of 8 words each. Payments expire after 3,600 slots.</p>
+    <Copy what="installed brain key" text={p.pin} />
+    <div class="form">
+      <Field name="Reserve" unit="SOL" numeric value={reserve()} set={v => { setRequest(undefined); setReserve(v); }} />
+      <Field name="Spending cap per epoch" unit="SOL" numeric value={cap()} set={v => { setRequest(undefined); setCap(v); }} />
+      <Field name="Slots per epoch" numeric value={slots()} set={v => { setRequest(undefined); setSlots(v); }} />
+      <Field name="Letter fee and wake reward" unit="lamports" numeric value={fee()} set={v => { setRequest(undefined); setFee(v); }} />
+      <Show when={error()}><p class="banner" role="alert">{error()}</p></Show>
+      <Show when={request()} keyed fallback={<div><button class="primary" type="button" onClick={review}>Review rebalancer</button></div>}>
+        {r => <Review chain={p.chain} request={r} draft={{}} available={undefined} edit={() => setRequest(undefined)} />}
+      </Show>
+    </div>
+  </Panel>;
+}
+
 const create = { agent: "agent_create", identity: "agile_create", contract: "bounty_create", treasury: "treasury_create", across: "across_instances" } as const;
 export function NewApp(p: { chain: Chain; kind: string }) {
   const choices = () => ({ ...create, treasury: p.chain.runs().provenTreasuries ? "treasury_open" as const : create.treasury });
@@ -236,6 +273,9 @@ export function NewApp(p: { chain: Chain; kind: string }) {
       <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
     }</For></ul>}>{kind => <>
       <Show when={kind === "agent_create"}><ReflexBuilder chain={p.chain} /></Show>
+      <Show when={kind === "agent_create" && available(p.chain, "agent_create") && p.chain.agentBrainPin()} keyed>
+        {pin => <Rebalancer chain={p.chain} pin={pin} />}
+      </Show>
       <Panel title={kind === "agent_create" ? "Encoded agent request" : "Prepare request"} note="Use the public bytes from your program or prover. Never paste a private key.">
         <ActionForm chain={p.chain} kind={kind} />
       </Panel>

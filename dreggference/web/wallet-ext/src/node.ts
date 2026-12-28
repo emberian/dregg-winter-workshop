@@ -450,7 +450,16 @@ export type Agent = { address: string; terms: string; episodes: string; memory: 
   asset_dues?: { to: string; deltas: AgentAmount[]; last_slot: string }[];
   soon_ports?: { key: string; name: string | null; last: AgentPromise | null }[];
   cut: { slot: string; letters: AgentLetter[]; reward: string; woke: boolean } | null; next_mind: { mind: string; from_slot: string } | null;
-  mind: { is: "reflex"; digest: string; rules: { tag: string | null; odds: number; times: string; does: string[] }[] } | { is: "brain"; digest: string; key: string; name: "letters" | null };
+  mind:
+    | { is: "reflex"; digest: string; rules: { tag: string | null; odds: number; times: string; does: string[] }[] }
+    | {
+        is: "brain";
+        digest: string;
+        key: string;
+        name: "letters" | null;
+        determinism?: "checked_unique";
+        obs_scope?: string;
+      };
   /** The last episode: what was asked, what was done, and what the agent's mind wanted and its terms refused. */
   last: { episode: string; letters: AgentLetter[]; reward: string; woke: boolean; proof_bytes: number; places: number[]; seed: string; done: AgentAct[]; refused: AgentAct[] } | null };
 export type AgentAmount = { asset: string; amount: string };
