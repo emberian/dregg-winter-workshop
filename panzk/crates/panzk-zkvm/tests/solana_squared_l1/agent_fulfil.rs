@@ -147,6 +147,8 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     // Agent starts on L1ZkProof genesis with an open `Way::Call` Ask due (50_000 lamports reserved).
     let due_lamports: u64 = 50_000;
     let mut before = Agent::new(Mind::Reflex(vec![]));
+    // The call is pending from a completed episode (Good.made).
+    before.episode = ask.episode + 1;
     before.treasury = 2_000_000;
     before.dues.push(Due {
         to: req_digest,
@@ -183,6 +185,14 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     let (preview, after, gain, extracted) = fulfil_leg.run(&place).unwrap();
     assert_eq!(extracted, b"187.42");
     assert_eq!(gain, -45_000);
+    let mut expected = before.clone();
+    expected.dues.clear();
+    expected.inbox.push(agent::Letter {
+        sender: req_digest,
+        words: vec![6, u64::from_le_bytes(*b"187.42\0\0")],
+        fee: 5_000,
+    });
+    assert_eq!(after, expected);
     let counts = panzk_zkvm::sem_vm::SemTileCounts::of(&preview);
     drop(preview);
     assert!(counts.fits(fulfil::room()), "fulfilment exceeds the emitted verifier room: {counts:?}");
@@ -273,7 +283,7 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
         "ClosingBook lane 18 must reject a one-lamport change to the claimed gain"
     );
 
-    // Negative control B: mutating the proof words must fail ClosingBook lane 18.
+    // Negative control B: mutating the proved gain must fail ClosingBook lane 18.
     let mut bad_proved = proved.clone();
     bad_proved.proof.statement.outs[1] ^= 1;
     assert!(

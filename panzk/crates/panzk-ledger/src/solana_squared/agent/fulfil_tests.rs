@@ -23,13 +23,20 @@ fn test_terms() -> Terms {
 }
 
 fn setup_leg(http: &[u8], path: Vec<PathSeg>) -> (AgentFulfilLeg, Place) {
+    setup_leg_for(http, path, Ask { episode: 2, place: 1 })
+}
+
+fn setup_leg_for(http: &[u8], path: Vec<PathSeg>, ask: Ask) -> (AgentFulfilLeg, Place) {
     let me: Root = [0xa9e47, 1, 2, 3];
     let keeper: Root = [0x9ee9e2, 4, 5, 6];
     let inst: Root = [12, 13, 14, 15];
     let salt: Root = [55, 56, 57, 58];
-    let ask = Ask { episode: 2, place: 1 };
     let (witness, _) = synthetic_public_witness(&me, keeper, ask, http, path, &[32, 64]).unwrap();
     let mut before = Agent::new(Mind::Reflex(vec![]));
+    // Good.made requires a prior call. Keep the same episode across the
+    // high-byte substitutions so the resulting states still agree.
+    before.episode = 1 << 49;
+    assert!(ask.episode < before.episode);
     before.treasury = 2_000_000;
     before.dues.push(Due {
         to: wide(&[0x11; 4]),
@@ -174,6 +181,53 @@ fn valid_quorum_for_a_different_response_cannot_authorize_the_same_answer() {
     assert_eq!(&a[..355], &b[..355]);
     assert_ne!(&a[355..], &b[355..]);
 
+    assert_quorum_substitution_traps(&leg, &exec, &other.witness);
+}
+
+#[test]
+fn valid_quorum_for_another_ask_cannot_authorize_the_same_response() {
+    let http = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":7}";
+    let path = vec![PathSeg::Key(b"a".to_vec())];
+    let (leg, place) = setup_leg(http, path.clone());
+    let (exec, after, gain, value) = leg.run(&place).unwrap();
+    let a = &leg.witness.statement;
+    // Exercise the high bytes on both sides of the unaligned context fields.
+    let ask = leg.witness.ask;
+    for different in [
+        Ask { episode: ask.episode ^ (1 << 48), ..ask },
+        Ask { place: ask.place ^ (1 << 56), ..ask },
+    ] {
+        let (other, there) = setup_leg_for(http, path.clone(), different);
+        let (_, paid, transfer, answer) = other.run(&there).unwrap();
+        assert_eq!(paid.root(), after.root());
+        assert_eq!(transfer, gain);
+        assert_eq!(answer, value);
+        assert_eq!(leg.witness.response_records, other.witness.response_records);
+        // The context starts at 50 in the statement and at 71 in the signed message.
+        let b = &other.witness.statement;
+        assert_eq!(&a[..50], &b[..50]);
+        assert_ne!(&a[50..82], &b[50..82]);
+        assert_eq!(&a[82..], &b[82..]);
+        assert_quorum_substitution_traps(&leg, &exec, &other.witness);
+    }
+}
+
+#[test]
+fn the_length_word_counts_against_the_answer_quota() {
+    let http = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"a\":123456789}";
+    let (mut leg, place) = setup_leg(http, vec![PathSeg::Key(b"a".to_vec())]);
+    let expected = [9, u64::from_le_bytes(*b"12345678"), u64::from(b'9')];
+    for quota in 0..=expected.len() {
+        leg.terms.words = quota as u64;
+        let (exec, after, gain, answer) = leg.run(&place).unwrap();
+        assert_eq!(answer, b"123456789");
+        assert_eq!(after.inbox[0].words, expected[..quota]);
+        assert_eq!(exec.statement.settled_root, after.root());
+        assert_eq!(gain, -45_000);
+    }
+}
+
+fn assert_quorum_substitution_traps(leg: &AgentFulfilLeg, exec: &SemExecution, other: &PublicFulfilWitness) {
     // Run the VM directly so that the host's commitment check cannot
     // cause the refusal. Relocating the original quorum must still work.
     let replay = |w: &PublicFulfilWitness| {
@@ -188,9 +242,9 @@ fn valid_quorum_for_a_different_response_cannot_authorize_the_same_answer() {
     };
     let control = replay(&leg.witness);
     assert_eq!(control.outcome, SemOutcome::Ok);
-    assert_eq!(control.settled_root, after.root());
+    assert_eq!(control.settled_root, exec.statement.settled_root);
     assert_eq!(control.outs, exec.statement.outs);
-    assert_eq!(replay(&other.witness).outcome, SemOutcome::Trap);
+    assert_eq!(replay(other).outcome, SemOutcome::Trap);
 }
 
 #[test]
