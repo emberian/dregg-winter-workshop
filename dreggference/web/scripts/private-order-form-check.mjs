@@ -87,6 +87,17 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
     check("its answer is shown though a batch came while it was under way", outcome()?.innerText.includes("The node has your order."));
     await batch(); setVerified(true); await tick();
     check("and stays when the next batch comes", outcome()?.innerText.includes("The node has your order.") && sent.length === 1);
+    // The node answers an order before its batch. What it bought is the wallet's a moment later, and the form says so in place of a doubt.
+    const done = () => root.querySelector('.outcome[data-is="done"]')?.innerText ?? "", sentNow = { status: "unconfirmed", detail: "No confirmed batch yet.", offer: { recovery: "pending", intent: "mine" } };
+    go().click(); await tick(); answer.resolve(sentNow); await tick();
+    check("an order whose batch is not there yet is still under way", sent.length === 2 && !done() && !outcome() && go() === undefined);
+    show({ ...view, notes: [...view.notes, { asset: "5", amount: "1980000", spent: false }] }); await tick();
+    check("then the form says what it bought", done().startsWith("You got 1.98 tUSD."));
+    show(view); await tick();
+    when("Wait for others").click(); await tick(); go().click(); await tick(); answer.resolve(sentNow); await tick();
+    setCompany([order("mine")]); await tick();
+    check("an order that waits is said to wait", sent.length === 3 && sent[2][5].tradeNow === false && done().startsWith("Your order waits for others"));
+    setCompany([]); await tick();
     // The offer now waits, and its wait has run out. Trading at once is another act of the wallet, and the page says how it goes.
     show({ ...view, waiting: [{ id: "w", sell: false, amount: "5000000", least: "1038090", until: "4004", over: false, waited: true, windowNonPublic: 1, windowPublicMaker: 1 }] }); await tick();
     const offer = name => [...root.querySelectorAll("li button")].find(b => b.innerText === name), now = "Trade now (others may work out your order)";

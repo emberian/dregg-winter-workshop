@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Shielded notes: what the wallet holds, a private swap, a payment out to Solana, and an address to be paid at.
-import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createRoot, createSignal, on, onCleanup } from "solid-js";
 import { FlowSettlement } from "./flow_settlement";
 import { StreamingTabs } from "./streaming_tabs";
 import { WayOut } from "./way_out";
@@ -297,6 +297,14 @@ export function Activity(p: { session: Session }) {
   </Panel></Show>;
 }
 
+/** How long the form of an order that was sent looks for what comes of it. A lone order is paid out within seconds. */
+const LOOKS = 20_000;
+/** What `look` finds, as soon as it does, or nothing within `ms`. */
+const found = <T,>(look: () => T | undefined, ms: number) => new Promise<T | undefined>(resolve => createRoot(dispose => {
+  const end = (x?: T) => { clearTimeout(late); resolve(x); queueMicrotask(dispose); }, late = setTimeout(() => end(), ms);
+  createEffect(() => { const x = look(); if (x !== undefined) end(x); });
+}));
+
 /** A trade with the pool: by a shielded note at its price now, or by one that waits for a price. */
 function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; hand: Hand; is: "swap" | "limit" }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [limit, setLimit] = createSignal(""), [setting, setSetting] = createSignal(false), [else_, setElse] = createSignal(false);
@@ -349,9 +357,18 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
     if (lone() && !how()) throw new Error("Choose whether to trade now or to wait for others.");
-    const tradeNow = lone() && how() === "now";
+    const tradeNow = lone() && how() === "now", native = sell(), had = p.hand.held(native);
     const entry = await p.session.actEntry(x => x.swap(sell(), n, l, other || undefined, keeper(), { tradeNow }));
-    const detail = plainly(entry.detail, p.session.asset());
+    const detail = plainly(entry.detail, p.session.asset()), offer = entry.offer;
+    // The node answers before the batch, so the wallet has no more to say yet. What came of the order shows here a moment later: among the wallet's own notes, or in the list of orders that wait.
+    if (entry.status === "unconfirmed" && offer?.recovery === "pending" && had !== undefined && !other) {
+      const came = await found(() => {
+        const now = p.hand.held(native);
+        if (now !== undefined && now > had) return `You got ${native ? sol(now - had) : token(now - had)}. It is in your private balance.`;
+        if (!tradeNow && p.chain.state()?.window?.some(w => w.intent === offer.intent && !w.shut)) return "Your order waits for others to trade with. Your notes show it, and there you can also trade at once.";
+      }, LOOKS);
+      if (came) return came;
+    }
     if (entry.status === "unconfirmed") throw new Unconfirmed(detail);
     return detail;
   });
