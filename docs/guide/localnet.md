@@ -10,38 +10,81 @@ A whole network on one machine: Solana, in a process that runs the real vault pr
 * The Solana tools 4.5.0, if you mean to have [a network that stays](#a-network-that-stays) or [a public one](operating.md). Earlier ones send no transactions of 4,096 bytes, and later ones than 4.0 have no `cargo-build-sbf` in them.
 * For the web app: Node 22.18 or later with `npm` (Ubuntu 24.04 packages 18), [Binaryen](https://github.com/WebAssembly/binaryen/releases) 133, and more of Rust: [the commands](#the-web-app).
 
+Install only the tools you lack. The in-memory network runs without the Solana CLI. For a persistent validator, [install it below](#a-network-that-stays).
+
 ```sh
 curl -sSf https://sh.rustup.rs | sh -s -- -y
 curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y
-sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.0/install)"
-. ~/.profile                    # or open a new terminal: all three add to PATH
+. ~/.profile                    # or open a new terminal
 cargo install --locked cargo-build-sbf --version 4.0.0
 ```
 
-A network on one machine runs in 4 GB of memory; emitting and building the files takes 14 GB: [what machine it takes](operating.md#what-machine-it-takes).
+A network on one machine runs in 4 GB of memory. Allow 14 GB for emission and compilation. See [what machine it takes](operating.md#what-machine-it-takes).
 
-Git holds none of the generated files. Emit those that the node is compiled from, and the verifiers that it loads:
+## Build it
+
+Run this block once in a directory with room for a new clone. It saves the full commit ID before the first build.
 
 ```sh
-git clone https://github.com/emberian/dregg-winter-workshop
-cd dregg-winter-workshop
-scripts/emit-all --run solana-squared-node
+git clone https://github.com/emberian/dregg-winter-workshop &&
+cd dregg-winter-workshop &&
+git rev-parse --verify HEAD > .git/localnet.commit &&
+cat .git/localnet.commit
 ```
+
+Run the next block in Bash from the root of that clone. It generates the files the node compiles and loads, builds the vault and the private-note verifier, then checks the node's version. A failure stops the block and leaves your shell open.
+
+```sh
+(
+  set -e
+  pin=$(cat .git/localnet.commit)
+  check_source() {
+    head=$(git rev-parse --verify HEAD)
+    changes=$(git status --porcelain --untracked-files=normal)
+    if [ "$head" != "$pin" ] || [ -n "$changes" ]; then
+      echo "Expected a clean clone at $pin, found $head" >&2
+      git status --short >&2
+      exit 1
+    fi
+  }
+  check_source
+  unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+  scripts/emit-all --run solana-squared-node
+  (cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
+  (cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
+  check_source
+  SSQ_COMMIT="$pin" cargo build --release --locked -p solana-squared-node
+  check_source
+  node=target/release/solana-squared
+  version=$("$node" --version)
+  if [ "$version" != "solana-squared $pin" ]; then
+    echo "Expected solana-squared $pin, got $version" >&2
+    exit 1
+  fi
+  echo "$version"
+)
+```
+
+**If the build stops**, keep this clone, its `.lake` and `target` directories and your home directory. Fix the reported error and repeat just the build block. Lake and Cargo reuse completed work. The emitter verifies input keys and file hashes before reusing cached outputs. If the source check fails, compare `git status` and `git rev-parse HEAD` with `cat .git/localnet.commit`. Keep your edits safe and resume only with clean sources at that commit.
 
 The first emission is long, because it builds the Lean projects and their proofs. On 27 December 2026 a fresh clone took 82 minutes for it, on eight threads of a busy server with 40 GB of memory for it, and the node 14 more. On 24 December a desktop of 2020 (Core i7-10700KF) under a limit of 14 GB took an hour and forty minutes. The clone then has 45 GB, and the tools in your home directory 12. To take in two hours of changes to `main` took half an hour. Up to four jobs run at a time (`-j`), as many as fit the machine's memory together. Later runs write only what changed.
 
-`--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. Use `--run` for the proof network. `--for` omits the runtime files and suffices to [follow](following.md) a network. `scripts/emit-all` with no name emits everything, which takes far longer. If a build misses a file, `scripts/emit-all --list` shows which job writes it.
+`--run` finds the jobs from the crate's own sources, and from the list in its `Cargo.toml` of what its programs read when they run. Use `--run` for the proof network. `--for` omits the runtime files and suffices to [follow](following.md) a network. `scripts/emit-all` with no name emits everything, which takes far longer. Use `scripts/emit-all --list --run solana-squared-node` to see which jobs and files this build needs.
 
 ## Start it
 
-```sh
-(cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked)
-(cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked)
-export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
-SSQ_COMMIT=$(git rev-parse HEAD) cargo build --release --locked -p solana-squared-node
+After [the build](#build-it) prints `solana-squared` and the saved commit, start the network from that clone. Choose an unused path for `net` throughout this example. The commands below set the verifier and clear overrides from other networks just for this run.
 
-target/release/solana-squared localnet up --dir net \
-  --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+```sh
+(
+  set -e
+  if [ -e net ]; then echo "Choose a new network directory" >&2; exit 1; fi
+  unset SOLANA_SQUARED_BIN SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT
+  unset SSQ_L1_DIR SSQ_FLOOR_DIR SOLANA_SQUARED_TRAMPOLINE_SO
+  export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
+  target/release/solana-squared localnet up --dir net \
+    --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
+)
 ```
 
 `SSQ_COMMIT` is what each node says that it was built of, and [`doctor`](operating.md#check-a-running-network-from-a-new-host) compares it. The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. On a per-leg vault `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`; on a custody vault (where `$SOLANA_SQUARED_BATCH_CIRCUIT` is set) `localnet up` uses Lean's `vault_node.so` and ignores `$SOLANA_SQUARED_SBF_SO` unless `--program` names another file. When neither names a file, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
@@ -88,7 +131,7 @@ That starts thirteen processes:
 target/release/solana-squared localnet status --dir net
 ```
 
-`status` fails if any process is unhealthy. Check that the nodes report the commit you built in the `build` field.
+`status` fails if any process is unhealthy. Check that the nodes report the commit from `.git/localnet.commit` in `build` and `proof` in `settled_by`.
 
 The directory has `network.toml` (the manifest that every node and wallet reads), one TOML file for each node, secret key files with mode 0600 under `keys/`, `wal/` with each node's log, and `cluster.toml` for [several machines](operating.md#several-machines).
 
@@ -172,7 +215,14 @@ Keep the node and verifier from the same build. The custody proof includes openi
 
 A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` [beside a verifier](#a-vault-beside-a-verifier), a stake program and a trampoline. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself. That is the one to begin with.
 
-From the repository, after [the two builds of Solana's programs](#start-it):
+If you need the Solana CLI and test validator, install them first.
+
+```sh
+sh -c "$(curl -sSfL https://release.anza.xyz/v4.5.0/install)"
+. ~/.profile                    # or open a new terminal
+```
+
+From the repository, after [building the node and both Solana programs](#build-it), run the following commands.
 
 ```sh
 S=$PWD/target/release/solana-squared
@@ -281,6 +331,7 @@ A prover supplies a checked receipt for each batch. After `force_window` slots o
 Each producer stakes. They take turns by stake and make a block when there is something to do, and a lottery weighted by stake takes over when they stall. This starts a network of four, with stakes of 30, 25, 25 and 20 and sealed orders, any one of whom may be away:
 
 ```sh
+DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so" \
 target/release/solana-squared localnet up --profile samasika --dir net4 \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
