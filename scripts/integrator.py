@@ -1840,6 +1840,12 @@ def to_away(*a):
         raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
 
 
+def weight_of(g):
+    """The CPU weight of a gate's run. One that runs a network, with nodes and provers that have to answer in minutes, gets as much as an emission or a build beside it. With the 50 of the others
+    a prover had two thirds of one core on 2026-12-28, at a load of 70 to 109, and six gates were red for a proof that came too late."""
+    return 400 if g.get("target") == "browser" or g.get("crate") == "solana-squared-node" else None
+
+
 def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None, tree=None):
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
@@ -1875,7 +1881,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
             raise Lost(f"no end of the run in {lg}")
         rc, pk, oom = int(end[-1][0]), int(end[-1][1] or 0) >> 20, end[-1][2] not in ("", "0") or end[-1][0] == "137"
     else:
-        rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
+        rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, weight=weight_of(g), takes=takes)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
     # A command can run a Rust fixture (the web build does). Its filters

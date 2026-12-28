@@ -305,6 +305,10 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
             sbf["SOLANA_SQUARED_SBF_SO"]["status"] = "red"
             self.assertIn("SOLANA_SQUARED_SBF_SO", I.browser_programs(frozen))
 
+    def test_a_gate_with_a_network_has_the_weight_of_a_build(self):
+        for crate, target, weight in (("solana-squared-node", "test:layers", 400), ("tree:dreggference/web", "browser", 400), ("panzk-ledger", "lib", None)):
+            self.assertEqual(I.weight_of({"crate": crate, "target": target}), weight)
+
     def test_browser_gates_ask_for_the_same_artifacts_and_not_for_the_same_commit(self):
         for diff, other in (([], False), (["dreggference/web/src/session.ts"], False), (["panzk/lean/PanZk/Zkvm/A.lean"], True), (None, True)):
             with patch.object(I, "changed", lambda a, b, diff=diff: diff):
