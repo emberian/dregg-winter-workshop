@@ -1095,7 +1095,111 @@ theorem constantWeights_spec (wr : Wiring) :
     obtain ⟨_, hlen, hout⟩ := h ⟨⟨fun z e h => (by simp at h), fun q v h => (by simp at h)⟩, rfl, fun i hi => (by simp at hi)⟩
     exact ⟨hlen, fun i hi => hout i hi⟩
 
+/-! ## The rest of a layer -/
+
+omit hd in
+/-- A loop of rows. -/
+theorem Spec.forIn_unit {α : Type} {f : α → B Unit} (P : α → Prop) (hf : ∀ x, Spec d w lane (f x) fun _ => P x) :
+    ∀ xs : List α, Spec d w lane (forIn xs PUnit.unit fun x _ => do f x; Pure.pure (ForInStep.yield PUnit.unit))
+      fun _ => ∀ x ∈ xs, P x
+  | [] => by rw [List.forIn_nil]; exact .pure fun _ h => by cases h
+  | x :: xs => by
+    rw [List.forIn_cons]
+    simp only [bind_assoc, pure_bind]
+    refine .bind (hf x) fun _ => (Spec.forIn_unit P hf xs).weaken fun _ hxs hx y hy => ?_
+    rcases List.mem_cons.1 hy with rfl | hy
+    · exact hx
+    · exact hxs y hy
+
+theorem E_slotAt (l s : Nat) (hl : 1 ≤ l) : E d w l (slotAt s (-1)) = E d w (l - 1) (slot s) := by
+  have e : slotAt s (-1) = { terms := [{ slot := s, lane := .shift (-1) }] } := rfl
+  rw [e, E_eq, E_eq]
+  simp only [slot, terms, List.foldr_cons, List.foldr_nil, Term.eval, LaneRef.resolve]
+  rw [show ((l : Int) + -1).toNat = l - 1 by omega]
+
+theorem E_back (l s : Nat) (hl : kbLane0 ≤ l) :
+    E d w l (shift (-(kbLane0 : Int)) (slot s)) = E d w (l - kbLane0) (slot s) :=
+  E_shift hd l (l - kbLane0) _ (by unfold kbLane0 at hl ⊢; omega) (slot s) (own_slot s)
+
+theorem E_sum_table (l n : Nat) (vs : List Lin) (h : vs.length = n) :
+    E d w l (sum vs) = S n fun i => E d w l (at' vs i) := by
+  rw [table_eq vs n h, E_sumS hd]
+  exact S_congr fun i hi => by rw [← table_eq vs n h]
+
+/-- **The rest of a layer**, on the `KB` lane `l` of layer `l - 17`: `s` generates the field, the product polynomial at `s`,
+`F`, the next claim's packing weights and value (with the round constant's term), and the projection of the product
+polynomial against the incoming claim, the one of lane `l - 1`. -/
+theorem layerB_spec (wr : Wiring) (hnz : cell d 9 w 0 aNz = 1) :
+    Spec d w kbLane0 (layerB wr) fun _ => ∀ l, On kbLane0 l →
+      let sl := fun s => E d w l (slot s)
+      let κ := S 24 fun c => if (Piop.KeccakRmfe.EMBED.foldl (· ^^^ ·) 0).testBit c then sl bS ^ c else 0
+      let β := E d w (l - kbLane0) (slot aBeta)
+      (sl bS + sl bS ^ 2 ^ 64) * sl bInv64 = 1 ∧
+      (sl bS + sl bS ^ 2 ^ 160) * sl bInv160 = 1 ∧
+      sl bUeval = (S 47 fun c => sl (bU + c) * sl bS ^ c) ∧
+      sl bF = κ * sl bT + (κ + sl (bT + 1)) * sl (bT + 2) ∧
+      (∀ i, i < 16 → sl (bMu + i) = S 24 fun c => if (Piop.KeccakRmfe.EMBED.getD i 0).testBit c then sl bS ^ c else 0) ∧
+      sl bV = sl bT + β * sl (bT + 1) + β ^ 2 * sl (bT + 2) +
+        κ * (S 7 fun i => sl (bRc + i) * KVal d w wr l ((reads (rcBits.getD i 0)).map moved)) ∧
+      (S 16 fun i => E d w (l - 1) (slot (bMu + i)) *
+        S 47 fun c => if (Piop.KeccakRmfe.PROJECT.getD i 0).testBit c then sl (bU + c) else 0) = E d w (l - 1) (slot bV) := by
+  unfold layerB
+  dsimp only
+  refine .bind (mul_spec hd _ _) fun g64 => ?_
+  refine .bind (mul_spec hd _ _) fun g160 => ?_
+  refine .bind (powers_spec hd _ (own_slot _) rfl) fun pw => ?_
+  refine .bind (horner_spec hd (slot bS) (fun c => slot (bU + c))) fun hh => ?_
+  refine .bind (mul_spec hd _ _) fun fa => ?_
+  refine .bind (mul_spec hd _ _) fun fb => ?_
+  refine .bind (constantWeights_spec hd wr) fun k => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun rs => ?_
+  refine .bind (mul_spec hd _ _) fun v1 => ?_
+  refine .bind (mul_spec hd _ _) fun v2 => ?_
+  refine .bind (mul_spec hd _ _) fun v3 => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun q => ?_
+  refine .bind (Spec.forIn_unit _ (fun i => put_spec hd _ _) _) fun _ => ?_
+  refine .bind (put_spec hd _ _) fun _ => .bind (put_spec hd _ _) fun _ => .bind (put_spec hd _ _) fun _ => ?_
+  refine .bind (check_spec hd hnz _) fun _ => .bind (check_spec hd hnz _) fun _ => .bind (check_spec hd hnz _) fun _ => ?_
+  refine .pure fun hc3 hc2 hc1 hpU hpF hpV hfor hq hv3 hv2 hv1 hrs hk hfb hfa hh hpw hg160 hg64 l hl => ?_
+  have hl1 : 1 ≤ l := by have := hl.1; unfold kbLane0 at this; omega
+  have c2 := hd.char2
+  have one2 : (1 : F) + 1 = 0 := c2 1
+  obtain ⟨_, h0, hpows⟩ := hpw
+  have hp : ∀ b, 1 ≤ b → b < 24 → ∀ l, On kbLane0 l → E d w l (at' pw b) = E d w l (slot bS) ^ b :=
+    fun b h1 h2 l hl => (hpows b h1 h2).2.2 l hl
+  have emb := fun mask => embed_val hd pw (slot bS) h0 hp mask l hl
+  have val : ∀ (v : Lin) (x : Nat → F), Val d w kbLane0 v x → E d w l v = x l := fun v x hv => hv.2.2 l hl
+  have gen : ∀ (g : Lin) (k : Nat) (inv : Nat), (Val d w kbLane0 g fun l =>
+      E d w l (slot bS + frob k (slot bS)) * E d w l (slot inv)) → (∀ l, On kbLane0 l → E d w l (g + unit) = 0) →
+      (E d w l (slot bS) + E d w l (slot bS) ^ 2 ^ k) * E d w l (slot inv) = 1 := by
+    intro g k inv hg hc
+    have e := hc l hl
+    rw [E_add hd, E_unit hd, val _ _ hg, E_add hd, E_frob hd l k _ rfl] at e
+    grind
+  refine ⟨gen _ 64 bInv64 hg64 hc1, gen _ 160 bInv160 hg160 hc2, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [hpU l hl, hh l hl]
+  · rw [hpF l hl, E_add hd, val _ _ hfa, val _ _ hfb, E_add hd, emb]
+    rfl
+  · intro i hi
+    rw [hfor i (List.mem_range.2 hi) l hl, emb]
+  · rw [hpV l hl, E_sum hd]
+    simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
+    rw [val _ _ hv1, val _ _ hv2, val _ _ hv3, E_frob hd l 1 _ rfl, E_back hd l aBeta hl.1, E_sum_table hd l 7 rs hrs.1,
+      emb, show bT + 0 = bT from rfl]
+    rw [S_congr (n := 7) fun i hi => show E d w l (at' rs i) = E d w l (slot (bRc + i)) *
+      KVal d w wr l ((reads (rcBits.getD i 0)).map moved) by rw [val _ _ (hrs.2 i hi), (hk.2 i hi).2 l hl]]
+    grind
+  · have e := hc3 l hl
+    rw [E_add hd, E_slotAt hd l bV hl1, E_sum_table hd l 16 q hq.1] at e
+    have : (S 16 fun i => E d w l (at' q i)) = S 16 fun i => E d w (l - 1) (slot (bMu + i)) *
+        S 47 fun c => if (Piop.KeccakRmfe.PROJECT.getD i 0).testBit c then E d w l (slot (bU + c)) else 0 := by
+      refine S_congr fun i hi => ?_
+      rw [val _ _ (hq.2 i hi), E_slotAt hd l _ hl1, E_sum hd, List.map_map, sum_filter]
+      rfl
+    rw [← this]
+    grind
+
 #assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
-  powers_spec horner_spec embed_val readBit_spec constantWeights_spec
+  powers_spec horner_spec embed_val readBit_spec constantWeights_spec layerB_spec
 
 end Dsig.Sheetpan.KeccakRowsSound
