@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.Whole.RecordedWeightOps
 import SolanaLift.LastProof.OpenSpec
 
@@ -258,7 +259,7 @@ theorem batchL_val (E : Env) (I : Bytes) (w : Nat) (p : Plan) (naughtA oneA xb N
       s.elts (xb + 48 * i + 24) = some (CommRingOps.sub (xs[i]'(by omega)) (CommRingOps.sub one (xs[i]'(by omega)))))
     (hcubes : ∀ j, j < threesOf p → ∀ m, m < 8 →
       s.elts (N + 192 * j + 24 * m) = some (cubeVal xs (p.n - 3 * (threesOf p - j)) m))
-    (h1 : naughtA + 24 ≤ M) (h2 : oneA + 24 ≤ M) (h3 : bt.g + 24 ≤ M) (h4 : bt.ood + 24 ≤ M)
+    (h2 : oneA + 24 ≤ M) (h3 : bt.g + 24 ≤ M) (h4 : bt.ood + 24 ≤ M)
     (h5 : bt.points + 8 * bt.count ≤ M) (h6 : xb + 48 * p.n ≤ M)
     (h7 : N + 192 * threesOf p ≤ M) (hw : w + 24 ≤ M) :
     let steps := batchL p naughtA oneA xb w N bt M
@@ -466,8 +467,18 @@ theorem batchL_val (E : Env) (I : Bytes) (w : Nat) (p : Plan) (naughtA oneA xb N
     change inputs E I w [.op .add w w M] s4 = _
     rw [inputs_add_w, VSt.val_of _ hs4M]
 
+/-- The first instruction still reads the zero source, even though its
+address need not be below the scratch space for the value calculation. -/
+#tooth tooth_batch_source : ∀ (p : Plan) (a b oneA xb w N M : Nat) (bt : Batch),
+    a ≠ b → batchL p a oneA xb w N bt M ≠ batchL p b oneA xb w N bt M := by
+  intro p a b oneA xb w N M bt ne eq
+  have hit : some (Step.copy M a) = some (Step.copy M b) :=
+    congrArg List.head? eq
+  exact ne (Step.copy.inj (Option.some.inj hit)).2
+
 end SolanaLift.LastProof.OpeningRun.Weight
 
-#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.horner_rev_zero
+#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.tooth_batch_source
+  SolanaLift.LastProof.OpeningRun.Weight.horner_rev_zero
   SolanaLift.LastProof.OpeningRun.Weight.cubeL_val
   SolanaLift.LastProof.OpeningRun.Weight.batchL_val

@@ -112,6 +112,22 @@ theorem View.close_of_not_broke (v : View p cap I) (hp : Front.Layout p)
     ∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T :=
   (v.opened hp hc hf).resolve_right ok
 
+/-- Failure of the claim on collision-free paths locates a bad draw. -/
+theorem View.hit_of_false (v : View p cap I) (hp : Front.Layout p)
+    (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (falseClaim : ¬ ∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T)
+    (clear : ¬ v.collision) : v.Hit :=
+  ((v.opened hp hc hf).resolve_left falseClaim).resolve_left clear
+
+/-- If every draw avoids the selected sets, failure of the claim locates a collision. -/
+theorem View.collision_of_false (v : View p cap I) (hp : Front.Layout p)
+    (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (falseClaim : ¬ ∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T)
+    (avoid : ¬ v.Hit) : v.collision :=
+  ((v.opened hp hc hf).resolve_left falseClaim).resolve_right avoid
+
 /-- A view whose trees collide has failed, whatever its coins. -/
 theorem View.Broke.of_collision {v : View p cap I} (h : v.collision) : v.Broke := .inl h
 
@@ -202,6 +218,8 @@ end SolanaLift.LastProof
   SolanaLift.LastProof.OracleView.View.agrees
   SolanaLift.LastProof.OracleView.View.bounded
   SolanaLift.LastProof.OracleView.View.opened
+  SolanaLift.LastProof.OracleView.View.hit_of_false
+  SolanaLift.LastProof.OracleView.View.collision_of_false
   SolanaLift.LastProof.OracleView.View.close_of_not_broke
   SolanaLift.LastProof.OracleView.View.Broke.of_collision
   SolanaLift.LastProof.OracleView.View.Hit.clear

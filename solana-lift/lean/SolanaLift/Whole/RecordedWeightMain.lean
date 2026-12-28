@@ -428,7 +428,7 @@ private theorem step_allBatches (E : Env) (I : Bytes) (w : Nat) (p : Plan) (cap 
         (fun i hi => ⟨(hke _ (by omega) (by unfold M0; omega)).trans (hxb i hi).1,
                       (hke _ (by omega) (by unfold M0; omega)).trans (hxb i hi).2⟩)
         (fun j hj m hm => (hke _ (by omega) (by unfold M0; omega)).trans (hcubes j hj m hm))
-        (by unfold M0; omega) (by unfold M0; omega) (by rw [hbt_code]; dsimp only; unfold M0; omega)
+        (by unfold M0; omega) (by rw [hbt_code]; dsimp only; unfold M0; omega)
         (by rw [hbt_code]; dsimp only; unfold M0; omega) (by rw [hbt_code]; dsimp only; unfold M0; omega)
         (by unfold M0; omega) (by unfold M0; omega) (by unfold M0; omega)
       have hws_eq : pts_nat.map (fun y => Opening.eqPow (natToRing y) (xs.drop bt_code.start)) =
@@ -590,7 +590,7 @@ theorem weight_actual_eq_expected_listed {p : Plan} (hp : ClosingFrame.Listed p)
   have htruths : Dsig.LastProof.truthsH p.k p.nch (eqTab u.alpha) p.cols c = Weigh.closedH p.k p.nch p.cols c X S := by
     rw [← hXall]
     exact Weigh.truthsH_closed (Front.fits p (ClosingFrame.layout p hp) name I bounds) X hwX hpX hrX S
-      (by simp [c, Front.coins, coinsXi]) aligned
+      (by simp [Front.coins, coinsXi]) aligned
   unfold Weight.actual Weight.expected
   rw [haddr, program_eq_fastPair, emittedOf_eq_body_close hp name]
   dsimp only [closeBodyL]

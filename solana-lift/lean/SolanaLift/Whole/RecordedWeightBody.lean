@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tooth
 import SolanaLift.Whole.RecordedWeightHashFinal
 import SolanaLift.Whole.RecordedWeightProdAlg
 
@@ -157,6 +158,15 @@ variable (E : Env) (I : Bytes) (w : Nat)
 def Keep2 (a b : Nat) (s s' : VSt) : Prop :=
   (∀ z, (z + 24 ≤ a ∨ a + 24 ≤ z) → (z + 24 ≤ b ∨ b + 24 ≤ z) → s'.elts z = s.elts z) ∧
   (∀ z, (z + 8 ≤ a ∨ a + 24 ≤ z) → (z + 8 ≤ b ∨ b + 24 ≤ z) → s'.wds z = s.wds z)
+
+theorem Keep2.refl (a b : Nat) (s : VSt) : Keep2 a b s s :=
+  ⟨fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+
+/-- Preserving the field elements alone would miss a changed point outside both rooms. -/
+#tooth tooth_third_word : ∀ s : VSt,
+    ¬ Keep2 0 24 {s with wds := fun _ => none} {s with wds := fun _ => some 1} := by
+  intro s h
+  cases h.2 48 (by decide) (by decide)
 
 private theorem wpG_ite_do {α : Type} (c : Prop) [Decidable c]
     (a : Gen Unit) (k : Unit → Gen α) (Q : α → Build → Prop) (b : Build) :
@@ -908,7 +918,7 @@ theorem step_hotLoop (hotA tA gcA naughtA pairsA sixteenA blocksA nch : Nat)
           Keep2 tA hotA s s' ∧
           inputs E I w (primitiveSteps tail) s = []) b := by
   let KeepHT := Keep2 tA hotA
-  have kht_refl : ∀ s1, KeepHT s1 s1 := fun _ => ⟨fun _ _ _ => rfl, fun _ _ _ => rfl⟩
+  have kht_refl : ∀ s1, KeepHT s1 s1 := Keep2.refl tA hotA
   have kht_trans : ∀ {s1 s2 s3}, KeepHT s1 s2 → KeepHT s2 s3 → KeepHT s1 s3 := fun h1 h2 =>
     ⟨fun z a b => (h2.1 z a b).trans (h1.1 z a b), fun z a b => (h2.2 z a b).trans (h1.2 z a b)⟩
   have kht_t : ∀ {s1 s2}, KeptOut tA (tA + 24) s1 s2 → KeepHT s1 s2 := fun h =>
@@ -1085,7 +1095,9 @@ end BodyHelpers
 
 end SolanaLift.LastProof.OpeningRun.Weight
 
-#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.step_pairsG
+#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.Keep2.refl
+  SolanaLift.LastProof.OpeningRun.Weight.tooth_third_word
+  SolanaLift.LastProof.OpeningRun.Weight.step_pairsG
   SolanaLift.LastProof.OpeningRun.Weight.step_eqPowersExt_weight
   SolanaLift.LastProof.OpeningRun.Weight.step_along
   SolanaLift.LastProof.OpeningRun.Weight.step_carries
