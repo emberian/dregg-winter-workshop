@@ -237,8 +237,11 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     let fulfil_t = t0.elapsed();
     proved.proof.verify().unwrap();
 
+    // The claim, two deposits and withdrawal need the open batch room.
+    let (child, after_ledger) = b.prove_child("open", [42; 32]).unwrap();
+    assert_eq!(child.claims.len(), 1);
+
     // Negative control A: mutating a claim field (tx / slot) must fail ClosingBook lane 18.
-    let (child, after_ledger) = b.prove_child("small", [42; 32]).unwrap();
     let mut wrong_tx_claim = claim.clone();
     if let step::claims::Claim::Leg { tx, .. } = &mut wrong_tx_claim {
         tx[0] ^= 1;
@@ -282,6 +285,7 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
         .prove_child(&inst, &keys, &child, &[Shown::Bound(&claim, &proved)], [43; 32])
         .unwrap();
     let close_t = t1.elapsed();
+    assert!(closed.claims.is_empty());
     let t2 = Instant::now();
     let proof = root.prove_l1(&inst, &keys, &closed, Opening1::EVERYDAY, [44; 32]).unwrap();
     let root_t = t2.elapsed();
@@ -322,8 +326,13 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     settled
         .add(l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check]))
         .unwrap();
+    // The payout alone is below the rent deposit for a new system account.
+    let recipient = Pubkey::new_from_array(bob);
+    let rent = l.svm.minimum_balance_for_rent_exemption(0);
+    l.svm.airdrop(&recipient, rent).unwrap();
+    let prior = l.svm.get_balance(&recipient).unwrap();
     l.claim(&good, &above, 0, 45_000).unwrap();
-    assert_eq!(l.svm.get_balance(&Pubkey::new_from_array(bob)), Some(45_000));
+    assert_eq!(l.svm.get_balance(&recipient), Some(prior + 45_000));
     println!(
         "agent_fulfil_lane18 L1 settlement: fulfil={fulfil_t:.1?}, close={close_t:.1?}, root={root_t:.1?}, \
          {} bytes, {} CU ({} upload, {program} prog, {weight} weight, {openings} open, max {}/tx, {} tell, {} settle)",
