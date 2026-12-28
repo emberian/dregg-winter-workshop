@@ -47,12 +47,14 @@ try {
     const [markets, set] = createSignal({ slot: "4", claims: [], bearerPartitions, venueProofs, marginPositions: [] });
     const net = { name: "Portfolio test", instance: key(9), proved: true, oneTime: true, anchor: key(18), vault: key(17),
       chain: key(16), bridge: key(14), sequencer: "https://test.invalid", rpc: "https://test.invalid" };
-    const state = () => ({ slot: "4", commitment: key(12), batches: "4", light: "00", l1Proved: true, venueProofs });
-    const status = () => ({ settled_by: "proof", batches: 4 });
-    const chain = { state, status, network: () => net, light: () => ({ postState: key(12), seq: "3" }),
+    const state = () => ({ slot: markets().slot, commitment: key(12), batches: markets().slot, light: "00",
+      l1Proved: true, venueProofs: markets().venueProofs });
+    const seq = () => String(Number(markets().slot) - 1);
+    const status = () => ({ settled_by: "proof", batches: Number(markets().slot) });
+    const chain = { state, status, network: () => net, light: () => ({ postState: key(12), seq: seq() }),
       runs: () => ({ markets: true }), url: () => location.origin, link: () => ({ is: "up" }) };
     const [balance, changeBalance] = createSignal("5151");
-    const owner = () => ({ seq: "3", nonce: "5", lamports: balance(), under: key(13), mine: true, plain: false,
+    const owner = () => ({ seq: seq(), nonce: markets().slot === "4" ? "5" : "6", lamports: balance(), under: key(13), mine: true, plain: false,
       commitment: "01" + "00".repeat(49) });
     const journal = new Map(), calls = { quotes: 0, approvals: 0, posts: 0 };
     let last, corrupt = false;
@@ -69,7 +71,11 @@ try {
       async approve({ update }) {
         calls.approvals++;
         const q = last.expected, f = update.what.margin.fund;
-        if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
+        if (markets().slot === "81") {
+          const receive = update.what.margin.receive;
+          if (f || receive.escrow !== q.home || receive.markets !== null || update.lamports !== 51n ||
+              update.fee !== 0n || update.salt !== q.salt || q.keys.length !== 2) throw Error("Wrong pickup");
+        } else if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
             update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt) throw Error("Wrong approval");
         return { auth: ["aabb"], uses: [{ account: pay, digest: q.message_hex, nonce: q.nonce }],
           change: null, tx: q.tx, until: q.until, from: pay, to: q.home };
@@ -81,6 +87,14 @@ try {
       async marketQuote({ venue, order }) {
         calls.quotes++;
         const a = order.action;
+        if (markets().slot === "81") {
+          if (venue !== "margin" || a.do !== "release" || a.only !== "refund") throw Error("Wrong share");
+          last = portfolioOrder("proof", state(), markets(), net.instance, pay, owner(), {
+            kind: "release", escrow: markets().marginPositions[0].address, only: "refund",
+          });
+          if (actionJson(order) !== actionJson(last.order)) throw Error("Wrong receipt order");
+          return last.expected;
+        }
         if (venue !== "margin" || a.do !== "fund") throw Error("Wrong venue");
         const salt = a.salt.map(v => v.n.toString(16).padStart(16,"0").match(/../g).reverse().join("")).join("");
         const plan = planPair(portfolioMarkets(markets()), [[-1n,0n],[0n,-1n]]);
@@ -101,6 +115,16 @@ try {
     const session = { ledger: () => ledger, actEntry: run => run(ledger), me: () => wallet.account,
       accountKey: () => ledger.here(), elsewhere: () => false, view: () => ({ account: owner() }) };
     window.portfolio = {
+      mature() {
+        changeBalance("0");
+        const escrow = { ...last.expected, paidAlone: "claim", lockedLamports: "51", liabilityOwed: "101",
+          excessCollateralRefund: "51" };
+        set(m => ({ ...m, slot: "81", marginPositions: [escrow],
+          bearerPartitions: bearerPartitions.map(v => ({ ...v, resolution: "resolved",
+            prices: ["0","101"], feed: { ...v.feed, value: "25" } })),
+          venueProofs: [...venueProofs, { venue: "polytopeMargin", address: escrow.address, proofMode: mode }],
+        }));
+      },
       enable: () => set(m => ({ ...m, marginShape: key(11) })), changeBalance,
       corrupt: on => { corrupt = on; }, calls, activity: () => ledger.activity(),
     };
@@ -158,8 +182,21 @@ try {
   assert.equal(seen.entry.venuePayment.cost, "152");
   assert.equal(seen.entry.venuePayment.fee, "5000");
   assert.ok(!("signature_hex" in seen.entry.venuePayment));
+  // The deposit subsequently appeared, and the claimant has already
+  // collected. The payer can pick up the remainder with an empty balance.
+  await page.evaluate(() => window.portfolio.mature());
+  const positions = page.getByRole("region", { name: "Your public positions" });
+  await button("Check payment").click();
+  await button("Approve receipt of 0.000000051 SOL").click();
+  await positions.getByText(/payment may still enter a batch/).waitFor();
+  const pickup = await page.evaluate(async () => ({ ...window.portfolio.calls, entry: (await window.portfolio.activity())[0] }));
+  assert.equal(pickup.approvals, 2);
+  assert.equal(pickup.posts, 2);
+  assert.equal(pickup.entry.venuePayment.venue, seen.entry.venuePayment.venue);
+  assert.equal(pickup.entry.venuePayment.cost, "-51");
+  assert.equal(pickup.entry.venuePayment.fee, "0");
   assert.deepEqual(errors, []);
-  console.log("PASS portfolio market tab, exact payouts, 1280/390 layout, admission, changed review and lost POST journal");
+  console.log("PASS portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
 } catch (e) {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page) console.error(await page.evaluate(() => ({
