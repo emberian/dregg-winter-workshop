@@ -2040,27 +2040,9 @@ impl PartEncoder {
         Self { m, p, subs, luts }
     }
 
-    /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
-    /// offsets in the part.
-    fn encode(&mut self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
-        assert_eq!(coeffs.len(), 1 << self.m);
-        let m = self.m.min(self.p);
-        self.encode_with(part, last, |p, weights, luts| {
-            // SAFETY: cache_blocks writes every word before anything reads it.
-            let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
-            cache_blocks(Columns::Folded { coeffs, weights }, &mut code, m, luts);
-            code
-        })
-    }
-
-    /// The same part with a caller-supplied first pass. It folds the high
-    /// coefficient bits and runs the layers inside each FFT cache block.
-    fn encode_with(
-        &mut self,
-        part: usize,
-        last: Option<CodeHook<'_>>,
-        first: impl FnOnce(usize, &[GF2_64], &[[[GF2_64; 256]; 4]]) -> Buf<GF2_64>,
-    ) -> Buf<GF2_64> {
+    /// Prepare the same high-bit fold and shifted FFT tables for a part
+    /// whether its last pass stores the code or goes straight to leaf hashes.
+    fn prepare(&mut self, part: usize) -> Vec<GF2_64> {
         let (m, p) = (self.m, self.p);
         // The basis' factor of coefficient bit `p + i` at every point of the part.
         let mut weights = vec![GF2_64::ONE];
@@ -2070,7 +2052,18 @@ impl PartEncoder {
             weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
         }
         set_fft_part(&self.subs, 0, &mut self.luts, p, part);
-        let code = first(p, &weights, &self.luts);
+        weights
+    }
+
+    /// Part `part` of the code of `coeffs`, its layers' last pass calling `last` ([`fft_passes`]) at
+    /// offsets in the part.
+    fn encode(&mut self, coeffs: &[GF2_64], part: usize, last: Option<CodeHook<'_>>) -> Buf<GF2_64> {
+        assert_eq!(coeffs.len(), 1 << self.m);
+        let weights = self.prepare(part);
+        let p = self.p;
+        // SAFETY: cache_blocks writes every word before anything reads it.
+        let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
+        cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(self.m), &self.luts);
         fft_passes(code, p, p - FFT_CACHE_BITS, 0, &self.luts, last, |n, align, min_units, pass| {
             // SAFETY: the pass writes every word of each chunk it is given, and the chunks tile `0..n`.
             let mut next: Buf<GF2_64> = unsafe { arena::uninit(n) };
