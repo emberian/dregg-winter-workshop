@@ -6,7 +6,7 @@
 //! Entry 24 checks the child, net writes and preimage. The *host* checks the
 //! history against those pins and builds the child from the very same tapes.
 //! Neither the digest alone nor an execution obtained outside this producer
-//! authenticates the history. No Flow legs or changes of authority are made here.
+//! authenticates the history. Installed Flow authority and any rotation remain external.
 
 use super::{
     Approval, Batch, CustodySpan, FUEL, InboxRecordV3, Keys, Ledger, MAX_BATCHES, MAX_RECORDS, Opening, SemExecution, SemOutcome,
@@ -21,7 +21,7 @@ use crate::solana_squared::{
         CHANGE_FROM, ProvingTape, Root, batch_statement, chain,
         claims::Claim,
         closing::{Shown, closing_book},
-        fold::{CLOSING_KEY, Child, FIRST_ROOM, ROOMS},
+        fold::{CLOSING_KEY, Child, FIRST_ROOM, FOLD_KEY, ROOMS},
         on_solana::{self, Entry},
         settle::header_of,
     },
@@ -471,6 +471,68 @@ pub struct ClaimedRun {
     pub plan: Plan,
 }
 
+/// One closing over the next `batches` physical headers in the archive.
+/// Supply every claim in order. The two seeds are for Step and ClosingBook.
+/// The underlying program proofs (e.g. [`Shown::Transmitted`]) are reused.
+#[derive(Clone, Copy)]
+pub struct Group<'a> {
+    pub batches: usize,
+    pub room: &'a str,
+    pub shown: &'a [Shown<'a>],
+    pub entropy: [Hash; 2],
+}
+
+/// Public statements from the actual proofs, before and after discharging
+/// the claims of one group. Neither statement alone identifies its headers.
+pub struct GroupStatements {
+    pub step_key: usize,
+    pub step: SemVmStatement,
+    pub closed: SemVmStatement,
+}
+
+/// The group statements in archive order, the folded span used by entry
+/// 24 (also suitable for a separate V3 run), and the checked joint result.
+pub struct GroupedRun {
+    pub groups: Vec<GroupStatements>,
+    pub span: CustodySpan,
+    pub exec: SemExecution,
+    pub plan: Plan,
+}
+
+// Called after check_history authenticated each entire tape, including
+// appended recovery blocks. Partition by whole headers, with no gaps,
+// overlap or unconsumed suffix. Never accept a second source of tapes.
+fn group_tapes(mut rows: &[Archived<'_>], groups: &[Group<'_>]) -> Result<Vec<ProvingTape>, String> {
+    if !(2..=rows.len()).contains(&groups.len()) || rows.len() > MAX_BATCHES {
+        return Err("invalid joint group count".into());
+    }
+    let mut tapes = Vec::with_capacity(groups.len());
+    for group in groups {
+        let (part, rest) = rows.split_at_checked(group.batches).ok_or("joint group exceeds archive")?;
+        let (first, more) = part.split_first().ok_or("empty joint group")?;
+        let mut tape = first.tape.clone();
+        for row in more {
+            tape.push(row.tape.clone()).map_err(|e| format!("joint group tapes: {e:?}"))?;
+        }
+        tapes.push(tape);
+        rows = rest;
+    }
+    if !rows.is_empty() {
+        return Err("joint groups leave unused headers".into());
+    }
+    Ok(tapes)
+}
+
+// Both ClosingBook and FoldBook use entry 9 and append the key digest.
+// For a fold the expected tape is the entire checked history, independent
+// of the partition used to produce its children.
+fn verify_discharged(tape: &ProvingTape, child: &Child, key: usize, keys: &Keys) -> Result<(), String> {
+    let mut statement = expected(tape, &[], child.statement());
+    statement.entry_region = 9;
+    statement.args.extend(keys.digest());
+    verify_child(tape, child, key, &[], statement)
+}
+
 /// Private candidate program loaded by digest. There is no default program
 /// lookup and no route from this object to a registered prover.
 pub struct JointBook {
@@ -540,6 +602,55 @@ impl JointBook {
         let (span, arena) = self.span(keys, request, &c, closed)?;
         let (exec, plan) = self.finish(c, table, arena)?;
         Ok(ClaimedRun { step_key, step, span, exec, plan })
+    }
+
+    /// Close two or more consecutive groups separately, then fold them
+    /// once for both the candidate and the caller's V3 span. A closed
+    /// child's zero residual does not say *which* claims it discharged.
+    /// Build each closing here from its checked Step child and evidence.
+    /// The same external history and authorization requirements as
+    /// [`Self::run_claimed`] apply.
+    pub fn run_grouped(
+        &self,
+        keys: &Keys,
+        request: &Request<'_>,
+        table: Kept,
+        groups: &[Group<'_>],
+        fold_tag: u8,
+    ) -> Result<GroupedRun, String> {
+        let c = request.check_history()?;
+        let tapes = group_tapes(request.archive, groups)?;
+        // Check even the last group's claim order and transmitted calls
+        // before spending a proof on the first. ClosingBook also verifies
+        // the calls together with their Step proof in the existing room.
+        for (group, tape) in groups.iter().zip(&tapes) {
+            check_shown(&tape.claims, group.shown)?;
+            for item in group.shown {
+                if let Shown::Transmitted(claim, call) = item {
+                    call.check_node(&tape.inst, claim)?;
+                }
+            }
+        }
+
+        let mut children = Vec::with_capacity(groups.len());
+        let mut statements = Vec::with_capacity(groups.len());
+        for (group, tape) in groups.iter().zip(tapes) {
+            let step_key = FIRST_ROOM + ROOMS.iter().position(|r| *r == group.room).ok_or("unknown joint step room")?;
+            let told = tape.told().map_err(|e| format!("joint claims: {e:?}"))?;
+            let batch = tape.prove_child(group.room, group.entropy[0]).map_err(|e| format!("joint group step: {e:?}"))?;
+            verify_child(&tape, &batch, step_key, &told.claims, expected(&tape, &told.claims, batch.statement()))?;
+            let closed = closing_book()
+                .prove_child(&tape.inst, keys, &batch, group.shown, group.entropy[1])
+                .map_err(|e| format!("joint group closing: {e:?}"))?;
+            verify_discharged(&tape, &closed, CLOSING_KEY, keys)?;
+            statements.push(GroupStatements { step_key, step: batch.proof.statement, closed: closed.statement().clone() });
+            children.push(closed);
+        }
+        let folded = super::fold_children(&c.tape.inst, keys, children, fold_tag).map_err(|e| format!("joint fold: {e:?}"))?;
+        verify_discharged(&c.tape, &folded, FOLD_KEY, keys)?;
+        let (span, arena) = self.span(keys, request, &c, folded)?;
+        let (exec, plan) = self.finish(c, table, arena)?;
+        Ok(GroupedRun { groups: statements, span, exec, plan })
     }
 
     fn finish(&self, c: Checked<'_>, table: Kept, arena: Vec<u64>) -> Result<(SemExecution, Plan), String> {

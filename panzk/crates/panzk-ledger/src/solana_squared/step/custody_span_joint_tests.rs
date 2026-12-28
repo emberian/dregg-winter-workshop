@@ -49,6 +49,10 @@ impl Fixture {
     }
 
     fn build(early: bool, claimed: bool) -> Self {
+        Self::physical(&[(early, claimed), (!early, claimed)], claimed.then_some(35))
+    }
+
+    fn physical(actions: &[(bool, bool)], signer: Option<u8>) -> Self {
         let names = opening(&VAULT, [2; 50]);
         let inst = names.instance();
         let genesis = Ledger::genesis(vec![(WHO, account(&[1; 4], &[0; 4]))], &[]).unwrap();
@@ -61,7 +65,7 @@ impl Fixture {
         let mut link = [0; 32];
         let mut archive = Vec::new();
         let mut batches = Vec::new();
-        for (i, pay) in [early, !early].into_iter().enumerate() {
+        for (i, &(pay, claimed)) in actions.iter().enumerate() {
             let mut batch = Batch::new(inst, &post);
             if pay {
                 batch.deposit(WHO, 11).unwrap();
@@ -107,10 +111,10 @@ impl Fixture {
         );
         let windows = L1WindowEpoch::new(window_keys()).unwrap();
         // Distinct members sign the two alternatives, with the same committee.
-        let claimed_signer = claimed.then(|| Signer::new([35; 32]));
+        let claimed_signer = signer.map(|seed| Signer::new([seed; 32]));
         let a = claimed_signer.as_ref().unwrap_or_else(|| Signer::sizing());
         let b = Signer::new([19; 32]);
-        let nonce = CHANGE_FROM / 16 + 1;
+        let nonce = CHANGE_FROM / 16 + u64::from(actions.len().next_power_of_two().ilog2());
         let mut approval = Approval { threshold: 1, members: vec![(a.vk(), None), (b.vk(), None)], nonce };
         let head = VaultV3 {
             authority: [1; 32],
@@ -153,9 +157,9 @@ impl Fixture {
             consumed_to: 1,
             l1_ref_slot: 42,
         };
-        let data = bytes(&chain(&[key(&data_root(&archive[0].0.zoda)), key(&data_root(&archive[1].0.zoda))]));
+        let data = bytes(&chain(&archive.iter().map(|(h, _, _)| key(&data_root(&h.zoda))).collect::<Vec<_>>()));
         let word = settlement_word(&s, &data, nonce, &inst);
-        if early {
+        if actions[0].0 {
             approval.members[0].1 = a.sign(nonce, &word);
         } else {
             approval.members[1].1 = b.sign(nonce, &word);
@@ -167,7 +171,7 @@ impl Fixture {
         input[8..264].copy_from_slice(&s.to_bytes());
         input[264] = 1;
         input[272] = 1;
-        input[280] = 3;
+        input[280] = u8::try_from(1 + actions.len()).unwrap();
         input[296..328].copy_from_slice(&trail);
         input[328..360].copy_from_slice(&end);
         input[392..424].copy_from_slice(&link);
@@ -260,6 +264,52 @@ fn claimed_history_binds_each_header_and_the_joined_claim_and_flow_order() {
     assert_eq!(other.published(), altered[0].body);
     altered[0].tape = &other;
     assert!(Request { archive: &altered, ..req }.check_history().is_err());
+}
+
+#[test]
+fn grouped_tapes_cover_whole_headers_and_preserve_the_claim_boundary() {
+    // A deposit, then a claimed leg in each of two different slots.
+    let f = Fixture::physical(&[(true, false), (false, true), (false, true)], Some(36));
+    let rows = f.rows();
+    let req = f.request(&rows);
+    let c = req.check_history().unwrap();
+    let group = |batches| Group { batches, room: "open", shown: &[], entropy: [[0; 32]; 2] };
+    let groups = [group(2), group(1)];
+    let parts = group_tapes(&rows, &groups).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].acts, rows[0].tape.acts + rows[1].tape.acts);
+    assert_eq!(parts[0].post, rows[1].tape.post);
+    assert_eq!(parts[0].post, parts[1].pre);
+    assert_eq!(parts[0].deposits, c.tape.deposits);
+    assert_eq!(parts[0].deposits.len(), 1);
+    assert!(parts[1].deposits.is_empty());
+    assert_eq!(parts[0].claims, f.batches[1].claims());
+    assert_eq!(parts[1].claims, f.batches[2].claims());
+    assert_ne!(parts[0].claims, parts[1].claims);
+    let step = parts[0].run().unwrap().statement;
+    check_step(&parts[0], &step).unwrap();
+    check_step(&parts[1], &parts[1].run().unwrap().statement).unwrap();
+    let mut changed = parts[0].clone();
+    changed.claims = parts[1].claims.clone();
+    assert!(check_step(&changed, &step).is_err());
+    let mut joined = parts[0].clone();
+    joined.push(parts[1].clone()).unwrap();
+    assert_eq!(joined, c.tape);
+
+    assert!(group_tapes(&rows, &[]).is_err());
+    assert!(group_tapes(&rows, &[group(3)]).is_err());
+    for (a, b) in [(0, 3), (3, 0), (1, 1), (2, 2), (1, usize::MAX)] {
+        assert!(group_tapes(&rows, &[group(a), group(b)]).is_err());
+    }
+    // The same headers cut at a different boundary can have the same
+    // combined tape. Here that would leave no claim for the first closing.
+    let shifted = group_tapes(&rows, &[group(1), group(2)]).unwrap();
+    assert!(shifted[0].claims.is_empty());
+    assert_eq!(shifted[1].claims, c.tape.claims);
+    assert!(check_shown(&shifted[0].claims, &[]).is_err());
+    let mut reversed = f.rows();
+    reversed.swap(1, 2);
+    assert!(Request { archive: &reversed, ..req }.check_history().is_err());
 }
 
 #[test]
