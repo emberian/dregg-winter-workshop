@@ -78,7 +78,7 @@ theorem spend_openings (hd : 2 * d < 64) (hs : scope.length = 4)
     obtain ⟨os, ops, valid⟩ := ih
     exact ⟨o :: os, .cons ho ops, List.forall_mem_cons.mpr ⟨⟨p.current, p.fits⟩, valid⟩⟩
 
-private theorem change_hashes {Q : Asked} {os : List (SpendOpen d scope)}
+theorem change_hashes {Q : Asked} {os : List (SpendOpen d scope)}
     (ops : Each SpendOpen.Of xs os) (h : ∀ o ∈ os, o.Hashed Q) : (changes os).Hashed Q := by
   induction ops with
   | nil => constructor <;> simp [changes]
@@ -97,7 +97,7 @@ private theorem change_hashes {Q : Asked} {os : List (SpendOpen d scope)}
       · exact ⟨op.shaped.2.1, head.keep₀⟩
       · exact tail.outs _ h'
 
-private theorem output_names {os : List (SpendOpen d scope)} (ops : Each SpendOpen.Of xs os) :
+theorem output_names {os : List (SpendOpen d scope)} (ops : Each SpendOpen.Of xs os) :
     os.map (fun o => o.intent.cm) = xs.map SpendPub.intent ∧
     os.map (fun o => o.keep₁.cm) = xs.map SpendPub.keep₁ := by
   induction ops with

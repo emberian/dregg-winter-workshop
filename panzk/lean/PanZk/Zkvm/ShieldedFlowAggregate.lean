@@ -75,6 +75,15 @@ theorem crowd_controls :
 /-- Each entry is a parsed FLOWORD1 envelope and its corresponding spend.
 `blocks` is the available XOF prefix per admission draw. An incomplete
 prefix fails the length checks. -/
+structure WireOrder where
+  spend : SpendPub
+  crowd : Crowd
+  u : Array UInt8
+  w : Array UInt8
+  chain : Words
+  blocks : Nat
+
+/-- Only the extracted-trace checker has this extra field. -/
 structure Entry where
   spend : SpendPub
   crowd : Crowd
@@ -84,10 +93,16 @@ structure Entry where
   blocks : Nat
   witness : Nat → Word
 
-def Entry.wire (venue : Words) (x : Entry) :=
+def Entry.wireOrder (x : Entry) : WireOrder :=
+  ⟨x.spend, x.crowd, x.u, x.w, x.chain, x.blocks⟩
+
+def WireOrder.entry (x : WireOrder) (w : Nat → Word) : Entry :=
+  ⟨x.spend, x.crowd, x.u, x.w, x.chain, x.blocks, w⟩
+
+def WireOrder.wire (venue : Words) (x : WireOrder) :=
   "FLOWORD1".toUTF8.data.toList ++ (x.spend.intent ++ venue).flatMap le8 ++ x.u.toList ++ x.w.toList
 
-def Entry.digest (venue : Words) (x : Entry) := hash32 x.crowd.label [x.wire venue]
+def WireOrder.digest (venue : Words) (x : WireOrder) := hash32 x.crowd.label [x.wire venue]
 
 private def readLE (bs : Array UInt8) (start n : Nat) : Nat :=
   (List.range n).foldr (fun i v => (bs[start+i]?.getD 0).toNat + 256 * v) 0
@@ -97,11 +112,11 @@ private def unpack (x shift : Nat) : Nat × Nat :=
 
 /-- Four 106-bit coefficients in 53 bytes, little-endian. Each slice
 touches at most 14 bytes. The second component uses 13 bytes per slot. -/
-def Entry.U (x : Entry) : CrtVecFlow := fun j i =>
+def WireOrder.U (x : WireOrder) : CrtVecFlow := fun j i =>
   let bit := (256 * j.val + i.val) * 106
   unpack (readLE x.u (bit / 8) 14 / 2^(bit % 8) % 2^106) 16
 
-def Entry.W (x : Entry) : CrtPoly := fun i => unpack (readLE x.w (13 * i.val) 13) 18
+def WireOrder.W (x : WireOrder) : CrtPoly := fun i => unpack (readLE x.w (13 * i.val) 13) 18
 
 private theorem unpack_lt (x n : Nat) :
     (unpack x n).1 < q0 ∧ (unpack x n).2 < q1 :=
@@ -148,7 +163,7 @@ def Epoch.digest (k : Epoch) : Words :=
 
 /-- Admission always uses the bare ciphertext hash. Consent is in the
 separate digest presented to the spend verifier. -/
-def Entry.statement (m : Market) (l : Ladder) (k : Epoch) (x : Entry) : Words :=
+def WireOrder.statement (m : Market) (l : Ladder) (k : Epoch) (x : WireOrder) : Words :=
   let bare := hash32 Crowd.strict.label [x.wire m.venue]
   let inner := hash32 "solana-squared.flow-admit/v1"
     [m.venue.flatMap le8, x.spend.intent.flatMap le8, x.chain.flatMap le8, bare.flatMap le8]
@@ -172,21 +187,33 @@ def draw (q : Nat) (statement : Words) (start blocks : Nat) : Draw q :=
   ⟨sample q statement start blocks, sample q statement (start + 1) blocks,
     sample q statement (start + 2) blocks⟩
 
-def Entry.submission (m : Market) (l : Ladder) (k : Epoch) (x : Entry) : Submission :=
+def WireOrder.submission (m : Market) (l : Ladder) (k : Epoch) (x : WireOrder) : Submission :=
   let st := x.statement m l k
   ⟨x.spend.intent, x.spend.keep₁, x.chain, x.U, x.W,
    draw q0 st 0 x.blocks, draw q1 st 3 x.blocks⟩
+
+def Entry.wire (venue : Words) (x : Entry) := x.wireOrder.wire venue
+def Entry.digest (venue : Words) (x : Entry) := x.wireOrder.digest venue
+def Entry.U (x : Entry) := x.wireOrder.U
+def Entry.W (x : Entry) := x.wireOrder.W
+def Entry.statement (m : Market) (l : Ladder) (k : Epoch) (x : Entry) := x.wireOrder.statement m l k
+def Entry.submission (m : Market) (l : Ladder) (k : Epoch) (x : Entry) :=
+  x.wireOrder.submission m l k
 
 variable {m : Market} {l : Ladder} {a : Fin flowRank → CrtVecFlow} {s pk : FlowCoeffs}
   {scope : Words} {seq : Nat} {xs : List SpendPub} {digests : List Words}
   {ys : List Submission}
 
-def Entry.check (m : Market) (l : Ladder) (k : Epoch) (x : Entry) :=
+def WireOrder.shaped (m : Market) (l : Ladder) (k : Epoch) (x : WireOrder) :=
   let y := x.submission m l k
   decide (x.u.size = 84800 ∧ x.w.size = 3328 ∧ x.spend.untilSlot < 2^64 ∧
     y.cm ≠ List.replicate 4 0#64 ∧ y.cm.length = 4 ∧ y.fee.length = 4 ∧ y.dg.length = 4 ∧
     (∀ v ∈ [y.low.a,y.low.b,y.low.c], v.length = 6656) ∧
-    (∀ v ∈ [y.high.a,y.high.b,y.high.c], v.length = 6656)) &&
+    (∀ v ∈ [y.high.a,y.high.b,y.high.c], v.length = 6656))
+
+def Entry.check (m : Market) (l : Ladder) (k : Epoch) (x : Entry) :=
+  let y := x.submission m l k
+  x.wireOrder.shaped m l k &&
   checkAdmission m l y.cm y.fee y.dg
     (y.low.fold (ciphertextRows q0 psi0 inv256Q0 Prod.fst k.matrix k.publicKey y.u y.w))
     (y.high.fold (ciphertextRows q1 psi1 inv256Q1 Prod.snd k.matrix k.publicKey y.u y.w)) x.witness
@@ -197,6 +224,7 @@ theorem Entry.passed {k : Epoch} {x : Entry} (ka : k.matrix = a) (kb : k.publicK
   unfold Entry.check at ok
   dsimp only at ok
   obtain ⟨shape, rows⟩ := Bool.and_eq_true_iff.mp ok
+  unfold WireOrder.shaped at shape
   obtain ⟨_, _, _, _, cm, fee, _, lo, hi⟩ := of_decide_eq_true shape
   rw [ka, kb] at rows
   exact passed_of_checks cm fee (fun _ _ => unpack_lt _ _) (fun _ => unpack_lt _ _)
@@ -216,7 +244,7 @@ private def raw (domain : String) (bs : List UInt8) : Words :=
 
 private def bytes (h : Words) := h.flatMap le8
 
-private def ascend : Words → Nat → List Words → Words
+def ascend : Words → Nat → List Words → Words
   | h, _, [] => h
   | h, j, b :: bs =>
     let pair := if j % 2 = 0 then h ++ b else b ++ h
@@ -236,48 +264,54 @@ structure Proof where
 
 private def le (n : Nat) := le8 (BitVec.ofNat 64 n)
 
-def Proof.statement (p : Proof) (key : Words) (seat seq : Nat) (dg : List UInt8) :=
+def shareStatement (slotRoot : Words) (value : CrtPoly) (key : Words) (seat seq : Nat) (dg : List UInt8) :=
   let numbers := (List.finRange 256).flatMap fun i =>
-    le (p.tape.value i).1 ++ le (p.tape.value i).2
+    le (value i).1 ++ le (value i).2
   raw "ssq/flow-share/statement/v1"
-    (bytes key ++ bytes p.slotRoot ++ (le seat).take 2 ++ le seq ++ dg ++ numbers)
+    (bytes key ++ bytes slotRoot ++ (le seat).take 2 ++ le seq ++ dg ++ numbers)
 
-private def interleaved (lo hi : List Nat) : List Nat := (lo.zip hi).flatMap fun z => [z.1, z.2]
+def interleaved (lo hi : List Nat) : List Nat := (lo.zip hi).flatMap fun z => [z.1, z.2]
 
 private def shownBytes {q : Nat} (t : Tape q) (j : Fin 2) :=
   (t.round j).shown.coeffs.flatMap fun x => le x.val
 
-def Proof.samples (p : Proof) (st : Words) : List Nat :=
-  let shown := (List.finRange 2).flatMap fun j => shownBytes p.tape.lo j ++ shownBytes p.tape.hi j
+def samplePlaces (shown : List UInt8) (st : Words) : List Nat :=
   let msg := "ssq/flow-share/places/v1".toUTF8.data.toList ++ bytes st ++ shown
   let stream := (Dsig.Emit.turboShake256List msg 0x1f (72 * 8)).toArray
   (List.range 72).map fun i => readLE stream (8*i) 8 % 2048
 
 /-- The share verifier draws a pair per coordinate. A rejected word is
 replaced before moving to the other prime. -/
-def Proof.weights (p : Proof) (st : Words) : List Nat :=
+def sampleWeights (blocks : Nat) (st : Words) : List Nat :=
   let msg := "ssq/flow-share/combination/v1".toUTF8.data.toList ++ bytes st
-  let stream := (Dsig.Emit.turboShake256List msg 0x1f (136 * p.blocks)).toArray
+  let stream := (Dsig.Emit.turboShake256List msg 0x1f (136 * blocks)).toArray
   let step := fun (xs : List Nat) (i : Nat) =>
     let v := readLE stream (i*8) 8 % 2^61
     if v < (if xs.length % 2 = 0 then q0 else q1) then v :: xs else xs
-  (((List.range (17 * p.blocks)).foldl step []).reverse).take 1024
+  (((List.range (17 * blocks)).foldl step []).reverse).take 1024
 
-private def rowValues {q : Nat} [Dsig.Spine.PrimeField.PrimeModulus q]
+def Proof.statement (p : Proof) := shareStatement p.slotRoot p.tape.value
+def Proof.weights (p : Proof) := sampleWeights p.blocks
+def Proof.samples (p : Proof) :=
+  samplePlaces ((List.finRange 2).flatMap fun j => shownBytes p.tape.lo j ++ shownBytes p.tape.hi j)
+
+def rowValues {q : Nat} [Dsig.Spine.PrimeField.PrimeModulus q]
     (t : Tape q) (j : Fin 2048) : List Nat :=
   let x := t.places.getD j.val (PField.ofNat 0)
   ((t.round 0).rows.map fun r => (r.1.eval x).val) ++
     (List.finRange 2).map fun k => ((t.round k).blind.eval x).val
 
-def Query.check (p : Proof) (z : Query) :=
-  let vals := interleaved (rowValues p.tape.lo z.place) (rowValues p.tape.hi z.place)
+def Query.auth (root : Words) (vals : List Nat) (z : Query) :=
   let leaf := raw "ssq/fsl" (z.salt ++ vals.flatMap le)
   decide (z.salt.length = 16 ∧ z.way.length = 11 ∧ (∀ w ∈ z.way, w.length = 4) ∧
-    ascend leaf z.place.val z.way = p.slotRoot)
+    ascend leaf z.place.val z.way = root)
+
+def Query.check (p : Proof) (z : Query) :=
+  z.auth p.slotRoot (interleaved (rowValues p.tape.lo z.place) (rowValues p.tape.hi z.place))
 
 /-- The roots, places and coordinates behind the seat's authenticated
 openings, including the unturned pad. -/
-private def grid {q : Nat} [Dsig.Spine.PrimeField.PrimeModulus q]
+def grid {q : Nat} [Dsig.Spine.PrimeField.PrimeModulus q]
     (t : Tape q) (gen : Nat) (zs : List Query) (part : Nat × Nat → Nat)
     (key : CrtVecFlow) (pad : CrtPoly) :=
   let root := powMod gen ((q-1)/256) q
