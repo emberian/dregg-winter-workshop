@@ -18,7 +18,7 @@ open PanZk.Zkvm.MlDsaBook (arrBytes wd wordByte w64_add)
 
 set_option autoImplicit false
 
-private theorem word_bytes (x : Word) :
+theorem word_bytes (x : Word) :
     wordBytes x = (List.range 8).map (wordByte x) := by
   have h (n v : Nat) : leBytes n v = PanZk.Bushel.PqSmartWallet.le n v := by
     induction n generalizing v with
@@ -144,6 +144,6 @@ theorem stream_bytes {mem : Heap} {p : Word} {es : List Entry} (even : p.toNat %
     show 16 * (12 * es.length) = 192 * es.length by omega, rows.section (advance p 4 even),
     keptBytes, List.append_assoc]
 
-#assert_std_axioms block_bytes record_bytes stream_bytes
+#assert_std_axioms word_bytes block_bytes record_bytes stream_bytes
 
 end PanZk.Zkvm.SolanaSquared.Book.Keep

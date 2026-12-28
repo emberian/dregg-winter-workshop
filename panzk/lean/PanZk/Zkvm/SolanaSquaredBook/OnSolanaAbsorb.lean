@@ -30,7 +30,7 @@ theorem absorb_region {book : SemBook} {sp : SpongeRel} (hp : MlDsaBook.IsPerm s
 /-- Empty initial state, whole first word, absorb throughout, output pointer. -/
 def carry (out : Word) : List Word := List.replicate 25 0#64 ++ [0#64, 0xFFFFFFFFFFFFFFFF#64, out]
 
-private theorem runs {mem : Heap} {p n out ret : Word} (run : spongeC mem p n (carry out) ret)
+theorem runs {mem : Heap} {p n out ret : Word} (run : spongeC mem p n (carry out) ret)
     (nz : n ≠ 0#64) : SpongeRuns mem n.toNat (fun _ => 0#64) p false true out := by
   have half : ((carry out).getD 25 0#64).getLsbD 0 = false := by
     rw [carry, MlDsaBook.getD_append_r (by simp), List.length_replicate]
@@ -66,6 +66,6 @@ theorem absorbed {mem : Heap} {p n out ret : Word} (run : spongeC mem p n (carry
   exact congrArg dgOfBytes (spongeRuns_absorb_pad (by omega) 1 (runs run nz) _
     (by rw [keptBytes_length _ _ _ _ _ six]; exact count) padded 32 (by decide))
 
-#assert_std_axioms absorb_region absorbed
+#assert_std_axioms absorb_region runs absorbed
 
 end PanZk.Zkvm.SolanaSquared.Book.Keep
