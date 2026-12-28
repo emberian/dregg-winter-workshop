@@ -89,10 +89,32 @@ theorem header_only {u v : L2State} {s : Settled} {x : Opening}
     change arrBytes mem p 128 = _ at bytes
     rw [bytes]
     exact records.2.symm
-  rw [receiveRecords, if_pos rfl, receive, if_pos eq, read]
+  rw [receiveRecords, ite_eq_left rfl, receive, ite_eq_left eq, read]
   rfl
 
-#assert_std_axioms Keep.both_headers Keep.Header.from_state Keep.Updated.skip header_only
+/-- One later slot gives an explicit pair for the no-record branch
+with a changed state root. The argument works for any account ledger.
+It concerns the header commitment, independently of batch admission. -/
+theorem next_slot (H : Comp) (u : L2State) (fits : u.slot + 1 < 2^64) :
+    let v := { u with slot := u.slot + 1 }
+    let R := headerQueries H u v
+    u.accounts = v.accounts ∧ RootIn H R u ∧ RootIn H R v ∧
+      (Broken H R ∨ rootOf H u ≠ rootOf H v) := by
+  let v := { u with slot := u.slot + 1 }
+  obtain ⟨before, after⟩ := both_headers H u v
+  refine ⟨rfl, before, after, ?_⟩
+  by_cases nb : Broken H (headerQueries H u v)
+  · exact .inl nb
+  right
+  intro eq
+  have h := Keep.Header.from_state after rfl
+  have sums := (root_is nb before h.1 h.2.1 (eq.trans h.2.2)).2.2.2.2
+  have diff : (w64 (u.slot + 1)).toNat = (w64 u.slot).toNat :=
+    congrArg (fun d : Dg => d.b.toNat) sums
+  rw [w64_toNat fits, w64_toNat (by omega)] at diff
+  omega
+
+#assert_std_axioms next_slot Keep.both_headers Keep.Header.from_state Keep.Updated.skip header_only
 
 end SpanHistory.Joint
 end PanZk.Zkvm.SolanaSquared.Book
