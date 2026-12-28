@@ -35,7 +35,7 @@ use crate::named_goal::name_theorem;
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::verifier_machine::Descriptor;
 use crate::zolean::{
-    BusPortDir, HolographicEnv, ZoleanBusWitness, ZoleanWitness, digest48_to_words, expr_app_hash,
+    BusPortDir, HolographicEnv, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusWitness, ZoleanWitness, digest48_to_words, expr_app_hash,
     expr_const_hash, zklean_semvm_program,
 };
 use crate::zolean_export::{HolographicExportEnv, LeanExportFile, ZoleanDerivationCompiler};
@@ -98,10 +98,6 @@ mod id {
         ADMITS, MIGRATES, PARETO,
     ];
 }
-
-const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244; // "DRGLINK/"
-const DOM_DRGLINK_A1: u64 = DOM_DRGLINK_A ^ 1;
-const DOM_DRGLINK_B: u64 = 0x0000_3176_2F53_5542; // "BUS/v1\0\0"
 
 /// Load the emitted `solana_squared_agile.semstate` book.
 pub fn agile_book() -> &'static SemVmProgram {
@@ -347,6 +343,8 @@ impl ZoleanShardDag {
         opening: LastOpening,
         entropy: [u8; 32],
     ) -> Result<Self, StepError> {
+        // Reject disconnected cones before spending time proving any of them.
+        link_ports(witnesses.iter().map(|w| w.bus_ports.as_slice()))?;
         let mut shards = Vec::with_capacity(witnesses.len());
         for (i, wit) in witnesses.iter().enumerate() {
             let (exec, goal48) = wit.execute(env).map_err(|_| StepError::Refused)?;
@@ -582,59 +580,70 @@ fn put_holder_sig(heap: &mut Vec<u64>, w: &OneTimeWitness) -> u64 {
     put(heap, [w.nonce, salt, sig_ptr, ksib_ptr])
 }
 
-/// Place a `ZoleanShardDag` into `heap`, returning `dagHeadPtr = (shardsArr, nShards, expArr, 0)`.
-fn put_dag(heap: &mut Vec<u64>, desc: &Descriptor, dag: &ZoleanShardDag) -> Result<u64, StepError> {
-    if dag.shards.is_empty() {
+struct DagPorts {
+    shards: Vec<Vec<[u64; 16]>>,
+    exports: Vec<[u64; 8]>,
+}
+
+/// Match HolographicEnv.Shards.linked and TheoremDag::discharge_with.
+/// Each import sees the export table as it stood before this shard.
+/// This is a host check; a verifier of an external heap still needs its
+/// own evidence that the shard sequence is linked.
+fn link_ports<'a>(shards: impl ExactSizeIterator<Item = &'a [ZoleanBusWitness]>) -> Result<DagPorts, StepError> {
+    let count = shards.len();
+    if count == 0 {
         return Err(StepError::Shape("empty zolean shard DAG"));
     }
-    let mut exported: Vec<(u64, Root, u64, u64)> = Vec::new();
-    let mut exp_map: BTreeMap<(u64, Root, u64, u64), u64> = BTreeMap::new();
-    let mut shard_records: Vec<[u64; 8]> = Vec::with_capacity(dag.shards.len());
-
-    for shard in &dag.shards {
-        let base = desc.append_main_block(heap, &shard.proof.streams()?)?;
-        let mut port_ptrs = Vec::with_capacity(shard.ports.len());
-        for (slot, bp) in shard.ports.iter().enumerate() {
-            let is_import = bp.direction == BusPortDir::ImportHyp;
-            let dir_slot = ((slot as u64) << 1) | bp.direction.bit();
-            let s = bp.salt;
-            let w = bp.payload_words;
-            let sh = h([DOM_DRGLINK_A, DOM_DRGLINK_B, bp.schema, s[0]], [s[1], s[2], s[3], 6]);
-            let c = h(sh, w);
-            let ch = h(
-                [DOM_DRGLINK_A1, bp.schema, w[0] ^ s[0], w[1] ^ s[1]],
-                [w[2] ^ s[2], w[3] ^ s[3], c[0], c[1]],
-            );
-            let key = (bp.schema, c, ch[0], ch[1]);
-            let match_idx = if is_import {
-                *exp_map.get(&key).ok_or(StepError::Shape("unbacked zolean import port"))?
-            } else {
-                let idx = exported.len() as u64;
-                exported.push(key);
-                exp_map.entry(key).or_insert(idx);
-                0
+    let mut indices = BTreeMap::new();
+    let mut plan = DagPorts { shards: Vec::with_capacity(count), exports: Vec::new() };
+    for (i, ports) in shards.enumerate() {
+        let prior = plan.exports.len() as u64;
+        let mut rows = Vec::with_capacity(ports.len());
+        for (slot, bp) in ports.iter().enumerate() {
+            if bp.schema != ZOLEAN_PROP_BUS_SCHEMA {
+                return Err(StepError::Shape("expected a zolean proposition port"));
+            }
+            let key = bp.commit48();
+            let [a, b, c, d, e, f] = digest48_to_words(&key);
+            let index = match bp.direction {
+                BusPortDir::ImportHyp => *indices.get(&key).filter(|&&n| n < prior)
+                    .ok_or(StepError::Shape("unbacked zolean import port"))?,
+                BusPortDir::Export => {
+                    if indices.insert(key, plan.exports.len() as u64).is_some() {
+                        return Err(StepError::Shape("duplicate zolean export port"));
+                    }
+                    plan.exports.push([bp.schema, e, f, 0, a, b, c, d]);
+                    0
+                }
             };
-            let p_ptr = put(
-                heap,
-                [
-                    dir_slot, bp.schema, ch[0], ch[1],
-                    w[0], w[1], w[2], w[3],
-                    s[0], s[1], s[2], s[3],
-                    match_idx, 0, 0, 0,
-                ],
-            );
-            port_ptrs.push(p_ptr);
+            let [w, x, y, z] = bp.payload_words;
+            let [r, s, t, u] = bp.salt;
+            let tag = ((slot as u64) << 1) | bp.direction.bit();
+            rows.push([tag, bp.schema, e, f, w, x, y, z, r, s, t, u, index, 0, 0, 0]);
         }
+        if i + 1 < count && plan.exports.len() as u64 == prior {
+            return Err(StepError::Shape("non-final zolean shard has no export"));
+        }
+        plan.shards.push(rows);
+    }
+    Ok(plan)
+}
+
+/// Place a `ZoleanShardDag` into `heap`, returning `dagHeadPtr = (shardsArr, nShards, expArr, 0)`.
+fn put_dag(heap: &mut Vec<u64>, desc: &Descriptor, dag: &ZoleanShardDag) -> Result<u64, StepError> {
+    // Public fields allow callers to supply already proved shards.
+    let plan = link_ports(dag.shards.iter().map(|s| s.ports.as_slice()))?;
+    let mut shard_records: Vec<[u64; 8]> = Vec::with_capacity(dag.shards.len());
+    for (shard, rows) in dag.shards.iter().zip(plan.shards) {
+        let base = desc.append_main_block(heap, &shard.proof.streams()?)?;
+        let port_ptrs = rows.into_iter().map(|row| put(heap, row)).collect::<Vec<_>>();
         let port_arr = put(heap, port_ptrs.iter().flat_map(|&p| [0u64, p]));
         let gh = shard.goal_hash;
         shard_records.push([base, port_arr, shard.ports.len() as u64, 0, gh[0], gh[1], gh[2], gh[3]]);
     }
 
     let shards_arr = put(heap, shard_records.into_iter().flatten());
-    let exp_arr = put(
-        heap,
-        exported.into_iter().flat_map(|(sch, c, c4, c5)| [sch, c4, c5, 0, c[0], c[1], c[2], c[3]]),
-    );
+    let exp_arr = put(heap, plan.exports.into_iter().flatten());
     Ok(put(heap, [shards_arr, dag.shards.len() as u64, exp_arr, 0]))
 }
 
@@ -1551,6 +1560,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ports_link_only_to_previous_shards() {
+        let export = ZoleanBusWitness {
+            direction: BusPortDir::Export, schema: ZOLEAN_PROP_BUS_SCHEMA,
+            payload_words: [1, 2, 3, 4], salt: [5, 6, 7, 8],
+        };
+        let other = ZoleanBusWitness { salt: [9; 4], ..export.clone() };
+        let import = |p: &ZoleanBusWitness| ZoleanBusWitness { direction: BusPortDir::ImportHyp, ..p.clone() };
+        let plan = |xs: &[&[ZoleanBusWitness]]| link_ports(xs.iter().copied());
+        assert!(plan(&[]).is_err());
+        assert!(plan(&[&[]]).is_ok());
+        assert!(plan(&[&[], &[]]).is_err());
+        assert!(plan(&[&[export.clone(), import(&export)]]).is_err());
+        assert!(plan(&[&[export.clone(), export.clone()]]).is_err());
+        assert!(plan(&[&[export.clone()], &[export.clone()]]).is_err());
+        assert!(plan(&[&[export.clone()], &[import(&other)]]).is_err());
+        assert!(plan(&[&[ZoleanBusWitness { schema: 7, ..export.clone() }]]).is_err());
+        let linked = plan(&[&[export.clone()], &[other.clone(), import(&export)], &[import(&other), import(&other)]]).unwrap();
+        assert_eq!(linked.shards[1][1][12], 0);
+        assert_eq!(linked.shards[2][0][12], 1);
+        assert_eq!(linked.shards[2][1][12], 1);
+        let [a,b,c,d,e,f] = digest48_to_words(&other.commit48());
+        assert_eq!(linked.exports[1], [other.schema,e,f,0,a,b,c,d]);
+        assert_eq!(linked.shards[2][1], [3,other.schema,e,f,1,2,3,4,9,9,9,9,1,0,0,0]);
+    }
+
     /// Compile and execute every shard of the agile `.zolean` cones (`direct`, `tree`, `fold`,
     /// `migrate_same`, `pareto_a_b`, `pareto_b_a`, `migrate_a_b`, `migrate_b_a`) against
     /// `zklean_semvm_program()`, asserting all fit `zolean_shard_room()`.
@@ -1566,6 +1601,7 @@ mod tests {
         for target in ["direct", "tree", "fold", "migrate_same", "migrate_a_b", "migrate_b_a", "pareto_a_b", "pareto_b_a"] {
             let (env, wits) = compile_agile_shard_witnesses(&dir, target, &finder)
                 .unwrap_or_else(|e| panic!("compile {target}: {e}"));
+            link_ports(wits.iter().map(|w| w.bus_ports.as_slice())).unwrap_or_else(|e| panic!("link {target}: {e:?}"));
             for (i, wit) in wits.iter().enumerate() {
                 let (exec, _) = wit.execute(&env)
                     .unwrap_or_else(|e| panic!("execute {target}[{i}]: {e:?}"));
