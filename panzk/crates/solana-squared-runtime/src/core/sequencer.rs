@@ -5036,7 +5036,8 @@ impl Sequencer {
     /// Have L1 check the proof of what this producer settles next, while others settle what it waits for, from the batch `first` on. It settles nothing, nobody is paid for it, and the settlement that comes later is the same as
     /// without it, but for what it finds done.
     ///
-    /// Not where waiting batches settle together ([`idle`]). L1 comes to the next ones sooner then, before as many have come to go with them: in the simulator ten batches took 7 settlements in 49 s, and 5 in 44 s without this.
+    /// Not where waiting batches settle together ([`idle`]). L1 comes to the next ones sooner then, before as many have come to go with them. In the simulator, over eight sets of delays, a batch waited an eighth less, and a long
+    /// queue cost a seventh more: more settlements, with fewer in each.
     fn prepare(&mut self, c: &Common, first: u64) -> Result<Effects, String> {
         if self.roots.as_ref().is_none_or(|r| idle::Idle::direct(c, r.most()) > 1) {
             return Ok(vec![]);
