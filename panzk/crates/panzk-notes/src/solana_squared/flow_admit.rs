@@ -13,12 +13,16 @@
 
 #![forbid(unsafe_code)]
 
+// Also included by path in the wallet prover.
+#[path = "flow_admit/record.rs"]
+pub mod record;
+
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, Receivers, prove_slab_circuit, verify_slab_circuit_by};
 use zeroize::Zeroizing;
 
 use super::flow_curve::{
@@ -691,15 +695,20 @@ fn binding(st: &AdmitStatement, cm: &Hash, fee: &Hash, digest: &Hash, key: &Hash
     hash32(b"ssq/flow-admit/v2", &[&flow_admit_binding(&st.venue, cm, digest, ct), fee, key, market.as_flattened()])
 }
 
-/// Verify a [`FlowAdmissionProof`] against `(st, cm, epoch_key, ct)` without knowing any order plaintext.
-pub fn verify_flow_admission(
+/// The typed public statement shared by both admission receivers.
+#[derive(Clone, Copy)]
+struct Statement {
+    binding: Hash,
+    public: [u64; 12],
+}
+
+fn statement(
     st: &AdmitStatement,
     cm: &Hash,
     epoch_key: &FlowEpochKey,
     ct: &FlowOrderCiphertext,
     admit: &FlowAdmissionProof,
-    profile: BinZkProfile,
-) -> Result<(), String> {
+) -> Result<Statement, String> {
     st.check()?;
     if ct.venue_id != st.venue || ct.escrow_note_cm != *cm || *cm == [0; 32] {
         return Err("flow admission ciphertext header mismatch".into());
@@ -713,18 +722,57 @@ pub fn verify_flow_admission(
     let ct_dg = flow_ciphertext_digest(&ct.to_bytes());
     let binding = binding(st, cm, &admit.fee_cm, &admit.digest, &key_dg, &ct_dg);
     let public = public_words(cm, &admit.fee_cm, &admit.digest);
-    let cache = checked::key("flow-admission-v2", &[&binding, &[profile.id()], &admit.proof.to_bytes()]);
+    Ok(Statement { binding, public })
+}
+
+impl Statement {
+    fn circuit(&self, st: &AdmitStatement, key: &FlowEpochKey, ct: &FlowOrderCiphertext) -> Result<LoadedSlabCircuit, String> {
+        specialize(st, &derive_flow_admission_equations(key, ct, &self.binding)?)
+    }
+
+    fn verify(&self, st: &AdmitStatement, key: &FlowEpochKey, ct: &FlowOrderCiphertext,
+              admit: &FlowAdmissionProof, profile: BinZkProfile, by: Receivers) -> Result<(), String> {
+        let circuit = self.circuit(st, key, ct)?;
+        verify_slab_circuit_by(&circuit, &self.public, &self.binding, profile, Destination::Chain, &admit.proof, by)
+            .map_err(|e| format!("flow order admission: {e:?}"))
+    }
+}
+
+/// Verify a [`FlowAdmissionProof`] against `(st, cm, epoch_key, ct)` without knowing any order plaintext.
+pub fn verify_flow_admission(
+    st: &AdmitStatement,
+    cm: &Hash,
+    epoch_key: &FlowEpochKey,
+    ct: &FlowOrderCiphertext,
+    admit: &FlowAdmissionProof,
+    profile: BinZkProfile,
+) -> Result<(), String> {
+    let stmt = statement(st, cm, epoch_key, ct, admit)?;
+    let cache = checked::key("flow-admission-v2", &[&stmt.binding, &[profile.id()], &admit.proof.to_bytes()]);
     let st = *st;
     let check = move |key: &FlowEpochKey, ct: &FlowOrderCiphertext, proof: &FlowAdmissionProof| {
-        let eqs = derive_flow_admission_equations(key, ct, &binding)?;
-        let circuit = specialize(&st, &eqs)?;
-        verify_slab_circuit(&circuit, &public, &binding, profile, Destination::Chain, &proof.proof)
-            .map_err(|e| format!("flow order admission: {e:?}"))
+        stmt.verify(&st, key, ct, proof, profile, Receivers::Rust)
     };
     checked::once(cache, || check(epoch_key, ct, admit), || {
         let (key, ct, admit) = (epoch_key.clone(), ct.clone(), admit.clone());
         Box::new(move || check(&key, &ct, &admit))
     })
+}
+
+/// Synchronously replay the public Chain proof with the compiled Lean flat
+/// receivers, including all SLBC4 multiplier runs. Never defer this check,
+/// reuse a native verdict or fall back to a different receiver. The host
+/// still supplies the arena and checks the bound PCS opening. This does
+/// not register a recursive child or authorize a settlement.
+pub fn verify_flow_admission_compiled(
+    st: &AdmitStatement,
+    cm: &Hash,
+    epoch_key: &FlowEpochKey,
+    ct: &FlowOrderCiphertext,
+    admit: &FlowAdmissionProof,
+    profile: BinZkProfile,
+) -> Result<(), String> {
+    statement(st, cm, epoch_key, ct, admit)?.verify(st, epoch_key, ct, admit, profile, Receivers::Lean)
 }
 
 #[cfg(test)]
@@ -926,8 +974,38 @@ mod tests {
         verify_flow_admission(&st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).unwrap();
 
         println!("flow admission Everyday80, {} bytes, prove {proving:?}, decode and verify {:?}", wire.len(), started.elapsed());
+        // Use the same serialized proof as the native path. Its two prime
+        // systems cannot be handed to the word-and-wiring-only machine.
+        let compiled = |p: &FlowAdmissionProof| {
+            verify_flow_admission_compiled(&st, &cm, &key, &ct, p, BinZkProfile::Everyday80)
+        };
+        compiled(&decoded).unwrap();
+        assert_eq!(decoded.to_bytes(), wire);
+        let stmt = statement(&st, &cm, &key, &ct, &decoded).unwrap();
+        let circuit = stmt.circuit(&st, &key, &ct).unwrap();
+        let shapes = circuit.mul_shapes();
+        let total = shapes.iter().map(|(_, n)| n).sum::<usize>();
+        let (_, _, mul, _, _) = circuit.mosaic_cost_counts();
+        assert_eq!((mul, total - mul), (4, 28));
+        println!("admission: {mul} word products, {} sums, {} shapes, {} multiplier proofs",
+            total - mul, shapes.len(), decoded.proof.mul_proofs.len());
+        record::check_fixture(&st, &cm, &key, &ct, &decoded, &circuit);
+        assert!(matches!(
+            dsig_slab::slab_circuit::machine::record320(&circuit, &stmt.public, &stmt.binding, &decoded.proof),
+            Err(dsig_slab::slab_circuit::SlabCircuitError::Unsupported(
+                "the hiding machine child requires word rows and public wiring only"))
+        ));
+        let mut missing = decoded.clone();
+        missing.proof.mul_proofs.pop().unwrap();
+        assert!(compiled(&missing).is_err());
+        assert!(verify_flow_admission_compiled(&st, &cm, &key, &ct, &decoded, BinZkProfile::Standard128).is_err());
+        let mut other = key.clone();
+        other.matrix_seed[0] ^= 1;
+        assert!(verify_flow_admission_compiled(&st, &cm, &other, &ct, &decoded, BinZkProfile::Everyday80).is_err());
+
         let mut changed = decoded.clone();
         changed.digest[0] ^= 1;
+        assert!(compiled(&changed).is_err());
         assert!(verify_flow_admission(&st, &cm, &key, &ct, &changed, BinZkProfile::Everyday80).is_err());
 
         let mut shifted = ct.clone();
@@ -937,6 +1015,7 @@ mod tests {
 
         let mut changed = decoded.clone();
         changed.fee_cm[0] ^= 1;
+        assert!(compiled(&changed).is_err());
         assert!(verify_flow_admission(&st, &cm, &key, &ct, &changed, BinZkProfile::Everyday80).is_err());
 
         // Poisoned ciphertext must fail verification.
@@ -944,6 +1023,7 @@ mod tests {
         bad_ct_bytes[80] ^= 0x01;
         let bad_ct = FlowOrderCiphertext::from_bytes(&bad_ct_bytes).unwrap();
         assert!(verify_flow_admission(&st, &cm, &key, &bad_ct, &decoded, BinZkProfile::Everyday80).is_err());
+        assert!(verify_flow_admission_compiled(&st, &cm, &key, &bad_ct, &decoded, BinZkProfile::Everyday80).is_err());
 
         // Different escrow commitment must fail verification.
         let mut bad_cm = cm;
@@ -957,5 +1037,6 @@ mod tests {
         }
         let bad_st = AdmitStatement { ladder: FlowLadder { base: LADDER.base + 1, ..LADDER }, ..st };
         assert!(verify_flow_admission(&bad_st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).is_err());
+        assert!(verify_flow_admission_compiled(&bad_st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).is_err());
     }
 }

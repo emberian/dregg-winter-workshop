@@ -164,6 +164,7 @@ use crate::slab::{OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier
 use crate::zk::{ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier, replay_table};
 
 pub mod machine;
+pub mod recording;
 
 const SLBC_MAGIC: &[u8; 4] = b"SLBC";
 const SLBC_V1: usize = 1;
@@ -3121,7 +3122,7 @@ pub fn verify_slab_circuit(
     dest: Destination,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full, None)
 }
 
 /// [`verify_slab_circuit`] with its sequence, receivers, product checks, claim batch and bank fold
@@ -3137,7 +3138,7 @@ pub fn verify_slab_circuit_by(
     proof: &SlabCircuitProof,
     receivers: Receivers,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, receivers, FiberWire::Full)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, receivers, FiberWire::Full, None)
 }
 
 /// [`verify_slab_circuit`] by the receivers compiled from Lean wherever they take the plan, and by the
@@ -3168,7 +3169,7 @@ pub fn verify_slab_circuit_at<E: MulField>(
     dest: Destination,
     proof: &SlabCircuitProof<E>,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, FiberWire::Full, None)
 }
 
 /// Verify using the caller's configured fiber encoding. No negotiation
@@ -3183,7 +3184,7 @@ pub fn verify_slab_circuit_encoded<E: MulField>(
     proof: &SlabCircuitProof<E>,
     wire: FiberWire,
 ) -> Result<(), SlabCircuitError> {
-    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, wire)
+    verify_slab_circuit_receivers(circuit, pub_io, context, profile, dest, proof, Receivers::Rust, wire, None)
 }
 
 /// [`verify_slab_circuit`] over the field `E`, by `receivers`. The sequence up to the opening is
@@ -3200,6 +3201,7 @@ fn verify_slab_circuit_receivers<E: MulField>(
     proof: &SlabCircuitProof<E>,
     receivers: Receivers,
     wire: FiberWire,
+    recording: Option<&mut recording::Flat<E>>,
 ) -> Result<(), SlabCircuitError> {
     // `DSIG_SLAB_TRACE=1`: the wall time of each stage, by name `verify: <stage>`.
     let mut laps = crate::slab::PhaseTimer::start();
@@ -3220,7 +3222,7 @@ fn verify_slab_circuit_receivers<E: MulField>(
     }
     let runs = hiding_runs(&plan, proof)?;
     laps.lap("verify: plan");
-    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers)?;
+    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers, recording)?;
     laps.lap("verify: sequence and opening");
     Ok(())
 }
@@ -3293,6 +3295,7 @@ fn verify_hiding_flat<'p, E: MulField>(
     dest: Destination,
     mut runs: Vec<FlatRun<'p, Recorder<'p, E>, E>>,
     receivers: Receivers,
+    mut recording: Option<&mut recording::Flat<E>>,
 ) -> Result<(), SlabCircuitError> {
     use dsig_binfield::zk_masks::MaskLayout;
     let ZkSlabOpening::Uniform(o) = opening;
@@ -3330,12 +3333,21 @@ fn verify_hiding_flat<'p, E: MulField>(
     }
     let (words, sent) = crate::claim_batch::flat_batch(&reserved, claims, &o.batch).map_err(|_| SlabCircuitError::Slab(ZkSlabError::Batch))?;
     let ending = crate::flat_lean::Ending::Hiding { words, sent, base: batch_layout.offsets[0], slots: num_masks };
+    if let Some(flat) = recording.as_deref_mut() {
+        flat.capture(&binding, &runs, &ending);
+    }
     let (mut t, verdict) = crate::flat_lean::verify_hiding(&binding, runs, ending, receivers).ok_or(SlabCircuitError::Refused)?;
+    if let Some(flat) = recording {
+        flat.opening = dsig_field::duplex::duplex_tap_cursor();
+    }
     let reduced = verdict.reduced.ok_or(SlabCircuitError::Refused)?;
     let word_claim = verdict.bank.map(|q| crate::zk::bank_word_claim(&reserved, q));
     // The opening's parameters and root are among the binding words the compiled sequence
     // absorbed; `bind_with` on a scratch transcript only makes the token that says so.
-    let bound = dsig_binfield::pcs::BoundStatement::bind_with(&plan.params, &o.commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {});
+    // Keep this second duplex out of recordings of the verifier's transcript.
+    let bound = dsig_field::duplex::without_duplex_tap(|| {
+        dsig_binfield::pcs::BoundStatement::bind_with(&plan.params, &o.commitment, &mut BinTranscript::new(b""), b"", b"", |_| {}, |_| {})
+    });
     plan.verify_bound_encoded(&bound, &o.commitment, &[reduced], word_claim.as_ref(), &o.pcs, dsig_binfield::pcs::FiberWire::Full, &mut t)
         .map_err(|e| SlabCircuitError::Slab(ZkSlabError::Pcs(e)))
 }
@@ -4495,7 +4507,7 @@ pub fn verify_slab_circuit_batch(
         runs.push(hidden_run(co, layout, x, |x| co.flat_run(layout, x)).map_err(SlabCircuitError::Arx)?);
     }
     runs.push(hidden_run(&plan.wiring, layout, &proof.wiring_proof, |x| plan.wiring.flat_run(false, layout, x)).map_err(SlabCircuitError::Wiring)?);
-    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, BATCH_TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)
+    verify_hiding_flat(layout, &plan.shapes(), &proof.opening, BATCH_TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust, None)
 }
 
 /// The Rust sequence of a batch whose members have lookups: the coprocessors' verifiers in order
@@ -5391,7 +5403,7 @@ mod tests {
         let flat = |f: &dyn Fn(&mut Vec<crate::flat_lean::FlatRun<'_, crate::hidden::Recorder<'_>>>)| {
             let mut runs = hiding_runs(&plan, &proof).unwrap();
             f(&mut runs);
-            verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust)
+            verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, Receivers::Rust, None)
         };
         assert_eq!(flat(&|_| {}), Ok(()));
         assert!(matches!(flat(&|r| r[0].claims[0].j += 1), Err(SlabCircuitError::Slab(ZkSlabError::Pcs(_)))), "the opening fails on another carried value");
@@ -6505,7 +6517,7 @@ mod tests {
                 let statement = c.statement_bytes(io, ctx);
                 let by = |receivers| {
                     let runs = hiding_runs(&plan, proof)?;
-                    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers)
+                    verify_hiding_flat(&plan.layout, &plan.shapes(), &proof.opening, TRANSCRIPT_TAG, &statement, profile, dest, runs, receivers, None)
                 };
                 let rust = by(Receivers::Rust);
                 assert_eq!(rust, by(Receivers::Lean), "case {k}: {what}");
