@@ -179,10 +179,10 @@ fn prove(vm: &'static SemVmProgram, x: SemExecution) -> (LastWireProof, Descript
     let elapsed = start.elapsed();
     proof.verify().unwrap();
     eprintln!("joined proof={} bytes proved={elapsed:?} verified={:?}", proof.proof.to_bytes().len(), start.elapsed() - elapsed);
-    let desc = Descriptor::from_bytes(include_bytes!(
-        "../../panzk-zkvm/artifacts/sem_vm/verifier/sbpf-evidence-pair/verifier.desc"
-    )).unwrap();
     let vdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/verifier");
+    // Only this rehearsal reads the descriptor. Compiling the ledger
+    // and its tests must not start a recursive proof recording.
+    let desc = descriptor(&vdir, "sbpf-evidence-pair").unwrap();
     let verifier = SemVmProgram::from_lean_book_bytes(&fs::read(vdir.join("verifier.sembook")).unwrap()).unwrap();
     let heap = desc.main_block(&proof.streams().unwrap()).unwrap();
     let observed = verifier.execute(0, 0, 0, 1 << 40, ZERO, heap).unwrap();
