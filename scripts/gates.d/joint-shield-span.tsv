@@ -1,0 +1,1 @@
+joint-shield-span	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::shield_span::registered_shield_settles_the_same_closed_child	heavy	GATE_GB=48 DSIG_PIN=0 DSIG_THREADS=8 RAYON_NUM_THREADS=8 RUST_MIN_STACK=67108864	--ignored --exact --nocapture --test-threads=1

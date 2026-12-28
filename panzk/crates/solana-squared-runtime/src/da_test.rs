@@ -388,6 +388,22 @@ fn frozen_span_reader_stops_at_the_certified_state() {
     assert!(unsigned.contains("batch 4: no stake-certified header"), "{unsigned}");
 }
 
+#[path = "da_shield_span.rs"]
+mod shield_span;
+
+// Independently stage the records from the live ledger while the
+// history checker derives its digest by replay. V3 itself still pays
+// by its existing proof. These table bytes are local to the test.
+fn snapshot(table: &dsig_solana_wire::kept::Kept) -> Vec<u8> {
+    use dsig_solana_wire::kept;
+    let rows = table.accounts.records();
+    assert!(rows.len() <= kept::CELLS as usize);
+    let mut bytes = vec![0; kept::HEAD];
+    kept::Head { used: rows.len() as u64, loaded: 1, blocks: table.blocks, ..kept::Head::new(0) }.write(&mut bytes);
+    bytes.extend(rows.iter().flat_map(kept::record_bytes));
+    bytes
+}
+
 /// Compare a local retained table and surviving coded rows after two
 /// settlements (one header, then eight). Neither reader gets the node
 /// or its ledger. Pay the matching opening exactly once.
@@ -407,18 +423,6 @@ fn frozen_custody_span_from_certified_stripes() {
 
     let owner = Keypair::new_from_array([11; 32]);
     let address = owner.pubkey().to_bytes();
-    // Independently stage the records from the live ledger while the
-    // history checker derives its digest by replay. V3 itself still pays
-    // by its existing proof. These table bytes are local to the test.
-    fn snapshot(table: &Kept) -> Vec<u8> {
-        let rows = table.accounts.records();
-        assert!(rows.len() <= kept::CELLS as usize);
-        let mut bytes = vec![0; kept::HEAD];
-        kept::Head { used: rows.len() as u64, loaded: 1, blocks: table.blocks, ..kept::Head::new(0) }.write(&mut bytes);
-        bytes.extend(rows.iter().flat_map(kept::record_bytes));
-        bytes
-    }
-
     let (m, l, replies, mut table_bytes) = {
         let dir = tempfile::tempdir().unwrap();
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));

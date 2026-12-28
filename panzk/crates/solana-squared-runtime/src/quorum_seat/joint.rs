@@ -77,6 +77,18 @@ impl History {
         self.append(&batch.header, &batch.data)
     }
 
+    /// Replay an isolated Step batch whose claims will be checked by the
+    /// closing prover. No production admission path accepts this fixture.
+    #[cfg(test)]
+    pub(crate) fn push_step(
+        &mut self, h: &Header, batch: &panzk_zkvm::solana_squared::step::Batch,
+    ) -> Result<(), String> {
+        if batch.instance() != &self.context.step || h.post_state != batch.ledger().commitment() {
+            return Err("wrong step instance or post-state".into());
+        }
+        self.append(h, &batch.published())
+    }
+
     fn append(&mut self, h: &Header, data: &[u8]) -> Result<(), String> {
         let c = self.context;
         let at = self.end;

@@ -317,7 +317,15 @@ pub fn settlement(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, 
 }
 
 pub(crate) fn settlement_for(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, l1: &L1VaultSnapshot, public: &PublicPart) -> Result<Option<Settlement>, String> {
-    let h = &a.header;
+    settlement_at(quorum, shares, inst, &a.header, a.inbox, &a.exits, l1, public)
+}
+
+/// Compute the same signing word from a checked physical publication
+/// before it is grouped with adjacent batches. This does not sign it.
+pub(crate) fn settlement_at(
+    quorum: &Quorum, shares: &Shares, inst: &Root, h: &dsig_solana_wire::bridge_vault::Header,
+    inbox: u64, exits: &[panzk_zkvm::solana_squared::evidence::Exit], l1: &L1VaultSnapshot, public: &PublicPart,
+) -> Result<Option<Settlement>, String> {
     if l1.seq > h.seq {
         return Ok(None);
     }
@@ -325,11 +333,11 @@ pub(crate) fn settlement_for(quorum: &Quorum, shares: &Shares, inst: &Root, a: &
         return Err(format!("batch {} is not signed for the vault: the last batch of an epoch hands it over to the next keys, and no other does", h.seq));
     }
     let taken = || l1.pending_deposits.iter().filter(|d| d.index < h.inbox);
-    let consumed_inbox_chain = match h.inbox.checked_sub(1).filter(|_| h.inbox > a.inbox) {
+    let consumed_inbox_chain = match h.inbox.checked_sub(1).filter(|_| h.inbox > inbox) {
         None => [0; 32],
         Some(last) => taken().find(|d| d.index == last).map(|d| d.chain).filter(|c| *c != [0; 32]).ok_or_else(|| format!("this node does not see entry {last} of the inbox"))?,
     };
-    let exits = clean::leaves(&a.exits)?;
+    let exits = clean::leaves(exits)?;
     let first = |s: &[u8]| s.first_chunk::<32>().copied().ok_or("a state");
     let statement = SettleStatementV3 {
         instance_id: h.instance,

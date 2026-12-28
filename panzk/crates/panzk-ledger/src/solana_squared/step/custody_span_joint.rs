@@ -460,6 +460,17 @@ fn extend(heap: &mut Vec<u64>, entries: &[Entry], section: &[u8], post: &Ledger,
     Ok(())
 }
 
+/// The Step statement actually proved and consumed by closing, the closed
+/// span, and the result of running the joint caller on that span. The two
+/// statements can be compared without executing Step a second time.
+pub struct ClaimedRun {
+    pub step_key: usize,
+    pub step: SemVmStatement,
+    pub span: CustodySpan,
+    pub exec: SemExecution,
+    pub plan: Plan,
+}
+
 /// Private candidate program loaded by digest. There is no default program
 /// lookup and no route from this object to a registered prover.
 pub struct JointBook {
@@ -506,7 +517,7 @@ impl JointBook {
         room: &str,
         shown: &[Shown<'_>],
         entropy: [Hash; 2],
-    ) -> Result<(SemExecution, Plan, CustodySpan), String> {
+    ) -> Result<ClaimedRun, String> {
         let c = request.check_history()?;
         let tape = &c.tape;
         check_shown(&tape.claims, shown)?;
@@ -518,6 +529,9 @@ impl JointBook {
         let closed = closing_book()
             .prove_child(&tape.inst, keys, &batch, shown, entropy[1])
             .map_err(|e| format!("joint closing: {e:?}"))?;
+        let step_key = batch.key;
+        let step = batch.proof.statement;
+        drop(batch.proof.proof);
         let mut statement = expected(tape, &[], closed.statement());
         statement.entry_region = 9; // ClosingBook, as in fold::Child::read
         statement.args.extend(keys.digest());
@@ -525,7 +539,7 @@ impl JointBook {
 
         let (span, arena) = self.span(keys, request, &c, closed)?;
         let (exec, plan) = self.finish(c, table, arena)?;
-        Ok((exec, plan, span))
+        Ok(ClaimedRun { step_key, step, span, exec, plan })
     }
 
     fn finish(&self, c: Checked<'_>, table: Kept, arena: Vec<u64>) -> Result<(SemExecution, Plan), String> {
