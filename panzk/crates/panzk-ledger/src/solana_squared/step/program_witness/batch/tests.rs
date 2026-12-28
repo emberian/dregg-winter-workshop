@@ -117,6 +117,13 @@ fn assign_names_its_target_only_in_data_and_only_once() {
     assert_eq!(ws[0].key, target);
     let got = check(&base, &tape, &proofs, &ws).unwrap();
     assert!(got.chain().is_deployed_here(&bytes(&target)));
+    for (proof, claim) in proofs.iter().zip(&tape.claims) {
+        let Proof::Solana(p) = proof else { unreachable!() };
+        assert!(PostedRun::reexecute(&base, &p.message, &p.before, &p.aside).is_err());
+        let run = PostedRun::reexecute(got.chain(), &p.message, &p.before, &p.aside).unwrap();
+        assert_eq!(run.after()[0].owner, bytes(&target));
+        assert_eq!(&run.claim(seed.ledger().slot), claim);
+    }
     assert!(check(&base, &tape, &proofs, &[]).is_err());
     assert!(collect(&base, seed.ledger(), &tape, &proofs, |_| None).is_err());
     assert!(check(&live, &tape, &proofs, &ws).is_err());
