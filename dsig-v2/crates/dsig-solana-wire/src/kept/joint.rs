@@ -11,6 +11,8 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+pub mod cuts;
+
 /// Tag, 32 unchanged V3 words, 39 context words, four records digest words.
 pub const INPUT: usize = 608;
 pub const CONTEXT: usize = 312;
