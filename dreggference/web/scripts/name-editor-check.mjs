@@ -39,7 +39,7 @@ test("name management reads only on demand, checks again before signing and refr
     const root = document.querySelector("main"), passed = [], reads = [], writes = [];
     const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     const check = (why, ok) => { if (!ok) throw Error(why + " " + root.innerText.slice(-700)); passed.push(why); };
-    const button = label => [...root.querySelectorAll("button")].find(b => b.innerText === label);
+    const button = label => [...root.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") ?? b.innerText) === label);
     const click = async label => {
       const b = button(label);
       if (!b || b.disabled) throw Error("Unavailable: " + label + " " + root.innerText.slice(-600));
@@ -95,7 +95,7 @@ test("name management reads only on demand, checks again before signing and refr
     owner = "ff".repeat(32);
     await click("Remove");
     check("new owner with the same sequence blocks signing", reads.length === 5 && writes.length === 2 &&
-      root.innerText.includes("no longer matches"));
+      root.innerText.includes("no longer matches") && !button("Remove"));
     owner = pin;
     await click("Manage @" + path);
     check("a scoped name has its own editor", reads.at(-1) === "@" + path && button("Remove"));
@@ -114,10 +114,15 @@ test("name management reads only on demand, checks again before signing and refr
       onQuote = () => { change(); changed = true; };
       await click("Remove");
       onQuote = undefined;
-      check("a changed " + why + " during review stops the write", changed && writes.length === 3 && reads.length === before + 1 && reads.at(-1) === "@alice");
+      check("review stops after a change involving the " + why, changed && writes.length === 3 && !button("Remove") &&
+        reads.length === before + 1 && reads.at(-1) === "@alice");
       if (button("Close @alice")) await click("Close @alice");
       await click("Manage @alice");
     }
+    const before = reads.length;
+    update({ ...view(), names: [] }); await tick();
+    update({ ...view(), names: ["alice"] }); await tick();
+    check("a removed selection stays closed when the wallet list returns", reads.length === before && button("Manage @alice") && !button("Remove"));
     dispose();
     return passed;
   });

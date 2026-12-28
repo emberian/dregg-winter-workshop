@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names: looking somebody up, paying them by theirs, taking one, and what the user calls people. Who a name is of is looked up in this page against the certified ledger.
-import { For, type JSX, Match, Show, Switch, createResource, createSignal, onCleanup, onMount } from "solid-js";
+import { For, type JSX, Match, Show, Switch, createEffect, createResource, createSignal, onCleanup, onMount } from "solid-js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
@@ -86,6 +86,10 @@ export function YourName(p: { chain: Chain; session: Session }) {
   // A record editor opens a fresh private directory query. Listing saved
   // names or refreshing a payment receipt should never open one.
   const [editing, edit] = createSignal<string>();
+  createEffect(() => {
+    const name = editing();
+    if (name && !names().includes(name)) edit(undefined);
+  });
   const [direct, setDirect] = createSignal<string>();
   const check = doing(async () => {
     const id = direct(), l = session.ledger();
@@ -224,12 +228,17 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const alreadyPending = () => bare() && pending().some(e => e.name === name().trim().replace(/^@/, "").toLowerCase());
   const payment = (name: string) => session.view()?.activity.find(e => e.name === name && e.lease && e.status === "done" && e.seq && e.moved);
   return <><Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
-    <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Private payments to it are notes of this wallet</small>
-      <Show when={payment(n)}>{e => <p class="fine">Lease payment of {sol(-BigInt(e().moved!))} in batch {e().seq}.</p>}</Show>
-      <button type="button" aria-expanded={editing() === n} onClick={() => edit(editing() === n ? undefined : n)}>
-        {editing() === n ? "Close" : "Manage"} @{n}
-      </button>
-    </div></li>}</For></ul></Show>
+    <Show when={names().length}>
+      <p class="fine">These names are saved in this wallet. Choose Manage to check the current record privately.</p>
+      <ul class="rows activity"><For each={names()}>{n => <li>
+        <div>
+          <strong style={{ "white-space": "normal", "overflow-wrap": "anywhere" }}>@{n}</strong>
+          <Show when={payment(n)}>{e => <p class="fine">Lease payment of {sol(-BigInt(e().moved!))} in batch {e().seq}.</p>}</Show>
+        </div>
+        <button type="button" aria-expanded={editing() === n} aria-label={(editing() === n ? "Close @" : "Manage @") + n}
+          onClick={() => edit(editing() === n ? undefined : n)}>{editing() === n ? "Close" : "Manage"}</button>
+      </li>}</For></ul>
+    </Show>
     <For each={pending()}>{e => <div class="form">
       <p role="status" class="outcome" data-is="unconfirmed">{e.detail}</p>
       <button type="button" disabled={busy()} onClick={() => { setDirect(e.id); void check.start(); }}>

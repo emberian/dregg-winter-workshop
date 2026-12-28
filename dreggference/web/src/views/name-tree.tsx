@@ -64,7 +64,8 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
       throw new Error("The directory record no longer matches this wallet.");
     return { place, batch: receipt.batch };
   };
-  const [got, { refetch }] = createResource(read);
+  const [got, { refetch, mutate }] = createResource(read);
+  const [reviewError, setReviewError] = createSignal<string>();
   const slots = () => got.error || got.loading ? undefined : got()?.place.slots;
   const [segment, setSegment] = createSignal(""), [child, setChild] = createSignal(""), [allowed, setAllowed] = createSignal<Right[]>(["pay", "chain", "agent"]);
   const [agent, setAgent] = createSignal(""), [progress, setProgress] = createSignal("");
@@ -72,6 +73,7 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   const write = async (change: (now: Written[]) => Written[]) => {
     if (progress() || got.loading || got.error || !got()) throw new Error("Wait for the record to finish loading.");
     const prior = got()!.place;
+    let reviewed = false;
     setProgress("Checking the record…");
     try {
       const { place, batch } = await read();
@@ -81,12 +83,17 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
       const slots = change(keeps(place)), q = scoped ? undefined : await ledger.wallet.directoryQuote?.();
       if (!scoped && !q) throw new Error("Open the embedded wallet to change a handle’s record.");
       current(batch);
+      reviewed = true;
       setProgress("Waiting for a batch…");
       await session.act(l => l.takeName(scoped ? name.slice(65) : name, {
         mode: scoped ? "scoped_public" : "global_handle", slots, recordSeq: BigInt(place.sequence) + 1n, expiry: place.expiry,
         ...(q ? { evaluation: { automatic: true as const, committee: q.committee } } : {}),
       }));
       if (active) void refetch();
+    } catch (error) {
+      // A failed review leaves no editable copy of the old owner's record.
+      if (active && !reviewed) { mutate(undefined); setReviewError(said(error)); }
+      throw error;
     } finally { setProgress(""); }
   };
   const mount = doing(async () => {
@@ -109,6 +116,7 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   const mounts = () => (slots() ?? []).filter(s => s.slot === "mount"), has = (k: Slot["slot"]) => slots()?.some(s => s.slot === k);
   return <Panel title={"Names under @" + p.name} note="You decide who has a name under yours, without asking anybody. Taking one out ends every name below it.">
     <Show when={got.loading}><p role="status">Checking the directory for @{name}…</p></Show>
+    <Show when={reviewError()}><p class="outcome" data-is="failed" role="alert">{reviewError()}</p></Show>
     <Show when={got.error}><p class="outcome" data-is="failed" role="alert">{said(got.error)} <button type="button" class="text" onClick={() => void refetch()}>Try again</button></p></Show>
     <Show when={slots()}>
       <Show when={mounts().length} fallback={<p class="empty">Nobody has a name under this one.</p>}><ul class="rows"><For each={mounts()}>{m => {
