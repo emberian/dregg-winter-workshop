@@ -42,7 +42,8 @@ const until = async (what, f, within = T) => { for (const end = Date.now() + wit
 let SITE = env.DEMO_SITE?.replace(/\/+$/, ""), NODE = env.DEMO_NODE?.replace(/\/+$/, ""), browser, net, server, down;
 /** What the node says. While it takes in the batch that L1 has just settled it says to ask again, and a look that got no answer is made again as the page makes it. */
 const ask = async (path, at = NODE) => { for (let asks = 1; ; asks++) { let v; try { v = await (await fetch(at + path, { cache: "no-store" })).json(); } catch (e) { if (asks === 20) throw e; await sleep(500); continue; } if (!v.error) return v.ok; if (asks === 20 || !/ask again/.test(v.error)) throw new Error(path + ": " + v.error); await sleep(500); } };
-const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+const solAmount = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "");
+const sol = n => solAmount(n) + " SOL";
 const lamportsOnSolana = async address => (await (await fetch(net.rpc, { method: "POST", headers: { "content-type": "application/json" },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: [address, { commitment: "confirmed" }] }) })).json()).result.value;
 
@@ -399,21 +400,33 @@ row("link: SOL sent by a link, taken by a browser that has nothing, seen on its 
   assert.deepEqual((await b.page.evaluate(() => window.__titles)).filter(h => /empty|Nothing|cannot/.test(h)), [], "a link that holds SOL is never called empty on the way");
   await b.go("you");
   await until("receiver holds the link amount", () => b.holds(5_000_000n));
+  const sent = 2_000_000n;
+  await withdrawToSolana(t, b, sent);
+  await b.go("you");
+  await until("receiver keeps the rest after the withdrawal and fee", () => b.holds(5_000_000n - sent - 5_000n));
   await a.end(); await b.end();
 });
 
-row("withdraw: SOL from the public account to an address on Solana", async (t, visitor) => {
-  const v = await visitor("owner"), { page } = v;
-  await v.account();
-  const { solana } = await v.addresses(), had = await lamportsOnSolana(solana);
+async function withdrawToSolana(t, v, amount) {
+  const { page } = v, { solana } = await v.addresses(), had = BigInt(await lamportsOnSolana(solana));
   await v.go("you/pay");
   await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
-  const amount = 10_000_000n;
-  await page.getByLabel("Amount").first().fill("0.01");
+  await page.getByLabel("Amount").first().fill(solAmount(amount));
   await page.getByLabel("Solana address").first().fill(solana);
   await page.locator("main .go button", { hasText: "Withdraw" }).first().click();
-  await until("Solana has what was withdrawn", async () => { await v.noFailure(); return BigInt(await lamportsOnSolana(solana) - had) === amount; });
+  const paid = await until("Solana has what was withdrawn", async () => {
+    await v.noFailure();
+    const now = BigInt(await lamportsOnSolana(solana));
+    return now - had === amount && now;
+  });
   await v.settled("Sent to Solana");
+  t.diagnostic(`${v.who} withdrew ${paid - had} lamports to ${solana} on Solana (${had} to ${paid})`);
+}
+
+row("withdraw: SOL from the public account to an address on Solana", async (t, visitor) => {
+  const v = await visitor("owner");
+  await v.account();
+  await withdrawToSolana(t, v, 10_000_000n);
   await v.end();
 });
 
