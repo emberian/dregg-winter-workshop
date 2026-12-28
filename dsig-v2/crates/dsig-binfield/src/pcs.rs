@@ -1476,7 +1476,7 @@ pub struct BinProverState {
     /// A longer code's parts ([`PartEncoder`]), up to [`KEPT_CODE_BITS`]; a code past them is not
     /// kept ([`BinProverState::fibers`] evaluates the fibers it is asked for).
     code_parts: Vec<Buf<GF2_64>>,
-    /// Complete on the CPU except for streamed path commitments, where the
+    /// Complete on the CPU except for streamed commitments, where the
     /// leaf count encodes the retained height. A device owns its own tree.
     tree0: Option<BinMerkleTree>,
     accel: Option<AccelStateHandle>,
@@ -1534,7 +1534,11 @@ impl BinProverState {
             return TreeOpening { base_fibers: o.base_fibers, ext_fibers: Vec::new(), siblings: o.siblings };
         }
         let tree = self.tree0.as_ref().expect("CPU tree0 present");
-        debug_assert_eq!(tree.num_leaves(), 1 << self.params.stage_leaf_bits()[0], "merged openings require the whole tree");
+        let height = self.params.word_vars + self.params.log_inv_rate - self.params.fold_schedule[0];
+        if tree.num_leaves() < 1 << height {
+            return streamed::merged::opening(self, tree, queries);
+        }
+        debug_assert_eq!(tree.num_leaves(), 1 << height, "full stage-zero tree");
         TreeOpening { base_fibers: self.fibers(queries), ext_fibers: Vec::new(), siblings: tree.open(queries) }
     }
 

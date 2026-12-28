@@ -1,30 +1,38 @@
-//! A canopy-path commitment for a table the caller can pack again.
+//! A streamed commitment for a table the caller can pack again.
 //!
 //! Keep the tree from height 6 up. Each group of 64 leaves is itself a
-//! contiguous additive FFT domain, so one evaluation per query recovers
+//! contiguous additive FFT domain, so one evaluation per group recovers
 //! both the requested fiber and every sibling below the retained tree.
 //! The hash addresses always refer to the whole original tree.
 
 use super::*;
-use dsig_field::keccak::hash_addressed_nodes_batch;
+
+#[path = "streamed_merged.rs"]
+pub(super) mod merged;
 
 const OMIT: usize = 6;
 const PART_BITS: usize = 23;
+
+// Large tiled CPU proofs can reconstruct the bottom six levels from
+// coefficients. The L1 root has 2^24 leaves: retain 24 MiB of digests
+// instead of 1,536 MiB. Smaller codes and device states stay resident.
+fn can_stream(params: &BinPcsParams) -> bool {
+    let k = params.fold_schedule[0];
+    let height = params.word_vars + params.log_inv_rate - k;
+    if params.word_vars < PART_BITS || k + OMIT > 12 || keeps_code(params) {
+        return false;
+    }
+    match params.encoding {
+        OpeningEncoding::CanopyPaths => !params.uses_keccak_merkle() && params.canopy_depth(height) + OMIT <= height,
+        OpeningEncoding::Merged => params.uses_keccak_merkle() && k == 5,
+    }
+}
 
 /// Commit a temporary copy of a packed table. When the result is set aside
 /// ([`BinProverState::is_aside`]), the scratch now holds coefficients. Restore
 /// the original table before opening. Otherwise the scratch is unchanged.
 pub fn commit_repackable(params: &BinPcsParams, scratch: &mut [u64]) -> (BinCommitment, BinProverState) {
-    let k = params.fold_schedule[0];
-    let height = params.word_vars + params.log_inv_rate - k;
-    // Only replace large CPU path commitments. In particular, merged
-    // openings need the complete tree for their shared sibling frontier.
-    if params.encoding != OpeningEncoding::CanopyPaths || params.uses_keccak_merkle()
-        || params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS
-        || params.word_vars < PART_BITS || k + OMIT > 12
-        || params.canopy_depth(height) + OMIT > height
-        || keeps_code(params)
-    {
+    if !can_stream(params) {
         return commit(params, scratch);
     }
     // A single transform buffer now holds two of the former parts.
@@ -53,7 +61,7 @@ fn commit_at(params: &BinPcsParams, scratch: &mut [u64], part_bits: usize) -> Bi
     }
     reverse_blocks(coeffs, part_bits);
     let tree = BinMerkleTree::build_with(0, nodes, n, |level, index, children, parents| {
-        hash_addressed_nodes_batch(params.digest_width(), 0, level + OMIT as u32, index, children, parents)
+        params.merkle_hash().hash_nodes_batch(0, level + OMIT as u32, index, children, parents)
     });
     BinProverState {
         params: params.clone(),
@@ -75,7 +83,7 @@ fn subtree(params: &BinPcsParams, first: usize, code: &[GF2_64]) -> BinMerkleTre
     let mut nodes = vec![[0; BIN_DIGEST_BYTES]; 2 * n];
     hash.hash_leaves_gf64_at(0, first, code, 1 << k, &mut nodes[n..]);
     BinMerkleTree::build_with(0, nodes, n, |level, offset, children, parents| {
-        hash_addressed_nodes_batch(hash.width, 0, level, (first >> level) as u64 + offset, children, parents)
+        hash.hash_nodes_batch(0, level, (first >> level) as u64 + offset, children, parents)
     })
 }
 
@@ -146,7 +154,7 @@ fn reduce_part(params: &BinPcsParams, encoder: &mut PartEncoder, coeffs: &[GF2_6
             for level in 1..=OMIT {
                 let len = leaves >> level;
                 let (top, bottom) = nodes.split_at_mut(2 * len);
-                hash_addressed_nodes_batch(hash.width, 0, level as u32, (first >> level) as u64, &bottom[..2 * len], &mut top[len..]);
+                hash.hash_nodes_batch(0, level as u32, (first >> level) as u64, &bottom[..2 * len], &mut top[len..]);
             }
             out.copy_from_slice(&nodes[group..2 * group]);
         }

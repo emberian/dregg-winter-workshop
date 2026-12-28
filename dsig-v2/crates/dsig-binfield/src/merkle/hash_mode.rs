@@ -175,7 +175,7 @@ impl BinMerkleHash {
         }
     }
 
-    pub(super) fn hash_nodes_batch(
+    pub(crate) fn hash_nodes_batch(
         self,
         tree: u64,
         level: u32,
