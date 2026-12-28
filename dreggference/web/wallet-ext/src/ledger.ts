@@ -1754,7 +1754,7 @@ export class Ledger {
       const digest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", file))), price = programPrice(file.length);
       if (of.file_hex !== digest || of.bytes !== file.length || of.price !== String(price)) throw new Error("The node answered about another file. Nothing was signed.");
       const a = await this.#mine(), name = of.name_hex;
-      const seq = await this.#update(a, 0n, price, { deploy: { name, number, file: digest, bytes: file.length, at: of.address_hex } }, undefined,
+      const seq = await this.#update(a, 0n, price, { deploy: { name, number: String(number), file: digest, bytes: String(file.length), at: of.address_hex } }, undefined,
         { kind: "deploy_program", elf_hex: hex(file), number: new U64(number), fee: new U64(price), payer: words(await this.here()), payer_new_commitment: words(PLAIN) });
       return { seq: String(seq), moved: String(-price), detail: base58(of.address_hex) };
     });

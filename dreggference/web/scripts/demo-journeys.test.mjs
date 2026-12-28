@@ -30,12 +30,14 @@ import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkCl
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
-const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("forced") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
+const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("forced") || only?.includes("solana_programs") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
 // Run spl_crossing alone with the custody verifier. The normal venues vault has no SPL reserve.
 const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
 // The same for forced: the queue of a vault beside a verifier takes sealed entries.
-const forced = only?.length === 1 && only[0] === "forced" && !env.DEMO_NODE && !env.DEMO_SITE, custody = !!spl || forced;
+const forced = only?.length === 1 && only[0] === "forced" && !env.DEMO_NODE && !env.DEMO_SITE;
+// And for solana_programs: the ledger of a custody vault takes the programs that anybody deploys.
+const programs = only?.length === 1 && only[0] === "solana_programs" && !env.DEMO_NODE && !env.DEMO_SITE, custody = !!spl || forced || programs;
 const portfolio = only?.includes("portfolio");
 const restartHolder = only?.length === 1 && only[0] === "credential";
 const batch = { timeout: T };
@@ -79,7 +81,7 @@ before(async () => {
       writeFileSync(feedFile, JSON.stringify([feed]));
     }
     if (feedFile) mode.push("--bearer-feeds", resolve(feedFile), "--no-agent", "--relays", "0", "--max-seqs", "64");
-    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", ...(forced || portfolio ? [] : ["--demo"]), ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
+    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", ...(forced || programs || portfolio ? [] : ["--demo"]), ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
     // Keep the public opening grant separate from the credential issuer's daily claim when present.
@@ -88,7 +90,7 @@ before(async () => {
       ? join(dir, "net/keys/credential-faucet.key")
       : join(dir, "net/keys/faucet.key");
     faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", faucetKey,
-      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
+      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", programs ? "400000000" : "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
     localLight = NODE;
     proxy = localProxy(NODE, port);
   }
@@ -1120,6 +1122,8 @@ test("markets: the hall, the concentrated pool, the order books and the markets 
 });
 
 script("pages: every page has its heading, fits a desk and a phone, and says nothing on the console", () => undefined, () => check("pages-check.mjs", SITE, shots ?? "", NODE));
+script("solana_programs: a visitor deploys a Solana program from the page, and Solana takes the batch by its proof", () => !programs && "run DEMO_ONLY=solana_programs on a fresh localnet with its custody verifier",
+  () => check("solana-programs-check.mjs", SITE, env.DEMO_PROGRAM ?? join(web, "../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"), ...pictures()));
 script("bridge: a funding order for each chain and asset, and the least that the way back pays", () => !net.notes && "this network has no notes", () => check("bridge-check.mjs", SITE, NODE));
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));
