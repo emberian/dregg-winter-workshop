@@ -435,10 +435,11 @@ impl Env {
 
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
-        let proves_runs = m.execution.custody_span() && !m.programs.is_empty() && m.proof_programs().is_some_and(|p| p.allow_forced_public_tx);
+        let proves_runs = crate::core::executions::posted(m);
         let posted_deployments = proves_runs && crate::l1::is_local(&m.l1_rpc_url);
         let mut world = World::default();
         world.add_step(of);
+        world.posted_refunds = posted_deployments.then(|| of.instance());
         world.wallet_authority = Some(custody::verify);
         let solana = m.solana_chain()?;
         world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
@@ -734,8 +735,14 @@ impl Env {
         self.solana.is_some() && !self.proved
     }
 
-    /// The node currently builds this room's closed batch with no claim witnesses.
+    /// A refund has its own execution proof. The sequencer retries shorter
+    /// inbox prefixes when another execution would share this batch.
     fn custody_claims(&self, claims: &[Claim]) -> Result<(), String> {
+        if self.proves_runs && self.world.posted_refunds == Some(self.inst)
+            && matches!(claims, [Claim::Stuck { kind: CALL, lamports: 1.., .. }])
+        {
+            return Ok(());
+        }
         let proved = |c: &Claim| self.proves_runs && matches!(c, Claim::Evidence { items, .. } if items.first() == Some(&EvItem::Posted));
         if self.custody_room && !claims.iter().all(proved) { Err(CUSTODY_CLAIM.into()) } else { Ok(()) }
     }
@@ -3553,6 +3560,21 @@ impl Work {
                 if salt != d.what {
                     return Err("another message than the entry's".into());
                 }
+                // Probe the positive witness before the ordinary success path.
+                // A refusal from message(), the host or a proof check never
+                // authorizes a refund. Script replay repeats this same probe.
+                if env.proves_runs && env.world.posted_refunds == Some(env.inst) {
+                    if self.batch.claims().iter().any(|c| matches!(c, Claim::Stuck { .. })) {
+                        return Err("another call after a refund needs a new batch".into());
+                    }
+                    let chain = env.solana.as_ref().ok_or("no Solana configuration for the posted call")?;
+                    if !self.state.svm.contains_key(&address_of(&to))
+                        && let Some(proof) = crate::core::executions::refund(chain, &self.state.ledger, &mut self.batch, index, e)?
+                    {
+                        self.proofs.push(Some(proof));
+                        return Ok(());
+                    }
+                }
                 let paid = Some((address_of(&to), d.amount));
                 let run = |env: &Env, w: &mut Work| {
                     w.message(env, brings, vec![], paid, |b, t| b.call(to, d.amount, back, &Transaction { salt, ..t.clone() }))?;
@@ -3560,7 +3582,6 @@ impl Work {
                 };
                 if let Err(e) = tried(env, self, run) {
                     if env.proves_runs {
-                        // Giving it back leaves a claim that no proof takes in yet, and a batch with one would never settle.
                         return Err(format!("entry {index} is a message that has no proof here, and the queue waits behind it: {e}"));
                     }
                     let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;

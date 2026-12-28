@@ -24,10 +24,14 @@ fn payer(made: &GeneratedCluster) -> [u8; 32] {
 
 /// A network with a counter of its payer's, at 3, that has lamports; and the payer has some.
 fn counting(dir: &std::path::Path) -> Bus {
+    counting_with(dir, programs())
+}
+
+fn counting_with(dir: &std::path::Path, programs: Vec<ProgramEntry>) -> Bus {
     let o = KeygenOptions {
         custody: true,
         pool: false,
-        programs: programs(),
+        programs,
         execution: crate::config::KeygenRoom::Pinned(L1ExecutionKind::custody_span_of(&hex::encode([1; 32])).unwrap()),
         max_rounds: 4,
         max_seqs: 4,
@@ -52,6 +56,60 @@ fn counting(dir: &std::path::Path) -> Bus {
     Bus {
         made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![],
         certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None,
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../../panzk-zkvm/tests/sbpf_evidence_book/maker.rs"]
+mod refund_program;
+
+/// A failure occupies its whole execution proof. Two already-paid calls
+/// need two successive drafts even when the sequencer sees both at once.
+#[test]
+fn refund_node_splits_two_waiting_calls_and_certifies_both() {
+    use dsig_solana_wire::ledger_run::{BACK, CALL};
+    use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
+    use panzk_zkvm::solana_squared::step::claims::key_of;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut programs = programs();
+    let target = [0x33; 32];
+    let code = [insn::ldxdw(SbpfVersion::V0, 0, 1, 80), insn::add64_imm(0, -5_000_000), insn::exit()];
+    programs.push(ProgramEntry { address_hex: hex::encode(target), elf_hex: hex::encode(refund_program::v0_elf(&code)) });
+    let mut b = counting_with(dir.path(), programs);
+    defer_settlement(&mut b);
+    let maker = PeerId::Sequencer;
+    (0..4).map(PeerId::Committee).chain([maker, PeerId::Prover(0)]).for_each(|p| b.up(p));
+    b.until("the certified funding batch", |b| b.certified.contains(&0));
+    let who = payer(&b.made);
+    let key = key_of(&who);
+    let chain = b.made.manifest.programs_chain().unwrap();
+    let before = b.nodes[&maker].common.state().ledger.get(&key).unwrap().clone();
+    let calls = [(5_007, [0x41; 32]), (5_008, [0x42; 32])];
+    // No tick, vault observation or network delivery between the two posts.
+    for (amount, back) in calls {
+        let ix = Instruction { program: target, accounts: vec![(who, true, true)], data: vec![7] };
+        let msg = message(&chain, amount, &who, &[ix]);
+        b.l1.enqueue(Kind::Public, who, amount, Some(back), &msg, None).unwrap();
+    }
+    assert_eq!(b.l1.head().unwrap().total, 4);
+    for (i, (amount, back)) in calls.into_iter().enumerate() {
+        let seq = 1 + i as u64;
+        let entry = seq + 1;
+        b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
+        b.until("a certified refund for the next call", |b| b.certified.contains(&seq));
+        let node = &b.nodes[&maker].common;
+        let view = &node.views[&seq];
+        assert_eq!(view.state.ledger.inbox, entry + 1);
+        assert_eq!(view.state.ledger.get(&key), Some(&before));
+        let member = &b.nodes[&PeerId::Committee(0)].common;
+        let strip = member.shelf.as_ref().unwrap().get(seq).unwrap();
+        assert_eq!(strip.header, view.header);
+        let (entries, exits) = crate::book::flows_of(&strip.data).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].kind, entries[0].to, entries[0].n), (CALL, key, amount));
+        assert_eq!(exits.len(), 1);
+        assert_eq!((exits[0].kind, exits[0].recipient, exits[0].amount, exits[0].data), (BACK, back, amount, [entry, 0, 0, 0]));
     }
 }
 

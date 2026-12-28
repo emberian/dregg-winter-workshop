@@ -24,9 +24,36 @@ use serde_json::{Value, json};
 
 use super::{Common, why};
 
+pub(crate) fn posted(m: &crate::config::NetworkManifest) -> bool {
+    m.execution.custody_span() && !m.programs.is_empty() && m.proof_programs().is_some_and(|p| p.allow_forced_public_tx)
+}
+
 fn evidence<'a>(chain: &'a Chain, first: &'a Ledger) -> Evidence<'a> {
     static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
     Evidence { chain, first, program: sbpf_evidence_book::sbpf_evidence_book(), room: ROOM.get_or_init(sbpf_evidence_book::room) }
+}
+
+/// The draft has the crossing, not the L1 slot and link. Only the actual
+/// record from the prover job can settle it. No legacy refusal proof here.
+pub(crate) fn refund(
+    chain: &Chain, first: &Ledger, batch: &mut panzk_zkvm::solana_squared::step::Batch, index: u64, entry: &crate::book::Entry,
+) -> Result<Option<panzk_zkvm::solana_squared::evidence::Proof>, String> {
+    use dsig_solana_wire::{bridge_vault::{INBOX_KIND_FORCED_PUBLIC_TX, InboxRecordV3}, ledger_run::bytes};
+    use panzk_zkvm::solana_squared::{evidence::Proof, step::narrow};
+    let d = &entry.of;
+    if !batch.claims().is_empty() || d.amount == 0 || d.back == chain.id[..32]
+        || d.asset != panzk_zkvm::solana_squared::NATIVE || d.kind != dsig_solana_wire::ledger_run::CALL
+    {
+        return Ok(None);
+    }
+    let payer = narrow(&d.to).ok_or("a deposit to no key")?;
+    let record = InboxRecordV3 {
+        seq: index, posted_slot: 0, chain: [0; 32], mint: [0; 32], decimals: 0, kind: INBOX_KIND_FORCED_PUBLIC_TX,
+        amount: d.amount, refund_to: d.back, l2_recipient: bytes(&payer), payload_hash: bytes(&d.what),
+    };
+    // bounce commits only after a completed nonzero run and both room checks.
+    let Ok((_, run)) = evidence(chain, first).bounce(batch, &record, &entry.brings) else { return Ok(None) };
+    Ok(Some(Proof::Stuck(Box::new(run.refund_witness().ok_or("no checked refund opening")?))))
 }
 
 /// Run the message of `p` again as its proof will have it.
@@ -171,7 +198,15 @@ mod span {
 
     impl Part {
         fn new(genesis: &Chain, ledger: &Ledger, files: &Deployments, tape: &ProvingTape, proofs: &[Proof]) -> Result<Self, String> {
-            let programs = program_witness::collect(genesis, ledger, tape, proofs, |k| files.get(k).map(|p| p.elf.as_slice()))?;
+            let programs = if tape.claims.iter().any(|c| matches!(c, Claim::Stuck { .. })) {
+                if ledger.root() != tape.pre {
+                    return Err("expected the initial ledger of the refund batch".into());
+                }
+                Programs::refund(genesis, tape, proofs)?;
+                Vec::new()
+            } else {
+                program_witness::collect(genesis, ledger, tape, proofs, |k| files.get(k).map(|p| p.elf.as_slice()))?
+            };
             let runs_hex = proofs.iter().map(|p| wire::encode_claim_proof(p).map(hex::encode)).collect::<Result<_, _>>()?;
             Ok(Self {
                 tape_hex: hex::encode(wire::encode_proving_tape(tape)),
@@ -209,6 +244,9 @@ mod span {
         /// Set from the prover's own manifest when it takes the job.
         #[serde(skip)]
         chain: Option<Chain>,
+        /// Receiver policy is never supplied on the wire.
+        #[serde(skip)]
+        refunds: bool,
     }
 
     pub(in crate::core) fn job(genesis: &Chain, first: &DeskState, batches: &[&Assembled], entries: &[L1DepositWire], before: [u8; 32], (s, approval): (&Settlement, Approval)) -> Result<Span, String> {
@@ -226,6 +264,7 @@ mod span {
             nonce: approval.nonce,
             seats: approval.members.iter().map(|(key, by)| Seat { key: *key, signature_hex: by.as_ref().map(|s| hex::encode(s.to_bytes())) }).collect(),
             chain: None,
+            refunds: false,
         })
     }
 
@@ -233,6 +272,7 @@ mod span {
         /// Keep the local genesis manifest unchanged across all parts.
         pub(in crate::core) fn at(&mut self, m: &NetworkManifest) -> Result<(), String> {
             self.chain = Some(m.solana_chain()?.ok_or("this network's ledger has no Solana configuration")?);
+            self.refunds = posted(m) && crate::l1::is_local(&m.l1_rpc_url);
             Ok(())
         }
 
@@ -250,11 +290,30 @@ mod span {
 
         /// The batches, and all their runs made again.
         pub(in crate::core) fn again(&self, inst: &Root) -> Result<Vec<(ProvingTape, Programs, Vec<(usize, PostedRun)>)>, String> {
-            self.batches.iter().map(|p| {
+            use panzk_zkvm::solana_squared::step::closed::custody_span::span_crossing_of;
+            let mut entries = self.entries.as_slice();
+            let mut batches = Vec::with_capacity(self.batches.len());
+            for p in &self.batches {
                 let tape = wire::decode_proving_tape(&hex::decode(&p.tape_hex).map_err(why)?).ok_or("not a tape")?;
+                let (here, rest) = entries.split_at_checked(tape.deposits.len()).ok_or("missing custody entries")?;
+                entries = rest;
+                let refund = tape.claims.iter().any(|c| matches!(c, Claim::Stuck { .. }));
+                if refund && !self.refunds {
+                    return Err("this prover does not take posted refunds".into());
+                }
                 let (programs, runs) = Self::runs(self.chain()?, &tape, p, inst)?;
-                Ok((tape, programs, runs))
-            }).collect()
+                if refund {
+                    for (i, (e, d)) in here.iter().zip(&tape.deposits).enumerate() {
+                        let r = e.custody_record()?;
+                        if programs.counters()[2].checked_add(i as u64) != Some(r.seq) || span_crossing_of(&r) != *d {
+                            return Err("different custody entry at the refund crossing".into());
+                        }
+                    }
+                }
+                batches.push((tape, programs, runs));
+            }
+            if !entries.is_empty() { return Err("extra custody entries".into()); }
+            Ok(batches)
         }
 
         /// Make the runs of one batch again, each for the claim at its place.
@@ -265,6 +324,13 @@ mod span {
             let proofs = part.runs_hex.iter().map(|p| {
                 wire::decode_claim_proof(&hex::decode(p).map_err(why)?).ok_or_else(|| "not what shows a claim".to_string())
             }).collect::<Result<Vec<_>, String>>()?;
+            if tape.claims.iter().any(|c| matches!(c, Claim::Stuck { .. })) {
+                if !part.programs.is_empty() {
+                    return Err("a posted refund cannot use deployment witnesses".into());
+                }
+                let (programs, run) = Programs::refund(genesis, tape, &proofs)?;
+                return Ok((programs, vec![(0, run)]));
+            }
             let witnesses = part.programs.iter().map(Program::decode).collect::<Result<Vec<_>, _>>()?;
             let programs = program_witness::check(genesis, tape, &proofs, &witnesses)?;
             let runs = tape.claims.iter().zip(&proofs).enumerate().map(|(i, (claim, p))| {
@@ -302,6 +368,95 @@ mod span {
         use crate::book::deployments::Deployed;
         use dsig_solana_wire::{claim_run::dg, ledger_run::bytes};
         use panzk_zkvm::solana_squared::{deployed, evidence::{self, Instruction}, step::{Batch, sbpf_evidence_book::Stretch}};
+
+        #[test]
+        fn refund_node_replays_the_wallet_at_the_crossing_only() {
+            use crate::l1::clean::{Kind, Record};
+            use dsig_solana_wire::ledger_run::Crossing;
+            use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, cpi::Program as Code, insn};
+            use panzk_zkvm::solana_squared::{evidence::{StepChain, World}, step::claims::stripped};
+            let mut chain = crate::config::deployed_chain([0x42; 50], dsig_binfield::BinZkProfile::Common128, &[]).unwrap().unwrap();
+            let code = vec![insn::ldxdw(SbpfVersion::V3, 0, 1, 80), insn::add64_imm(0, -1_000_000), insn::exit()];
+            let key = [0x33; 32];
+            chain.programs.deployed.push((key, Code::new(SbpfVersion::V3, code, 0, vec![])));
+            let of = StepChain { id: chain.id, profile: chain.profile, solana: Some(chain.digest()), floors: None };
+            let inst = of.instance();
+            let payer = ed25519_dalek::SigningKey::from_bytes(&[13; 32]).verifying_key().to_bytes();
+            let ix = Instruction { program: key, accounts: vec![(payer, true, true)], data: vec![7] };
+            let call = Record {
+                seq: 1, posted_slot: 3, mint: [0; 32], amount: 5007, refund: [42; 32], recipient: payer,
+                kind: Kind::Public, decimals: 0, chain: [0; 32], payload: evidence::message(&chain, 9, &payer, &[ix]),
+            }.wire_in(true);
+            let first = Ledger::default();
+            let mut batch = Batch::new(inst, &first);
+            batch.tick();
+            batch.deposit(dg(&payer), 1_000_000).unwrap();
+            let at = batch.ledger().clone();
+            let probe = |b: &mut Batch, e: &L1DepositWire| refund(&chain, &first, b, e.index, &e.to_entry().unwrap()).unwrap();
+            let mut bad = call.clone();
+            bad.amount = 5000;
+            assert!(probe(&mut batch, &bad).is_none(), "a success");
+            bad = call.clone();
+            bad.index += 1;
+            assert!(probe(&mut batch, &bad).is_none(), "a stale index");
+            assert_eq!(batch.ledger().root(), at.root());
+            assert!(batch.exits().is_empty());
+            let proof = probe(&mut batch, &call).unwrap();
+            assert!(matches!(batch.claims(), [Claim::Stuck {root, ..}] if *root == at.root()));
+            assert_eq!(batch.exits(), [Crossing::given_back(dg(&call.back_pubkey), 5007, 1)]);
+            batch.deposit(dg(&payer), 1).unwrap();
+            let tape = batch.proving_tape();
+            let files = Deployments::default();
+            let part = Part::new(&chain, &first, &files, &tape, std::slice::from_ref(&proof)).unwrap();
+            let part: Part = serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap();
+            let replay = |part: &Part, tape: &ProvingTape| Span::runs(&chain, tape, part, &inst);
+            let (programs, runs) = replay(&part, &tape).unwrap();
+            assert_eq!(runs[0].1.io().unwrap().exit_code, 7);
+            let exec = Stretch::from_programs(&programs, [0; 4], &[runs[0].1.clone()], &tape.claims).unwrap();
+            exec.execute(sbpf_evidence_book::sbpf_evidence_book()).unwrap();
+            let deposit = |seq, amount| Record {
+                seq, amount, posted_slot: 3, mint: [0; 32], refund: payer, recipient: payer, kind: Kind::Deposit,
+                decimals: 0, chain: [0; 32], payload: vec![],
+            }.wire_in(true);
+            let span = Span {
+                batches: vec![part.clone()], entries: vec![deposit(0, 1_000_000), call.clone(), deposit(2, 1)],
+                before: [0; 32], reference_slot: 3, rotation: [0; 32], data: [0; 32], threshold: 0, nonce: 0,
+                seats: vec![], chain: Some(chain.clone()), refunds: true,
+            };
+            let mut unpinned: Span = serde_json::from_slice(&serde_json::to_vec(&span).unwrap()).unwrap();
+            unpinned.chain = Some(chain.clone());
+            assert!(unpinned.again(&inst).is_err(), "receiver policy crossed the wire");
+            assert!(span.again(&inst).is_ok());
+            let mut wrong_recipient = span.clone();
+            wrong_recipient.entries[1].back_pubkey = payer;
+            assert!(wrong_recipient.again(&inst).is_err());
+            let mut member = World::default();
+            member.chains.insert(chain.digest(), chain.clone());
+            let check = |w: &World, p: &Proof| stripped(w, &of, &tape.claims, std::slice::from_ref(p));
+            assert!(check(&member, &proof).is_err(), "unconfigured receiver");
+            member.posted_refunds = Some(inst);
+            assert!(check(&member, &proof).unwrap().is_empty());
+            let mut wrong = proof.clone();
+            let Proof::Stuck(p) = &mut wrong else { unreachable!() };
+            p.accounts = first.open(&dg(&payer)).to_bytes();
+            assert!(check(&member, &wrong).is_err());
+            let mut bad = part.clone();
+            bad.runs_hex[0] = hex::encode(wire::encode_claim_proof(&wrong).unwrap());
+            assert!(replay(&bad, &tape).is_err());
+            bad.runs_hex.clear();
+            assert!(replay(&bad, &tape).is_err());
+            let mut changed = tape.clone();
+            changed.exits[0].to[0] ^= 1;
+            assert!(replay(&part, &changed).is_err());
+            let mut changed = tape.clone();
+            if let Claim::Stuck { lamports, .. } = &mut changed.claims[0] { *lamports = 5000; }
+            assert!(replay(&part, &changed).is_err(), "a successful execution cannot be refunded");
+            let mut changed = tape.clone();
+            changed.claims.push(tape.claims[0].clone());
+            let mut bad = part.clone();
+            bad.runs_hex.push(part.runs_hex[0].clone());
+            assert!(replay(&bad, &changed).is_err());
+        }
 
         fn counter() -> (Chain, Ledger, Part) {
             let base = crate::config::deployed_chain([0x42; 50], dsig_binfield::BinZkProfile::Common128, &[]).unwrap().unwrap();

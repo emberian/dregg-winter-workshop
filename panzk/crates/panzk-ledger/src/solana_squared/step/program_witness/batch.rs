@@ -36,6 +36,36 @@ pub struct Programs {
 }
 
 impl Programs {
+    /// The only program of a failed call must be in the receiver's chain.
+    /// Its wallet opens at the BACK step, not at the beginning of the tape.
+    /// Verify the step outputs before using any of the supplied claim or flow
+    /// metadata to locate the crossing.
+    pub fn refund(genesis: &Chain, tape: &ProvingTape, proofs: &[Proof]) -> Result<(Self, crate::solana_squared::step::sbpf_evidence_book::PostedRun), String> {
+        use crate::solana_squared::step::{FUEL, batch_statement, chain, sbpf_evidence_book::PostedRun};
+        use dsig_solana_wire::ledger_run::{BACK, CALL, Crossing, carried};
+
+        let (roots, counters) = initial(genesis, tape)?;
+        let ([claim @ Claim::Stuck { to, what, lamports, kind: CALL, .. }], [Proof::Stuck(proof)]) =
+            (tape.claims.as_slice(), proofs) else { return Err("expected one posted refund".into()) };
+        let (seq, run) = PostedRun::replay_refund(genesis, claim, proof)?;
+        let mut calls = tape.deposits.iter().enumerate().filter(|(_, d)| d.kind == CALL);
+        let mut backs = tape.exits.iter().filter(|x| x.kind == BACK);
+        let (Some((i, d)), Some(x)) = (calls.next(), backs.next()) else { return Err("missing refunded crossing".into()) };
+        if calls.next().is_some() || backs.next().is_some() || counters[2].checked_add(i as u64) != Some(seq)
+            || *x != Crossing::given_back(x.to, *lamports, seq) || d.to != *to || d.n != *lamports || d.data != carried(&x.to, what)
+        {
+            return Err("the refund does not match the posted crossing".into());
+        }
+        let s = tape.run().map_err(|e| format!("refund tape: {e:?}"))?.statement;
+        let digest = claim.digest(&tape.inst).ok_or("invalid refund claim")?;
+        if s != batch_statement(&tape.inst, &tape.pre, &tape.post, tape.acts, &chain(&[digest]),
+            [&tape.deposits, &tape.exits], [FUEL, s.ret0, s.fuel_out])
+        {
+            return Err("the step does not make the supplied refund".into());
+        }
+        Ok((Self { chain: genesis.clone(), pre: tape.pre, roots, counters, records: BTreeMap::new() }, run))
+    }
+
     pub fn chain(&self) -> &Chain {
         &self.chain
     }

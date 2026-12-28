@@ -171,12 +171,52 @@ fn whole<'a>(mut batches: impl Iterator<Item = &'a Batch>) -> Result<Batch, Stri
     Ok(span.into_whole())
 }
 
+/// Each native CALL invokes spanReturnedProg on the *combined* exit tape.
+/// A BACK in its batch stops the scan at that exit. Successful calls walk
+/// every exit, plus a terminal activation even when the tape is empty.
+fn span_fits<'a>(batches: impl Iterator<Item = &'a Batch>) -> bool {
+    use dsig_solana_wire::ledger_run::{BACK, CALL};
+    use panzk_zkvm::solana_squared::step::closed::custody_span::{MAX_RECORDS, MAX_SPAN_EXITS, custody_span_room};
+
+    let (mut entries, mut exits, mut hits, mut misses) = (0, 0, 0, 0);
+    for b in batches {
+        entries += b.deposits().len();
+        if entries > MAX_RECORDS || exits + b.exits().len() > MAX_SPAN_EXITS {
+            return false;
+        }
+        let Some(first) = b.ledger().inbox.checked_sub(b.deposits().len() as u64) else { return false };
+        for (i, d) in b.deposits().iter().enumerate() {
+            if d.kind != CALL { continue; }
+            let seq = first + i as u64;
+            match b.exits().iter().position(|x| x.kind == BACK && x.data == [seq, 0, 0, 0]) {
+                Some(at) => hits += exits + at + 1,
+                None => misses += 1,
+            }
+        }
+        exits += b.exits().len();
+    }
+    hits + misses * (exits + 1) <= custody_span_room().activations[18]
+}
+
+#[test]
+fn refund_node_splits_at_the_combined_exit_scan_limit() {
+    use panzk_zkvm::solana_squared::step::Ledger;
+    let mut at = Ledger::default();
+    at.inbox = 71;
+    let mut batches = Vec::new();
+    for _ in 0..23 {
+        let mut b = Batch::new([1; 4], &at);
+        b.bounce([2; 4], 5007, [3; 4], [4; 4]).unwrap();
+        at = b.ledger().clone();
+        batches.push(b);
+    }
+    assert!(span_fits(batches[..22].iter())); // 253 scan steps
+    assert!(!span_fits(batches.iter())); // 276 despite just 23 records and exits
+}
+
 pub(super) fn fits<'a>(m: &NetworkManifest, batches: impl Iterator<Item = &'a Batch>) -> bool {
     if m.execution.custody_span() {
-        // Each batch has a proof of its own. What the last one walks is the entries and the exits.
-        use panzk_zkvm::solana_squared::step::closed::custody_span::{MAX_RECORDS, MAX_SPAN_EXITS};
-        let (entries, exits) = batches.fold((0, 0), |(d, x), b| (d + b.deposits().len(), x + b.exits().len()));
-        return entries <= MAX_RECORDS && exits <= MAX_SPAN_EXITS;
+        return span_fits(batches);
     }
     let Ok(mut batch) = whole(batches) else { return false };
     let Ok(room) = draft_room() else { return false };

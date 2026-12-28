@@ -4,7 +4,7 @@
 //! pre-credit state, payer, amount and message through the Stuck claim.
 
 use super::*;
-use super::super::{LIMIT, wide, sbpf_closing::mixed::Evidence};
+use super::super::{LIMIT, wide, sbpf_closing::mixed::Evidence, settle::Opening as WalletPath, stuck::StuckProof};
 use dsig_solana_wire::{
     bridge_vault::{INBOX_KIND_FORCED_PUBLIC_TX, InboxRecordV3},
     ledger_run::{CALL, EMPTY_DATA},
@@ -18,8 +18,7 @@ pub(super) struct Failure {
     amount: u64,
     old: u64,
     pub(super) slot: u64,
-    opening: Vec<u64>,
-    trees: u64,
+    path: WalletPath,
 }
 
 impl Failure {
@@ -29,7 +28,10 @@ impl Failure {
 
     /// Four words in place of the successful transaction digest (Lean stuckClaim).
     pub(super) fn lay(&self, arena: &mut Vec<u64>) -> Root {
-        [put(arena, self.opening.iter().copied()), self.trees, self.old, self.amount]
+        let p = &self.path;
+        let opening = p.done.into_iter().chain(p.registry).chain([p.fees, p.inbox, p.vault, p.bond_pool])
+            .chain(p.siblings.iter().flat_map(|tree| tree.as_flattened().iter().copied()));
+        [put(arena, opening), p.siblings.len() as u64, self.old, self.amount]
     }
 }
 
@@ -40,10 +42,26 @@ impl PostedRun {
     /// Errors are propagated. Only execute_sparse_run returning a nonzero
     /// exit on this exact input can produce the witness.
     pub fn failed(chain: &Chain, at: &Ledger, record: &InboxRecordV3, msg: &[u8]) -> Result<Self, String> {
+        if record.kind != INBOX_KIND_FORCED_PUBLIC_TX || record.mint != [0; 32] || record.seq != at.inbox {
+            return Err("not this posted call".into());
+        }
+        let to = dg(&record.l2_recipient);
+        let Some(Kept::Svm { lamports, token: None, data }) = at.get(&to) else {
+            return Err("no paying wallet at the bounce".into());
+        };
+        if *data != wide(&EMPTY_DATA) {
+            return Err("expected a wallet".into());
+        }
+        let claim = Claim::Stuck { root: at.root(), to, what: dg(&record.payload_hash), lamports: record.amount, kind: CALL };
+        Self::failed_at(chain, &claim, msg, *lamports, at.open(&to))
+    }
+
+    fn failed_at(chain: &Chain, claim: &Claim, msg: &[u8], old: u64, path: WalletPath) -> Result<Self, String> {
+        let &Claim::Stuck { root, to: payer, what: salt, lamports: amount, kind: CALL } = claim else {
+            return Err("not a posted call refund".into());
+        };
         let m = Message::read(chain, msg)?;
-        if record.kind != INBOX_KIND_FORCED_PUBLIC_TX || record.mint != [0; 32] || record.seq != at.inbox
-            || record.payload_hash != inbox_payload_hash_v3(&HostKeccak256, msg) || record.l2_recipient != m.keys[0]
-        {
+        if dg(&inbox_payload_hash_v3(&HostKeccak256, msg)) != salt || dg(&m.keys[0]) != payer {
             return Err("not this posted call".into());
         }
         if m.keys.len() != 2 || m.read_only != 1 || m.program != 1 || m.accounts != [0]
@@ -51,30 +69,44 @@ impl PostedRun {
         {
             return Err("expected just the payer and one program of the chain".into());
         }
-        let payer = dg(&record.l2_recipient);
-        let Some(Kept::Svm { lamports: old, token: None, data }) = at.get(&payer) else {
-            return Err("no paying wallet at the bounce".into());
-        };
-        if *data != wide(&EMPTY_DATA) || !on_curve(&record.l2_recipient) {
-            return Err("expected a wallet".into());
+        let wallet = Kept::Svm { lamports: old, token: None, data: wide(&EMPTY_DATA) };
+        if !on_curve(&m.keys[0]) || path.root(&payer, &wallet) != Some(root) {
+            return Err("the paying wallet does not open at this crossing".into());
         }
-        let credit = |n: u64| n.checked_add(record.amount).filter(|x| *x < LIMIT).ok_or("call credit overflow");
-        credit(at.vault)?;
+        let credit = |n: u64| n.checked_add(amount).filter(|x| *x < LIMIT).ok_or("call credit overflow");
+        credit(path.vault)?;
         let image = Image {
-            pubkey: record.l2_recipient, owner: [0; 32], data: vec![],
-            lamports: credit(*old)?, executable: false,
+            pubkey: m.keys[0], owner: [0; 32], data: vec![],
+            lamports: credit(old)?, executable: false,
         };
-        let path = at.acc.way(&payer);
-        let mut opening = [at.done.root(), at.registry.root()].concat();
-        opening.extend([at.fees, at.inbox, at.vault, at.bond_pool]);
-        for tree in path.trees.iter().rev() {
-            opening.extend_from_slice(tree.as_flattened());
-        }
-        let failure = Failure {
-            root: at.root(), payer, salt: dg(&record.payload_hash), amount: record.amount, old: *old,
-            slot: at.slot, opening, trees: path.trees.len() as u64,
-        };
+        let failure = Failure { root, payer, salt, amount, old, slot: path.slot(), path };
         Self::run(chain, msg, &[image], &Aside::default(), true, Some(Box::new(failure)))
+    }
+
+    /// The short versioned header cannot be a legacy CLAIMS_STUCK header.
+    /// Carry the pre-credit opening in the existing bounded account field.
+    pub fn refund_witness(&self) -> Option<StuckProof> {
+        let f = self.failure()?;
+        Some(StuckProof {
+            data: [*b"SSQBACK1", f.old.to_le_bytes()].concat(),
+            message: self.message.clone(), accounts: f.path.to_bytes(), ..Default::default()
+        })
+    }
+
+    /// Both member and worker replay from the same opening. The claim's root
+    /// belongs to the step at BACK, which can follow a tick, draw or deposit.
+    pub fn replay_refund(chain: &Chain, claim: &Claim, proof: &StuckProof) -> Result<(u64, Self), String> {
+        if !matches!(claim, Claim::Stuck { kind: CALL, lamports: 1.., .. }) || proof.input != 0 || !proof.paths.is_empty() {
+            return Err("expected one paid posted call and its wallet opening".into());
+        }
+        let old = proof.data.strip_prefix(b"SSQBACK1").and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
+            .ok_or("missing posted refund witness")?;
+        let path = WalletPath::from_bytes(&proof.accounts).ok_or("invalid refund wallet opening")?;
+        Ok((path.inbox, Self::failed_at(chain, claim, &proof.message, old, path)?))
+    }
+
+    pub(in super::super) fn instance(&self) -> &Root {
+        &self.instance
     }
 
     pub(super) fn failure(&self) -> Option<&Failure> {

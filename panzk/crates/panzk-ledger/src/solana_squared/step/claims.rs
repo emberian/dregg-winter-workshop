@@ -279,6 +279,17 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
     let mut group_end = 0;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
+            // Only the configured custody instance uses the checked nonzero
+            // exit. Never fall through to legacy refusal or a deferred check.
+            (Claim::Stuck { .. }, _) if world.posted_refunds == Some(of.instance()) => {
+                let [Proof::Stuck(proof)] = proofs else { return Err("expected one checked posted refund".into()) };
+                let chain = solana.ok_or("no programs for a posted refund")?;
+                let (_, run) = super::sbpf_evidence_book::PostedRun::replay_refund(chain, c, proof)?;
+                if run.instance() != &of.instance() {
+                    return Err("a posted refund of another instance".into());
+                }
+                Ok(())
+            }
             (Claim::Stuck { .. }, Proof::Stuck(p)) => super::l1_claims::stuck_holds(world, of, c, p),
             (_, Proof::PolytopeSettle(release)) if !rights.contains_key(&i) => release.check(&of.instance(), &claims[i..], &proofs[i..]),
             (_, Proof::RootPayment(_) | Proof::RootClearing(_)) => {

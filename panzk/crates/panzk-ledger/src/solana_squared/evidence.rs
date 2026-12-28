@@ -1610,6 +1610,9 @@ pub struct World {
     pub wallet_authority: Option<fn(&Verifier<'_>, &Root, &Digest, &LegStatement, &[u8]) -> Result<(), String>>,
     /// The signed sum verified against this batch's admitted orders, scoped like the stake tables.
     pub flow: Option<Arc<super::shielded_amm::OpenedFlow>>,
+    /// The local custody instance whose posted CALL refunds require a completed
+    /// nonzero sparse execution. Absent on ordinary and legacy L1 receivers.
+    pub posted_refunds: Option<Root>,
     pub chains: BTreeMap<Digest, Chain>,
     /// The same with the programs that were deployed on the instance ([`super::deployed`]), by the chain's digest: what signed messages run by. A message that L1's queue orders runs, or is shown not to, by
     /// [`Self::chains`], for L1 knows of no others.
