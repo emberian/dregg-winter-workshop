@@ -58,13 +58,24 @@ try {
     return g.cohorts.find(c => c.epoch === x.epoch);
   };
   const cohort = await check(await first, 1);
-  assert.ok(BigInt(cohort.shares) > 1n, "a second share is needed to test a changed quote");
+  assert.ok(cohort && BigInt(cohort.shares) >= 1n, "the quoted share has no funded cohort");
   await input.fill("0");
   await panel.getByRole("alert").filter({ hasText: /positive share count/ }).waitFor();
   assert.equal(await panel.getByText("Claimable fees").count(), 0, "invalid input kept the previous quote");
-  const second = position(2);
-  await input.fill("2");
-  await check(await second, 2);
+  // The first buyer may have funded exactly one share. In that case
+  // two is outside the issue, and only one can yield a fresh quote.
+  const single = BigInt(cohort.shares) === 1n;
+  if (single) {
+    await input.fill("2");
+    await panel.getByRole("alert").filter({ hasText: /outside the ledger range/ }).waitFor();
+    assert.equal(await panel.getByText("Claimable fees").count(), 0, "too many shares kept the old quote");
+    assert.equal(await panel.getByRole("button", { name: "Exit these shares" }).count(), 0);
+  }
+  const n = single ? 1 : 2;
+  const second = position(n);
+  await input.fill(String(n));
+  const refreshed = await check(await second, n);
+  assert.deepEqual(refreshed, cohort, "the quote must be for the same issue");
   assert.deepEqual(orders, [], "quoting must leave the funds alone");
   assert.deepEqual(errors, []);
 } finally { await browser.close(); }
