@@ -31,9 +31,15 @@ export function privateOrders(chain: Chain) {
 export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string }) {
   const { chain, session, kind } = p;
   const ways: readonly (readonly [Way, string])[] = kind === "notes" ? PRIVATE : BALANCE;
-  const [way, setWay] = createSignal<Way>(ways.find(([id]) => id === p.at)?.[0] ?? ways[0]![0]);
+  const [requested, setWay] = createSignal<Way>(ways.find(([id]) => id === p.at)?.[0] ?? ways[0]![0]);
   const [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
+  const available = createMemo(() => {
+    if (kind === "notes") return ways;
+    if (asset() === "0") return ways.filter(([id]) => id === "receive" || id === "pay");
+    return chain.state()?.of?.payWord === true ? ways : ways.filter(([id]) => id !== "tabs");
+  });
+  const way = () => available().some(([id]) => id === requested()) ? requested() : available()[0]![0];
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
   const assets = createMemo(() => {
     const balances = new Map<string, bigint>();
@@ -81,9 +87,9 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
     </div>
     <section class="card" aria-label={kind === "balance" ? "Manage private notes" : "Private order"}>
       <Show when={kind === "balance" || trade()} fallback={<h2>Private orders</h2>}>
-        <Tabs name={kind === "notes" ? "Order type" : "Private notes"} of={ways} value={way()} set={setWay} />
+        <Tabs name={kind === "notes" ? "Order type" : "Private notes"} of={available()} value={way()} set={setWay} />
       </Show>
-      <Show when={price() || kind === "balance"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">View markets</a></p>}>
+      <Show when={price() || kind === "balance" || asset() === "0"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">View markets</a></p>}>
         <Switch>
           <Match when={kind === "notes" && asset() === "0"}>
             <p class="empty">This pool accepts private payments. Its verifier does not settle swaps.</p>
@@ -107,7 +113,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
           <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
           <Match when={way() === "receive"}>
             <Receive session={session} hand={hand} />
-            <InvoiceDrawer session={session} chain={chain} />
+            <Show when={asset() !== "0"}><InvoiceDrawer session={session} chain={chain} /></Show>
           </Match>
         </Switch>
       </Show>
@@ -127,7 +133,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
           <Match when={!session.view()!.notes.length && chain.state()?.of?.recordsWhole === false}><p class="empty" role="status">Waiting for this node to finish loading payment history. Wait a moment, or <a href="#/network/node">ask another node</a>.</p></Match>
-          <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. Add SOL from your public account.</p></Match>
+          <Match when={!session.view()!.notes.length}><p class="empty">No notes yet. {asset() === "0" ? "Share a shielded address to receive a private payment." : "Add SOL from your public account."}</p></Match>
         </Switch>
         <Show when={chain.state()?.of?.recordsWhole === false && session.view()?.notes.length}><p class="notice">This node does not have every payment that there was. If one of your notes is missing here, wait a moment or <a href="#/network/node">ask another node</a>.</p></Show>
         <Show when={session.trouble()}><p class="outcome" data-is="failed" role="alert">{session.trouble()}</p></Show>

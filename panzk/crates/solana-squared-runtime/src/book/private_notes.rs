@@ -116,6 +116,10 @@ mod tests {
         };
         call.check_node(&inst, &claim(place.slot)).unwrap();
         assert!(call.check_node(&inst, &claim(place.slot + 1)).is_err());
+        let mut wrong_key = claim(place.slot);
+        if let Claim::Leg { vk, .. } = &mut wrong_key { vk[0] ^= 1; }
+        assert!(call.check_node(&inst, &wrong_key).is_err());
+        assert!(call.check_node(&[24; 4], &claim(place.slot)).is_err());
         assert!(archived.after.renewed(spend, salt, 3).is_err());
     }
 }
