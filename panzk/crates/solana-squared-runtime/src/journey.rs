@@ -4,6 +4,9 @@
 //! lamports out to L1. After each step the account is asked of the light client and checked against the committee's certificate, and at the end L1's own
 //! numbers are.
 
+mod flow_outcome;
+use flow_outcome::{Report as FlowReport, Returned, WalletCheck};
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -299,7 +302,7 @@ impl Journey {
 
     /// The account of `k` by the light client, checked under the manifest's committee; `None` when there is none.
     fn shown(&self, k: &User) -> Result<Option<(Account, u64)>, String> {
-        let (handoff, key) = (self.m.handoff()?, k.account());
+        let key = k.account();
         // By a state that is no older than the last one it showed: it may have begun again since.
         let v = patiently(|| {
             let v = self.ask(&format!("/light/account/{}", hex::encode(address_of(&key))), None)?;
@@ -310,15 +313,23 @@ impl Journey {
         if v.is_null() {
             return Ok(None);
         }
+        let account = self.checked_account(&v, key)?;
+        let lamports = net(&account.holds(), NATIVE) as u64;
+        Ok(Some((account, lamports)))
+    }
+
+    fn checked_account(&self, v: &Value, key: Root) -> Result<Account, String> {
+        let handoff = self.m.handoff()?;
         let bytes = unhex(&v["account_hex"])?;
         let mut rest = &bytes[..];
         let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("not an account")?;
-        let (header, (cert, availability), _) = self.served(num(&v["seq"])?)?;
+        let seq = num(&v["seq"])?;
+        let (header, (cert, availability), _) = self.served(seq)?;
+        if header.seq != seq { return Err("the opening and its header name different batches".into()); }
         let opening = Opening::from_bytes(&unhex(&v["opening_hex"])?).ok_or("not an opening")?;
         let walk = crate::terms::read_steps(&unhex(&v["walk_hex"])?).ok_or("not hand-overs")?;
         light_verify(&handoff, &LightProof { walk, header, cert, availability, opening }, &key, &account).map_err(|e| format!("the light proof: {e:?}"))?;
-        let lamports = net(&account.holds(), NATIVE) as u64;
-        Ok(Some((account, lamports)))
+        Ok(account)
     }
 
     fn holds(&self, k: &User) -> Result<u64, String> {
@@ -534,13 +545,25 @@ impl Journey {
     }
 
     /// Fetch and verify `GET /pool/buckets?from=0&to=MAX` via `GlobalSync` against the certified shielded account commitment.
-    fn verify_pool_buckets(&self) -> Result<(GlobalSync, u64, usize), String> {
-        let all = self.ask(&format!("/pool/buckets?from=0&to={}", u64::MAX), None)?;
+    fn verify_pool_buckets(&self, pool: &PoolEnv, after: Option<(u64, [u8; 32])>) -> Result<(GlobalSync, u64, usize, u64), String> {
+        let all = self.until("the pool history to reach the wallet scan", || {
+            let all = self.ask(&format!("/pool/buckets?from=0&to={}", u64::MAX), None)?;
+            let seq = num(&all["account"]["seq"])?;
+            Ok((!after.is_some_and(|(min, _)| seq < min)).then_some(all))
+        })?;
+        let seq = num(&all["account"]["seq"])?;
+        let account = self.checked_account(&all["account"], pool.notes)?;
         let commitment: [u8; 32] = unhex(&all["account"]["commitment_hex"])?
             .try_into()
             .map_err(|_| "pool/buckets account commitment_hex is not 32 bytes".to_string())?;
-        let state = amm::View::nullifiers_of(&unhex(&all["notes_hex"])?, &key_of(&commitment))
+        let vk = account.as_vk().ok_or("the shielded account has no verifier")?;
+        if vk.commitment[..32] != commitment { return Err("pool/buckets commitment differs from the account opening".into()); }
+        let shown = unhex(&all["notes_hex"])?;
+        let state = amm::View::nullifiers_of(&shown, &key_of(&commitment))
             .ok_or("pool/buckets notes_hex does not open to certified shielded account commitment")?;
+        if after.is_some_and(|(_, root)| !flow_outcome::has_anchor(&shown, &root)) {
+            return Err("the wallet's note tree is not a retained root of the checked account".into());
+        }
         let raw_buckets = all["buckets"].as_array().ok_or("pool/buckets missing buckets array")?;
         let mut epochs = Vec::with_capacity(raw_buckets.len());
         for b in raw_buckets {
@@ -554,7 +577,7 @@ impl Journey {
         }
         let mut sync = GlobalSync::starting(num(&all["first_epoch"])?);
         sync.absorb(&epochs, &state).map_err(|e| format!("oblivious pool buckets verification failed: {e:?}"))?;
-        Ok((sync, num(&all["epoch"])?, epochs.len()))
+        Ok((sync, num(&all["epoch"])?, epochs.len(), seq))
     }
 
     /// Shield `amount` lamports from `from`'s one-time-key account into a `DRGPOOL5` note for `to`, returning `(seq, note_cm)`.
@@ -731,8 +754,8 @@ impl Journey {
     }
 
     /// Submit two crossing confidential `FlowCurveOrder`s (`buyer` using the note shielded from L1 + `seller` using USD),
-    /// have each owner settle its own once the batch has cleared both, verify that each finds its 2-output `DRGPOOL5` note pair, that the nullifiers enter
-    /// the oblivious buckets, and that the clearing batch settles on L1.
+    /// then check the wallet outputs of each processed order or the full renewed note of a side that never traded.
+    /// A pool batch may also contain strangers' orders. Its aggregate count is not evidence for these two wallets.
     fn exercise_flow_curve_clearing(
         &self,
         dir: &Path,
@@ -740,7 +763,7 @@ impl Journey {
         mut buyer_note_cm: [u8; 32],
         pool_env: &PoolEnv,
         network: &Value,
-    ) -> Result<(u64, Option<u64>), String> {
+    ) -> Result<FlowReport, String> {
         let scope = amm::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
         let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
         let flow_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
@@ -775,7 +798,7 @@ impl Journey {
         // again.
         let mut offered: [Vec<Offered>; 2] = [vec![], vec![]];
         // Since when one of the two is met and the other is not, and the note that its owner took back then.
-        let (mut alone, mut back) = (None, None);
+        let (mut alone, mut back): (_, Option<Returned>) = (None, None);
         // An exhausted deal is a terminal result of the wait. Transport
         // errors still go through until's normal retry and reconciliation.
         self.until("both flow orders to be met", || {
@@ -789,7 +812,7 @@ impl Journey {
                     *done = went.iter().find(|x| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(x.0)))).map(|x| (Value::Null, x.0, x.1));
                 }
             }
-            if bought.is_some() && sold.is_some() || back.is_some_and(|cm: [u8; 32]| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(cm)))) {
+            if bought.is_some() && sold.is_some() || back.as_ref().is_some_and(|r| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(r.cm)))) {
                 return Ok(Some(Ok(())));
             }
             let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
@@ -826,7 +849,7 @@ impl Journey {
                         buyer_note_cm = record.cm;
                     }
                     if gives_up {
-                        back = Some(record.cm);
+                        back = Some(Returned { cm: record.cm, nf: spend.nullifiers[0], amount: owned.note.amount });
                     }
                     made_new = true;
                 }
@@ -857,77 +880,45 @@ impl Journey {
                 None => Ok((bought.is_some() && sold.is_some()).then_some(Ok(()))),
             }
         })??;
-        let last = self.certified()?.0;
+        self.certified()?;
         let clearing = self.ask("/state", None)?;
-        let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = match (bought, sold) {
-            (Some(b), Some(s)) => (b, s),
-            (b, s) => {
-                let (went, side, (answer, _, nf)) = match (b, s) {
-                    (Some(b), _) => (&offered[0], "buy", b),
-                    (_, Some(s)) => (&offered[1], "sell", s),
-                    _ => return Err("orders that were met and are gone".into()),
-                };
-                if !pool_env.shielded.on_l1() {
-                    self.settle_own_order(pool_env, &scope, went, &nf, &clearing)?;
-                }
-                self.say(format_args!("the order to {side} was met by a stranger's, and nobody traded with the other for {} s: its note is taken back", ALONE.as_secs()));
-                let seq = last.checked_sub(1).ok_or("no batch")?;
-                self.until("L1 to settle what was done", || Ok((self.l1.observe_vault()?.seq > seq).then_some(())))?;
-                return Ok((seq, answer.get("clearing_tick").map(num).transpose()?));
+        let settle = |done: &Option<(Value, [u8; 32], [u8; 32])>, went: &[Offered]| {
+            match done {
+                Some((_, _, nf)) if !pool_env.shielded.on_l1() => self.settle_own_order(pool_env, &scope, went, nf, &clearing).map(Some),
+                _ => Ok(None),
             }
         };
-        // Nobody else can open either order, so each owner settles its own, a batch or a year later. Whoever's answer was lost finds it settled.
-        let of = |v: &Value| v.as_str().map(String::from);
-        let mut seller_has = [of(&sold["money"]), of(&sold["goods"])];
-        if !pool_env.shielded.on_l1() {
-            for (i, (went, nf)) in offered.iter().zip([&buy_nf, &sell_nf]).enumerate() {
-                let body = self.settle_own_order(pool_env, &scope, went, nf, &clearing)?;
-                if i == 1 {
-                    seller_has = [of(&body["moneyRecord"]["commitment"]), of(&body["goodsRecord"]["commitment"])];
-                }
-            }
-            self.certified()?;
-        }
-        let after = self.ask("/state", None)?;
-        let cleared = &clearing["cleared"];
-        if num(&cleared["filled"])? < 2 {
-            return Err(format!("expected >= 2 filled orders in Op::Flow clearing, got {cleared}"));
-        }
-        let cleared_seq = num(&cleared["seq"])?;
-        // The answer to an order says it, and nothing else does: whose answers were both lost knows it of neither.
-        let clearing_tick = [&sold, &bought].into_iter().find(|a| !a.is_null()).map(|a| num(&a["clearing_tick"])).transpose()?;
+        let buy_reply = settle(&bought, &offered[0])?;
+        let sell_reply = settle(&sold, &offered[1])?;
 
-        // Verify both wallets scan their 2 output `DRGPOOL5` notes (plus buyer's change note).
-        let (buyer_after, _) = buyer.scan(&after, pool_env.amm.asset)?;
+        // A private settlement can take another batch after clearing. Pin a
+        // receipt to a scan after the last owner action, even for one leg.
+        let (next, _) = self.certified()?;
+        let after = self.until("the wallet state after owner collection", || {
+            let state = self.ask("/state", None)?;
+            Ok((num(&state["batches"])? >= next).then_some(state))
+        })?;
+        let seen = num(&after["batches"])?.checked_sub(1).ok_or("no batch")?;
+        let (buyer_after, tree) = buyer.scan(&after, pool_env.amm.asset)?;
         let (seller_after, _) = seller.scan(&after, pool_env.amm.asset)?;
-        if !buyer_after.iter().any(|(_, o)| o.note.commitment() == buy_change_cm) {
-            return Err("buyer change DRGPOOL5 note missing after Op::Flow clearing".into());
-        }
-        if !buyer_after.iter().any(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount > 0) {
-            return Err("buyer did not receive positive USD goods DRGPOOL5 payout note".into());
-        }
-        // Whoever else offers at a lower price (a resting maker of the network) sells to the buyer first: then this order sold nothing, and all it offered is back.
-        let has = |cm: Option<&str>, asset, amount: &dyn Fn(u64) -> bool| {
-            seller_after.iter().any(|(_, o)| cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == asset && amount(o.note.amount))
+        let (sync, _, _, through) = self.verify_pool_buckets(pool_env, Some((seen, tree.root())))?;
+        let check = |notes: &[(u32, Owned)], done: &Option<(Value, [u8; 32], [u8; 32])>, went: &[Offered], body: Option<&Value>, asset| {
+            let wallet = WalletCheck { notes, scope: &scope, sync: &sync, goods_asset: pool_env.amm.asset };
+            if let Some((reply, change, nf)) = done {
+                let cap = &went.iter().find(|w| w.0 == *change && w.1 == *nf).ok_or("no matching local order")?.2;
+                wallet.processed(cap, change, nf, reply, body)
+            } else {
+                wallet.renewed(back.as_ref().ok_or("no renewal of the outstanding note")?, asset)
+            }
         };
-        let paid = has(seller_has[0].as_deref(), amm::note_asset(NATIVE), &|n| n > 0);
-        if !paid && !has(seller_has[1].as_deref(), amm::note_asset(pool_env.amm.asset), &|n| n == seller_gives) {
-            return Err(format!("the seller was paid nothing and does not have the {seller_gives} units back that it offered"));
-        }
-        if !paid {
-            self.say(format_args!("the buyer was met at a lower price than the seller's, who has all {seller_gives} units back"));
-        }
-
-        // Verify both input nullifiers are now recorded in certified oblivious `/pool/buckets`.
-        let (mut sync_after, _, _) = self.verify_pool_buckets()?;
-        if sync_after.history(&buy_nf).is_some() || sync_after.history(&sell_nf).is_some() {
-            return Err("spent FlowCurveOrder nullifiers missing from certified /pool/buckets".into());
-        }
-
-        // Wait for L1 to settle the `Op::Flow` clearing batch and confirm `/v1/oblivious/l1-snapshot` advances past it.
-        self.until("L1 to settle the Op::Flow clearing batch", || Ok((self.l1.observe_vault()?.seq > cleared_seq || self.ask(&format!("/light/batch/{cleared_seq}"), None)?["settled"] == true).then_some(())))?;
-        self.verify_oblivious_l1_snapshot(cleared_seq)?;
-        Ok((cleared_seq, clearing_tick))
+        if bought.is_none() && sold.is_none() { return Err("neither order was processed".into()); }
+        let buy = check(&buyer_after, &bought, &offered[0], buy_reply.as_ref(), NATIVE).map_err(|e| format!("buy: {e}"))?;
+        let sell = check(&seller_after, &sold, &offered[1], sell_reply.as_ref(), pool_env.amm.asset).map_err(|e| format!("sell: {e}"))?;
+        self.until("L1 to cover the order outcomes", || {
+            Ok((self.l1.observe_vault()?.seq > through || self.ask(&format!("/light/batch/{through}"), None)?["settled"] == true).then_some(()))
+        })?;
+        self.verify_oblivious_l1_snapshot(through)?;
+        Ok(FlowReport { buy, sell, through })
     }
 }
 
@@ -999,11 +990,11 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
     let mut shielded_note_cm: Option<String> = None;
     let mut shielded_seq: Option<u64> = None;
     let mut envelope: Option<(u32, u64)> = None;
-    let mut flow_cleared: Option<(u64, Option<u64>)> = None;
+    let mut flow = None;
     let mut bucket_count: Option<usize> = None;
     if let Some(pool_env) = PoolEnv::of(&j.m)? {
         let network = j.ask("/network", None)?;
-        let (_, bucket_epoch, buckets) = j.verify_pool_buckets()?;
+        let (_, bucket_epoch, buckets, _) = j.verify_pool_buckets(&pool_env, None)?;
         bucket_count = Some(buckets);
         j.say(format_args!("verified /pool/buckets ({buckets} oblivious epoch buckets, epoch {bucket_epoch})"));
 
@@ -1029,13 +1020,13 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         }
 
         if flow_active && private_orders {
-            let (cleared_seq, tick) = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
-            flow_cleared = Some((cleared_seq, tick));
-            j.say(format_args!("crossing FlowCurveOrders cleared in batch {cleared_seq}{}, each owner settled its own, and the batch settled on L1", tick.map_or(String::new(), |t| format!(" (tick {t})"))));
+            let report = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
+            j.say(format_args!("{}", report.summary()));
+            flow = Some(report);
         }
     }
 
-    let left_out: Vec<&str> = [(NOTE, shielded_seq.is_none()), (ENVELOPE, envelope.is_none()), (ORDERS, flow_cleared.is_none())].into_iter().filter(|s| s.1).map(|s| s.0).collect();
+    let left_out: Vec<&str> = [(NOTE, shielded_seq.is_none()), (ENVELOPE, envelope.is_none()), (ORDERS, flow.is_none())].into_iter().filter(|s| s.1).map(|s| s.0).collect();
     let end = j.l1.observe_vault()?;
     println!("{}", json!({
         "left_out": left_out,
@@ -1050,8 +1041,10 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         "oblivious_pool_buckets": bucket_count,
         "shielded_note_cm": shielded_note_cm,
         "ggm_ticket": envelope.map(|e| e.0),
-        "flow_cleared_seq": flow_cleared.map(|(s, _)| s),
-        "flow_clearing_tick": flow_cleared.and_then(|(_, t)| t),
+        "flow_outcome": flow.as_ref().map(FlowReport::outcome),
+        "flow_orders": flow.as_ref().map(FlowReport::details),
+        "flow_cleared_seq": flow.as_ref().and_then(FlowReport::common_batch),
+        "flow_clearing_tick": flow.as_ref().and_then(FlowReport::common_tick),
         "seconds": j.begun.elapsed().as_secs(),
     }));
     Ok(())

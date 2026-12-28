@@ -435,6 +435,20 @@ pub(super) fn named(said: &str, kinds: &[&str]) -> BTreeSet<u32> {
     said.lines().filter_map(of).collect()
 }
 
+/// Completion can include recovery of an unmatched note. Preserve the
+/// individual reports and count economic outcomes separately from liveness.
+pub(super) fn flow_outcomes(each: &[Value]) -> Value {
+    let mut counts = json!({"both_paid": 0, "buyer_paid": 0, "seller_paid": 0, "neither_paid": 0, "unreported": 0});
+    for person in each {
+        let key = match person.get("flow_outcome").and_then(Value::as_str) {
+            Some(k @ ("both_paid" | "buyer_paid" | "seller_paid" | "neither_paid")) => k,
+            _ => "unreported",
+        };
+        counts[key] = json!(counts[key].as_u64().unwrap_or(0) + 1);
+    }
+    counts
+}
+
 /// What a journey said last, which is what it did. A step that it left out without being told to is one that this network does not give people, and nobody else would say so.
 pub(super) fn did(log: &str, orders: bool) -> Result<Value, String> {
     let v: Value = log.lines().last().and_then(|l| serde_json::from_str(l).ok()).ok_or("the journey did not say what it did")?;
@@ -673,13 +687,16 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let batches = last.as_ref().map(|l| l.saturating_sub(first)).ok();
     let summary = json!({
         "build": crate::BUILD, "plan": p.name, "seed": seed, "minutes": a.minutes, "batches": batches,
-        "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each, "company": b.company },
+        "people": { "flow_outcomes": flow_outcomes(&b.each), "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each, "company": b.company },
         "kind": p.kind, "settled_by": p.settled_by, "producers": p.producers, "private_orders": !a.no_private_orders,
         "liars": p.liars.as_ref().map(|l| &l.nodes), "liars_lost": liars,
         "faults": happened, "machines_away": away, "memory": held.said(), "node_mb": p.node_mb, "stood_still": stood.map(|s| s.said()), "end": end, "wrong": wrong,
     });
     fs::write(steps.dir.join("result.json"), serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())? + "\n").map_err(|e| e.to_string())?;
-    println!("{batches:?} batches, {} people went their whole way and {} did not, {} faults", b.good.len(), b.failed, happened.len());
+    println!("{batches:?} batches, {} completed journeys, {} failed, {} faults", b.good.len(), b.failed, happened.len());
+    if !a.no_private_orders {
+        println!("private order outcomes for completed journeys {}", summary["people"]["flow_outcomes"]);
+    }
     away.iter().for_each(|a| println!("a machine did not answer, which is no node's doing: {a}"));
     println!("result    {}", steps.dir.join("result.json").display());
     if wrong.is_empty() { Ok(()) } else { Err(format!("{} things went wrong:\n{}", wrong.len(), wrong.join("\n"))) }

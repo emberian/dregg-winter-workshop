@@ -143,7 +143,13 @@ Keep the network running while you try a deposit, a payment between two accounts
 target/release/solana-squared journey --dir net --payer-key net/keys/payer.key
 ```
 
-The last line is JSON. An empty `left_out` list means the journey also checked a shielded note, a single-use envelope and private orders. If you are finished, [stop the network](#stop-it).
+The last line is JSON. An empty `left_out` list means the journey checked a shielded note, a single-use envelope and private orders. A journey can finish with one order paid and the other note recovered.
+
+Read `flow_outcome` for the economic result. It is `both_paid`, `buyer_paid`, `seller_paid` or `neither_paid`, and null when private orders were skipped. In `flow_orders`, each side can be `paid` (received the other asset), `refunded` (its order was processed but all its collateral came back), or `renewed` (its unmatched note was replaced). Other people may have taken either side. A buyer still pays the clearing fee on a processed order.
+
+`flow_orders.settled_through` is the last batch whose settlement the journey checked for these notes. The legacy `flow_cleared_seq` and `flow_clearing_tick` are null unless both paid orders have replies identifying the same clearing. A rehearsal counts completed journeys under `people.good` and breaks them down under `people.flow_outcomes`.
+
+When finished, [stop the network](#stop-it).
 
 To use individual commands instead, supply the address and batch number in these examples.
 

@@ -396,6 +396,17 @@ fn the_gate_has_its_faults() {
 
 /// A person who was let through without a step has not gone the whole way, though the journey ended well.
 #[test]
+fn a_completed_journey_need_not_have_two_payouts() {
+    let reports = ["both_paid", "buyer_paid", "seller_paid", "neither_paid", "buyer_paid"]
+        .map(|outcome| serde_json::json!({ "left_out": [], "flow_outcome": outcome }));
+    let mut all = reports.to_vec();
+    all.push(serde_json::json!({ "left_out": [], "flow_cleared_seq": 99 }));
+    assert_eq!(run::flow_outcomes(&all), serde_json::json!({
+        "both_paid": 1, "buyer_paid": 2, "seller_paid": 1, "neither_paid": 1, "unreported": 1,
+    }));
+}
+
+#[test]
 fn a_step_that_was_left_out_is_said() {
     let end = |out: &str| format!("    3s alice has an account\n{{\"left_out\":{out},\"envelope_seq\":12}}\n");
     assert_eq!(run::did(&end("[]"), true).unwrap()["envelope_seq"], 12);
