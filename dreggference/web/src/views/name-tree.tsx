@@ -2,7 +2,7 @@
 // Names under names: what a name's owner has in its record, and the receipts of look-ups, which anybody checks under a batch's header.
 import { For, Match, Show, Switch, createResource, createSignal, onCleanup } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
-import { type CheckedReceipt, type Right, type Slot, type Written, childOf, isLabel, isSlotName, keeps, mask, rightsOf, why } from "../../wallet-ext/src/name-tree";
+import { type CheckedReceipt, type Place, type Right, type Slot, type Written, childOf, isLabel, isSlotName, keeps, mask, rightsOf, why } from "../../wallet-ext/src/name-tree";
 import type { Shown } from "../../wallet-ext/src/name-tree";
 import type { Chain } from "../chain";
 import { settledBy } from "../explorer";
@@ -11,7 +11,7 @@ import { type Reading, checkNameReceipt, compareNames, current, destinations, lo
 import type { Person } from "../lib/naming_book";
 import { type Saved, drop, keep, receipts } from "../lib/receipts";
 import type { Session } from "../session";
-import { Copy, type Fact, Facts, Field, Go, Panel, doing } from "../ui";
+import { Copy, type Fact, Facts, Field, Go, Outcome, Panel, doing } from "../ui";
 
 const LETS: [Right, string][] = [["pay", "Private payments"], ["chain", "Addresses on Solana and here"], ["agent", "Agents"], ["custody", "Custody"], ["mount", "Names below"], ["guard", "Guardians"]];
 const lets = (m: string) => LETS.filter(([r]) => rightsOf(m).includes(r)).map(([, name]) => name.toLowerCase()).join(", ") || "nothing";
@@ -71,26 +71,37 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   const [segment, setSegment] = createSignal(""), [child, setChild] = createSignal(""), [allowed, setAllowed] = createSignal<Right[]>(["pay", "chain", "agent"]);
   const [agent, setAgent] = createSignal(""), [progress, setProgress] = createSignal("");
   /** Write the record again, with other slots. What it says is read anew first: a change made elsewhere is not undone. */
-  const write = async (change: (now: Written[]) => Written[]) => {
+  const write = async (change: (now: Written[]) => Written[], verify?: (now: Place) => boolean) => {
     if (progress() || got.loading || got.error || !got()) throw new Error("Wait for the record to finish loading.");
     const prior = got()!.place;
     let reviewed = false;
     setProgress("Checking the record…");
     try {
       const { place, batch } = await read();
-      if (place.owner !== prior.owner || place.key !== prior.key || place.sequence !== prior.sequence ||
+      // Updates replace the same sealed row, even when the directory clock
+      // and next unused index have both advanced since registration.
+      if (place.slotIndex === undefined || !/^(0|[1-9][0-9]{0,19})$/.test(place.slotIndex) || BigInt(place.slotIndex) >= 1n << 64n)
+        throw new Error("The directory reader did not verify this record’s slot. Refresh the site before editing.");
+      if (place.slotIndex !== prior.slotIndex || place.owner !== prior.owner || place.key !== prior.key || place.sequence !== prior.sequence ||
           place.authority !== prior.authority || place.expiry !== prior.expiry)
         throw new Error("The record has changed. Open the name again to review it.");
-      const slots = change(keeps(place)), q = scoped ? undefined : await ledger.wallet.directoryQuote?.();
+      const slot = place.slotIndex, slots = change(keeps(place)), q = scoped ? undefined : await ledger.wallet.directoryQuote?.();
       if (!scoped && !q) throw new Error("Open the embedded wallet to change a handle’s record.");
       current(batch);
       reviewed = true;
       setProgress("Waiting for a batch…");
       await session.act(l => l.takeName(scoped ? name.slice(65) : name, {
-        mode: scoped ? "scoped_public" : "global_handle", slots, recordSeq: BigInt(place.sequence) + 1n, expiry: place.expiry,
+        mode: scoped ? "scoped_public" : "global_handle", slots, slot, recordSeq: BigInt(place.sequence) + 1n, expiry: place.expiry,
         ...(q ? { evaluation: { automatic: true as const, committee: q.committee } } : {}),
       }));
-      if (active) void refetch();
+      if (active && verify) {
+        setProgress("Checking the updated record…");
+        const next = await refetch();
+        if (!active) return;
+        if (!next || next.place.slotIndex !== place.slotIndex || next.place.key !== place.key ||
+            next.place.owner !== place.owner || BigInt(next.place.sequence) !== BigInt(place.sequence) + 1n || !verify(next.place))
+          throw new Error("Update submitted. Open the record again to check the agent before sharing the name.");
+      } else if (active) void refetch();
     } catch (error) {
       // A failed review leaves no editable copy of the old owner's record.
       if (active && !reviewed) { mutate(undefined); setReviewError(said(error)); }
@@ -109,13 +120,18 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   const port = doing(async () => {
     const at = address32(agent()), known = p.chain.state()?.agents?.find(a => a.address === at);
     if (!known) throw new Error("No agent has this address on this network.");
-    await write(now => [...now.filter(s => s.slot !== "agent"), { slot: "agent", agent: at, verifier: known.mind.digest.padEnd(100, "0"), operations: String((1n << 58n) - 1n) }]);
+    const verifier = known.mind.digest.padEnd(100, "0"), operations = String((1n << 58n) - 1n);
+    await write(now => [...now.filter(s => s.slot !== "agent"), { slot: "agent", agent: at, verifier, operations }],
+      after => after.slots.some(s => s.slot === "agent" && s.agent === at && s.verifier === verifier &&
+        s.operations === operations && s.allowed === operations));
     setAgent("");
     return `@${p.name}/agent leads to it.`;
   });
   const custody = (address: string, key: string) => write(now => [...now.filter(s => s.slot !== "custody"), { slot: "custody", charter: address, digest: key.slice(0, 64) }]);
   const mounts = () => (slots() ?? []).filter(s => s.slot === "mount"), has = (k: Slot["slot"]) => slots()?.some(s => s.slot === k);
   return <Panel title={"Names under @" + p.name} note="You decide who has a name under yours, without asking anybody. Taking one out ends every name below it.">
+    {/* The form inside the disclosure disappears while the new record opens. */}
+    <Outcome of={port} />
     <Show when={got.loading}><p role="status">Checking the directory for @{name}…</p></Show>
     <Show when={reviewError()}><p class="outcome" data-is="failed" role="alert">{reviewError()}</p></Show>
     <Show when={got.error}><p class="outcome" data-is="failed" role="alert">{said(got.error)} <button type="button" class="text" onClick={() => void refetch()}>Try again</button></p></Show>
@@ -136,7 +152,7 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
       <details class="chapter"><summary>Agent and custody</summary>
         <div class="form">
           <Field name={has("agent") ? "Another agent’s address" : "An agent’s address"} value={agent()} set={v => { setAgent(v); port.clear(); }} help={"Anybody then finds it at @" + p.name + "/agent."} />
-          <Go of={port} name="Name the agent" busy={progress() || "Signing…"} disabled={!agent().trim()} quiet />
+          <Go of={port} name="Name the agent" busy={progress() || "Signing…"} disabled={!agent().trim()} quiet children={false} />
         </div>
         <ul class="rows"><For each={session.wallets()} fallback={<li><small>Open a <a href="#/you/devices">wallet of three devices</a> to name it here.</small></li>}>{w => {
           const go = doing(() => custody(w.address, w.key));

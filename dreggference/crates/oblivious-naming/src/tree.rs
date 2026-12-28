@@ -36,6 +36,8 @@ pub struct Start<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub key: Digest50,
+    /// Original row in the directory. Re-seal updates at this index.
+    pub slot_idx: u64,
     pub mode: u8,
     pub owner: [u8; 32],
     pub seq: u64,
@@ -78,7 +80,7 @@ fn read(dir: &mut Directory<'_>, s: &Start<'_>) -> Result<Result<Place, End>, Na
     }
     let opened = if h.mode_tag == s.mode { h.open_living(blob, s.sealed_under, &dir.scope).ok() } else { None };
     Ok(opened.ok_or(End::Unreadable).map(|record| Place {
-        key: s.key, mode: h.mode_tag, owner: h.owner_principal_commit, seq: h.record_seq, expiry: h.lease_expiry, record, authority: u64::MAX,
+        key: s.key, slot_idx: h.slot_idx, mode: h.mode_tag, owner: h.owner_principal_commit, seq: h.record_seq, expiry: h.lease_expiry, record, authority: u64::MAX,
     }))
 }
 
@@ -184,6 +186,18 @@ pub(crate) mod tests {
         let mut look = |k: &Digest50| Ok(rows.get(k).cloned());
         let path: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
         walk(&mut Directory { scope: SCOPE, slot: 5, row: &mut look }, &Start { mode: 1, key, sealed_under: &under }, &path).unwrap()
+    }
+
+    #[test]
+    fn update_slot_is_the_opened_record_index_not_the_clock_or_record_sequence() {
+        let loc = of(1, "org");
+        let (key, under) = loc.derive_zero_committee_keys().unwrap();
+        let record = LivingPrincipalRecord { record_seq: 3, principal_pin: [1; 32], edge_label: None, slots: vec![pay()] };
+        let sealed = seal_living_record(&under, &SCOPE, &key, loc.mode_tag(), 7, 90, &record, [6; 24]).unwrap();
+        let opened = go(&[(key, sealed)].into(), "").unwrap();
+        assert_eq!((opened[0].slot_idx, opened[0].seq, opened[0].expiry), (7, 3, 90));
+        let first = go(&[row(1, &loc, vec![pay()])].into(), "").unwrap();
+        assert_eq!(first[0].slot_idx, 0);
     }
 
     /// Payments, agents with operations 1 and 2, and mounts.

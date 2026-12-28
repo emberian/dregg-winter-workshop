@@ -48,13 +48,14 @@ test("name management reads only on demand, checks again before signing and refr
     const pin = "aa".repeat(32), key = "cc".repeat(50), path = pin + "/team";
     const [view, update] = createSignal({ account: {}, names: [], activity: [], network: { node: "private" } });
     const me = { address: "wallet", publicKey: "bb".repeat(32) };
+    let slotIndex = "0", published;
     let network = { vault: "v", instance: "i", anchor: "a" }, head = "7", owner = pin, sequence = "1", onQuote;
     const chain = { network: () => network, light: () => ({ seq: head }) };
     const wallet = {
       lists: () => ({ get: async () => [] }),
       async directoryQuote() {
         onQuote?.();
-        return { committee: "c", lamports: "1000000", slots: "1000", graceSlots: "0" };
+        return { nextSlot: "19", committee: "c", lamports: "1000000", slots: "1000", graceSlots: "0" };
       },
     };
     let ledger = { wallet, async takeName(name, opts) {
@@ -71,8 +72,8 @@ test("name management reads only on demand, checks again before signing and refr
       async resolve(target) {
         const text = typeof target === "string" ? target : "@" + target.registered;
         reads.push(target);
-        const place = { owner, key, sequence, mode: text.includes("/") ? 1 : 2, expiry: "90", authority: "a",
-          solana: me.publicKey, slots: [{ slot: "mount", segment: "child", child: pin, path: "hq", operations: "1" }] };
+        const place = { owner, key, sequence, slotIndex, mode: text.includes("/") ? 1 : 2, expiry: "90", authority: "a",
+          solana: me.publicKey, slots: published ? [published] : [{ slot: "mount", segment: "child", child: pin, path: "hq", operations: "1" }] };
         return { kind: "Lookup", of: { name: text.slice(1), owner, changes: sequence, place, receipt: { batch: head } } };
       },
     };
@@ -92,16 +93,17 @@ test("name management reads only on demand, checks again before signing and refr
     check("reopening starts a fresh read even at the same head", reads.length === 2);
     await click("Remove");
     check("separate pre-write and post-write reads", reads.length === 4 && writes.length === 2 &&
-      writes[1][1].recordSeq === 2n && !writes[1][1].slots.length);
+      writes[1][1].recordSeq === 2n && writes[1][1].slot === "0" && !writes[1][1].slots.length);
     owner = "ff".repeat(32);
     await click("Remove");
     check("new owner with the same sequence blocks signing", reads.length === 5 && writes.length === 2 &&
       root.innerText.includes("no longer matches") && !button("Remove"));
     owner = pin;
+    slotIndex = "9007199254740993";
     await click("Manage @" + path);
     check("a scoped name has its own editor", reads.at(-1).registered === path && button("Remove"));
     await click("Remove");
-    check("scoped updates keep the owner path", writes.length === 3 && writes[2][0] === "team" && writes[2][1].mode === "scoped_public");
+    check("scoped updates keep the owner path", writes.length === 3 && writes[2][0] === "team" && writes[2][1].mode === "scoped_public" && writes[2][1].slot === slotIndex);
     const scoped = path + "/hq";
     update({ ...view(), names: [...view().names, scoped] }); await tick();
     await click("Manage @" + scoped);
@@ -128,6 +130,49 @@ test("name management reads only on demand, checks again before signing and refr
     update({ ...view(), names: [] }); await tick();
     update({ ...view(), names: ["alice"] }); await tick();
     check("a removed selection stays closed when the wallet list returns", reads.length === before && button("Manage @alice") && !button("Remove"));
+    slotIndex = "3";
+    await click("Manage @alice");
+    slotIndex = "7";
+    await click("Remove");
+    check("a different row invalidates even the same record sequence", writes.length === 3 && root.innerText.includes("record has changed"));
+    await click("Close @alice");
+    slotIndex = undefined;
+    await click("Manage @alice");
+    await click("Remove");
+    check("a reader without the original slot cannot sign an update", writes.length === 3 && root.innerText.includes("did not verify this record"));
+    await click("Close @alice");
+    slotIndex = "7";
+    const { base58 } = await import("/wallet-ext/src/wire.ts");
+    const agent = "af".repeat(32), digest = "ab".repeat(32) + "00".repeat(18);
+    chain.state = () => ({ agents: [{ address: agent, mind: { digest } }] });
+    let saved;
+    const original = ledger.takeName;
+    ledger.takeName = async (name, options) => {
+      saved = options;
+      await original(name, options);
+      published = { ...options.slots.find(x => x.slot === "agent"), allowed: String((1n << 58n) - 1n) };
+    };
+    await click("Manage @alice");
+    const publish = async () => {
+      const chapter = [...root.querySelectorAll("details")].find(d => d.querySelector("summary")?.textContent === "Agent and custody");
+      chapter.open = true;
+      const field = chapter.querySelector("input");
+      field.value = base58(agent);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      await click("Name the agent");
+      await tick();
+    };
+    await publish();
+    check("publishing binds the checked row and the agent program", saved?.slot === "7" && published.verifier === digest && published.agent === agent);
+    check("confirmed route is visible after the disclosure remounts", root.innerText.includes("@alice/agent leads to it."));
+    ledger.takeName = async (name, options) => {
+      await original(name, options);
+      published = { ...published, verifier: "12".repeat(50) };
+    };
+    await publish();
+    check("a different program on readback cannot announce a usable route", !root.innerText.includes("@alice/agent leads to it.") &&
+      root.innerText.includes("Open the record again to check the agent"));
+    await click("Close @alice");
     // The ordinary first check finished just before a certified batch arrived.
     const [tip, setTip] = createSignal({ seq: "8" });
     chain.light = tip;

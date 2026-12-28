@@ -76,7 +76,7 @@ try {
     // A lost reply leaves the signed payment in the local journal. Check
     // the original against the new directory, never resubmit the lease.
     const posts = [];
-    a.on("request", r => { if (r.url() === node + "/submit") posts.push(r); });
+    a.on("request", r => { if ([node + "/submit", node + "/names/v2/submit"].includes(r.url())) posts.push(r); });
     await recheck.click({ timeout: T });
     await mine.waitFor({ timeout: T });
     assert.equal(posts.length, 0, "lease check submitted another request");
@@ -91,7 +91,10 @@ try {
   const prior = await ask("/names");
   const editStart = performance.now();
   await button(namesUnder, "Name the agent").click();
-  await namesUnder.getByText(route + " leads to it.", { exact: true }).waitFor({ timeout: T });
+  const published = namesUnder.getByText(route + " leads to it.", { exact: true });
+  const problem = namesUnder.locator('[data-is="failed"], [data-is="unconfirmed"]');
+  await published.or(problem).first().waitFor({ timeout: T });
+  if (await problem.count()) throw new Error(await problem.first().innerText());
   clock("Name update shown by wallet", editStart);
   // Updating a record changes the directory commitment while preserving its size.
   const updated = await ask("/names");

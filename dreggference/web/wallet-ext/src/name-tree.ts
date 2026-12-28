@@ -12,6 +12,8 @@ export type Slot = { allowed: string } & (
 /** A slot that an owner writes into a record. The payment address and the two addresses on this ledger and on Solana are the wallet's to write. */
 export type Written = Slot extends infer S ? S extends { slot: "pay" } ? never : Omit<S, "allowed"> : never;
 export type Place = {
+  /** The original registration row, omitted by older readers. The directory clock is separate. */
+  slotIndex?: string;
   key: string; mode: number; owner: string; sequence: string; expiry: string; authority: string; slots: Slot[];
   /** The addresses that the path allows. */
   solana: string | null; account: string | null; payment: string | null;

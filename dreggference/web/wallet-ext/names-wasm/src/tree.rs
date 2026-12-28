@@ -87,7 +87,7 @@ fn place(p: &Place) -> Value {
         _ => None,
     };
     json!({
-        "key": hex::encode(p.key), "mode": p.mode, "owner": hex::encode(p.owner), "sequence": p.seq.to_string(), "expiry": p.expiry.to_string(),
+        "key": hex::encode(p.key), "slotIndex": p.slot_idx.to_string(), "mode": p.mode, "owner": hex::encode(p.owner), "sequence": p.seq.to_string(), "expiry": p.expiry.to_string(),
         "authority": p.authority.to_string(), "slots": p.record.slots.iter().map(|s| slot(p, s)).collect::<Vec<_>>(),
         "solana": to("sol"), "account": to("account"), "payment": payment,
     })
