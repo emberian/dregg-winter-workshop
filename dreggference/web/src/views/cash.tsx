@@ -203,7 +203,8 @@ function Waits(p: { session: Session }) {
   const tradeNow = (id: string) => doing(() => p.session.act(x => x.tradeNowFlow(id)));
   return <Show when={all().length}><Panel title="Waiting offers">
     <ul class="log"><Rows each={all()} by={w => w.id + String(w.cleared) + String(w.over) + String(w.unknown) + String(w.opened) + String(w.waited) + String(w.windowNonPublic)}>{w => {
-      const back = one(w.id, w.cleared);
+      // One state for each button as long as the row stands: a call in the button's own place would make another at every read.
+      const back = one(w.id, w.cleared), wait = waitOn(w.id), now = tradeNow(w.id);
       const np = w.windowNonPublic ?? 0, pm = w.windowPublicMaker ?? 0;
       const crowd = `${np} of 3 non-public ${np === 1 ? "order" : "orders"} in the window${pm > 0 ? ` (+ ${pm} public standing maker, not counted)` : ""}.`;
       return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
@@ -216,8 +217,8 @@ function Waits(p: { session: Session }) {
         : `${crowd} Your note is unspent until the order clears.`}</p>
       <div class="actions">
         <Show when={w.waited}>
-          <Go of={waitOn(w.id)} name="Wait on" busy="Waiting on…" quiet />
-          <Go of={tradeNow(w.id)} name="Trade now (others may work out your order)" busy="Proving on this device…" quiet />
+          <Go of={wait} name="Wait on" busy="Waiting on…" quiet />
+          <Go of={now} name="Trade now (others may work out your order)" busy="Proving on this device…" quiet />
         </Show>
         <Go of={back} name={w.cleared ? "Collect payout" : "Take back"} busy="Proving on this device…" quiet />
       </div></li>;

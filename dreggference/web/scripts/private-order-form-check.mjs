@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // After each batch the page counts private orders as unavailable until its light client has the batch too. The form of a private order stays through that,
-// with what was typed and with what came of an order that was under way; it sends nothing meanwhile.
+// with what was typed and with what came of an order that was under way; it sends nothing meanwhile. An offer whose wait ran out says that it is being sent at once, and why not.
 import test from "node:test";
 import { createServer } from "vite";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
-test("a private order's form keeps its draft and its answer when a batch comes", async t => {
+test("a private order's form keeps its draft and its answer when a batch comes, and says how trading at once goes", async t => {
   const server = await createServer({
     optimizeDeps: { include: ["@wallet-standard/core"] },
     server: { port: 0, strictPort: false, host: "127.0.0.1", hmr: false },
@@ -49,10 +49,12 @@ test("a private order's form keeps its draft and its answer when a batch comes",
     const chain = answers({ url: () => "http://node", network: () => network, state: () => state, status: () => ({}), link: () => link, light: () => undefined, runs: () => ({}) });
     const view = { account: {}, batch: undefined, activity: [], names: [], notes: [{ asset: "0", amount: "15000000", spent: false }] };
     const me = { address: "wallet", publicKey: "bb".repeat(32) };
-    let answer;
+    const [current, show] = createSignal(view);
+    let answer, acted;
     const session = answers({
-      me: () => me, view: () => view, asset: () => "5", showing: () => true, elsewhere: () => false, hasExtension: () => false,
+      me: () => me, view: current, asset: () => "5", showing: () => true, elsewhere: () => false, hasExtension: () => false,
       actEntry: () => new Promise((resolve, reject) => { sent.push(1); answer = { resolve, reject }; }),
+      act: () => new Promise((resolve, reject) => { acted = { resolve, reject }; }),
     });
     const drop = render(() => TradeCash({ chain, session, kind: "notes", address: account }), root);
     await tick();
@@ -74,6 +76,15 @@ test("a private order's form keeps its draft and its answer when a batch comes",
     check("its answer is shown though a batch came while it was under way", outcome()?.innerText.includes("The node has your order."));
     await batch(); setVerified(true); await tick();
     check("and stays when the next batch comes", outcome()?.innerText.includes("The node has your order.") && sent.length === 1);
+    // The offer now waits, and its wait has run out. Trading at once is another act of the wallet, and the page says how it goes.
+    show({ ...view, waiting: [{ id: "w", sell: false, amount: "5000000", least: "1038090", until: "4004", over: false, waited: true, windowNonPublic: 1, windowPublicMaker: 1 }] }); await tick();
+    const offer = name => [...root.querySelectorAll("li button")].find(b => b.innerText === name), now = "Trade now (others may work out your order)";
+    offer(now).click(); await tick();
+    check("trading at once shows that it is under way", !offer(now) && [...root.querySelectorAll("li button")].some(b => b.disabled && b.innerText.startsWith("Proving")));
+    show({ ...current() }); await tick();
+    check("also when the wallet's list is read again", [...root.querySelectorAll("li button")].some(b => b.disabled && b.innerText.startsWith("Proving")));
+    acted.reject(Error("The node does not answer.")); await tick();
+    check("and why it did not go", root.querySelector('li .outcome[data-is="failed"]')?.innerText.includes("The node does not answer."));
     drop();
     return passed;
   });

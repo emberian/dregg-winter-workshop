@@ -521,18 +521,20 @@ export const Outcome = (p: { of: Doing }) => {
 export const onceOpen = (open: () => boolean) => createMemo<boolean>(was => was || open(), false);
 
 export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean; children?: JSX.Element }) {
+  // Solid reads `of={doing(...)}` anew at every use: each would be another action, and what this one says would be in none of them.
+  const of = createMemo(() => p.of);
   return (
     <div class="go">
       <button
         type="button"
         classList={{ primary: !p.quiet }}
-        disabled={p.disabled || p.of.state().is === "busy"}
-        aria-busy={p.of.state().is === "busy"}
-        onClick={() => void p.of.start()}
+        disabled={p.disabled || of().state().is === "busy"}
+        aria-busy={of().state().is === "busy"}
+        onClick={() => void of().start()}
       >
-        {p.of.state().is === "busy" ? (p.busy ?? "Working…") : p.name}
+        {of().state().is === "busy" ? (p.busy ?? "Working…") : p.name}
       </button>
-      {p.children ?? <Outcome of={p.of} />}
+      {p.children ?? <Outcome of={of()} />}
     </div>
   );
 }
