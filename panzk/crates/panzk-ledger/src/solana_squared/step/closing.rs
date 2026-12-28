@@ -398,7 +398,7 @@ impl ClosingBook {
         &self.program
     }
 
-    /// The run's heap (Lean `closingProg`): the batch's proof and the number of its key; the claims' records; and in cell 4 the keys. A record is its lane's number and what that lane reads.
+    /// The run's heap (Lean `closingProgOf`): the batch's proof and the number of its key; the claims' records; and in cell 4 the keys. A record is its lane's number and what that lane reads.
     fn arena(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<Vec<u64>, StepError> {
         let mut heap = vec![0; 12];
         let all = keys.names();

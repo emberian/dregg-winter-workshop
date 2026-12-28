@@ -74,10 +74,10 @@ fn a_network_costs_what_its_bill_says() {
         said
     };
     let looked = over(false);
-    assert!(looked.matches("come back when it is closed").count() == 7 && !looked.contains("closed ") && sealed(&bill()) == 0, "{looked}");
+    assert!(looked.matches("come back when it is closed").count() == 9 && !looked.contains("closed ") && sealed(&bill()) == 0, "{looked}");
     let said = over(true);
     println!("{said}");
-    assert_eq!(said.lines().filter(|s| s.starts_with("closed ")).count(), 7, "three circuits, and the keys and rows of a batch's proof and of a root's: {said}");
+    assert_eq!(said.lines().filter(|s| s.starts_with("closed ")).count(), 9, "three circuits, and the keys and rows of a batch's proof, of a root's and of a closing's: {said}");
     assert_eq!((l1.circuits_there(&m).unwrap().len(), sealed(&bill())), (0, sealed(&first)));
     assert!(l1.balance(&to.to_bytes()).unwrap() > sealed(&first), "{said}");
     assert!(!over(false).contains("come back when it is closed"));
