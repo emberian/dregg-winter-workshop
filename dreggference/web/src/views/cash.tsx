@@ -5,7 +5,7 @@ import { FlowSettlement } from "./flow_settlement";
 import { StreamingTabs } from "./streaming_tabs";
 import { WayOut } from "./way_out";
 import type { Chain } from "../chain";
-import { flowProof } from "../lib/settlement";
+import { actionMethod, flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared, ClearedFlow } from "../../wallet-ext/src/node";
@@ -26,7 +26,7 @@ const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
 const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to Solana"], ["pay", "Pay privately"], ["tabs", "Streaming tabs"]] as const;
 
 export function privateOrders(chain: Chain) {
-  return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && flowProof(chain.state());
+  return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && actionMethod(chain) === "proof" && flowProof(chain.state());
 }
 
 export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string }) {

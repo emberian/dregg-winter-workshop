@@ -557,7 +557,6 @@ function App() {
         <Match when={catalog() && (!at() || registered() && !address())}>
           <div class="section-head"><h1>{place() === "apps" ? "Apps" : "Markets"}</h1>
             <Show when={place() === "markets"}><nav class="actions">
-              <Show when={chain.runs().markets && !chain.runs().proved}><a href="#/markets/new">Open a claim market</a></Show>
               <a href="#/network/chains">Followed chains</a>
               <a href="#/network/sealed">Sealed orders</a>
               <a href="#/markets/interchain">Interchain</a>

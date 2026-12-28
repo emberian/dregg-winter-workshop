@@ -574,7 +574,8 @@ async function runE2e() {
       const raw = req.postData() ?? "";
       const pathname = new URL(req.url()).pathname.slice("/mock-node".length);
       const reply = ok => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok }) });
-      if (pathname === "/state") return reply({ ...fx["/state"], batches: String(batchSeq), slot: String(slotNum) });
+      if (pathname === "/status") return reply({ ...fx["/status"], certified_seq: batchSeq - 1 });
+      if (pathname === "/state") return reply({ ...fx["/state"], light: "00", batches: String(batchSeq), slot: String(slotNum) });
       if (pathname === "/next") return reply({ seq: String(batchSeq), slot: String(slotNum + 1) });
       if (pathname === "/markets") return reply({ ...fx["/markets"], slot: String(slotNum) });
       if (pathname === "/chains") return reply(fx["/chains"]);
@@ -723,7 +724,7 @@ async function runE2e() {
         const chain = {
           url: () => apiOrigin, node: () => node, network: () => network,
           state: () => ({ ...fx["/state"], batches: String(currentBatch), slot: String(currentSlot) }),
-          status: () => fx["/status"],
+          status: () => ({ ...fx["/status"], certified_seq: currentBatch - 1 }),
           link: () => ({ is: "up" }), runs: () => ({ markets: true, proved: true }),
           settles: () => ({ done: true, seconds: 0 }),
         };

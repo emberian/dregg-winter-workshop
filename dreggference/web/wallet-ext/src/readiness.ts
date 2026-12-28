@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import type { NodeNames, ProofMode, VenueStatus } from "./node.ts";
+import type { BearerPartition, Markets, NodeNames, NodeState, ProofMode, VenueStatus } from "./node.ts";
 
 // Admission evidence only. A payment still needs its own checked receipt.
 export type Method = "proof" | "unsupported" | "unknown";
@@ -25,6 +25,23 @@ export function settlementMethod(...sources: (Flags | undefined)[]): Method {
   return proof === unsupported ? "unknown" : proof ? "proof" : "unsupported";
 }
 
+/** The status and the header must describe the same network visit. The vault
+ * settlement counter is separate from the sequence of certified headers. */
+export function snapshotMethod(network: Flags, status: Flags & {
+  vault?: { frozen?: boolean } | null; batches?: number | null; certified_seq?: number | null;
+} | undefined, state: Pick<NodeState, "batches" | "l1Proved">): Method {
+  if (!status) return "unknown";
+  const method = settlementMethod(network, status);
+  if (method !== "proof") return method;
+  if (status?.vault?.frozen || (state.l1Proved !== undefined && state.l1Proved !== true)) return "unknown";
+  // New nodes report the exact state served to wallets, even when their
+  // latest certified header has advanced beyond that snapshot.
+  const batches = status?.batches !== undefined ? status.batches :
+    status?.certified_seq === undefined ? undefined : (status.certified_seq ?? -1) + 1;
+  if (batches !== undefined && (!Number.isSafeInteger(batches) || state.batches !== String(batches))) return "unknown";
+  return "proof";
+}
+
 type Rows = readonly { venue: string; address: string; proofMode?: unknown; l1Proved?: unknown }[];
 type Snapshot = { l1Proved?: unknown; venueProofs?: Rows };
 const modes = ["unproved", "circuit_checked", "l1_proof"] as const;
@@ -34,8 +51,9 @@ const modes = ["unproved", "circuit_checked", "l1_proof"] as const;
 export function venueMode(direct: unknown, rows: Rows | undefined, address?: string, venue?: string): ProofMode | undefined {
   if (rows !== undefined && !Array.isArray(rows)) return;
   const matches = rows?.filter(r => r && r.venue === venue && (address === undefined || r.address === address));
+  if (matches && matches.length > 1) return;
   const row = matches?.[0];
-  if (row && (matches!.length !== 1 || row.proofMode === undefined || (row.l1Proved !== undefined && row.l1Proved !== true))) return;
+  if (row && (row.proofMode === undefined || (row.l1Proved !== undefined && row.l1Proved !== true))) return;
   const reported = [direct, row?.proofMode].filter(m => m !== undefined);
   if (reported.some(m => !modes.includes(m as ProofMode))) return;
   return modes.find(m => reported.includes(m));
@@ -44,10 +62,15 @@ export function venueMode(direct: unknown, rows: Rows | undefined, address?: str
 /** Both /markets and /state can carry the index. Check each supplied index,
  * including an empty one, instead of preferring the first positive reply. */
 export function actionReadiness(method: Method, venue: string, address: string | undefined,
-  target: VenueStatus | undefined, ...snapshots: Snapshot[]): Readiness {
+  target: (VenueStatus & { address?: string; account?: string; escrow?: string; of?: { address: string } }) | undefined, ...snapshots: Snapshot[]): Readiness {
   if (method !== "proof") return method;
-  if (!venue || !address || !/^(?!0{64}$)[0-9a-f]{64}$/.test(address)) return "unknown";
+  if (!venue || typeof address !== "string" || !/^(?!0{64}$)[0-9a-f]{64}$/.test(address)) return "unknown";
+  const bound = target?.address ?? target?.account ?? target?.escrow ?? target?.of?.address;
+  if (bound !== undefined && bound !== address) return "unknown";
   if (settlementMethod({ proved: true }, target, ...snapshots) !== "proof") return "unknown";
+  // A bearer issuer also has a "claims" row. Only the private market's
+  // own direct mode can establish support for its note operations.
+  if (venue === "claims" && target && target.proofMode === undefined) return "unknown";
   let mode = target?.proofMode;
   for (const snapshot of snapshots) {
     if (snapshot.venueProofs === undefined) continue;
@@ -59,10 +82,19 @@ export function actionReadiness(method: Method, venue: string, address: string |
   return mode === "unproved" || mode === "circuit_checked" ? "unsupported" : "unknown";
 }
 
+/** The bid goes to the public hall. Its issuer and the private market it
+ * follows are different accounts and cannot supply the hall's row. */
+export function publicHallReady(method: Method, state: NodeState, markets: Markets, listing: BearerPartition): boolean {
+  const hall = listing.hall;
+  return !!hall && listing.proofMode === "l1_proof" && hall.proofMode === "l1_proof" &&
+    settlementMethod({ proved: true }, listing) === "proof" && !!markets.venueProofs && !!state.slot && state.slot === markets.slot &&
+    actionReadiness(method, "hall", hall.address, hall, state, markets) === "available";
+}
+
 export function registrationReadiness(method: Method, state: Snapshot, names: Pick<NodeNames, "key_hex" | "v2"> | null | undefined): Readiness {
   if (method !== "proof") return method;
   if (names?.v2 === null) return "awaiting_setup";
-  if (!names?.v2 || typeof names.v2 !== "object") return "unknown";
+  if (!names?.v2 || typeof names.v2 !== "object" || Array.isArray(names.v2)) return "unknown";
   return actionReadiness(method, "directoryV2", names.key_hex, undefined, state);
 }
 

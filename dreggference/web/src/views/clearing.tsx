@@ -3,7 +3,7 @@ import { ErrorBoundary, Match, Show, Switch } from "solid-js";
 import type { Chain } from "../chain";
 import type { Session } from "../session";
 import { directory, KINDS, type Kind } from "../objects";
-import { venueTakesActs } from "../lib/settlement";
+import { marketReady, networkMethod } from "../lib/settlement";
 import { Copy, Facts, Panel } from "../ui";
 import { Incomplete } from "./explorer/things";
 import { Cover, Dealer, FeedPanel, Ladder, LiveGauge, Margin, Sweep } from "./market_instruments";
@@ -13,16 +13,15 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
   const item = () => p.address ? dir.at(p.address) : undefined;
   const claim = () => { const t = item(); return t?.kind === "scoring-dealer" ? t.market : undefined; };
   const desk = { chain: p.chain, session: p.session, get all() { return all()!; }, get claim() { return claim(); }, refresh: dir.retry };
-  const proved = () => p.chain.runs().proved || p.chain.status()?.settled_by === "proof";
   const ladderCanSweep = () => {
     const a = all(), d = a?.darkLadder;
-    return !!d?.backed && venueTakesActs(proved(), d.proofMode, a?.venueProofs?.length ? a.venueProofs : p.chain.state()?.venueProofs, d.address, "darkLadder", d.l1Proved);
+    return !!a && !!d?.backed && marketReady(p.chain, a, "darkLadder", d.address, d);
   };
   const root = () => p.kind === "root-book" || p.kind === "blind-combinatorial";
   const cleared = () => {
     const book = all()?.rootBook, last = book?.lastClear;
     if (!root() || !book || !last || last.indicative !== false || last.proofMode !== "l1_proof") return;
-    if (p.chain.status()?.settled_by !== "proof" || !/^\d+$/.test(last.seq) || !p.chain.settles(Number(last.seq)).done) return;
+    if (networkMethod(p.chain) !== "proof" || last.l1Proved === false || !/^\d+$/.test(last.seq) || !p.chain.settles(Number(last.seq)).done) return;
     return { venue: book.venue, ...last };
   };
   return <ErrorBoundary fallback={<p role="alert">The node’s clearing data could not be read.</p>}>
@@ -32,7 +31,7 @@ export function Clearing(p: { chain: Chain; session: Session; kind: string; addr
       <Show when={dir.read()} fallback={<p role="status">Reading markets…</p>}>
         <Show when={!dir.silent().includes("the markets")} fallback={<Incomplete chain={p.chain} />}>
           <Show when={cleared()} fallback={<p role="status">Inactive on this network.</p>}>
-            {last => <Panel title="Last settled clearing">
+            {last => <Panel title="Last clearing reported by the node">
               <Facts of={[["Venue ID", <Copy text={last().venue} what="venue ID" />],
                 ["Orders", last().orders], ["Batch", <a href={"#/network/batch/" + last().seq}>{last().seq}</a>]]} />
             </Panel>}

@@ -51,7 +51,8 @@ test("missing and unknown fields never imply verification", () => {
 test("a market whose trades no proof covers is not offered where proofs settle", () => {
   for (const mode of ["unproved", "committee_checked", "circuit_checked", undefined]) assert.equal(takesActs(true, mode), false);
   assert.equal(takesActs(true, "l1_proof"), true);
-  assert.equal(takesActs(false, "unproved"), true);
+  assert.equal(takesActs(false, "unproved"), false);
+  assert.equal(takesActs(false, "l1_proof"), false);
 });
 
 test("venueTakesActs resolves direct mode and venueProofs fallback without enabling unproved writes", () => {
@@ -71,7 +72,7 @@ test("venueTakesActs resolves direct mode and venueProofs fallback without enabl
   assert.equal(venueTakesActs(true, undefined, rows, addr, "darkLadder", true), true);
   assert.equal(venueTakesActs(true, "l1_proof", rows, addr, "darkLadder", false), false);
   assert.equal(venueTakesActs(true, undefined, [], addr, "darkLadder"), false);
-  assert.equal(venueTakesActs(false, "circuit_checked", rows, other, "scoringDealer", false), true);
+  assert.equal(venueTakesActs(false, "circuit_checked", rows, other, "scoringDealer", false), false);
 });
 
 test("venueProofMode takes weaker mode on conflict, autopoietic-venue labels, and cover verification", () => {

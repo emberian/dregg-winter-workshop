@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { actionReadiness, registrationReadiness, sameDeployment, settlementMethod } from "../wallet-ext/src/readiness.ts";
+import { actionReadiness, publicHallReady, registrationReadiness, sameDeployment, settlementMethod, snapshotMethod } from "../wallet-ext/src/readiness.ts";
 import { marketReady, networkMethod } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 
@@ -58,4 +58,41 @@ test("old deployment responses and different slots cannot unlock an order", () =
   assert.equal(canTrade(here, { ...market, venueProofs: [dealer, { ...dealer, proofMode: "unproved" }] }), false);
   assert.equal(actionReadiness("proof", "claims", address, undefined, market), "unknown");
   assert.equal(actionReadiness("proof", "scoringDealer", address, { proofMode: "unproved" }, market), "unknown");
+});
+
+test("a public bearer proof cannot stand in for private notes or another dealer", () => {
+  const issuer = { ...row, venue: "claims" };
+  const dealer = { ...row, venue: "scoringDealer", address: other };
+  const mixed = { ...state, venueProofs: [issuer, dealer] };
+  const here = { ...chain, state: () => mixed };
+  const notes = { of: { address }, dealer };
+  assert.equal(marketReady(here, mixed, "scoringDealer", other, dealer), true);
+  assert.equal(marketReady(here, mixed, "claims", address, notes), false);
+  assert.equal(marketReady(here, mixed, "claims", address, { ...notes, proofMode: "unproved" }), false);
+  assert.equal(marketReady(here, mixed, "scoringDealer", other, { ...dealer, address }), false);
+  assert.equal(marketReady(here, mixed, "scoringDealer", other, undefined), false);
+});
+
+test("a bound direct mode survives on legacy endpoints without an index", () => {
+  const direct = { address, proofMode: "l1_proof" };
+  assert.equal(actionReadiness("proof", "clmm", address, direct, {}), "available");
+  assert.equal(actionReadiness("proof", "clmm", address, direct, { venueProofs: [] }), "unknown");
+  assert.equal(actionReadiness("proof", "clmm", address, direct, { l1Proved: false }), "unknown");
+  assert.equal(actionReadiness("proof", "clmm", other, direct, {}), "unknown");
+});
+
+test("a delayed status or a row for the issuer does not enable a public bid", () => {
+  const hall = { ...row, venue: "hall" }, issuer = { ...row, address: other, venue: "claims" };
+  const listed = { ...issuer, hall }, market = { ...state, venueProofs: [issuer, hall] };
+  const status = { settled_by: "proof", certified_seq: 1, vault: { seq: 0 } };
+  const method = snapshotMethod(net, status, state);
+  assert.equal(method, "proof");
+  assert.equal(snapshotMethod(net, { ...status, certified_seq: 2 }, state), "unknown");
+  assert.equal(snapshotMethod(net, { ...status, batches: null }, state), "unknown");
+  assert.equal(snapshotMethod(net, { ...status, batches: 2, certified_seq: 2 }, state), "proof");
+  assert.equal(snapshotMethod(net, { ...status, batches: 1 }, state), "unknown");
+  assert.equal(publicHallReady(method, market, market, listed), true);
+  for (const rows of [[issuer], [hall, hall], [{ ...hall, venue: "claims" }]]) {
+    assert.equal(publicHallReady(method, market, { ...market, venueProofs: rows }, listed), false);
+  }
 });

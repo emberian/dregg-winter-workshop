@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { Markets, NodeState, ProofMode, VenueStatus } from "../../wallet-ext/src/node";
 import type { Thing } from "../objects";
-
 import type { Chain } from "../chain";
-import { actionReadiness, type Method, settlementMethod, venueMode } from "../../wallet-ext/src/readiness.ts";
+import { actionReadiness, type Method, settlementMethod, snapshotMethod, venueMode } from "../../wallet-ext/src/readiness.ts";
 
 export const methodLabel = {
   proof: "Proof settlement",
@@ -19,15 +18,15 @@ export function networkMethod(chain: Chain): Method {
 }
 
 export function actionMethod(chain: Chain): Method {
-  const s = chain.state(), status = chain.status(), light = chain.light?.();
-  if (!s || !status || status.vault?.frozen || (light && "error" in light)) return "unknown";
+  const s = chain.state(), status = chain.status(), network = chain.network(), light = chain.light?.();
+  if (!s || !status || !network || chain.link().is !== "up" || (light && "error" in light)) return "unknown";
   if (s.light && (!light || light.postState !== s.commitment || String(Number(light.seq) + 1) !== s.batches)) return "unknown";
-  return networkMethod(chain);
+  return snapshotMethod(network, status, s);
 }
 
 export function marketReady(chain: Chain, markets: Markets, venue: string, address: string | undefined, target: VenueStatus | undefined) {
   const state = chain.state();
-  return !!state && chain.runs().markets && state.slot === markets.slot &&
+  return !!state && !!target && chain.runs().markets && !!state.slot && state.slot === markets.slot &&
     actionReadiness(actionMethod(chain), venue, address, target, state, markets) === "available";
 }
 
@@ -35,15 +34,13 @@ export function marketReady(chain: Chain, markets: Markets, venue: string, addre
  * venue at the same address cannot vouch for this order. */
 export function flowProof(state: Pick<NodeState, "of" | "venueProofs" | "l1Proved"> | undefined) {
   const of = state?.of;
-  if (!of?.account || state?.l1Proved === false || of.l1Proved === false) return false;
-  const rows = state?.venueProofs?.filter(v => v.venue === "flowCurve" && v.address === of.account);
-  if (rows?.length && (rows.length !== 1 || rows[0]?.proofMode !== "l1_proof")) return false;
-  return (of.proofMode ?? rows?.[0]?.proofMode) === "l1_proof";
+  if (!of || !state) return false;
+  return actionReadiness("proof", "flowCurve", of.account, of, state) === "available";
 }
 
-/** Whether an act on a venue can settle on this network. Where proofs settle, the node takes none that its proof does not cover (`Env::trades_here`). */
+/** A network without positive proof evidence offers no trading fallback. */
 export function takesActs(proved: boolean, mode: unknown): boolean {
-  return !proved || mode === "l1_proof";
+  return proved === true && mode === "l1_proof";
 }
 
 export { venueMode as venueProofMode };
@@ -68,9 +65,9 @@ export function venueTakesActs(
   venue?: string,
   l1Proved?: boolean,
 ): boolean {
-  if (!proved) return true;
-  if (l1Proved === false) return false;
-  return takesActs(true, venueMode(direct, venueProofs, address, venue));
+  if (!venue || !proved || (l1Proved !== undefined && l1Proved !== true)) return false;
+  const target = direct === undefined ? undefined : { proofMode: direct as ProofMode };
+  return actionReadiness("proof", venue, address, target, venueProofs === undefined ? {} : { venueProofs }) === "available";
 }
 
 const labels = {

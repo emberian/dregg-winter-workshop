@@ -3,12 +3,12 @@ import "./clearing.css";
 import { download } from "./protocol_actions";
 import { ErrorBoundary, For, type JSX, Show, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { PolytopeSettlePreview, VenueOrderAction, VenueOrderQuote } from "../../wallet-ext/src/ledger";
-import type { ClaimMarket, Markets, PolytopeCover } from "../../wallet-ext/src/node";
+import type { ClaimMarket, Markets, PolytopeCover, VenueStatus } from "../../wallet-ext/src/node";
 import { U64, actionJson, words } from "../../wallet-ext/src/node";
 import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import type { Session } from "../session";
-import { isCoverVerified, settlementLabel, unprovedNotice, venueProofMode, venueTakesActs } from "../lib/settlement";
+import { isCoverVerified, settlementLabel, unprovedNotice, venueProofMode, marketReady, networkMethod } from "../lib/settlement";
 import { base58, count, decimal, money, said, short, sol } from "../format";
 import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote, type SettlementShare } from "../lib/node";
 import { type DealerQuote, type Fill, Q62, dealerGrid, dealerHull, densityQ62, foundingSubsidy, prepareDealer, projectedPrices, splineBasis, uint } from "../lib/q3_protocols";
@@ -27,10 +27,9 @@ function attempt<T>(read: () => T) {
 }
 const percent = (v: bigint) => decimal(v * 100000n / Q62, 3) + "%";
 const amount = (n: bigint) => n < 0n ? "Receive " + sol(-n) : "Pay " + sol(n);
-const provedNetwork = (desk: Desk) => desk.chain.runs().proved || desk.chain.status()?.settled_by === "proof";
-const venueProofs = (desk: Desk) => desk.all.venueProofs?.length ? desk.all.venueProofs : desk.chain.state()?.venueProofs;
-const canActOn = (desk: Desk, direct: unknown, address?: string, venue?: string, l1Proved?: boolean) =>
-  venueTakesActs(provedNetwork(desk), direct, venueProofs(desk), address, venue, l1Proved);
+const venueProofs = (desk: Desk) => desk.all.venueProofs ?? desk.chain.state()?.venueProofs;
+const canActOn = (desk: Desk, venue: string, address: string, target: VenueStatus) =>
+  marketReady(desk.chain, desk.all, venue, address, target);
 
 export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.Element }) {
   const [selected, setTab] = createSignal("trade");
@@ -49,7 +48,7 @@ export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.El
     <div hidden={tab() !== "trade"}>{p.children}</div>
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>
       <Show when={tab() === "dealer" && market()}>{m => <Dealer desk={p} market={m()} />}</Show>
-      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed && canActOn(p, p.all.darkLadder.proofMode, p.all.darkLadder.address, "darkLadder", p.all.darkLadder.l1Proved)}><Sweep desk={p} /></Show></div></Show>
+      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed && canActOn(p, "darkLadder", p.all.darkLadder.address, p.all.darkLadder)}><Sweep desk={p} /></Show></div></Show>
       <Show when={tab() === "liquidity"}><LiveGauge desk={p} /><FeedPanel desk={p} /></Show>
       <Show when={tab() === "margin"}><Margin desk={p} /></Show>
     </ErrorBoundary>
@@ -98,22 +97,19 @@ function acts(desk: Desk) {
   let next: { name: string; order: BearerOrder; venueName?: string; venueOrder?: VenueOrderAction } | undefined;
   const of = doing(async () => {
     const { name, order, venueName, venueOrder } = next!;
+    let detail: string;
     if (desk.chain.network()?.oneTime && venueOrder) {
-      await desk.session.act(l => l.venueOrder(name, order.home, venueName ?? "autopoieticVenue", venueOrder, q => checkVenueOrderQuote(q, order)));
-      desk.refresh();
-      return "Done. It is in your public account.";
-    }
-    if (desk.chain.network()?.oneTime && order.action.do === "dealer_trade") {
+      detail = await desk.session.act(l => l.venueOrder(name, order.home, venueName ?? "autopoieticVenue", venueOrder, q => checkVenueOrderQuote(q, order)));
+    } else if (desk.chain.network()?.oneTime && order.action.do === "dealer_trade") {
       const changes = order.changes.filter(c => c.delta !== 0n);
       if (changes.length !== 1) throw new Error("Choose one leg per order on this one-time dealer route.");
       const { kind, delta } = changes[0]!;
-      await desk.session.act(l => l.dealerFill(name, order.home, kind, delta, -order.cash));
-      desk.refresh();
-      return "Done. It is in your public account.";
+      detail = await desk.session.act(l => l.dealerFill(name, order.home, kind, delta, -order.cash));
+    } else {
+      detail = await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order), venueName));
     }
-    await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order), venueName));
     desk.refresh();
-    return "Done. It is in your public account.";
+    return detail;
   });
   return {
     of,
@@ -252,7 +248,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
   const [slippageBps, setSlippageBps] = createSignal("50");
   const [nodeQuote, setNodeQuote] = createSignal<{ key: string; q: DealerQuote }>();
   const m = () => p.market, d = () => m().dealer;
-  const canSeed = () => canActOn(p.desk, m().proofMode, m().of.address, "claims", m().l1Proved);
+  const canSeed = () => canActOn(p.desk, "claims", m().of.address, m());
   const grid = createMemo(() => dealerGrid(m().of, d()?.stateCount));
   const calc = createMemo(() => d() ? attempt(() => prepareDealer(d()!, grid().states)) : undefined);
   const seed = createMemo(() => attempt(() => {
@@ -311,7 +307,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
         </>}</Show>
       </Show>
     </Show>}>{dealer => {
-      const canTrade = () => canActOn(p.desk, dealer().proofMode, dealer().address, "scoringDealer", dealer().l1Proved);
+      const canTrade = () => canActOn(p.desk, "scoringDealer", dealer().address, dealer());
       return <>
       <p class="fine">{settlementLabel(dealer().proofMode, dealer().l1Proved)}</p>
       <Facts of={[["Dealer", <Copy text={base58(dealer().address)} what="dealer address" />],
@@ -408,7 +404,7 @@ function basketOrder(market: ClaimMarket, slot: string, fill: Fill, net: bigint,
 function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
   const act = acts(p.desk);
   const m = () => p.market, d = () => m().dealer, names = () => m().of.legs;
-  const canTrade = () => { const dealer = d(); return !!dealer && canActOn(p.desk, dealer.proofMode, dealer.address, "scoringDealer", dealer.l1Proved); };
+  const canTrade = () => { const dealer = d(); return !!dealer && canActOn(p.desk, "scoringDealer", dealer.address, dealer); };
   const [strategy, setStrategy] = createSignal<Strategy | undefined>("Smooth Forecast");
   const [weights, setWeights] = createSignal(preset(names().length, "Smooth Forecast"));
   const [size, setSize] = createSignal(String(d()?.b ?? m().of.q));
@@ -651,7 +647,7 @@ export function Sweep(p: { desk: Desk }) {
     setQuote(undefined); p.desk.refresh();
     return "Done. " + told;
   });
-  const canAct = () => { const d = p.desk.all.darkLadder; return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
+  const canAct = () => { const d = p.desk.all.darkLadder; return !!d && canActOn(p.desk, "darkLadder", d.address, d); };
   return <Panel title="Sweep lots">
     <Show when={canAct()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
       <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
@@ -671,7 +667,7 @@ export function Sweep(p: { desk: Desk }) {
 
 export function Ladder(p: { desk: Desk }) {
   const ladder = () => p.desk.all.darkLadder;
-  const canSweep = () => { const d = ladder(); return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
+  const canSweep = () => { const d = ladder(); return !!d && canActOn(p.desk, "darkLadder", d.address, d); };
   const depth = createMemo(() => {
     const d = ladder();
     let end = 0, peak = 1;
@@ -721,8 +717,8 @@ export function Cover(p: { desk: Desk; cover: PolytopeCover; expanded?: boolean 
   const [share, setShare] = createSignal<"both" | SettlementShare>("both");
   const [plan, setPlan] = createSignal<{ key: string; only?: SettlementShare; data: SettlementQuote }>();
   const coverMode = () => venueProofMode(v().proofMode, venueProofs(p.desk), v().escrow, "polytopeMargin");
-  const verifiedCover = () => isCoverVerified(coverMode(), v().bands4Proven, provedNetwork(p.desk));
-  const canSettle = () => canActOn(p.desk, v().proofMode, v().escrow, "polytopeMargin", v().l1Proved);
+  const verifiedCover = () => canSettle() && isCoverVerified(coverMode(), v().bands4Proven, true);
+  const canSettle = () => canActOn(p.desk, "polytopeMargin", v().escrow, v());
   const allResolved = () => v().markets.every(a => !!p.desk.all.claims.find(m => m.of.address === a)?.outcome);
   const own = () => { const a = good(p.desk.session.view()?.account); return a?.mine && !p.desk.session.elsewhere() ? a : undefined; };
   const onlyArg = (): SettlementShare | undefined => {
@@ -929,8 +925,7 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
   });
   const current = () => enabled() && ready() && answer()?.id === key() ? answer() : undefined;
   // Locking a new collar creates a legacy PolytopeEscrow account whose verifying key never receives L1Proof.
-  // Keep locking disabled on every proof network until the runtime issues covers under the registered margin key.
-  const canLock = () => !provedNetwork(p.desk);
+  const canLock = () => false;
   const fundCollar = doing(async () => {
     const res = current()?.result;
     if (!res) throw new Error("Calculate a live margin quote first.");
@@ -1098,7 +1093,7 @@ export function LiveGauge(p: { desk: Desk; initialAddress?: string | undefined }
   const context = createMemo(() => {
     const at = address();
     return at && venues().some(v => v.address === at)
-      ? { address: at, slot: p.desk.all.slot, url: p.desk.chain.url() } : undefined;
+      ? { address: at, slot: p.desk.all.slot, url: p.desk.chain.url(), network: p.desk.chain.network() } : undefined;
   });
   const [live, { refetch }] = createResource(context, async key => {
     try {
@@ -1175,8 +1170,12 @@ export function LiveGauge(p: { desk: Desk; initialAddress?: string | undefined }
     const a = BigInt(now), b = BigInt(startQ62);
     return decimal((a > b ? a - b : 0n) * 1000000n / Q62, 6);
   };
-  const canAct = () => { const g = gauge(); return !!g && canActOn(p.desk, g.venue.proofMode, g.venue.address, "autopoieticVenue", g.venue.l1Proved); };
-  const isProvedNet = () => provedNetwork(p.desk);
+  const canAct = () => {
+    const g = gauge(), listed = venues().find(v => v.address === g?.venue.address);
+    return !!g && !!listed && canActOn(p.desk, "autopoieticVenue", listed.address, listed) &&
+      canActOn(p.desk, "autopoieticVenue", listed.address, g.venue);
+  };
+  const isProvedNet = () => networkMethod(p.desk.chain) === "proof";
   const lpVenueOrder = (): VenueOrderAction | undefined => {
     const v = good(draft()), op = good(opening());
     if (!v || !op) return undefined;

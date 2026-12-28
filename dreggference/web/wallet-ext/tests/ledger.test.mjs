@@ -35,6 +35,7 @@ function played(net, list = []) {
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: method.startsWith("getMinimum") ? 890880 : { context: {}, value: method === "getBalance" ? 5000000 : null } }));
     }
     if (net.down) throw new TypeError("fetch failed");
+    if (pathname === "/status") return say({ settled_by: "proof", batches: net.batches });
     if (pathname === "/state") return say({ batches: String(net.batches), slot: "9", commitment: "s", light: "00", of: null, pool: null, window: [], ...net.state });
     if (pathname === "/next") return say({ seq: String(net.batches), slot: String(net.batches + 6) });
     if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
@@ -728,6 +729,32 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     globalThis.fetch = original;
   }
 
+  // The real signing path must refuse these even with a positive direct mode.
+  {
+    const row = { venue: "clmm", address: clmmAddr, proofMode: "l1_proof" };
+    for (const [status, market] of [
+      [{ settled_by: "committee" }, {}],
+      [{ settled_by: "proof", vault: { frozen: true } }, {}],
+      [{ settled_by: "proof", batches: 3 }, {}],
+      [{ settled_by: "proof" }, { slot: "8" }],
+      [{ settled_by: "proof" }, { venueProofs: [{ ...row, venue: "orderbook" }] }],
+      [{ settled_by: "proof" }, { venueProofs: [row, { ...row, proofMode: "unproved" }] }],
+    ]) {
+      const stale = setup(true, { clmm: "l1_proof" }), delegate = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path === "/status") return Response.json({ ok: status });
+        if (path === "/markets") return Response.json({ ok: { ...baseMarkets({ clmm: "l1_proof" }), ...market } });
+        return delegate(url, init);
+      };
+      await assert.rejects(stale.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
+      assert.equal(stale.approvals(), 0);
+    }
+    const legacy = setup(undefined, { clmm: "l1_proof" });
+    await assert.rejects(legacy.ledger.trade(null, false, 100n, 1n), /STOP_AFTER_APPROVE/);
+    assert.equal(legacy.approvals(), 1);
+  }
+
   // An l1_proof venue proceeds to wallet.approve on proved: true (and unproved proceeds when dev override is set).
   const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "unproved", contract: "unproved" });
   await allowed.ledger.trade(null, false, 100n, 1n).catch(() => {});
@@ -772,6 +799,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       const p = new URL(url).pathname;
       if (p === "/markets") {
         const m = baseMarkets({ book: "l1_proof" });
+        m.slot = net.state.slot;
         m.books[0].takersOnly = true;
         if (firstShared) {
           m.ownBookProofMode = "circuit_checked";
@@ -1162,6 +1190,10 @@ test("takeName asks for the proof of the directory and submits the signed regist
 
   // Allowed when directoryV2 reports l1_proof; submits exact Op::Register wire JSON.
   mode = "l1_proof";
+  net.state.venueProofs.push({ venue: "directoryV2", address: dirKey, proofMode: "unproved" });
+  await assert.rejects(ledger.takeName("alice", { expiry: 900n }), /Refusing to submit to directoryV2/);
+  assert.equal(approvedReq, null);
+  net.state.venueProofs.pop();
   const entry = await ledger.takeName("alice", { expiry: 900n });
   assert.equal(entry.seq, "2");
   assert.equal(approvedReq.name.v2.slot, "7");
@@ -2080,7 +2112,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
     if (p === "/markets") {
       return Response.json({
         ok: {
-          slot: "9", asset: "1", house: h(32), feeParts: "10", gives: { lamports: "0", tokens: "0", to: [] },
+          slot: net.state.slot, asset: "1", house: h(32), feeParts: "10", gives: { lamports: "0", tokens: "0", to: [] },
           venueProofs,
           clmm: { address: h(32), reserves: { lamports: "1", tokens: "1" }, sqrtPrice: "1", liquidity: "1", tick: 0, ticks: [], ranges: [] },
           books: [],
@@ -2286,7 +2318,7 @@ function venueHistory(t, bid) {
       return Response.json({ result: { value: { owner: address58(network.bridge), lamports: 1, data: ["AA==", "base64"] } } });
     }
     if (pathname === "/markets") return ok({
-      claims: [{ of: { address: market }, dealer: { address: venue, inventory: ["0","0"], proofMode: mode } }],
+      slot: "9", claims: [{ of: { address: market }, dealer: { address: venue, inventory: ["0","0"], proofMode: mode } }],
       bearerPartitions: [{ proofMode: mode, hall: { address: venue, proofMode: mode, orders: [], closes: "100", maxOrders: 8, cleared: false } }],
       venueProofs: [{ venue: bid ? "hall" : "scoringDealer", address: venue, proofMode: mode }],
     });
