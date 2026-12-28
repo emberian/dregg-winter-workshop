@@ -75,6 +75,7 @@ That starts thirteen processes:
 | `--credentials` | off | [Credentials](credentials.md) for tests: an issuer, a poll and a faucet |
 | `--demo` | off | Enable test credentials and run `solana-squared seed-demo` to fund a resting private order |
 | `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
+| `--bearer-feeds <file>` | none | Partitions whose value two of three named reporters sign. The file is a JSON list, each entry with `source` (which market of claims, from 0), `time` (the slot of publication), `reporters` (three account addresses in hex) and, if the book stays open longer, `closes`. Only where L1 checks proofs |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
 | `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and an exponent `n` (`1..=8`) with which the vault takes a sealed entry only in the window of `2^n` slots that it names |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |

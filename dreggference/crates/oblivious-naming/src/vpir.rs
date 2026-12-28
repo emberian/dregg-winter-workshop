@@ -2277,7 +2277,7 @@ pub(crate) mod tests {
         let state = client.state.as_ref().unwrap();
         let blobs = &state.tables[2];
         assert_eq!(blobs.width, sidecar(2));
-        assert_eq!(blobs.spans, [(0, 0), (0, 0), (0, 192), (192, sidecar(2))]);
+        assert_eq!(blobs.spans, [(0, 0), (0, 0), (0, sidecar(1)), (sidecar(1), sidecar(2))]);
         assert_eq!(blobs.params.k, SPAN_ROWS);
         assert!(account_shape(SCOPE, &s.account_preimage().unwrap(), &s.entries).is_ok_and(|a| a.root == s.root));
         let mut shape = None;
