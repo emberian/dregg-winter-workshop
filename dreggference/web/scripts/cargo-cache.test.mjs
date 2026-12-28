@@ -12,26 +12,32 @@ test("a build takes nothing from the tree that was at its place before", () => {
   const dir = mkdtempSync(join(tmpdir(), "cargo-cache-")), src = join(dir, "src"), target = join(dir, "target");
   try {
     const hour = new Date(Date.now() - 3_600_000);
-    const tree = (name, says) => {
+    const tree = (name, says, message) => {
       const at = join(dir, name);
       mkdirSync(join(at, "dep/src"), { recursive: true }); mkdirSync(join(at, "app/src"), { recursive: true });
       writeFileSync(join(at, "Cargo.toml"), '[workspace]\nresolver = "2"\nmembers = ["dep", "app"]\n');
       writeFileSync(join(at, "dep/Cargo.toml"), '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n');
       writeFileSync(join(at, "app/Cargo.toml"), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { path = "../dep" }\n');
-      writeFileSync(join(at, "dep/src/lib.rs"), `pub fn says() -> &'static str { "${says}" }\n`);
+      writeFileSync(join(at, "dep/src/lib.rs"), `pub fn says() -> &'static str { concat!("${says}", include_str!("message.txt")) }\n`);
+      writeFileSync(join(at, "dep/src/message.txt"), message);
       writeFileSync(join(at, "app/src/main.rs"), 'fn main() { print!("{}", dep::says()) }\n');
-      for (const f of ["Cargo.toml", "dep/Cargo.toml", "app/Cargo.toml", "dep/src/lib.rs", "app/src/main.rs"]) utimesSync(join(at, f), hour, hour);
+      for (const f of ["Cargo.toml", "dep/Cargo.toml", "app/Cargo.toml", "dep/src/lib.rs", "dep/src/message.txt", "app/src/main.rs"]) utimesSync(join(at, f), hour, hour);
     };
-    tree("old", "old"); tree("new", "new");
+    tree("old", "old", "1"); tree("new", "new", "1"); tree("asset", "new", "2");
     const mount = name => { rmSync(src, { recursive: true, force: true }); cpSync(join(dir, name), src, { recursive: true, preserveTimestamps: true }); };
     const built = () => execFileSync("cargo", ["run", "-q", "--offline"], { cwd: src, encoding: "utf8", env: { ...process.env, CARGO_TARGET_DIR: target } });
     mount("old");
     assert.equal(onlyFrom(target, src), false);
-    assert.equal(built(), "old");
+    assert.equal(built(), "old1");
     mount("new");
-    assert.equal(built(), "old", "Cargo sees the change by itself now, and this script can go");
+    assert.equal(built(), "old1", "Cargo sees the change by itself now, and this script can go");
     assert.equal(onlyFrom(target, src), true);
-    assert.equal(built(), "new");
+    assert.equal(built(), "new1");
+    // Only include_str! data changes. Its size and timestamp stay identical.
+    mount("asset");
+    assert.equal(built(), "new1");
+    assert.equal(onlyFrom(target, src), true);
+    assert.equal(built(), "new2");
     // The same tree again keeps what is built, and so does a file written since, which Cargo sees.
     assert.equal(onlyFrom(target, src), false);
     writeFileSync(join(src, "dep/src/lib.rs"), 'pub fn says() -> &\'static str { "newer" }\n');
@@ -39,7 +45,7 @@ test("a build takes nothing from the tree that was at its place before", () => {
     assert.equal(built(), "newer");
     mount("old");
     assert.equal(onlyFrom(target, src), true);
-    assert.equal(built(), "old");
+    assert.equal(built(), "old1");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -78,5 +84,12 @@ test("the first check after migration also rebuilds cached host and wasm units",
     const restored = unit(join(wasm, nested, "fingerprint"));
     assert.equal(onlyFrom(target, src), false);
     assert.ok(existsSync(restored));
+    const input = join(src, "input.bin");
+    writeFileSync(input, "data");
+    onlyFrom(target, src);
+    unit(join(wasm, nested, "fingerprint"));
+    rmSync(input);
+    assert.equal(onlyFrom(target, src), true);
+    assert.ok(!existsSync(restored));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

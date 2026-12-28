@@ -4,7 +4,7 @@
 // longer than that build is taken for unchanged. On 2026-12-27 pages of main were built so with another commit's crates.
 //   node scripts/cargo-cache.mjs <target directory> [<sources>]        before a build there, under the lock of that build
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -42,15 +42,33 @@ function* fingerprints(profile, names) {
   }
 }
 
+// Rust includes generated data as well as source. Stream the large books,
+// and reuse the digest of an unchanged hard link on the next invocation.
+function digest(file, chunk) {
+  const hash = createHash("sha256"), fd = openSync(file, "r");
+  try {
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (!n) return hash.digest("hex");
+      hash.update(chunk.subarray(0, n));
+    }
+  } finally { closeSync(fd); }
+}
+
 /** Make Cargo build in `target` what it would wrongly take from another tree than `sources`. Says whether there was any. */
 export function onlyFrom(target, sources) {
-  const kept = join(target, "sources.json"), now = {}, names = new Set();
+  const kept = join(target, "sources.json"), now = Object.create(null), names = new Set();
+  // Older snapshots either missed the nightly layout or omitted embedded data.
+  const snapshot = existsSync(kept) ? JSON.parse(readFileSync(kept, "utf8")) : {};
+  const before = snapshot.version === 3 ? snapshot.files : {};
+  const chunk = Buffer.allocUnsafe(256 * 1024);
   for (const path of files(sources)) {
-    const { size, mtimeMs } = statSync(join(sources, path));
-    // Equal-length Rust edits in two snapshots can have the same timestamp.
-    const bytes = /(?:\.rs|Cargo\.(?:toml|lock))$/.test(path) ? readFileSync(join(sources, path)) : null;
-    now[path] = [size, mtimeMs, bytes && createHash("sha256").update(bytes).digest("hex")];
-    if (path.endsWith("Cargo.toml")) for (const m of bytes.toString("utf8").matchAll(/^name\s*=\s*"([^"]+)"/gm)) names.add(m[1]);
+    const file = join(sources, path);
+    const { dev, ino, ctimeNs, mtimeNs, size } = statSync(file, { bigint: true });
+    const stamp = [dev, ino, ctimeNs, mtimeNs, size].join(":");
+    const hash = before[path]?.stamp === stamp ? before[path].hash : digest(file, chunk);
+    now[path] = { stamp, hash, time: Number(mtimeNs) / 1e6 };
+    if (path.endsWith("Cargo.toml")) for (const m of readFileSync(file, "utf8").matchAll(/^name\s*=\s*"([^"]+)"/gm)) names.add(m[1]);
   }
   // The passkey uses the workspace's custom wasm profile.
   const units = [];
@@ -59,15 +77,13 @@ export function onlyFrom(target, sources) {
   }
   let last = 0;                 // the last build of a crate of ours here
   for (const u of units) for (const f of readdirSync(u)) last = Math.max(last, statSync(join(u, f)).mtimeMs);
-  // The old snapshot could describe current sources alongside stale nightly outputs.
-  const snapshot = existsSync(kept) ? JSON.parse(readFileSync(kept, "utf8")) : {};
-  const before = snapshot.version === 2 ? snapshot.files : {};
-  const missed = Object.keys(now).filter(p => now[p][1] <= last && now[p].some((v, i) => v !== before[p]?.[i]));
+  const missed = Object.keys(now).filter(p => now[p].time <= last && now[p].hash !== before[p]?.hash);
+  for (const p of Object.keys(before)) if (!(p in now)) missed.push(p);
   if (missed.length) for (const u of units) rmSync(u, { recursive: true, force: true });
   mkdirSync(target, { recursive: true });
-  writeFileSync(kept + ".new", JSON.stringify({ version: 2, files: now }));
+  writeFileSync(kept + ".new", JSON.stringify({ version: 3, files: now }));
   renameSync(kept + ".new", kept);
-  if (missed.length && units.length) console.log(`${target}: ${missed.length} files are of another tree and older than its last build (${missed.slice(0, 3).join(", ")}): our crates are built again`);
+  if (missed.length && units.length) console.log(`${target}: ${missed.length} changed or removed inputs could be missed by Cargo (${missed.slice(0, 3).join(", ")}): our crates are built again`);
   return missed.length > 0 && units.length > 0;
 }
 
