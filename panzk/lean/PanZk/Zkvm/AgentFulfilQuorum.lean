@@ -99,11 +99,17 @@ theorem verifierCalls_region (K : BookContracts book)
   rw [← hful, ← hfirst, ← hj, ← hzero]
   exact ⟨even, ⟨V result.id, q⟩, evenR, V rr.id, recResult⟩
 
-theorem verifierCalls_of_run {mem : Heap} {r : SRec} (run : BookSem book mem sp r)
+/-- For each non-entry call, retain its whole successful execution so
+that the appropriate installed reader can be applied independently. -/
+theorem entry_calls_of_run (E : RegionContract)
+    (vc : RegionSatisfiesContract book sp
+      (fun i => if i = 0 then E else ranAt sp (BitVec.ofNat 64 i)) entrySrc)
+    {mem : Heap} {r : SRec} (run : BookSem book mem sp r)
     (hr : r.region = 0#64) (ok : r.status = 0#64) :
-    verifierCalls sp mem r.arg0 r.arg1 r.carry r.ret := by
+    E mem r.arg0 r.arg1 r.carry r.ret := by
   let K : BookContracts book := fun i =>
-    if i = 0 then verifierCalls sp else ranAt sp (BitVec.ofNat 64 i)
+    if i = 0 then E else ranAt sp (BitVec.ofNat 64 i)
+  change RegionSatisfiesContract book sp K entrySrc at vc
   induction run with
   | mk r calls runs children ih =>
     obtain ⟨src, hm, hi, hc, rs, ret, _, st, hf, env⟩ := runs
@@ -114,7 +120,7 @@ theorem verifierCalls_of_run {mem : Heap} {r : SRec} (run : BookSem book mem sp 
     subst src
     change K ridEntry mem r.arg0 r.arg1 r.carry r.ret
     rw [← ret, ← show entrySrc.regionId = ridEntry from program_id ..]
-    refine verifierCalls_region (sp := sp) K rfl rfl rfl mem r.arg0 r.arg1 r.fuelIn r.carry rs hc (st.trans ok) ?_
+    refine vc mem r.arg0 r.arg1 r.fuelIn r.carry rs hc (st.trans ok) ?_
     intro qr hqr
     refine ⟨env _ hqr, fun c hcr success => ?_⟩
     have cm : c ∈ calls := by
@@ -131,6 +137,11 @@ theorem verifierCalls_of_run {mem : Heap} {r : SRec} (run : BookSem book mem sp 
     change reg.toNat ≠ 0 at hz
     simp only [K, ite_eq_right hz, BitVec.ofNat_toNat]
     exact ⟨fi, fo, child⟩
+
+theorem verifierCalls_of_run {mem : Heap} {r : SRec} (run : BookSem book mem sp r)
+    (hr : r.region = 0#64) (ok : r.status = 0#64) :
+    verifierCalls sp mem r.arg0 r.arg1 r.carry r.ret :=
+  entry_calls_of_run (verifierCalls sp) (verifierCalls_region _ rfl rfl rfl) run hr ok
 
 theorem quorum_contract_of_run {inner : RegionContract}
     (hb : PublicHttps.HasPublicHttps book cWordsDg) (pq : PublicHttps.QuorumProofs sp inner)
@@ -164,5 +175,5 @@ theorem response_of_run {H : Comp} {Q : Asked} (hs : IsComp H Q sp)
   rw [PublicHttps.shifted_streamBytes, Nat.sub_zero, show (!(0#64).getLsbD 0) = true by decide] at ha
   exact ⟨s, opened, h32, hw, PublicHttps.shifted_recordsAt ho, ha⟩
 
-#assert_std_axioms verifierCalls_region verifierCalls_of_run quorum_contract_of_run response_of_run
+#assert_std_axioms entry_calls_of_run verifierCalls_region verifierCalls_of_run quorum_contract_of_run response_of_run
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
