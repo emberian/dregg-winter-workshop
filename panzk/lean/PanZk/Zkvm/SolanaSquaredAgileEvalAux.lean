@@ -6,7 +6,8 @@ import PanZk.Zkvm.SolanaSquaredAgileEntryIds
 # Calls of the Agile evaluator and its auxiliary loop
 
 Unroll one actual call at a time. Mode 0 threads register pointers through the
-loop body, mode 1 looks up a register and mode 2 absorbs a message.
+loop body, mode 1 looks up a register, mode 2 absorbs a message and mode 3
+checks a two-cell output against each term on the same tape.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Agile
@@ -113,15 +114,66 @@ def AbsorbStep (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
       r.arg0 = (((cnt - 1#64) <<< 2) ||| 2#64) ∧ r.arg1 = p + 2#64 ∧
       dgAt r.carry 0 = H a (recAt mem p) ∧ r.ret = out
 
+theorem eval_pack (x m : Word) (bound : x.toNat < 2 ^ 62) (hm : m.toNat < 4) :
+    ((x <<< 2) ||| m) &&& 3#64 = m ∧ (((x <<< 2) ||| m) >>> 2) = x := by
+  have low (v : Word) : (v &&& 3#64).toNat = v.toNat % 4 := by
+    rw [BitVec.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod _ 2
+  have e : (x <<< 2).toNat = x.toNat * 4 := by
+    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+  have z : (x <<< 2) &&& 3#64 = 0#64 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [low, e, show (0#64).toNat = 0 from rfl]; omega
+  have mm : 3#64 &&& m = m := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.and_comm, low, Nat.mod_eq_of_lt hm]
+  have d : (x <<< 2) &&& m = 0#64 := by
+    rw [← mm, ← BitVec.and_assoc, z, BitVec.zero_and]
+  rw [← BitVec.add_eq_or_of_and_eq_zero _ _ d]
+  constructor <;> apply BitVec.eq_of_toNat_eq
+  · rw [low, BitVec.toNat_add, e]; omega
+  · rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_add, e]; omega
+
+/-- Advancing the mode-3 counter discards the top two bits. -/
+theorem pack_three (x : Word) :
+    ((x <<< 2) ||| 3#64) &&& 3#64 = 3#64 ∧
+    (((x <<< 2) ||| 3#64) >>> 2).toNat = x.toNat % 2 ^ 62 := by
+  let y := BitVec.ofNat 64 (x.toNat % 2 ^ 62)
+  have low : y.toNat = x.toNat % 2 ^ 62 := by
+    unfold y; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have eq : x <<< 2 = y <<< 2 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.shiftLeft_eq, low]
+    omega
+  obtain ⟨a, b⟩ := eval_pack y 3#64 (by rw [low]; omega) (by decide)
+  rw [eq, b, low]
+  exact ⟨a, rfl⟩
+
+/-- A finite spine, before identifying any typed syntax. Each cons includes
+the enabled term call on the original tape with empty registers. -/
+inductive TmsWalk (mem : Heap) (sponge : SpongeRel) (tb : Word) :
+    Word → Word → Word → Word → Prop where
+  | nil {p base cnt : Word} (tag : (mem p).1 = 17#64) : TmsWalk mem sponge tb p base cnt cnt
+  | cons {p base cnt out vp : Word} (tag : (mem p).1 = 18#64)
+      (head : ChildEval mem sponge 14#64 (mem (p + 1#64)).1 tb 0#64 vp)
+      (value : recAt mem vp = recAt mem base)
+      (tail : TmsWalk mem sponge tb (mem (p + 1#64)).2 (base + 2#64)
+        ((((cnt + 1#64) <<< 2) ||| 3#64) >>> 2) out) :
+      TmsWalk mem sponge tb p base cnt out
+
+private def WalkResult (mem : Heap) (sponge : SpongeRel) (r : SRec) : Prop :=
+  r.status = 0#64 → r.region = 16#64 → r.arg0 &&& 3#64 = 3#64 →
+    TmsWalk mem sponge (dgAt r.carry 0).a r.arg1 (dgAt r.carry 0).b (r.arg0 >>> 2) r.ret
+
 structure AuxStep (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     (packed p : Word) (a : Dg) (out : Word) : Prop where
   loop : packed &&& 3#64 = 0#64 → LoopStep mem sponge (packed >>> 2) (recAt mem p) out
   lookup : packed &&& 3#64 = 1#64 → LookupStep mem sponge (packed >>> 2) p out
   absorb : packed &&& 3#64 = 2#64 → AbsorbStep H Q mem sponge (packed >>> 2) p a out
+  terms : packed &&& 3#64 = 3#64 → TmsWalk mem sponge a.a p a.b (packed >>> 2) out
 
 set_option maxHeartbeats 4000000 in
 private theorem aux_bwp (hs : IsComp H Q sponge) :
-    SemBWP mem sponge (BookSem agileBook mem sponge) V ⟨6⟩ true 7 es auxLoopProg
+    SemBWP mem sponge (fun r => BookSem agileBook mem sponge r ∧ WalkResult mem sponge r) V ⟨6⟩ true 7 es auxLoopProg
       (fun o _ _ => AuxStep H Q mem sponge (V 0) (V 1) ((dwAt 2).v V) (V o.id)) := by
   unfold auxLoopProg
   bstep packed hpack
@@ -177,12 +229,12 @@ private theorem aux_bwp (hs : IsComp H Q sponge) :
       simp only [z, ne_eq, not_false_eq_true, decide_true, ↓reduceIte]
       have sub : ChildEval mem sponge 15#64 (V body.id) (V tb.id) (V rp.id) (V pair.1.id) :=
         by
-          have h := (EvalCall.of_run (firstCall on) rfl).child (start on) (firstRead on).1.symm
+          have h := (EvalCall.of_run (firstCall on).1 rfl).child (start on) (firstRead on).1.symm
           dsimp only at h
           rwa [hcode] at h
       rw [a, d, f] at sub
       refine ⟨_, V sp.id, sub, (congrArg Dg.a (hsp on)).trans a, congrArg Dg.b (hsp on),
-        (congrArg Dg.d (hsp on)).trans f, _, call on, rfl, hself, ?_, rfl, rfl⟩
+        (congrArg Dg.d (hsp on)).trans f, _, (call on).1, rfl, hself, ?_, rfl, rfl⟩
       dsimp only
       rw [hn, hd, ho]; rfl
   intro r0 _ _ _ ⟨_, _, hr0⟩
@@ -218,7 +270,7 @@ private theorem aux_bwp (hs : IsComp H Q sponge) :
     have go : (b' && (V step.id).getLsbD 0) = true := by
       simp [hstep, t, ne, hmore, empty, done]
     simp only [empty, done, ne_eq, not_false_eq_true, decide_true, Bool.and_self, ↓reduceIte]
-    refine ⟨_, call go, rfl, hself, ?_, cells.2, rfl⟩
+    refine ⟨_, (call go).1, rfl, hself, ?_, cells.2, rfl⟩
     dsimp only
     rw [hn, sh, hd', ho]; rfl
   intro r1 _ _ _ ⟨_, _, hr1⟩
@@ -252,38 +304,62 @@ private theorem aux_bwp (hs : IsComp H Q sponge) :
       simp only [z, ne_eq, not_false_eq_true, decide_true, ↓reduceIte]
       have e := ha on
       rw [hw on] at e
-      refine ⟨e.2, _, call on, rfl, hself, ?_, hq, e.1, rfl⟩
+      refine ⟨e.2, _, (call on).1, rfl, hself, ?_, hq, e.1, rfl⟩
       dsimp only
       rw [hn, sh, hd, ho, ht]; rfl
   intro r2 _ _ _ ⟨_, _, hr2⟩
-  -- Mode 3 cannot feed the first three results. Track its wire bounds.
-  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
-  bstep pair hpair
-  bstep c18 e18
-  bstep isCons con
-  bstep c17 e17
-  bstep isNil nil
-  bstep valid ev
-  bstep _unit ok
-  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
-  bstep pp ep
-  bstep args ea
-  bfrag allocD_bwp (x := ⟨(dwAt 2).a, zero, zero, zero⟩) (by dlt) with sp hsp
-  refine (bwp_callW (by wlt) (by wlt) (by wlt) (by simp)).step ?_
-  intro ret _ _ _ ⟨_, _, _, _⟩
-  bstep val ev'
-  bfrag readD_bwp (by wlt) with got eg
-  bfrag readD_bwp (by wlt) with want ew
-  refine (sameD_bwp (by dlt) (by dlt)).step ?_
-  intro _ _ _ _ _
-  bstep inc ei
-  bstep sh es'
-  bstep next en
-  bstep dest ed
-  refine (bwp_callW (by wlt) (by wlt) (by wlt) (by agCarry)).weaken ?_
-  intro rec3 _ _ _ ⟨_, _, _, _⟩
-  refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
-  intro r3 _ _ _ ⟨_, _, _, _⟩
+  refine SemBWP.step (withG_bwp (fun o m => o.id < m)
+    (fun o => TmsWalk mem sponge ((dwAt 2).v V).a (V p.id) ((dwAt 2).v V).b
+      (V cnt.id) (V o.id)) (by wlt) ?_) ?_
+  · intro g' b' n' es' _ _
+    bstep pair hpair
+    bstep c18 e18
+    bstep isCons con
+    bstep c17 e17
+    bstep isNil nil
+    bstep valid ev
+    bstep _unit ok
+    refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
+    bstep pp ep
+    bstep args ea
+    bfrag allocD_bwp (x := ⟨(dwAt 2).a, zero, zero, zero⟩) (by dlt) with sp hsp
+    refine (bwp_callW (by wlt) (by wlt) (by wlt) (by simp)).step ?_
+    intro ret _ _ _ ⟨_, _, term, _⟩
+    bstep val ev'
+    bfrag readD_bwp (by wlt) with got eg
+    bfrag readD_bwp (by wlt) with want ew
+    refine (sameD_bwp (by dlt) (by dlt)).step ?_
+    intro _ _ _ _ ⟨_, same⟩
+    bstep inc ei
+    bstep sh es'
+    bstep next en
+    bstep dest ed
+    refine (bwp_callW (by wlt) (by wlt) (by wlt) (by agCarry)).weaken ?_
+    intro rec3 _ _ _ ⟨_, _, moreTerms, _⟩
+    refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
+    intro o _ _ _ ⟨_, lo, _, out⟩
+    refine ⟨by omega, lo, fun t => ?_⟩
+    have tag : V pair.1.id = (mem (V p.id)).1 := (hpair t).1
+    have cases' := ok t
+    rw [ev, con, nil, e18, e17, tag, maskOf_or_maskOf, maskOf_getLsbD_zero,
+      Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at cases'
+    rw [out, con, tag, e18, maskOf_getLsbD_zero]
+    rcases cases' with c | d
+    · have on : (b' && (V isCons.id).getLsbD 0) = true := by simp [t, con, tag, e18, c]
+      have child := (EvalCall.of_run (term on).1 rfl).child (hsp on) (ev' on).1.symm
+      have a : V args.1.id = (mem (V p.id + 1#64)).1 := by rw [← ep]; exact (ea on).1
+      have b : V args.2.id = (mem (V p.id + 1#64)).2 := by rw [← ep]; exact (ea on).2
+      dsimp only [DW.v] at child
+      rw [htm, a, hz] at child
+      have rest := (moreTerms on).2 rfl hself
+      simp only [List.map_cons, List.map_nil, dgAt, List.getD, List.getElem?_cons_zero, List.getElem?_cons_succ, Option.getD_some] at rest
+      rw [en, es', ei, ho, h3, b, ed] at rest
+      simp only [c, decide_true, ↓reduceIte]
+      exact .cons c child ((eg on).symm.trans ((same on).trans (ew on))) (rest (pack_three _).1)
+    · simp only [d, show (17#64 = 18#64) = False by decide,
+        decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact .nil d
+  intro r3 _ _ _ ⟨_, _, hr3⟩
   bstep x ex
   bstep y ey
   refine (SemBWP.of_semWP (wp_muxW (by wlt) (by wlt) (by wlt))).weaken ?_
@@ -291,8 +367,8 @@ private theorem aux_bwp (hs : IsComp H Q sponge) :
   have pack : V packed.id = V 0 := hpack.2
   have count : V cnt.id = V packed.id >>> 2 := hc
   rw [← pack, ← hp, eo, ey, ex]
-  rw [count] at hr0 hr1 hr2
-  rw [hm, h3] at h0 h1 h2
+  rw [count] at hr0 hr1 hr2 hr3
+  rw [hm, h3] at h0 h1 h2 hthree
   rw [ho] at h1
   rw [ht] at h2
   constructor
@@ -302,37 +378,37 @@ private theorem aux_bwp (hs : IsComp H Q sponge) :
     simpa [h0, h1, h2, m] using hr1 rfl (by rw [h1, m, maskOf_getLsbD_zero]; decide)
   · intro m
     simpa [h0, h1, h2, m] using hr2 rfl (by rw [h2, m, maskOf_getLsbD_zero]; decide)
-
+  · intro m
+    simpa [h0, h1, h2, m] using hr3 rfl (by rw [hthree, m, maskOf_getLsbD_zero]; decide)
 
 private theorem aux_step (hs : IsComp H Q sponge) {r : SRec} (h : BookSem agileBook mem sponge r)
     (ok : r.status = 0#64) (hid : r.region = 16#64) :
     AuxStep H Q mem sponge r.arg0 r.arg1 (dgAt r.carry 0) r.ret := by
-  refine eval_unpack h ok auxLoopId "ssq_agile_loop" 4 auxLoopProg hid rfl
-    (fun x y cs => AuxStep H Q mem sponge x y (dgAt cs 0)) ?_
-  intro x y cs _ v e h0 h1 hv
-  have ha : (dwAt 2).v v = dgAt cs 0 := Dg.ext (hv 0 (by decide)) (hv 1 (by decide))
-    (hv 2 (by decide)) (hv 3 (by decide))
-  rw [← h0, ← h1, ← ha]
-  exact aux_bwp hs
+  induction h with
+  | mk r calls hr sub ih =>
+  obtain ⟨src, hsrc, e, hl, rs, ret, _, st, log, valid⟩ := hr
+  have se := agile_lookup auxLoopId _ rfl src hsrc (e.trans hid)
+  subst src
+  rw [← ret]
+  refine Closing.meets_of_bwp auxLoopId "ssq_agile_loop" 1 4 auxLoopProg
+    (mem := mem) (sponge := sponge) (K := fun r => BookSem agileBook mem sponge r ∧ WalkResult mem sponge r)
+    (P := fun x y cs => AuxStep H Q mem sponge x y (dgAt cs 0)) ?_ _ _ _ _ rs hl (st.trans ok) ?_
+  · intro x y cs _ v e h0 h1 hv
+    have ha : (dwAt 2).v v = dgAt cs 0 := Dg.ext (hv 0 (by decide)) (hv 1 (by decide))
+      (hv 2 (by decide)) (hv 3 (by decide))
+    rw [← h0, ← h1, ← ha]
+    exact aux_bwp hs
+  · intro qr hqr
+    refine ⟨valid qr hqr, fun c hc => ?_⟩
+    have hmem : c ∈ calls := by
+      rw [← log]
+      exact List.mem_filterMap.mpr ⟨qr, hqr, hc⟩
+    exact ⟨sub c hmem, fun ok' id' => (ih c hmem ok' id').terms⟩
 
-theorem eval_pack (x m : Word) (bound : x.toNat < 2 ^ 62) (hm : m.toNat < 4) :
-    ((x <<< 2) ||| m) &&& 3#64 = m ∧ (((x <<< 2) ||| m) >>> 2) = x := by
-  have low (v : Word) : (v &&& 3#64).toNat = v.toNat % 4 := by
-    rw [BitVec.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod _ 2
-  have e : (x <<< 2).toNat = x.toNat * 4 := by
-    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
-  have z : (x <<< 2) &&& 3#64 = 0#64 := by
-    apply BitVec.eq_of_toNat_eq
-    rw [low, e, show (0#64).toNat = 0 from rfl]; omega
-  have mm : 3#64 &&& m = m := by
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.and_comm, low, Nat.mod_eq_of_lt hm]
-  have d : (x <<< 2) &&& m = 0#64 := by
-    rw [← mm, ← BitVec.and_assoc, z, BitVec.zero_and]
-  rw [← BitVec.add_eq_or_of_and_eq_zero _ _ d]
-  constructor <;> apply BitVec.eq_of_toNat_eq
-  · rw [low, BitVec.toNat_add, e]; omega
-  · rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_add, e]; omega
+theorem auxLoop_terms (hs : IsComp H Q sponge) {r : SRec} (h : BookSem agileBook mem sponge r)
+    (ok : r.status = 0#64) (hid : r.region = 16#64) (mode : r.arg0 &&& 3#64 = 3#64) :
+    TmsWalk mem sponge (dgAt r.carry 0).a r.arg1 (dgAt r.carry 0).b (r.arg0 >>> 2) r.ret :=
+  (aux_step hs h ok hid).terms mode
 
 theorem eval_dec_count {x : Word} {k : Nat} (h : (x >>> 2).toNat = k + 1) :
     ((x >>> 2) - 1#64).toNat = k ∧ ((x >>> 2) - 1#64).toNat < 2 ^ 62 := by
@@ -403,6 +479,6 @@ theorem aux_loop_step (hs : IsComp H Q sponge) {x sp out : Word}
   have e := (aux_step hs sem ok id).loop (by rw [ex, mode])
   rwa [ex, ep, er] at e
 
-#assert_std_axioms eval_unpack EvalCall.of_run EvalCall.child childEval_bwp eval_pack auxLoop_absorb aux_lookup aux_loop_step
+#assert_std_axioms eval_unpack EvalCall.of_run EvalCall.child childEval_bwp eval_pack pack_three auxLoop_terms auxLoop_absorb aux_lookup aux_loop_step
 
 end PanZk.Zkvm.SolanaSquared.Agile
