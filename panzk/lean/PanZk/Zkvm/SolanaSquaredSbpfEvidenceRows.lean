@@ -39,11 +39,48 @@ private theorem address_at (mem : Heap) (p : Word) (m : Nat) (i k : Nat) (hk : k
       simp only [dictRowsFrom, List.getElem_cons_succ]
       rw [ih (i + 1) k (by omega), show i + 1 + k = i + (k + 1) by omega]
 
+/-- The last input word may be short. Its first byte is still mapped. -/
+def RowRange (len : Word) (rows : List Touched) : Prop :=
+  ∀ t ∈ rows,
+    (0x400000000 ≤ t.addr.toNat → t.addr.toNat < 0x400000000 + len.toNat)
+
+private theorem mapped {cfg : SbpfWordSem.Cfg} {key : Word} (hf : Fits cfg) (ok : KeyOk cfg key)
+    (hi : 0x400000000 ≤ (SbpfWordSem.alignW key).toNat) :
+    (SbpfWordSem.alignW key).toNat < 0x400000000 + cfg.inputLen.toNat := by
+  unfold KeyOk at ok
+  split at ok
+  · exact ok.2.2.1
+  obtain ⟨eq, hr⟩ := ok
+  rw [← eq] at hi ⊢
+  have hs := hf.stack
+  have hh := hf.heap
+  have hg := hf.gapped
+  have hs1 : SbpfWordSem.stackBase.toNat = 0x200000000 := rfl
+  have hh1 : SbpfWordSem.heapBase.toNat = 0x300000000 := rfl
+  have hb : SbpfWordSem.inputBase.toNat = 0x400000000 := rfl
+  have hal := key.isLt
+  simp only [SbpfWordSem.ramOk, SbpfWordSem.inStack, SbpfWordSem.inRegion, Bool.or_eq_true,
+    Bool.and_eq_true, decide_eq_true_eq, BitVec.le_def, BitVec.toNat_sub, SbpfWordSem.frameSize] at hr
+  rcases hr with (hr | hr) | hr
+  · split at hr
+    · rename_i gap
+      have := hg gap
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+      obtain ⟨_, ⟨_, q3⟩, q4⟩ := hr
+      replace q3 := of_decide_eq_true q3
+      replace q4 := of_decide_eq_true q4
+      omega
+    · simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+      omega
+  · omega
+  · omega
+
 private theorem order_of_rows {mem : Heap} {base p last : Word} {cfg : SbpfWordSem.Cfg}
-    {rows : List Touched} {m : Nat} (len : rows.length = m)
+    {rows : List Touched} {m : Nat} (fit : Fits cfg) (len : rows.length = m)
     (order : rows.Pairwise (fun s t => s.addr.toNat < t.addr.toNat))
     (ok : ∀ k t, rows[k]? = some t → RowOk (shifted mem base) cfg p last k t) :
-    (dictRowsFrom mem (base + p) 0 m).Pairwise (fun s t => s.addr.toNat < t.addr.toNat) := by
+    (dictRowsFrom mem (base + p) 0 m).Pairwise (fun s t => s.addr.toNat < t.addr.toNat) ∧
+    RowRange cfg.inputLen (dictRowsFrom mem (base + p) 0 m) := by
   have same (k : Nat) (hk : k < rows.length) :
       ((dictRowsFrom mem (base + p) 0 m)[k]'(by rw [dictRowsFrom_length, ← len]; exact hk)).addr =
         rows[k].addr := by
@@ -51,6 +88,15 @@ private theorem order_of_rows {mem : Heap} {base p last : Word} {cfg : SbpfWordS
     rw [address_at _ _ _ _ _ (by omega), Nat.zero_add, BitVec.add_assoc, ← e]
     change SbpfWordSem.alignW ((shifted mem base) _).1 = _
     rw [cell]
+  constructor
+  case right =>
+    intro t ht
+    obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp ht
+    rw [dictRowsFrom_length] at hk
+    have lt : k < rows.length := by omega
+    obtain ⟨key, e, good, _⟩ := ok k _ (List.getElem?_eq_getElem lt)
+    rw [same k lt, ← e]
+    exact mapped fit good
   apply List.pairwise_iff_getElem.2
   intro i j hi hj lt
   rw [dictRowsFrom_length] at hi hj
@@ -61,15 +107,17 @@ private theorem order_of_rows {mem : Heap} {base p last : Word} {cfg : SbpfWordS
 
 /-- Even an empty dictionary is covered. The two words from header cell 9
 are the row count and the offset of the first record relative to the sparse base. -/
-theorem SparseLifted.sorted {mem : Heap} {sponge : SpongeRel} {base ret dict n : Word}
+theorem SparseLifted.rows {mem : Heap} {sponge : SpongeRel} {base ret dict n : Word}
     {H : Comp} {Q : Asked} (run : SparseLifted mem sponge base ret) (hs : IsComp H Q sponge)
     (hd : dict = base + (mem (base + 9#64)).2) (hn : n = (mem (base + 9#64)).1) :
-    (dictRowsFrom mem dict 0 n.toNat).Pairwise (fun s t => s.addr.toNat < t.addr.toNat) := by
+    (dictRowsFrom mem dict 0 n.toNat).Pairwise (fun s t => s.addr.toNat < t.addr.toNat) ∧
+    RowRange (mem (base + 20#64)).2 (dictRowsFrom mem dict 0 n.toNat) := by
   let m := shifted mem base
   rw [hd, hn]
-  change (dictRowsFrom mem (base + (m 9#64).2) 0 (m 9#64).1.toNat).Pairwise _
+  change (dictRowsFrom mem (base + (m 9#64).2) 0 (m 9#64).1.toNat).Pairwise _ ∧
+    RowRange (m 20#64).2 (dictRowsFrom mem (base + (m 9#64).2) 0 (m 9#64).1.toNat)
   by_cases zero : (m 9#64).1 = 0#64
-  · rw [zero]; exact List.Pairwise.nil
+  · rw [zero]; exact ⟨List.Pairwise.nil, fun _ h => nomatch h⟩
   have pos : 0 < (m 9#64).1.toNat := Nat.pos_of_ne_zero fun e => zero (BitVec.eq_of_toNat_eq e)
   have reg : ∀ {s : SemSrc} (i : Nat), sparseCallBook.srcs[i]? = some s → IsRegion sparseCallBook s :=
     fun _ h => sparse_region (List.mem_of_getElem? h)
@@ -90,8 +138,14 @@ theorem SparseLifted.sorted {mem : Heap} {sponge : SpongeRel} {base ret dict n :
   have fit : Fits cfg := ⟨lens.1, fun h => (gap h).1, lens.2.1, lens.2.2⟩
   obtain ⟨rows, len, _, _, order, ok⟩ :=
     touched_rows (prev := 0#64) hash fit (fun h => (gap h).2) rfl rfl rfl (reg 6 rfl) pos (touched zero)
-  exact order_of_rows len order ok
+  exact order_of_rows fit len order ok
 
-#assert_std_axioms SparseLifted.sorted
+theorem SparseLifted.sorted {mem : Heap} {sponge : SpongeRel} {base ret dict n : Word}
+    {H : Comp} {Q : Asked} (run : SparseLifted mem sponge base ret) (hs : IsComp H Q sponge)
+    (hd : dict = base + (mem (base + 9#64)).2) (hn : n = (mem (base + 9#64)).1) :
+    (dictRowsFrom mem dict 0 n.toNat).Pairwise (fun s t => s.addr.toNat < t.addr.toNat) :=
+  (run.rows hs hd hn).1
+
+#assert_std_axioms SparseLifted.rows SparseLifted.sorted
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
