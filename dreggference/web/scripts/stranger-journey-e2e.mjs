@@ -221,7 +221,7 @@ try {
   step("cold incognito browser connected to the selected network");
 
   // --- 2. Create an embedded wallet through Overview, which also requests test funds ---
-  await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: /^Open (passkey )?wallet$/ }).click();
+  await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: "Open a wallet", exact: true }).click();
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
   await fundedAccount(page, net, 0.012005, TIMEOUT_MS);
@@ -386,9 +386,7 @@ try {
   const liveAgents = isProofNet
     ? fundedAgents.filter(a => a.mind?.is === "reflex" && a.mind.rules?.some(r => r.tag === "1" && r.odds === 256) && agentProof(stateForAgent, a.address))
     : fundedAgents.filter(a => a.mind?.is === "brain" && a.mind.name === "letters");
-  if (net.agents && isProofNet && liveAgents.length === 0) {
-    throw new Error("proof network advertises agents=true without a funded l1_proof reflex grant agent");
-  }
+  // A new network has no agent until somebody makes one: `--require-agent` asks for one below.
   await page.getByRole("heading", {level: 1, name: "Apps"}).waitFor();
   if (Array.isArray(liveAgents) && liveAgents.length > 0) {
     const selected = liveAgents[0];
