@@ -5,7 +5,10 @@
 use super::*;
 use crate::core;
 use crate::markets::{MarketQuote, margin::{Action, Order, Side}};
-use panzk_zkvm::solana_squared::step::closing::Companion;
+use panzk_zkvm::solana_squared::{
+    step::closing::{Companion, ProgramRefusal},
+    venue_circuit::general::{margin_plan as vault, partition},
+};
 use serde_json::{Value, json};
 
 fn at(k: &Root) -> String { hex::encode(address_of(k)) }
@@ -60,6 +63,25 @@ fn accepted(s: &mut Street, action: MempoolAction, n: usize) -> Assembled {
         assert_eq!((p.at, p.left), (i, n - 1 - i));
         assert_eq!(p.demand.companion, if i == 0 { Companion::Raw } else { Companion::Closing });
         assert!(!p.demand.first);
+        if i > 0 {
+            let Claim::Leg { key, vk, .. } = &b.tape.claims[i] else { panic!("expected issuer leg") };
+            let e = s.t.member.markets.as_ref().unwrap();
+            let m = s.t.state.markets.as_ref().unwrap();
+            let x = markets::bearer::visible(e, m).into_iter().find(|x| x.issuer == *key).unwrap();
+            let desc = core::bearer_descriptor(vault::PARTITION_SHAPE).unwrap();
+            let mut registration = partition::registration(&x.key, desc.digest()).unwrap();
+            assert_eq!(registration.bound_vk(), *vk);
+            let book = vault::partition_book();
+            let (predicted, wire) = registration.rights_after_closing(book, &desc, &keys).unwrap();
+            assert_eq!(p.demand.program, predicted);
+            assert_eq!(p.demand.wire.min, p.demand.wire.max);
+            assert!((wire.min..=wire.max).contains(&p.demand.wire.min));
+            registration.shapes.reverse();
+            assert_eq!(registration.rights_after_closing(book, &desc, &keys), Err(ProgramRefusal::Registry));
+            registration.shapes.reverse();
+            registration.shapes.pop();
+            assert_eq!(registration.rights_after_closing(book, &desc, &keys), Err(ProgramRefusal::Registry));
+        }
     }
     let saved = DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).unwrap();
     assert_eq!(saved.markets, s.t.state.markets);

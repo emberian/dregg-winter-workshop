@@ -122,6 +122,35 @@ impl ProvenKey {
         self.of_kind(23)
     }
 
+    /// Predict a marked bearer leg following the first closing. The wire
+    /// carries no shape list: the account's bound key supplies the marker.
+    /// This checks fixed capacity only. The actual call must still decode,
+    /// verify, match its claim and fit the whole closing.
+    pub fn rights_after_closing(&self, book: &SemVmProgram, desc: &Descriptor, keys: &Keys)
+        -> Result<(FixedDemand, WireBytes), ProgramRefusal>
+    {
+        use crate::solana_squared::venue_circuit::general::RIGHTS_MARK;
+        if self.shapes != [desc.digest(), RIGHTS_MARK] || book.state_abi() != Some(StateAbi { nargs: 4, nouts: 17 }) {
+            return Err(ProgramRefusal::Registry);
+        }
+        let program = FixedDemand::of(desc).ok_or(ProgramRefusal::Descriptor)?;
+        if let Some(e) = program.excess(&program_plan::program_room(false)) {
+            return Err(ProgramRefusal::Limit(Scope::Program, e));
+        }
+        let wire = program_call::wire_bounds(desc, 0, false).ok_or(ProgramRefusal::Descriptor)?;
+        if wire.min > ProgramCall::MAX_BYTES {
+            return Err(ProgramRefusal::Limit(Scope::Program, Excess {
+                resource: Resource::WireBytes, required: wire.min, limit: ProgramCall::MAX_BYTES,
+            }));
+        }
+        let child = keys.get(CLOSING_KEY).and_then(FixedDemand::of).ok_or(ProgramRefusal::Descriptor)?;
+        let cap = room();
+        if let Some(e) = program.pair(child, &cap).excess(&cap) {
+            return Err(ProgramRefusal::Limit(Scope::Pair, e));
+        }
+        Ok((program, wire))
+    }
+
     /// The key of an account whose proofs say where their leg is AND name the companion account and native lamports it must receive (Lean `pairedKey`).
     /// Neither lane 14 nor lane 18 can discharge it; only `pairedProg` (region 21) can, leaving the companion claim in `left` for L1.
     pub fn paired_vk(&self) -> Root {

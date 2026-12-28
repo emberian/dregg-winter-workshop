@@ -329,6 +329,7 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
     let (signer, nonce) = beneficiary(l, &owner)?;
     let far = order.until.checked_sub(slot).ok_or("expired margin order")?;
     dsig_solana_wire::ledger_run::leg_how(0, far).ok_or("margin signature expires too far ahead")?;
+    let keys = core::tree_keys()?;
     let mut runs = vec![];
     let mut create = None;
     let (home, salt, fee, cash, mut info) = match &order.action {
@@ -339,10 +340,15 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
             };
             beneficiary(l, &r.claimant)?;
             let model = r.model(e, m, l)?;
+            // The first withdrawal consumes the vault and both issuers.
+            // Check its two later companions before accepting collateral.
+            let desc = core::bearer_descriptor(vault::PARTITION_SHAPE)?;
             for (issuer, key) in &model.markets {
                 if slot >= key.opens || m.bearer[issuer].issuer.prices.is_some() || m.bearer[issuer].value.is_some() {
                     return Err("margin funding needs two open, unresolved issuers".into());
                 }
+                partition::registration(key, desc.digest())?
+                    .rights_after_closing(vault::partition_book(), &desc, &keys).map_err(why)?;
             }
             if *posted != model.posted && !(preview && *posted == 0) {
                 return Err("fund the exact quoted collateral".into());
@@ -431,7 +437,6 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
     legs.push(leg(owner, PLAIN, cash, (NATIVE, 0), Auth::Claimed));
     let tx = Transaction { salt, legs, fee, ..Transaction::default() };
     let digest = tx.digest();
-    let keys = core::tree_keys()?;
     let budget = ProgramPlan::new(&keys, core::SPAN_ROOM, 0).map_err(why)?;
     for (i, run) in runs.iter().enumerate() {
         let (name, room) = spec(i);
@@ -448,7 +453,11 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
         if !SemTileCounts::of(&run.execute()?).fits(room) { return Err("margin proof room exceeded".into()); }
         if i == 0 {
             let demand = budget.bound(&desc, &run.key(desc.digest()), Companion::Raw).map_err(why)?;
-            demand.check_left(runs.len() - 1).map_err(why)?;
+            // Funding shares its descriptor with the eventual release.
+            let left = if create.is_some() { row.markets.len() } else { runs.len() - 1 };
+            demand.check_left(left).map_err(why)?;
+        } else {
+            run.key(desc.digest()).rights_after_closing(vault::partition_book(), &desc, &keys).map_err(why)?;
         }
     }
     let claim = Claim::Leg { tx: digest, key: owner, commitment: PLAIN, moves: Moves::lamports(cash),
