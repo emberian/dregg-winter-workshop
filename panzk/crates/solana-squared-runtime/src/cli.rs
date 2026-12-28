@@ -3435,10 +3435,14 @@ fn await_directory(
         };
         let elapsed = begun.elapsed();
         if elapsed > directory_budget(elapsed, proof_start, settled, limit) {
+            // What its own sequencer says it waits for, and who works on that.
+            let status = poll_agent.get(&format!("{seq_url}/status")).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok()).unwrap_or_default();
+            let provers = (0..provers).map(|j| node_name(RoleKind::Prover, j));
+            let logs = ["sequencer".into(), "light-client".into()].into_iter().chain(provers).map(|n| format!("--- {n} ---\n{}", log_tail(&net.dir, &n)));
             return Err(format!(
-                "timed out after {elapsed:.1?} waiting for the directory's setup (by batch {configured:?}) at {waiting_for}:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
-                log_tail(&net.dir, "sequencer"),
-                log_tail(&net.dir, "light-client"),
+                "timed out after {elapsed:.1?} waiting for the directory's setup (by batch {configured:?}) at {waiting_for}; the sequencer waits for {}, and its provers are at {}:\n{}",
+                status["ok"]["standing"], status["ok"]["proving"],
+                logs.collect::<Vec<_>>().join("\n"),
             ));
         }
         std::thread::sleep(Duration::from_millis(100));
