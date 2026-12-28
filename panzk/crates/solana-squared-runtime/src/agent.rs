@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `solana-squared agent`: agents that nobody has the key of ([`panzk_zkvm::solana_squared::agent`]), by hand. `create` makes one, `mail` writes to it with a fee,
 //! `keep` cuts off letters and makes episodes for the fees, for as long as it runs, `collect` has a payment leave, and `fulfil` answers a call that an agent
-//! offers money for. `fund` and `collect-asset` are the same for assets other than lamports, and `brain` reads a brain that the network has by its key.
+//! offers money for. A separate keyless `deliver` loop carries letters between proved agents.
+//! `fund` and `collect-asset` are the same for assets other than lamports, and `brain` reads a brain that the network has by its key.
 //!
 //! A network can begin with an agent ([`GenesisAgentConfig`]).
 //!
@@ -19,7 +20,7 @@ use panzk_zkvm::solana_squared::agent::brain::{GIVEN, letter};
 use panzk_zkvm::solana_squared::evidence::agent_vk;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
 use panzk_zkvm::residual_membrane::{BushelMembraneSpec, canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane};
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Beacon, Brain, BrainAsks, Does, Due, Letter, Mind, Move, Opening, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Beacon, Brain, BrainAsks, Does, Due, Host, Letter, Mind, Move, Opening, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, Asset, Digest, NATIVE, VkAccount, net};
@@ -482,7 +483,7 @@ pub enum AgentCmd {
         #[arg(conflicts_with = "text")]
         words: Vec<u64>,
     },
-    /// Run agents for their fees: cut off the letters that wait, and make the episodes.
+    /// Cut waiting letters and run episodes for their fees. Use `agent deliver` for outgoing letters.
     Keep {
         #[command(flatten)]
         at: At,
@@ -494,6 +495,23 @@ pub enum AgentCmd {
         /// Look once, and do what can be done.
         #[arg(long)]
         once: bool,
+    },
+    /// Deliver letters between agents on a proof network without a key.
+    ///
+    /// Run alongside `agent keep`, which still makes the episodes. Each round
+    /// tries at most one letter, rotating among senders. Skip blocked inboxes,
+    /// payments, calls and sources with Solana sends. After a missing reply,
+    /// check `agent show` before restarting. This run waits for the outgoing
+    /// count of that letter to fall before trying the sender again.
+    Deliver {
+        #[command(flatten)]
+        at: At,
+        /// Only letters from this agent (64 hex digits). By default scan all senders.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Run 1 to 3600 scans, waiting two seconds between them. Empty scans also count.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3600))]
+        rounds: u32,
     },
     /// Have a payment of an agent leave. One to an account here needs its holder's key; anybody can send off one to L1 or to another agent.
     Collect {
@@ -615,6 +633,134 @@ pub(crate) fn word_for_tx(
     leg.digest(inst).ok_or_else(|| "a leg".into())
 }
 
+/// The proof-backed agents in a single /state snapshot. Read their exact
+/// bytes because a letter word can be wider than a JSON safe integer.
+struct MailView {
+    batches: u64,
+    slot: u64,
+    agents: BTreeMap<Root, (Terms, Agent)>,
+}
+
+impl MailView {
+    fn read(state: Value) -> Result<Self, String> {
+        if state["l1Proved"] != true {
+            return Err("letter delivery needs a proof network".into());
+        }
+        let mut proved = BTreeMap::new();
+        for row in state["venueProofs"].as_array().ok_or("no venue proofs")?.iter().filter(|r| r["venue"] == "agent") {
+            if let Some(address) = row["address"].as_str() {
+                // A second policy for one address is ambiguous, even if one is proved.
+                proved.entry(address).and_modify(|p| *p = false).or_insert(row["l1Proved"] == true && row["proofMode"] == "l1_proof");
+            }
+        }
+        let mut agents = BTreeMap::new();
+        for row in state["agents"].as_array().ok_or("no list of agents")? {
+            let address = text(row, "address")?;
+            if proved.get(address) != Some(&true) {
+                continue;
+            }
+            let key = key_of(&decode_hex_exact("agent address", address)?);
+            let terms = Terms::from_bytes(&unhex("terms", text(row, "terms_hex")?)?).ok_or("invalid terms")?;
+            let agent = Agent::from_bytes(&unhex("agent", text(row, "agent_hex")?)?).ok_or("invalid agent")?;
+            if book::provable(&terms, &agent.mind).is_err() {
+                continue;
+            }
+            if key == [0; 4] || agents.insert(key, (terms, agent)).is_some() {
+                return Err(format!("invalid or repeated agent {address}"));
+            }
+        }
+        Ok(Self { batches: num(&state, "batches")?, slot: num(&state, "slot")?.checked_add(1).ok_or("slot overflow")?, agents })
+    }
+
+    fn fits(&self, from: Root, due: &Due) -> bool {
+        let Way::Letter(words) = &due.way else { return false };
+        let Some(to) = narrow(&due.to).filter(|to| *to != from) else { return false };
+        let Some((terms, target)) = self.agents.get(&to) else { return false };
+        let mail = Move::Mail(Letter { sender: wide(&from), words: words.clone(), fee: due.lamports });
+        target.step(terms, &due.to, self.slot, &Host::default(), &mail).is_ok()
+    }
+
+    fn sender(&self, from: &Root) -> Option<&Agent> {
+        let (_, agent) = self.agents.get(from)?;
+        // Collect names a position, not a due. Even after our last read an
+        // earlier removal could shift a Solana exit into that position. A
+        // proved reflex cannot change minds, so exclude sources that have
+        // or can make exits. Here still requires its holder's signature.
+        let Mind::Reflex(rules) = &agent.mind else { return None };
+        let sends = rules.iter().flat_map(|r| &r.does).any(|d| matches!(d, Does::Send { .. }));
+        (!sends && agent.next.is_none() && !agent.dues.iter().any(|d| d.way == Way::Above)).then_some(agent)
+    }
+}
+
+struct PendingLetter {
+    due: Due,
+    copies: usize,
+    batch: u64,
+}
+
+/// One operator's bounded run. A receipt can precede the batch on the
+/// read node. A lost reply can also mean success.
+#[derive(Default)]
+pub struct LetterKeeper {
+    after: Option<Root>,
+    batches: u64,
+    pending: BTreeMap<Root, PendingLetter>,
+}
+
+impl LetterKeeper {
+    /// Try at most one unsigned letter. Re-read both agents before submitting.
+    /// Continue from the next sender even on a race or a lost reply.
+    pub fn round(
+        &mut self, only: Option<Root>, mut read: impl FnMut() -> Result<Value, String>,
+        submit: impl FnOnce(&MempoolAction) -> Result<Value, String>,
+    ) -> Result<Option<String>, String> {
+        let view = MailView::read(read()?)?;
+        if view.batches < self.batches {
+            return Err("the node is behind the last letter scan".into());
+        }
+        self.batches = view.batches;
+        // Count equal copies, including two identical Writes in one episode.
+        // An unrelated batch or a shift of the index is no acknowledgement.
+        self.pending.retain(|from, p| {
+            view.batches <= p.batch || view.agents.get(from).is_none_or(|(_, a)| a.dues.iter().filter(|d| **d == p.due).count() >= p.copies)
+        });
+        use std::ops::Bound::{Excluded, Unbounded};
+        let after = self.after.unwrap_or_default();
+        let mut order = view.agents.range((Excluded(after), Unbounded)).chain(view.agents.range(..=after));
+        let candidate = order.find_map(|(&from, _)| {
+            if only.is_some_and(|a| a != from) || self.pending.contains_key(&from) {
+                return None;
+            }
+            let sender = view.sender(&from)?;
+            let place = sender.dues.iter().position(|d| view.fits(from, d))?;
+            Some((from, sender, place))
+        });
+        let Some((from, sender, place)) = candidate else { return Ok(None) };
+        self.after = Some(from);
+        let due = &sender.dues[place];
+        let now = MailView::read(read()?)?;
+        if now.batches < view.batches || now.slot < view.slot {
+            return Err("the node went backwards before delivery".into());
+        }
+        self.batches = now.batches;
+        if now.sender(&from).is_none_or(|a| a.dues != sender.dues || a.episode != sender.episode) || !now.fits(from, due) {
+            return Ok(None);
+        }
+        let address = hex::encode(address_of(&from));
+        let action = unsigned(&address, AgentAct::Collect { place: place as u64 })?;
+        let copies = sender.dues.iter().filter(|d| *d == due).count();
+        let reply = submit(&action).and_then(|v| num(&v, "seq"));
+        let batch = reply.as_ref().map_or(now.batches, |&seq| now.batches.max(seq));
+        self.pending.insert(from, PendingLetter { due: due.clone(), copies, batch });
+        let seq = reply.map_err(|e| format!("{address} position {place}: unconfirmed ({e}). Waiting for fewer copies before another delivery from this agent"))?;
+        Ok(Some(format!("{address} position {place}: letter to {} submitted for batch {seq}", hex::encode(&due.to[..32]))))
+    }
+}
+
+fn unsigned(agent: &str, what: AgentAct) -> Result<MempoolAction, String> {
+    Ok(MempoolAction::AgentMove { address_hex: agent.into(), what, number: number()?, with: None })
+}
+
 impl Desk {
     fn new(at: &At) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
@@ -640,6 +786,18 @@ impl Desk {
         self.ask("/submit", Some(&serde_json::to_value(a).map_err(|e| e.to_string())?))
     }
 
+    fn check_delivery_network(&self) -> Result<(), String> {
+        let shape = self.shape.ok_or("this manifest has no agent proofs")?;
+        let network = self.ask("/network", None)?;
+        if network["instance"] != hex::encode(address_of(&self.inst)) || network["agentShape"] != hex::encode(address_of(&shape))
+            || network["settledBy"] != "proof" || network["l1Proved"] != true || network["agents"] != true
+            || self.ask("/status", None)?["settled_by"] != "proof"
+        {
+            return Err("the node does not serve this proof network's agents".into());
+        }
+        Ok(())
+    }
+
     fn agents(&self) -> Result<Vec<Value>, String> {
         Ok(self.ask("/agents", None)?.as_array().cloned().unwrap_or_default())
     }
@@ -650,7 +808,7 @@ impl Desk {
     }
 
     fn step(&self, agent: &str, what: AgentAct) -> Result<Value, String> {
-        self.submit(&MempoolAction::AgentMove { address_hex: agent.into(), what, number: number()?, with: None })
+        self.submit(&unsigned(agent, what)?)
     }
 
     /// A move with the account of `who`, which gains `lamports` by it, and has its next key first when that is due.
@@ -852,6 +1010,31 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        AgentCmd::Deliver { at, agent, rounds } => {
+            let d = Desk::new(&at)?;
+            let only = agent.map(|s| decode_hex_exact("agent address", &s).map(|k| key_of(&k))).transpose()?;
+            let mut keeper = LetterKeeper::default();
+            // Request the agent and proof rows without the shielded account's history.
+            let path = format!("/state?leaves={0}&spent={0}&records={0}", u32::MAX);
+            let mut last_error = None;
+            for i in 0..rounds {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                d.check_delivery_network()?;
+                match keeper.round(only, || d.ask(&path, None), |action| d.submit(action)) {
+                    Ok(Some(msg)) => println!("{msg}"),
+                    Ok(None) => (),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        last_error = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last_error {
+                return Err(e);
             }
         }
         AgentCmd::Collect { at, agent, place, key } => {
