@@ -2,6 +2,7 @@
 // Worker-hosted history access across worker restarts (idle expiry, prover stop, or reload).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { remember, tracked } from "../../src/lib/note_box_receipt.ts";
 import { ClerkRpc } from "../src/clerk-rpc.ts";
 import { serveClerk } from "../src/clerk-host.ts";
 import { Core } from "../src/core.ts";
@@ -108,6 +109,17 @@ test("historyRead/Write reopens a browser-kept wallet after worker restart inste
   const working = [{ id: "swap-1", at: 1, title: "Private swap", status: "working", detail: "" }];
   await first.rpc.call("historyWrite", [PREFIX, { name: "activity", value: working }]);
   assert.deepEqual(await first.rpc.call("historyRead", [PREFIX, { name: "activity" }]), working);
+  // Exercise the recipient page's actual store calls through the worker,
+  // including the exact key it chooses. A direct wallet.lists() test misses this boundary.
+  const page = (worker, prefix = PREFIX) => ({
+    get: name => worker.rpc.call("historyRead", [prefix, { name }]),
+    set: (name, value) => worker.rpc.call("historyWrite", [prefix, { name, value }]),
+  });
+  const invoice = { message: "11".repeat(32), request: { name: "@orchard", nullifier: "12".repeat(32) },
+    record: { commitment: "13".repeat(32) } };
+  await remember(page(first), invoice);
+  const sealed = history.get(PREFIX + "note-box-receipts-v1");
+  assert.ok(sealed.ciphertext && !JSON.stringify(sealed).includes("@orchard"));
   first.close();
 
   // Worker 2 starts fresh on the same browser storage (e.g. after prover thread stop or idle expiry)
@@ -115,6 +127,10 @@ test("historyRead/Write reopens a browser-kept wallet after worker restart inste
   const second = startHost(store, history);
   t.after(() => second.close());
   assert.deepEqual(await second.rpc.call("historyRead", [PREFIX, { name: "activity" }]), working);
+  assert.deepEqual(await tracked(page(second)), [invoice]);
+  await assert.rejects(remember(page(second), invoice), /Already saved/);
+  await assert.rejects(tracked(page(second, PREFIX.replace(ADDR, "1".repeat(32)))), /Unknown wallet history record/);
+  await assert.rejects(page(second).set("note-box-receipts-v2", []), /Unknown wallet history record/);
   const failed = [{ id: "swap-1", at: 1, title: "Private swap", status: "failed", detail: "The wallet worker has closed." }];
   await second.rpc.call("historyWrite", [PREFIX, { name: "activity", value: failed }]);
   assert.deepEqual(await second.rpc.call("historyRead", [PREFIX, { name: "activity" }]), failed);
@@ -127,6 +143,7 @@ test("historyRead/Write reopens a browser-kept wallet after worker restart inste
   const lockedStore = new Map([["vault", { v: 3, kdf: "passkey", passkey: { id: "AA==", salt: "BB==" } }]]);
   const locked = startHost(lockedStore, new Map());
   t.after(() => locked.close());
+  await assert.rejects(tracked(page(locked)), /The wallet is locked/);
   await assert.rejects(locked.rpc.call("historyRead", [PREFIX, { name: "activity" }]), /The wallet is locked/);
 });
 

@@ -138,7 +138,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         if (!account) throw new Error("The wallet is locked.");
         if (!/^solana2\/[0-9a-f]{16}\/[1-9A-HJ-NP-Za-km-z]+\/$/.test(prefix)
             || !prefix.endsWith("/" + account.address + "/")
-            || !["activity", "link", "names", "name-registrations", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
+            || !["activity", "link", "names", "name-registrations", "note-box-receipts-v1", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
         const history = sealedIn({
           get: k => rpc.call("historyGet", [prefix + k]),
           set: (k, v) => rpc.call("historySet", [prefix + k, v]),
