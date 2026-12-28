@@ -204,3 +204,56 @@ fn one_time_hall_bid_agrees_with_the_public_book() {
     assert!(sign(&request).is_err());
     solana2_wallet::lock();
 }
+
+/// Check the wallet's complete token withdrawal against the native ledger.
+/// The eight-byte suffix is an expiry slot, never part of the holder nonce.
+#[test]
+fn one_time_spl_exit_binds_the_mint_amount_owner_and_expiry() {
+    use dsig_solana_wire::{claim_run::dg, ledger_run::Crossing};
+    use panzk_zkvm::solana_squared::step::{Auth, Moves, claims::Claim, l1_asset, sig_ok, tx_of};
+
+    let pins = json!({ "bridge": hex::encode([97; 32]), "vault": hex::encode([8; 32]),
+        "chain": hex::encode([11; 50]), "instance": hex::encode([10; 32]) });
+    let word = |v: &Value| dg(&hex::decode(v.as_str().unwrap()).unwrap());
+    let (mint, to, salt) = ([0x67; 32], [0x12; 32], [3; 32]);
+    let mut commitment = [0; 50];
+    commitment[0] = 1;
+    solana2_wallet::open(&mut [7; 32]);
+    let key = call("oneTimeKeyIn", json!({"vault": pins["vault"]}), &[]).unwrap();
+    let holder = word(&call("accountAt", json!({"key": key}), &[]).unwrap());
+    let mut request = json!({"update": {
+        "nonce":"2", "signed":["0","1"], "commitment":hex::encode(commitment),
+        "lamports":"0", "fee":"5000", "maxFee":"5000", "until":"58", "salt":hex::encode(salt),
+        "what":{"tokensOut":{"to":hex::encode(to), "mint":hex::encode(mint), "decimals":"6", "amount":"200001"}}
+    }});
+    let review = call("review", json!({"pins":pins, "request":request}), &[]).unwrap();
+    let sign = |r: &Value| call("authorize", json!({
+        "pins":pins, "request":r, "shown":review["shown"], "random":hex::encode([1;32])
+    }), &[]);
+    let signed = sign(&request).unwrap();
+    let auth = hex::decode(signed["auth"][0].as_str().unwrap()).unwrap();
+    let Some(Auth::SignedUntil(sig, until)) = Auth::signed_from(&auth) else { panic!("expected one expiring leg") };
+    assert_eq!((sig.nonce, until), (2, 58));
+    let exit = |mint: [u8; 32], to: [u8; 32], amount, decimals| {
+        let back = Crossing::token_back(dg(&to), amount, decimals, dg(&mint));
+        tx_of(&dg(&salt), &[back], std::iter::once(holder))
+    };
+    let tx = exit(mint, to, 200_001, 6);
+    assert_eq!(word(&signed["tx"]), tx);
+    let check = |tx, nonce, slot| {
+        let moves = Moves { lamports: -5000, asset: l1_asset(&dg(&mint), 6), amount: -200_001 };
+        let leg = Claim::Leg { tx, key: holder, commitment: [1,0,0,0], before: [1,0,0,0], moves, vk: word(&key), nonce, slot };
+        let digest = leg.digest(&word(&pins["instance"])).unwrap();
+        sig_ok(&word(&key), nonce, &digest, &sig)
+    };
+    assert!(check(tx, 2, 58));
+    assert!(!check(tx, 3, 58));
+    assert!(!check(tx, 2, 59));
+    assert!(!check(exit([0x66; 32], to, 200_001, 6), 2, 58));
+    assert!(!check(exit(mint, [0x13; 32], 200_001, 6), 2, 58));
+    assert!(!check(exit(mint, to, 200_000, 6), 2, 58));
+    assert!(!check(exit(mint, to, 200_001, 5), 2, 58));
+    request["update"]["what"]["tokensOut"]["amount"] = json!("200000");
+    assert!(sign(&request).is_err());
+    solana2_wallet::lock();
+}
