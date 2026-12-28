@@ -27,12 +27,15 @@ const [vault, bump] = pda(Buffer.from("SSQVAULT"), key(1), key(2));
 const windowNum = 100n;
 // The owner has a hundred slots to approve in before the window begins.
 const first = Number(windowNum) * 64, before = first - 100;
-const slabId = (0x80000000 | Number(windowNum)) >>> 0;
 const uBytes = bytes(3200);
-const roots = [0, 1, 2, 3].map(member =>
-  Buffer.from(shake256(Buffer.concat([Buffer.from("ssq/ggm-ticket/u-leaf/v1"), le(7), le32(member), le32(slabId), le32(0), uBytes]), { dkLen: 32 }))
-);
-const pk = Buffer.concat([Buffer.from("SSQWKEY1"), le(7), le(3), le(4), Buffer.of(0, 0), le(windowNum), key(4), ...roots]);
+function windowKey(window, epoch) {
+  const slabId = (0x80000000 | Number(window)) >>> 0;
+  const roots = [0, 1, 2, 3].map(member =>
+    Buffer.from(shake256(Buffer.concat([Buffer.from("ssq/ggm-ticket/u-leaf/v1"), le(epoch), le32(member), le32(slabId), le32(0), uBytes]), { dkLen: 32 }))
+  );
+  return Buffer.concat([Buffer.from("SSQWKEY1"), le(epoch), le(3), le(4), Buffer.of(0, 0), le(window), key(4), ...roots]);
+}
+const pk = windowKey(windowNum, 7n);
 const columns = [0, 1, 2, 3].map(member => ({ member, key: hex(uBytes), path: "" }));
 const n = readNetwork({ name: "Test", rpc: "https://rpc.example", sequencer: "https://desk.example", vault: hex(vault),
   bridge: hex(program), instance: hex(key(2)), chain: hex(bytes(50, 3)), anchor: hex(bytes(156, 4)), members: [0, 1, 2, 3].map(i => `https://m${i}.example`) });
@@ -63,9 +66,12 @@ test("an action's long hex goes as bytes, and every other character as it is", (
 function rpc(t, data, behavior) {
   const sent = [], original = globalThis.fetch;
   sent.slot = before;
+  sent.window = windowNum;
+  sent.epoch = 7n;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (url, { body }) => {
-    if (url.endsWith("/forced-windows?window=" + windowNum)) {
+    if (url.endsWith("/forced-windows?window=" + sent.window)) {
+      const pk = windowKey(sent.window, sent.epoch);
       const at = n.members.findIndex(m => url.startsWith(m + "/"));
       assert.ok(at >= 0, "the sequencer's word is not asked for");
       // One accepts and never answers.
@@ -73,7 +79,7 @@ function rpc(t, data, behavior) {
       // The first leaves a member out, and the last shows other keys than the vault has.
       const shown = columns.filter(c => at || c.member !== 2), other = Buffer.from(pk);
       other[42] ^= 1;
-      return Response.json({ ok: { epoch: "7", slot: String(sent.slot), window: String(windowNum), key: hex(at === 3 ? other : pk), columns: shown } });
+      return Response.json({ ok: { epoch: String(sent.epoch), slot: String(sent.slot), window: String(sent.window), key: hex(at === 3 ? other : pk), columns: shown } });
     }
     assert.equal(url, n.rpc);
     const { method, params } = JSON.parse(body);
@@ -87,8 +93,9 @@ function rpc(t, data, behavior) {
     if (method === "sendTransaction") {
       sent.push(Buffer.from(params[0], "base64"));
       data.set(le(data.readBigUInt64LE(312) + 1n), 312);
-      assert.ok(sent.slot >= first && sent.slot < first + 64, "it is sent in its window and not before");
-      if (behavior !== "long" || sent.length === 2) sent.slot = before;
+      const opens = Number(sent.window) * 64;
+      assert.ok(sent.slot >= opens && sent.slot < opens + 64, "it is sent in its window and not before");
+      if (behavior !== "long" || sent.length === 2) sent.slot = opens - 100;
       if (behavior === "race" && sent.length === 1) return Response.json({ error: { code: -32002, message: "simulation failed" } });
       return ok("signature");
     }
@@ -115,7 +122,7 @@ for (const error of [new Unanswered("lost"), new Error("Solana: refused")]) test
 // Set WALLET_WASM to the release image for the browser ABI and Ed25519 checks.
 for (const behavior of ["short", "long", "race", "late"]) test("a sealed message of the queue: " + behavior, { skip: !process.env.WALLET_WASM }, async t => {
   const data = state(), sent = rpc(t, data, behavior);
-  let late = 0;
+  let approvals = 0;
   const core = await Core.load(await readFile(process.env.WALLET_WASM));
   core.open(key(5));
   const pins = { bridge: n.bridge, vault: n.vault }, account = core.call("account");
@@ -123,8 +130,18 @@ for (const behavior of ["short", "long", "race", "late"]) test("a sealed message
     const review = core.call({ review: { request, pins } });
     assert.equal(review.refused, null);
     assert.equal(review.blockhash, hex(key(9)));
-    // Once the owner takes longer than the window lasts, and is asked again for a later one.
-    sent.slot = behavior === "late" && !late++ ? first + 60 : first + 1;
+    approvals++;
+    if (behavior === "late" && approvals === 1) {
+      // Expire the approved window. The next read sees a new epoch whose
+      // published keys cover window 103, selected at slot 6460.
+      sent.slot = first + 60;
+      sent.window = 103n;
+      sent.epoch = 8n;
+      data.set(hash(windowKey(sent.window, sent.epoch)), 232);
+      data.set(le(sent.epoch), 296);
+    } else {
+      sent.slot = Number(sent.window) * 64 + 1;
+    }
     return core.call({ authorize: { request, pins, shown: review.shown, random: key(5) } });
   } };
   const message = behavior === "long" ? bytes(3_000, 7) : Buffer.from(actionJson(order));
@@ -145,8 +162,9 @@ for (const behavior of ["short", "long", "race", "late"]) test("a sealed message
   const env = b.subarray(218 + 113, end);
   // Of a long one the last entry has what the first, which is full, does not hold.
   assert.equal(env.length, behavior === "long" ? 1920 + 42 + 3_000 - 1_622 : 1920 + message.length);
-  assert.equal(env.readBigUInt64LE(0), windowNum);
-  assert.equal(env.readBigUInt64LE(8), 7n);
+  if (behavior === "late") assert.equal(approvals, 2, "a later window needs a new approval");
+  assert.equal(env.readBigUInt64LE(0), behavior === "late" ? 103n : windowNum);
+  assert.equal(env.readBigUInt64LE(8), behavior === "late" ? 8n : 7n);
   assert.equal(env.includes(Buffer.from("fission_order")), false);
   // Two entries of one action are sealed apart.
   if (sends === 2) assert.notDeepEqual(sent[0].subarray(331, -64), env);

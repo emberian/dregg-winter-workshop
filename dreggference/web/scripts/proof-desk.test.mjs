@@ -164,9 +164,9 @@ async function components(ssr) {
   const output = await build({
     configFile: false, logLevel: "error",
     plugins: [{ name: "proof-test", enforce: "pre",
-      resolveId(id) { if (id === entry) return id; if (id === "../lib/naming_client") return "\0test-worker"; if (id === "./chain") return "\0test-chain"; },
+      resolveId(id) { if (id === entry) return id; if (id === "../lib/naming_client" || id === "./naming_client.ts") return "\0test-worker"; if (id === "./chain") return "\0test-chain"; },
       load(id) {
-        if (id === "\0test-worker") return "export class ShadowError extends Error {}";
+        if (id === "\0test-worker") return "export class ShadowError extends Error {} export function openDirectory(){ throw Error('unexpected directory read') }";
         if (id === "\0test-chain") return "export function asked(){throw Error('unexpected request')}";
         if (id === entry) return `
           import { ${ssr ? "renderToString" : "render"} } from "solid-js/web";
