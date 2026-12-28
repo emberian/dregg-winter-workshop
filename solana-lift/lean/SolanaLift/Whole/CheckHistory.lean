@@ -57,6 +57,16 @@ def StartedAt (K : List UInt8 → Nat → UInt64) (rs : List Past_) (V : Dg) (se
     (∃ q i : UInt64, dw g (A 1) vSeq = some q ∧ dw g (A 1) vInbox = some i ∧
       q.toNat = seq ∧ i.toNat = inbox) ∧ dgOf g (.ofNat (A 1 + (aData + vInboxChain))) = ch
 
+/-- The vault key, sequence, inbox and chain all come from the same
+successful FLOW invocation in the given history. -/
+theorem CheckCall.startedAt {r : Past_} {g g' : GuestMem} {A : Nat → Nat} {D l : Nat}
+    (call : CheckCall K r opFlows flows g g' A D l) (atRun : r ∈ rs)
+    (q i : UInt64) (vault : IsVault ⟨g,A 1⟩ (progOf g D l))
+    (seq : dw g (A 1) vSeq = some q) (ib : dw g (A 1) vInbox = some i) :
+    StartedAt K rs (keyOf_ g A 1) q.toNat i.toNat
+      (dgOf g (.ofNat (A 1 + (aData + vInboxChain)))) :=
+  ⟨r, atRun, g, g', A, D, l, call, vault, rfl, ⟨q, i, seq, ib, rfl, rfl⟩, rfl⟩
+
 def ExecutionAt (K : List UInt8 → Nat → UInt64) (rs : List Past_) (V exec : Dg) : Prop :=
   ∃ r ∈ rs, ∃ g g' A D l, CheckCall K r opCheckSettle checkSettle g g' A D l ∧
     IsVault ⟨g,A 1⟩ (progOf g D l) ∧ keyOf_ g A 1 = V ∧
@@ -109,7 +119,7 @@ theorem CheckHistory.info (h : CheckHistory K rs x) : InHistory K rs x := by
     have info' := info.mono (TF' := TakeSource src) (St' := StartedAt K (r::rs)) (Ex' := ExecutionAt K (r::rs))
       (fun _ _ _ => id) (fun _ _ _ _ => earlier) (fun _ _ => earlier)
     obtain ⟨_,size,kind,out⟩ := flows_full call.tidy call.hash B call.whole run info'
-      (fun q i vault seq ib => ⟨r,List.mem_cons_self,g,g',A,D,l,call,vault,rfl,⟨q,i,seq,ib,rfl,rfl⟩,rfl⟩)
+      (call.startedAt (rs := r :: rs) List.mem_cons_self)
     exact ⟨src,earlier orig,stmt,_,_,.record tr call size kind,out⟩
   | @settled r rs g g' A D l _ call ih =>
     obtain ⟨_,_,B⟩ := call.began
@@ -181,5 +191,5 @@ theorem Setup.certified_of_history {E ι M : Type} [LawfulIntegralDomain E] [Dec
   intro W first initial stable inbox fits entries asked
   exact s.receipt_of_checked B.flat checked taken stable inbox fits entries asked
 
-#assert_std_axioms InHistory.cons CheckHistory.info CheckHistory.checked Setup.certified_of_history
+#assert_std_axioms CheckCall.startedAt InHistory.cons CheckHistory.info CheckHistory.checked Setup.certified_of_history
 end SolanaLift.SolanaSquared.Whole

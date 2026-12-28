@@ -224,6 +224,15 @@ noncomputable def there (out : Assembled) (K : List UInt8 → Nat → UInt64) (c
   stateOf := fun _ => Dg.zero
   producers := fun _ => nobodyYet
 
+/-- In the concrete deployment every vault record has third limb seven.
+This excludes all other addresses, in particular the system program, for
+the requests made by the supplied history and its reclaim transaction. -/
+theorem there_apart (out : Assembled) (K : List UInt8 → Nat → UInt64)
+    (cost : UInt32 → VmState → Int64) (room : Room E) (reading : Reading)
+    (rs : List Past_) (W : World) {k : Dg} (other : k.c ≠ 7) :
+    (there (M := M) out K cost room reading rs W).Apart k :=
+  nowhere K 1 other
+
 /-- Nobody's account is no port: a vault's bytes are not there. -/
 theorem no_port {P : Port} {rent : Nat} : ¬ Held P rent (firstDay vaultK).g (firstDay vaultK).a := fun h => by
   have a := h.frozen
@@ -268,7 +277,7 @@ theorem a_world {out : Assembled} (b : build = .ok out) (K : List UInt8 → Nat 
     { emitted := b
       program_ := (names_hold (Q := s.asked) K 1).prog
       one := fun _ h => (names_hold K 1).one h
-      system := nowhere K 1 (by decide)
+      system := there_apart (M := M) out K cost room reading rs W (k := Dg.zero) (by decide)
       life := life_asked (fun _ _ _ => trivial) D.life fun r hr => heard_of fun x y h => .inr (.inl ⟨r, hr, h⟩)
       few := by show 3 < _; decide
       soon := by show 4 < _; decide
@@ -304,4 +313,4 @@ end
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.SolanaSquared.Whole.a_world
+#assert_std_axioms SolanaLift.SolanaSquared.Whole.there_apart SolanaLift.SolanaSquared.Whole.a_world
