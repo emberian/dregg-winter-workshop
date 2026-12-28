@@ -2695,6 +2695,10 @@ impl Sequencer {
     fn hear_paid(&mut self, c: &mut Common, wal: &mut Wal, seq: u64, root: &str, paid: wire::HexBytes) -> Result<Effects, String> {
         let asked = |f: &&mut Flight| f.p.blind.lane.seq == seq && f.paid_ms.is_some() && f.paid.is_none() && hex::encode(f.root) == root.to_ascii_lowercase();
         let Some(f) = self.flight.as_mut().filter(asked) else { return Ok(vec![]) };
+        if let Err(why) = crate::inputs::one_payment(&paid) {
+            // Another may say it as the members take it.
+            return Ok(vec![alert("flow_not_paid", format!("another producer said how the orders of batch {seq} are paid: {why}"))]);
+        }
         f.paid = Some(paid);
         self.try_open(c, wal)
     }
@@ -4318,6 +4322,11 @@ impl Sequencer {
                     return Ok(lacks.iter().map(|x| to_all(BroadcastTarget::AllCommittee, ask(x))).collect());
                 }
                 let mut a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
+                // What another producer said of the payment, and nothing reads: the members sign no batch with that in it.
+                if public.flow_paid_hex.is_some() && !a.flow_used && !a.flow_owed {
+                    public.flow_paid_hex = None;
+                    a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
+                }
                 // How the orders of the flow curve are paid is of the batch, and everybody checks it there. Whoever has what pays them makes the same notes.
                 if let Some(paid) = a.flow_paid.take() {
                     public.flow_paid_hex = Some(paid.into());

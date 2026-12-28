@@ -3267,6 +3267,8 @@ pub struct Draft {
     flow_paid: Option<Vec<u8>>,
     /// Whether the orders whose sum was opened are to be paid, and are not by the one clearing that the sum, the state and the reserve make ([`amm::flow_route`]).
     flow_owed: bool,
+    /// Whether the payment that the public part brings was read, and is good.
+    flow_used: bool,
     offered_tickets: BTreeSet<(u32, u32)>,
     spent_ggm_serials: BTreeSet<(u64, u32, [u8; 32])>,
     /// The intents that were offered to this batch, those it refused as well.
@@ -5697,6 +5699,7 @@ impl Draft {
             opened_unpaid: BTreeSet::new(),
             flow_paid: None,
             flow_owed: false,
+            flow_used: false,
             offered_tickets: BTreeSet::new(),
             spent_ggm_serials: BTreeSet::new(),
             named: BTreeSet::new(),
@@ -6119,6 +6122,11 @@ impl Draft {
         else {
             return Err("not a confidential flow-curve order".into());
         };
+        // As the batch's inputs are read ([`crate::inputs`]), which take capitals and no spaces: an order admitted with one would be in a proposal
+        // that its own maker cannot launch. An order that is paid is read here again whenever its batch is.
+        for (what, s) in [("spend_wire_hex", spend_wire_hex), ("flow_ciphertext_wire_hex", flow_ciphertext_wire_hex)] {
+            hex::decode(s).map_err(|e| format!("{what}: {e}"))?;
+        }
         let (p, notes) = env.pool.as_ref().zip(self.w.state.notes.as_deref()).ok_or("no shielded account")?;
         if p.flow_key.is_none() {
             return Err("this network has no key that orders of a flow curve are encrypted to".into());
@@ -6406,7 +6414,7 @@ impl Draft {
         let f = FlowBatch { orders, waiting, paid };
         env.checked(|| f.check(&p.shielded, &notes.scope(), env.profile(), Some(opened)))?;
         // It is paid as the route says. What goes wrong from here on does for everybody.
-        self.flow_owed = route.is_some_and(|r| r.0 != clear);
+        (self.flow_owed, self.flow_used) = (route.is_some_and(|r| r.0 != clear), true);
         let (cms, nfs, pairs, amounts) = (f.made(&p.shielded), f.nullifiers(), f.paid.notes.clone(), f.paid.amounts.clone());
         let m = notes.flowed(f, self.w.slot(), Some(opened))?;
         let asset = p.shielded.asset;
@@ -7043,9 +7051,22 @@ pub struct Assembled {
     pub flow_paid: Option<Vec<u8>>,
     /// Whether the sum of its orders was opened and clears, and they are not paid by that clearing: whoever made it had not what pays all of them. No member signs the header of such a batch.
     pub flow_owed: bool,
+    /// Whether the payment in the public part ([`PublicPart::flow_paid_hex`]) was read, and is good. One that nothing reads would still be in the state that is signed.
+    pub flow_used: bool,
 }
 
 impl Assembled {
+    /// What a member asks of a payment that somebody else brings: there is one where the orders were opened to be paid, and none where nothing reads it.
+    pub(crate) fn pays_as_opened(&self, public: &PublicPart) -> Result<(), String> {
+        if self.flow_owed {
+            return Err("a batch whose orders were opened and are not paid as their sum clears".into());
+        }
+        if public.flow_paid_hex.is_some() && !self.flow_used {
+            return Err("a batch with a payment that pays nobody".into());
+        }
+        Ok(())
+    }
+
     /// Slot, rotation, deposits and ticket selection survive both replay encodings.
     /// Idle orders may be receipts here. Only `signed_inputs` gives the bytes to seal.
     pub(crate) fn settlement_public(&self) -> Result<PublicPart, String> {
@@ -7282,11 +7303,11 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
-    let Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
+    let Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow_used, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     let known = (!batch.claims().is_empty()).then(|| Known::of(env));
-    Ok((Assembled { known, original_inputs, withdrawn, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
+    Ok((Assembled { known, original_inputs, withdrawn, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed, flow_used }, coded))
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -7516,6 +7537,7 @@ struct Run {
     meter: FeeMeter,
     flow_paid: Option<Vec<u8>>,
     flow_owed: bool,
+    flow_used: bool,
     /// The digest of the orders that were summed and of what their sum opened to, where it was opened.
     flow: Option<Digest>,
 }
@@ -7738,7 +7760,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             }
         }
     }
-    let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
+    let (deposits, flow_paid, flow_owed, flow_used) = (d.deposits, d.flow_paid, d.flow_owed, d.flow_used);
     if prove {
         for pending in std::mem::take(&mut d.w.finality) {
             pending.prove(env, &mut d.w)?;
@@ -7788,7 +7810,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
     let flow = env.world.flow.as_ref().map(|o| o.canonical_digest());
-    Ok(Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
+    Ok(Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow_used, flow, epoch_openings })
 }
 
 /// Enforce claim-to-proof slot alignment, refuse missing producer proofs or

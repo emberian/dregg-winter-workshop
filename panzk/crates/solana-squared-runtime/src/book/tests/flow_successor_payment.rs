@@ -173,8 +173,7 @@ impl Env {
             member: Env::new(m, None, &dir.path().join("parent"))?,
             sequencer,
             records: funded.to_vec(),
-            seats: vec![],
-        };
+            seats: vec![], last: None };
         assert!(t.member.keeps_caps() && t.member.venues);
         assert!(!crate::inputs::opens_sums_at(&t.member, head.seq));
         let parent = t.member.pool.as_ref().unwrap();
@@ -217,8 +216,7 @@ fn weighted_pair_paid_after_successor() {
         member: env("member"),
         sequencer,
         records: vec![],
-        seats: vec![],
-    };
+        seats: vec![], last: None };
     let mut deposits: Vec<([u8; 32], u64)> = m
         .genesis_pool
         .as_ref()

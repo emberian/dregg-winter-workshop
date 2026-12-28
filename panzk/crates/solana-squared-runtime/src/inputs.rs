@@ -418,6 +418,37 @@ pub fn check_opened(env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64
     check_opened_part(env, tickets, by, seq, p, &p.inputs(), (how.seal.as_ref(), &how.tickets_hex))
 }
 
+const SPELLED: &str = "what the lock opened is not spelled as everybody spells it";
+
+/// Whether a payment is in the one form that members sign: one spelling, and each of its settlements gives to the venue or takes from
+/// it and not both, for the proof is of the difference alone.
+pub(crate) fn one_payment(paid: &crate::wire::HexBytes) -> Result<(), String> {
+    if !paid.canonical() {
+        return Err(SPELLED.into());
+    }
+    let read = panzk_zkvm::solana_squared::shielded_amm::FlowPaid::from_bytes(paid.trimmed()?);
+    if read.is_some_and(|f| f.runs.iter().any(|r| r.0[0] != 0 && r.0[1] != 0)) {
+        return Err("a settlement that gives to the venue and takes from it at once".into());
+    }
+    Ok(())
+}
+
+/// Whether what came after the lock is in the one form that members sign. The state that they sign is over it as it is spelled
+/// ([`crate::again::Script::follows`]), so whoever opens a batch could otherwise show each member another state of the same header.
+/// Asked where a member signs, and not where a batch is read again: what was signed before was signed as it is.
+pub(crate) fn one_form(p: &PublicPart) -> Result<(), String> {
+    if !p.opened_ggm_hex.iter().all(crate::wire::HexBytes::canonical) {
+        return Err(SPELLED.into());
+    }
+    if let Some(paid) = &p.flow_paid_hex {
+        one_payment(paid)?;
+    }
+    if p.flow_items.is_empty() && (!p.flow_shares_hex.is_empty() || p.flow_clearing_hex.is_some()) {
+        return Err("a batch that sums no orders, with what opens a sum".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn check_opened_part(
     env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart,
     inputs: &[u8], (seal, openings): (Option<&SealWire>, &[String]),
@@ -425,6 +456,7 @@ pub(crate) fn check_opened_part(
     if !p.sealed() {
         return if p.opens() || p.flow_paid_hex.is_some() || !openings.is_empty() { Err("a batch that opened what it does not hold".into()) } else { Ok(None) };
     }
+    one_form(p)?;
     let of = Inputs::extract(env, tickets, seq, p, None)?;
     let signed = batch_seal(&env.instance, seq, inputs)?;
     by.check(seal.ok_or("a batch that was opened, without the signatures of those who gave")?, &signed)?;

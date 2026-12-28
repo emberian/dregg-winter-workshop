@@ -1852,9 +1852,7 @@ impl Seat {
         let blind = slots::unsealed(&batch, opened, slotted);
         c.keep_course(seq, super::standing::Course::of(&batch.root(), &blind));
         let (made, coded) = crate::book::assemble_coded(&mut c.env, &pre, &public, &blind, false)?;
-        if made.flow_owed {
-            return Err("a batch whose orders were opened and are not paid as their sum clears".into());
-        }
+        made.pays_as_opened(&public)?;
         if made.header != settled.header {
             return Err("the header is not of the batch that was locked".into());
         }

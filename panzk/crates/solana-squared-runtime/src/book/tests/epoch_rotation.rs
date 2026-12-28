@@ -450,7 +450,7 @@ fn run_network() {
     let l = bootstrap_l1_with_verifier(&m, vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let node = |i: u8| Env::new(&m, None, &dir.path().join(format!("node-{i}"))).unwrap();
     let mut seats: Vec<_> = (0..4).map(node).collect();
-    let mut t = Two { state: DeskState::genesis(&sequencer, &m).unwrap(), sequencer, member: node(4), seats: vec![], records: vec![] };
+    let mut t = Two { state: DeskState::genesis(&sequencer, &m).unwrap(), sequencer, member: node(4), seats: vec![], records: vec![], last: None };
     plans[0].install(&l, &mut t, &mut seats, &first);
     let mut missing = node(40);
     missing.start_custody(&l, plans[0].epoch(&missing, &t.state, &first), vec![]).unwrap();

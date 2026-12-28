@@ -23,6 +23,7 @@ mod payword_l1;
 mod private_lane;
 mod proved_tests;
 mod proved_vault;
+mod one_payment;
 mod readable;
 mod refund_node;
 mod studio_l1_proof;
@@ -416,6 +417,8 @@ struct Two {
     records: Vec<ShieldedRecordWire>,
     /// The members' shares of the key that orders of the flow curve are encrypted to.
     seats: Vec<FlowSeatSecret>,
+    /// The public part of the batch that was made last.
+    last: Option<PublicPart>,
 }
 
 impl Two {
@@ -430,7 +433,7 @@ impl Two {
     fn new(mut sequencer: Env, mut member: Env, state: DeskState) -> Self {
         let deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
         [&mut sequencer, &mut member].into_iter().filter_map(|e| e.pool.as_mut()).for_each(|p| p.flow_key = Some(deal.epoch_key.clone()));
-        Two { sequencer, member, state, records: vec![], seats: deal.seat_secrets }
+        Two { sequencer, member, state, records: vec![], seats: deal.seat_secrets, last: None }
     }
 
     fn batch(&mut self, deposits: &[([u8; 32], u64)], actions: Vec<MempoolAction>, blind: &[Unsealed]) -> Assembled {
@@ -508,6 +511,7 @@ impl Two {
         let b = b.expect("the first pass comes to every proof").unwrap();
         let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
         assert_eq!(a.header, b.header);
+        self.last = Some(PublicPart::from_bytes(&public.to_bytes()).unwrap());
         if self.sequencer.venues {
             let began = std::time::Instant::now();
             a.replays(&mut self.sequencer, &self.state, &public, blind, NonZeroU64::MAX).unwrap();
