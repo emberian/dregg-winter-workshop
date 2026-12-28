@@ -34,7 +34,7 @@ private theorem typed {α : SemTy} {id n : Nat} {name : String} {p : SemM (W α)
   have no := ops op h
   cases op <;> first | rfl | simp [SOp.noField] at no
 
-private theorem compatibility : BoundStateTrace.Compatible spendBook := by
+theorem compatibility : BoundStateTrace.Compatible spendBook := by
   have good : ∀ s ∈ [spendRegion, ordersRegion, walkRegion], WordOnly s := by
     simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
     exact ⟨typed, typed, typed⟩
@@ -90,12 +90,12 @@ def permutation (io : List Word) :=
   let out := permute ((List.range 25).map fun j => if j < 25 then io.getD j 0#64 else 0#64)
   decide (io.length = 50 ∧ ∀ i ∈ List.range 25, io.getD (25+i) 0#64 = out.getD i 0#64)
 
-private theorem sponge_iff (io : List Word) : sponge io = true ↔ SpongeReal 12 0x1f io := by
+theorem sponge_iff (io : List Word) : sponge io = true ↔ SpongeReal 12 0x1f io := by
   simp only [sponge, decide_eq_true_eq, List.mem_range, SpongeReal]
   refine and_congr_right fun _ => forall_congr' fun j => forall_congr' fun hj => ?_
   rw [lane _ j (by omega)]
 
-private theorem permutation_iff (io : List Word) : permutation io = true ↔ PermReal 12 io := by
+theorem permutation_iff (io : List Word) : permutation io = true ↔ PermReal 12 io := by
   simp only [permutation, decide_eq_true_eq, List.mem_range, PermReal]
   refine and_congr_right fun _ => forall_congr' fun j => forall_congr' fun hj => ?_
   rw [lane _ j hj]

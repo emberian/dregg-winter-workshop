@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredPool5FlowClearCollect
+import PanZk.Zkvm.SolanaSquaredPool5FlowClearTable
 
 /-!
 # Replay the two account transitions of prepared_owner_orders
@@ -34,6 +34,7 @@ private structure Capture where
   mem : Heap
   field : Nat → Word
   count : Nat
+  arenaWords : Nat
 
 private def capture (file : System.FilePath) (minimum : Nat) : IO Capture := do
   let bs ← IO.FS.readBinFile file
@@ -43,7 +44,7 @@ private def capture (file : System.FilePath) (minimum : Nat) : IO Capture := do
   let mem : Heap := fun i =>
     let j := 2*i.toNat
     if j < n then (word bs (1+j), word bs (2+j)) else (0,0)
-  return ⟨mem, fun j => word bs (1+n+j), bs.size / 8 - (1+n)⟩
+  return ⟨mem, fun j => word bs (1+n+j), bs.size / 8 - (1+n), n⟩
 
 /-- Each path starts with its byte length. The account read later
 checks the exact number and order of all siblings. -/
@@ -73,8 +74,7 @@ private instance (mem : Heap) (f : Frame) (r : SRec) :
 21 outputs, pool data, rates, pool opening and vk, fee, pool nonce,
 two 128-tick sums, 48-byte pool book id, ledger root, inbox, two paths
 and finally the independent sequence, epoch, asset and ladder. -/
-private def orders (c : Capture) : IO (Prior × Effect) := do
-  let mem := c.mem
+private def opening (c : Capture) : IO ProofTable.Opening := do
   let w := c.field
   let dg := dgS w
   let (notes, next) ← pathAt c 322
@@ -95,6 +95,16 @@ private def orders (c : Capture) : IO (Prior × Effect) := do
   requireCheck "both accounts at one step" (accountsOK root inbox p data accounts)
   requireCheck "wrong inbox accepted" (!accountsOK root (inbox+1) p data accounts)
   let s ← schedule w
+  return ⟨p,root,inbox,accounts,book,data,s⟩
+
+private def orders (c : Capture) : IO (Prior × Effect) := do
+  let mem := c.mem
+  let w := c.field
+  let dg := dgS w
+  let ⟨p,_,_,_,book,data,s⟩ ← opening c
+  let seq := p.seq
+  let interval := p.joint
+  let z := Dg.zero
   let run := fun pr heap => step book pr heap data s
   let some e := run p mem | throw (IO.userError "Flow replay failed at clearing")
   requireCheck "ordered Machine statements" ((orderRows mem permute).all fun r =>
@@ -174,8 +184,88 @@ def run (dir : System.FilePath) : IO Unit := do
   collect before.mem p e (← capture (dir / "collect.bin") 29)
   IO.println "Flow replay matched both account paths, clearing, collection and all 21 + 17 output words."
 
+
+open ProofTable (Input)
+
+private def tableRows (dir : System.FilePath) (c : Capture) : IO Input := do
+  requireCheck "logical arena size" (c.arenaWords == ProofTable.arenaBlock.2.2)
+  let bytes ← IO.FS.readBinFile (dir / "table.bin")
+  let n := (ProofTable.blocks.map fun b => b.2.2).sum
+  requireCheck "table segments" (bytes.size == 8*n)
+  requireCheck "segment positions" (ProofTable.positions ProofTable.room)
+  let arena := fun i =>
+    let cell := c.mem (BitVec.ofNat 64 (i/2))
+    if i%2 = 0 then cell.1 else cell.2
+  let data := ((List.range n).map (word bytes)).toArray
+  return ProofTable.packed (ProofTable.unpack arena (fun i => data[i]?.getD 0))
+
+private def explainFailure (p : Prior) (st : List Word) (v : Input) : IO Unit := do
+  requireCheck "statement or entry" (ProofTable.header p st v)
+  requireCheck "entry copy" v.copy
+  requireCheck "call pointers" v.pointers
+  requireCheck "arena or sponge link" v.links
+  let some t := ProofTable.rowsRun v.mem v.sorted | throw (IO.userError "Flow replay failed at compiled rows")
+  requireCheck "ordered calls" (v.wired t)
+  requireCheck "SVS1 identity" (decide (ProofTable.program spendBook = ProofTable.identity))
+  throw (IO.userError "Flow replay failed at account transition")
+
+private def mutations (x : ProofTable.Opening) (v : Input) (st : List Word) (t : ProofTable.Tree) : IO Unit := do
+  -- Every transcript position, including the two return words and
+  -- the *unrounded* activation counts, has to match.
+  for i in [:59] do
+    let bad := st.set i (st.getD i 0 ^^^ 1#64)
+    requireCheck "accepted changed proof header" (!ProofTable.header x.prior bad v)
+  let flip := fun (row : ProofTable.Row) i => if i = 0 then row i ^^^ 1#64 else row i
+  let zero := {v with rows := {v.rows with root := flip v.rows.root}}
+  requireCheck "accepted changed root record" (!zero.copy)
+  let changed := {v with aux := fun k =>
+    if k = (HiddenTiled.Key.execPtr 26 10) then flip (v.aux k) else v.aux k}
+  requireCheck "accepted changed walk pointer" (!changed.pointers)
+  let other := {v with mem := fun i =>
+    if i = (v.mem v.record.ret).1 then ((v.mem i).1 ^^^ 1#64, (v.mem i).2) else v.mem i}
+  requireCheck "accepted changed returned digest" (!ProofTable.header x.prior st other)
+  let corrupt := fun (key : HiddenTiled.Key) (i : Nat) =>
+    {v with aux := fun k j => if k = key ∧ j = i then v.aux k j ^^^ 1#64 else v.aux k j}
+  requireCheck "accepted changed sponge record" (!(corrupt .sponge 8).links)
+  requireCheck "accepted changed pointer padding" (!(corrupt .entryPtr 3).links)
+  let old := t.machine.a.result
+  let fake := {t with machine := {t.machine with a :=
+    {t.machine.a with result := {old with fuelOut := old.fuelOut ^^^ 1#64}}}}
+  requireCheck "accepted changed verifier fuel" (!v.wired fake)
+  let spent := v.sorted.spend.a
+  let altered := fun j => if j = SemVmRegionsEmit.wCarry 14 then spent j ^^^ 1#64 else spent j
+  requireCheck "accepted changed spend record"
+    (ProofTable.runRow v.mem (SemVmRegionsEmit.SemReg.compile spendRegion) altered).isNone
+  requireCheck "accepted disabled spend lane"
+    (ProofTable.runRow v.mem (SemVmRegionsEmit.SemReg.compile spendRegion) (flip spent)).isNone
+
+/-- A private projection written from the same assembled table that
+went to the prover. statement.bin is exported only by the verifying
+receiver. Running this local comparison does not verify a proof file. -/
+def proofTable (dir : System.FilePath) : IO Unit := do
+  let start ← IO.monoMsNow
+  let raw ← IO.FS.readBinFile (dir / "statement.bin")
+  requireCheck "statement length" (raw.size == 59*8)
+  let st := (List.range 59).map (word raw)
+  let c ← capture (dir / "orders.bin") 331
+  let x ← opening c
+  let v ← tableRows dir c
+  IO.println s!"Read D12 projection in {(← IO.monoMsNow) - start}ms"
+  (← IO.getStdout).flush
+  let some (t,e) := ProofTable.replay x st v | explainFailure x.prior st v
+  let dg := dgS c.field
+  requireCheck "projected digest and successor" (decide (e.digest = dg 12 ∧ e.post = dg 4))
+  requireCheck "projected output words" (decide (e.outputs x.prior v.mem =
+    (List.range 21).map (fun i => c.field (16+i))))
+  requireCheck "measured crossing" ((oldTable v.mem).isEmpty && e.result.pending.length == 2 &&
+    x.prior.fee == 15000 && e.result.movement.d0 == -14901 && e.result.movement.d1 == -200 &&
+    e.result.movement.reserve == (59,0) && (e.chosenRoute.execution x.prior x.pool).2 == some 99)
+  mutations x v st t
+  IO.println s!"Matched 59 statement words, seven lanes, order digest, both accounts and 21 clearing outputs in {(← IO.monoMsNow) - start}ms. Remaining verifier calls: {t.remaining.length}."
+
 end PanZk.Zkvm.SolanaSquared.Pool5FlowClear.Parity
 
 def main : List String → IO Unit
+  | ["--orders", dir] => PanZk.Zkvm.SolanaSquared.Pool5FlowClear.Parity.proofTable dir
   | [dir] => PanZk.Zkvm.SolanaSquared.Pool5FlowClear.Parity.run dir
-  | _ => throw (IO.userError "usage: flow-owner-replay DIR")
+  | _ => throw (IO.userError "usage: flow-owner-replay [--orders] DIR")

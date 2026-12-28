@@ -2,14 +2,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # In a built workspace, replay the prepared and funded cases. Each callback
 # checks the two captures while the Rust test still owns the directory.
+# --orders DIR reads the separate private proof projection written by
+# OrderParent::write_projection after the D12 pair has verified.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 case $# in
-  1)
+  1|2)
+    mode=()
+    if [[ $# == 2 ]]; then
+      [[ $1 == --orders ]] || { echo "expected --orders DIR" >&2; exit 2; }
+      mode=(--orders)
+      shift
+    fi
     pair="$(cd "$1" && pwd -P)"
     cd "$root/panzk/lean"
     lake --log-level=error build +PanZk.Zkvm.SolanaSquaredPool5FlowClearParity
-    exec lake env lean --run PanZk/Zkvm/SolanaSquaredPool5FlowClearParity.lean "$pair"
+    exec lake env lean --run PanZk/Zkvm/SolanaSquaredPool5FlowClearParity.lean "${mode[@]}" "$pair"
     ;;
   0)
     cd "$root"
@@ -39,7 +47,7 @@ case $# in
         }'
     ;;
   *)
-    echo "usage: scripts/check-flow-owner-parity.sh [DIR]" >&2
+    echo "usage: scripts/check-flow-owner-parity.sh [DIR | --orders DIR]" >&2
     exit 2
     ;;
 esac
