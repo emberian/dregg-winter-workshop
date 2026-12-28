@@ -216,7 +216,7 @@ fn put(arena: &mut [u64], cell: usize, data: &[u64]) {
     arena[2 * cell..2 * cell + data.len()].copy_from_slice(data);
 }
 
-fn frontier(arena: &mut [u64], cell: usize, view: &View) -> u64 {
+pub(crate) fn frontier(arena: &mut [u64], cell: usize, view: &View) -> u64 {
     let (next, packed) = view.notes.shape();
     for (i, cm) in packed.as_chunks::<32>().0.iter().enumerate() {
         put(arena, cell + 2 * i, &words(cm));
@@ -391,7 +391,7 @@ impl Prepared {
         put(&mut arena, 2, &place.key);
         put(&mut arena, 4, &place.inst);
         put(&mut arena, 6, &[place.nonce, place.slot, n as u64, leg.key.asset]);
-        put(&mut arena, 8, orders.fields.as_flattened());
+        put(&mut arena, 8, orders.fields().as_flattened());
         let next = frontier(&mut arena, FRONT, old);
         frontier(&mut arena, POST, new);
         put(&mut arena, 18, &[next, old.anchors.len() as u64, nf.depth() as u64, nf.next()]);
@@ -484,6 +484,9 @@ impl OrderKey {
         })
     }
 
+    /// In order, the account, D12 spend, absent wide spend, venue and collection digests.
+    pub(crate) fn fields(&self) -> [Root; 5] { self.fields }
+
     pub fn terms(&self) -> Root {
         let mut blocks = [[0; 4]; 6];
         blocks[0] = [0x53535150354c4547, self.asset, START_DEPTH as u64, MAX_DEPTH as u64];
@@ -537,12 +540,11 @@ impl OrderBook {
 }
 
 impl Witness {
-    /// Stage a first owner collection at this exact successor. Use the
-    /// account's ordinary proof receiver, including its refusal of Machine.
-    /// This returns a proposed transaction and never changes a live ledger.
-    pub fn collection(
-        &self, key: &OrderKey, notes: &Shielded, ledger: &Ledger, payment: FlowSelfSettle, profile: BinZkProfile,
-    ) -> Result<(Transaction, Made), String> {
+    /// Bind a first collection to the precise cleared account and next nonce.
+    /// The caller must still verify the payment with the selected receiver.
+    pub(crate) fn collection_place(
+        &self, key: &OrderKey, notes: &Shielded, ledger: &Ledger, salt: Root,
+    ) -> Result<Place, String> {
         let place = self.prior.place;
         let account = ledger.get(&place.key).and_then(|a| a.as_vk()).ok_or("missing Flow account")?;
         if key.terms() != self.terms || self.terms != self.prior.terms || key.fields[0] != self.prior.vk
@@ -550,10 +552,21 @@ impl Witness {
             || account.commitment != wide(&self.after) || ledger.slot < place.slot
             || account.vk != wide(&self.prior.vk) || self.prior.vk != short(&notes.key.digest())
             || place.nonce.checked_add(1) != Some(account.nonce)
-            || payment.salt != [account.nonce, u64::from_le_bytes(*b"ssq-self"), 0, 0]
+            || salt != [account.nonce, u64::from_le_bytes(*b"ssq-self"), 0, 0]
         {
             return Err("collection does not start at the cleared account".into());
         }
+        let tx = crate::solana_squared::step::tx_of(&salt, &[], std::iter::once(place.key));
+        Ok(Place { tx, nonce: account.nonce, slot: ledger.slot, ..place })
+    }
+
+    /// Stage a first owner collection at this exact successor. Use the
+    /// account's ordinary proof receiver, including its refusal of Machine.
+    /// This returns a proposed transaction and never changes a live ledger.
+    pub fn collection(
+        &self, key: &OrderKey, notes: &Shielded, ledger: &Ledger, payment: FlowSelfSettle, profile: BinZkProfile,
+    ) -> Result<(Transaction, Made), String> {
+        let place = self.collection_place(key, notes, ledger, payment.salt)?;
         let salt = payment.salt;
         let made = notes.self_settled(payment, ledger.slot)?;
         let tx = Transaction {
@@ -562,7 +575,10 @@ impl Witness {
                 moves: Moves::lamports(0), auth: Auth::Claimed }],
             ..Transaction::default()
         };
-        let st = notes.statement(ledger, &tx.digest(), &made.after.commitment(), [0, 0])
+        if tx.digest() != place.tx {
+            return Err("different collection transaction".into());
+        }
+        let st = notes.statement(ledger, &place.tx, &made.after.commitment(), [0, 0])
             .ok_or("missing collection statement")?;
         checked::here(|| notes.verify_and_follow(&made.leg, &st, &Book::default(), profile))?;
         Ok((tx, made))
