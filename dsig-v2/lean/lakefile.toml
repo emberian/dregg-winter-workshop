@@ -127,6 +127,16 @@ name = "olean-audit"
 root = "OleanAudit"
 supportInterpreter = true
 
+# The axiom checker runs in each audited package's environment.
+[[lean_lib]]
+name = "AxiomGate"
+srcDir = "../../scripts/lean_axiom_gate"
+
+[[lean_exe]]
+name = "axiom-gate"
+srcDir = "../../scripts/lean_axiom_gate"
+root = "AxiomGate"
+
 # The auditor's own test: statements it must report and statements it must leave alone.
 [[lean_lib]]
 name = "AuditProbe"

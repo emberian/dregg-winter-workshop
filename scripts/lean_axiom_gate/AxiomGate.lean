@@ -35,7 +35,11 @@ public def main (args : List String) : IO UInt32 := do
   let prefixes := if rest.isEmpty then (roots.map (·.getRoot.toString)).eraseDups else rest
   initSearchPath (← findSysroot)
   let env ← importModules (roots.toArray.map fun m => { module := m }) {} (trustLevel := 1024)
-  let s := exportedAxiomsExt.getState (asyncMode := .mainOnly) env
+  -- importModules leaves extension states uninitialized with loadExts := false.
+  -- Use the per-module tables it did import, exactly as exportedAxiomsExt.addImportedFn
+  -- would. Initializing every extension would execute unrelated module initializers.
+  let ext := exportedAxiomsExt.toEnvExtension.getState (asyncMode := .mainOnly) env
+  let s : ExportedAxiomsState := { importedModuleEntries := ext.importedEntries }
   let owned := env.constants.toList.filterMap fun (n, info) =>
     if info matches .thmInfo _ && ownedBy env prefixes n then some n else none
   -- One shared cache across every theorem: precomputed entries where the olean has them,
