@@ -16,6 +16,7 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] \
 //     [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
+import { observeClaim } from "./credential-credit.mjs";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
@@ -292,9 +293,11 @@ try {
     if (credDesk.faucet?.lamports !== null && credDesk.faucet?.lamports !== undefined) {
       await credPanel.getByRole("button", { name: "The faucet", exact: true }).click();
       const faucetPanel = page.getByRole("region", { name: "The faucet, once a day for each credential" });
+      const credited = await observeClaim(page, nodeUrl, credDesk.faucet, TIMEOUT_MS);
       const claimRes = await clickOutcome(faucetPanel, "Claim for my account");
       assert.equal(claimRes.is, "done", `credential faucet claim failed: ${claimRes.text}`);
-      assert.match(claimRes.text, /^The faucet pays .* using today’s tag\.$/);
+      assert.match(claimRes.text, /^The faucet reports sending /);
+      await credited();
       assert.ok((await fetchJson(`${nodeUrl}/credentials`)).faucet.acted > credDesk.faucet.acted, "the node did not count the claim");
       step(`claimed credential-gated faucet (${claimRes.text})`);
     }

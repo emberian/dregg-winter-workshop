@@ -4,6 +4,7 @@
 //   npm run build:wasm && npm run build
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
+import { observeClaim } from "./credential-credit.mjs";
 import { watchChange } from "./kept-settlement.mjs";
 import { readyNode, doneAgain, clickOutcome, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
 import { mkdir } from "node:fs/promises";
@@ -125,9 +126,11 @@ try {
     await press("The faucet", own);
     const faucet = panel("The faucet, once a day for each credential");
     const claimed = await watchChange(NODE, "credentials");
+    const credited = await observeClaim(page, NODE, desk.faucet);
     const paid = await outcome(faucet, "Claim for my account");
     assert.equal(paid.is, "done", paid.text);
     await claimed();
+    await credited();
     const mine = last("/credentials/claim"), again = await outcome(faucet, "Claim again for a new address"), other = last("/credentials/claim");
     assert.deepEqual([again.is, again.text.includes(ACTED)], ["failed", true], again.text);
     assert(mine.to !== other.to && mine.admission !== other.admission);

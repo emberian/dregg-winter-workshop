@@ -72,11 +72,21 @@ export class Doors {
   /** Have the faucet pay the account at `to`, in hex, once a day for each credential. */
   async claim(to: string, shown?: NodeDesk): Promise<{ handed: Presented; tag: string; paid: Record<string, unknown> }> {
     const { account, issuer, venues, faucet } = shown ?? await this.look();
-    const day = faucet.window;
-    return this.#submit(
+    const day = faucet.window, amount = faucet.lamports;
+    if (!amount || !/^[1-9][0-9]*$/.test(amount) || BigInt(amount) >= 1n << 64n)
+      throw new Error("This faucet does not offer a daily payment.");
+    const reply = await this.#submit(
       { policy: policyOf(issuer, venues.faucet), act: { faucet: { day, to } }, ...(account ? { boundAccount: account } : {}) },
       admission => this.node.claimOnce({ kind: "faucet", window: day, to, admission }),
     );
+    // An admission can count even when payment is interrupted. Never submit
+    // another claim as a result of a missing or inconsistent payment reply.
+    const signature = reply.paid?.signature;
+    if (!/^[0-9a-f]{64}$/.test(reply.tag) || reply.tag !== reply.handed.tag ||
+        reply.paid?.lamports !== amount || reply.paid.above !== "0" ||
+        typeof signature !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature))
+      throw new Error("The faucet reply does not match the claim. Check the receiving account before trying again.");
+    return reply;
   }
 
   /** Vote for the option with this number, from zero, once for each credential. */

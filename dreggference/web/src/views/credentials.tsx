@@ -274,10 +274,20 @@ type Acts = { desk: NodeDesk; session: Session; then: () => unknown };
 function Faucet(p: Acts & { which: string | undefined }) {
   const [paid, setPaid] = createSignal<{ day: string; which: string | undefined; tag: string }>();
   const claim = (to: () => Promise<string>, first: boolean) => async () => {
-    const desk = p.desk, day = desk.faucet.window, which = p.which, at = await to(), r = await p.session.credentials.doors().claim(at, desk);
+    const desk = p.desk, day = desk.faucet.window, which = p.which, ledger = p.session.ledger(), at = await to();
+    const before = first ? await ledger.accountAt(at) : null;
+    if (ledger !== p.session.ledger() || which !== p.which || desk.faucet.window !== p.desk.faucet.window)
+      throw new Error("Account or claim changed. Review the claim again.");
+    const r = await p.session.credentials.doors().claim(at, desk);
+    const amount = BigInt(desk.faucet.lamports!), sent = "The faucet reports sending " + sol(amount) + " to " + base58(at).slice(0, 8) + "….";
     if (first) setPaid({ day, which, tag: r.tag });
     await Promise.all([p.then(), p.session.refresh()]);
-    return `The faucet pays ${base58(at).slice(0, 8)}… using today’s tag.`;
+    // Show the independent account opening separately. Other payments can
+    // affect the balance while a faucet claim is pending.
+    const now = before && ledger === p.session.ledger() ? await ledger.accountAt(at).catch(() => null) : null;
+    if (before && now && BigInt(now.lamports) >= BigInt(before.lamports) + amount)
+      return sent + " Your balance rose from " + sol(before.lamports) + " to " + sol(now.lamports) + ".";
+    return sent + " Check your balance before claiming again.";
   };
   const mine = async () => {
     // The faucet pays an account that is there.

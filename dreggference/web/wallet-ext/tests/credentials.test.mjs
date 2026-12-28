@@ -458,14 +458,14 @@ test("Doors forwards boundAccount and retries once when concurrent enrollment re
 test("A stale tree cannot change the displayed faucet, scope or recipient on retry", async () => {
   const { Doors } = await import("../src/credentials.ts");
   const account = "cd".repeat(32), to = "a1".repeat(32);
-  const desk = { account, issuer: ISSUER, venues: { faucet: asked }, faucet: { window: "40" } };
+  const desk = { account, issuer: ISSUER, venues: { faucet: asked }, faucet: { window: "40", lamports: "20000000" } };
   const sent = [];
   const node = {
     async credentials() { assert.fail("a retry must keep the displayed door"); },
     async claimOnce(body) {
       sent.push(body);
       if (sent.length === 1) throw new Error("The issuer has renewed its list.");
-      return { tag: "ee".repeat(32), paid: {} };
+      return { tag: "ee".repeat(32), paid: { signature: "3".repeat(87), lamports: "20000000", above: "0" } };
     },
   };
   const holder = {
@@ -473,9 +473,22 @@ test("A stale tree cannot change the displayed faucet, scope or recipient on ret
       assert.equal(request.boundAccount, account);
       assert.deepEqual(request.policy, policyOf(ISSUER, asked));
       assert.deepEqual(request.act, { faucet: { day: "40", to } });
-      return { admission: sent.length === 0 ? "aa" : "bb" };
+      return { tag: "ee".repeat(32), admission: sent.length === 0 ? "aa" : "bb" };
     },
   };
   await new Doors(node, holder).claim(to, desk);
   assert.deepEqual(sent, ["aa", "bb"].map(admission => ({ kind: "faucet", window: "40", to, admission })));
+});
+
+test("a claim reply must be for this credential tag and the displayed amount without resubmission", async () => {
+  const { Doors } = await import("../src/credentials.ts");
+  const to = "a1".repeat(32), tag = "be".repeat(32), paid = { signature: "3".repeat(87), lamports: "1000", above: "0" };
+  const desk = { issuer: ISSUER, venues: { faucet: asked }, faucet: { window: "40", lamports: "1000" } };
+  for (const reply of [{ paid, tag: "ac".repeat(32) }, { tag }, { tag, paid: { ...paid, above: "1" } },
+    { tag, paid: { ...paid, lamports: "1001" } }, { tag, paid: { ...paid, signature: "" } }]) {
+    let sent = 0;
+    const doors = new Doors({ claimOnce: async () => { sent++; return reply; } }, { present: async () => ({ tag, admission: "aa" }) });
+    await assert.rejects(doors.claim(to, desk), /does not match/);
+    assert.equal(sent, 1);
+  }
 });

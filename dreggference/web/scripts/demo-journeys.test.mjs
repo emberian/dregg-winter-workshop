@@ -9,6 +9,7 @@
 // The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, forced, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
+import { observeClaim } from "./credential-credit.mjs";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
 import { agentProof } from "../src/lib/agent_proof.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
@@ -361,7 +362,9 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   if (must) assert.ok(beforeFaucet?.lamports != null, "DEMO_ONLY=credential requires a live credential faucet");
   if (beforeFaucet?.lamports != null) {
     await mine.getByRole("button", { name: "The faucet", exact: true }).click();
-    await v.said(panel("The faucet, once a day for each credential"), "Claim for my account", /^The faucet pays /);
+    const credited = await observeClaim(page, NODE, beforeFaucet, T);
+    await v.said(panel("The faucet, once a day for each credential"), "Claim for my account", /^The faucet reports sending /);
+    await credited();
     const afterFaucet = (await ask("/credentials")).faucet;
     assert.ok(Number(afterFaucet.acted) > Number(beforeFaucet.acted), "the node counted the credential faucet claim");
   }
