@@ -48,6 +48,13 @@ fn journey(page: &Path, light: bool) {
         o.execution = L1ExecutionKind::in_room("open");
         o.pool = true;
         o.credentials = true;
+        // A direct vault takes the whole token account. Without a Solana
+        // program it returns every account, even for a registered mint.
+        // As in Counting::made, the counter opts in to this vault's crossing protocol.
+        let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"))
+            .expect("scripts/emit-all panzk/crossing-counter-sbf");
+        o.program_id = Some([97; 32]);
+        o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
         o.bridged_mints = vec![BridgedMint::of(&addr(&key), 6)];
     });
     let processes = &n.of.processes;
@@ -59,6 +66,14 @@ fn journey(page: &Path, light: bool) {
     let f = Follower::of(&[&n.gateway], dir.path());
     let to = Pubkey::new_from_array(addr(&user(210)));
     let start = n.still().0;
+    {
+        let mint_only = NetworkManifest { programs: Vec::new(), ..n.m().clone() };
+        assert!(mint_only.solana_chain().unwrap().is_none(), "registering a mint alone cannot admit its account");
+        let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+        let chain = n.m().solana_chain().unwrap().expect("SPL account arrivals require a Solana chain");
+        assert_eq!(network["solana"], hex::encode(chain.digest()));
+        assert!(network["programs"].as_array().is_some_and(|programs| !programs.is_empty()));
+    }
     let port = free_ports();
     let config = dir.path().join("front.toml");
     std::fs::write(&config, format!(r#"
