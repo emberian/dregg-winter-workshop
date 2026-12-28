@@ -166,6 +166,58 @@ pub fn lay44(
     sig: &[u8],
     roots: &[u64; 256],
 ) -> Option<(Vec<u64>, u64)> {
+    if msg.len().saturating_add(ctx.len()) >= 2 * 136 - 66
+        || !fips204::ml_dsa_verify(MlDsaLevel::MlDsa44, pk, msg, ctx, sig)
+    {
+        return None;
+    }
+    comparison_arena(pk, msg, ctx, sig, roots)
+}
+
+/// Advice for a refusal. This is never a successful signature witness.
+/// A child must bind all signature bytes to the upload and check the
+/// indicated condition. An unsupported proof shape supplies no refusal.
+#[derive(Debug)]
+pub enum Refusal44 {
+    HintEncoding,
+    ZNorm { row: usize, coefficient: usize },
+    Challenge { arena: Vec<u64>, mu_blocks: u64 },
+}
+
+/// Only a demonstrated failure is a refusal. In particular, failure to
+/// construct a fixed-size sponge trace is not evidence of a bad signature.
+pub fn refusal44(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Option<Refusal44> {
+    let level = MlDsaLevel::MlDsa44;
+    let params = level.params();
+    if pk.len() != params.pk_bytes || sig.len() != params.sig_bytes || ctx.len() > 255
+        || msg.len().saturating_add(ctx.len()) >= 2 * 136 - 66
+        || fips204::ml_dsa_verify(level, pk, msg, ctx, sig)
+    {
+        return None;
+    }
+    let Some((_, z, _)) = fips204::sig_decode(&params, sig) else {
+        return Some(Refusal44::HintEncoding);
+    };
+    let bound = params.gamma1 - params.beta;
+    for (row, p) in z.iter().enumerate() {
+        if let Some(coefficient) = p.coeffs.iter().position(|&v| v.min(MLDSA_Q - v) >= bound) {
+            return Some(Refusal44::ZNorm { row, coefficient });
+        }
+    }
+    let (arena, mu_blocks) = comparison_arena(pk, msg, ctx, sig, &crate::mldsa_book::roots())?;
+    let output = 2 * (A_OUT + 198);
+    let input = 2 * A_HASH;
+    (arena[output..output + 4] != arena[input..input + 4])
+        .then_some(Refusal44::Challenge { arena, mu_blocks })
+}
+
+fn comparison_arena(
+    pk: &[u8],
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8],
+    roots: &[u64; 256],
+) -> Option<(Vec<u64>, u64)> {
     let params = MlDsaLevel::MlDsa44.params();
     if pk.len() != params.pk_bytes || sig.len() != params.sig_bytes || ctx.len() > 255 {
         return None;
@@ -178,9 +230,6 @@ pub fn lay44(
     let mu_len = 64 + m_prime.len();
     let n_mu_blocks = mu_len / 136 + 1;
     if !(1..=2).contains(&n_mu_blocks) {
-        return None;
-    }
-    if !fips204::ml_dsa_verify(MlDsaLevel::MlDsa44, pk, msg, ctx, sig) {
         return None;
     }
     let (rho, t1) = fips204::pk_decode(&params, pk)?;
@@ -331,4 +380,31 @@ pub fn lay44(
     }
 
     Some((a.w, n_mu_blocks as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_verified_certificate_has_no_refusal() {
+        let (pk, sk) = fips204::ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x43; 32]);
+        let (msg, ctx) = (&[9; 50][..], &b"DRGDIR/SPUB/v3"[..]);
+        let sig = fips204::ml_dsa_sign_deterministic(&sk, msg, ctx).unwrap();
+        let roots = crate::mldsa_book::roots();
+        assert!(lay44(&pk, msg, ctx, &sig, &roots).is_some());
+        assert!(refusal44(&pk, msg, ctx, &sig).is_none());
+
+        let other = &[8; 50];
+        assert!(lay44(&pk, other, ctx, &sig, &roots).is_none());
+        assert!(matches!(refusal44(&pk, other, ctx, &sig), Some(Refusal44::Challenge { .. })));
+        let mut malformed = sig.clone();
+        *malformed.last_mut().unwrap() = 81;
+        assert!(matches!(refusal44(&pk, msg, ctx, &malformed), Some(Refusal44::HintEncoding)));
+        let mut large = sig.clone();
+        large[32..35].fill(0);
+        assert!(matches!(refusal44(&pk, msg, ctx, &large), Some(Refusal44::ZNorm { row: 0, coefficient: 0 })));
+        assert!(refusal44(&pk, msg, ctx, &sig[1..]).is_none());
+        assert!(refusal44(&pk, &[0; 300], ctx, &sig).is_none());
+    }
 }
