@@ -1,6 +1,6 @@
 # Trade from a program
 
-A committee's network can begin with these places to trade, and with [markets of claims](markets.md). All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
+A network can begin with these places to trade and with [markets of claims](markets.md). All of them are for test tokens. `GET /network` says `"markets": true` where they are, and `GET /markets` shows them.
 
 | Place | How an order is filled | Request |
 |---|---|---|
@@ -10,7 +10,19 @@ A committee's network can begin with these places to trade, and with [markets of
 | The hall | Together with every order of its batch, at one price a good | `basket` at `/market` |
 | The shielded pool | With the other private orders of its batch, at one price, out of a private note | [`/swap`](#a-private-order) |
 
-An order goes to the one place that it names. Nothing compares the places for you: ask `/markets/quote` at each.
+An order goes to one venue. A program can compare venues by asking `/markets/quote` for the same input at each.
+
+## Use another quote as a minimum
+
+In the concentrated pool or an order book, enter the amount you want to give and open **Compare public quotes**. The wallet compares full fills for that amount at one slot. It leaves out routes that cannot fill within their price or proof limits. Each estimate includes the trading fee. The same network fee applies separately to either order.
+
+1. Choose **Review** beside the venue you want to trade with. Stay on the current venue if it is already selected.
+2. Choose **Use … as minimum** beside a competing quote. Check **You get at least** and the estimated difference. The wallet keeps the higher of your usual minimum and the other venue’s full quote.
+3. Choose **Place the order**. The wallet checks both prices again and signs one order. A changed comparison requires a new review. To go back to your usual minimum, choose **Remove comparison**.
+
+For example, a seller quoted 0.31 SOL with a 1% tolerance would ordinarily accept 0.3069 SOL. Using a second quote of 0.309 SOL raises the signed minimum to 0.309 SOL. It reserves no liquidity at either venue. An unfilled order can still cost the network fee.
+
+On a shared book, **Activity** shows the difference from the saved quote when the wallet finds the signed fill in a verified batch. Wait for **Settled on Solana**. If you lose the reply, reopen the same wallet and check Activity before placing another order.
 
 ## What an order is
 
@@ -27,7 +39,7 @@ An order goes to the one place that it names. Nothing compares the places for yo
 
 **The house** is a key that the network's operator has. It made the first liquidity, it has the offers of the first book, and it answers every batch of the hall in which somebody else has an order. It gives the test money too. A batch's orders are public before the batch is made, so whoever has that key could trade against orders it has seen. It is for test networks.
 
-**What a trade costs.** The concentrated pool and the books keep `feeParts` in 10,000 of what you give. A quote has that taken off already. Beside it you pay the network the `fee` that your order names, filled or not. Nobody can take the books' fees out yet.
+**What a trade costs.** The concentrated pool and the books charge `feeParts` in 10,000 on the SOL side, rounded up. That is the SOL you spend when buying or the gross SOL proceeds when selling. A quote has that taken off already. Beside it you pay the network the `fee` that your order names, filled or not. Nobody can take the books' fees out yet.
 
 ## The acts
 
@@ -69,6 +81,7 @@ Use `"do":"shielded_lp"` with the same fields and a `pool` bearer to hold the co
 * To post, send `quote` to `/market` with the shared `book`, the current `nextOrderId` as `slot` (1 for the first post), side `ask`, `price` in lamports per million base units, and `qty` in base units. An ask deposits base. A bid deposits the quote cost rounded up. A new bid must be below all asks, and a new ask above all bids.
 * Read `sharedMinimum` for this book. Both sides must satisfy `price × qty ≥ quote × 1,000,000`, and asks need at least `base` units. The defaults are 100,000,000 lamports of order value and 100,000 base units. A lower price increases the minimum quantity. Fills and withdrawals can be smaller.
 * To take, quote `{"venue":"book","address":"…","sell":false,"amount":"…"}` at `/markets/quote`. Submit `order` with an explicit price `limit` and `least` output. The book takes the best price first and the oldest offer at a tie. One order can consume up to three offers, including a partial last fill. If the input needs a fourth, reduce the amount and quote again. A changed payout requires a new signature.
+* Open **Positions and holdings** and select the numbered offer. Check both amounts under **Returned before fees** and the net **Balance change**. For a partly filled bid, you receive the tokens already bought and the SOL left over. If either amount changes before signing, review the updated offer.
 * To collect, use **Cancel and collect** or **Collect proceeds**. Send `quote` with the original `orderId` as `slot` and `qty` and `price` set to zero. The maker receives all proceeds and any unfilled deposit together. A filled order stops trading immediately. Its receipt occupies one of 256 places until collection. A full book still accepts takers and withdrawals.
 * Use a one-time account, leave `signer_pubkey_hex` empty, and send the nonce of the signing leg as `once`. The wallet signs the exact two-leg transaction, including the order, payout, fee and last valid slot. For a shared maker the signed receipt has slot zero in its first block and the order ID in its second. The node supplies the Merkle paths for the orders and receipts. Save the order ID even if the list is rearranged.
 
