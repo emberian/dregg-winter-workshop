@@ -237,6 +237,7 @@ pub struct Env {
     pub(crate) custody_room: bool,
     /// Whether the last proof takes in the runs of Solana programs ([`crate::core::executions`]).
     proves_runs: bool,
+    pub(crate) execution_profile: crate::core::executions::Profile,
     /// Only a local vault already taking posted messages can prove them against ledger deployments.
     posted_deployments: bool,
     /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): a proof's room has to have a draw slot (including custody vaults via `custody_room::ROOM`), and L1's own run knows no such item.
@@ -542,6 +543,7 @@ impl Env {
             proved: true,
             custody_room: m.execution.custody_room(),
             proves_runs,
+            execution_profile: crate::core::executions::Profile::local(m)?,
             posted_deployments,
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
@@ -739,6 +741,9 @@ impl Env {
     /// A refund has its own execution proof. The sequencer retries shorter
     /// inbox prefixes when another execution would share this batch.
     fn custody_claims(&self, claims: &[Claim]) -> Result<(), String> {
+        if self.execution_profile.paired() && claims.len() > 1 {
+            return Err("the paired rehearsal needs a separate batch for each execution".into());
+        }
         if self.proves_runs && self.world.posted_refunds == Some(self.inst)
             && matches!(claims, [Claim::Stuck { kind: CALL, lamports: 1.., .. }])
         {
@@ -3554,7 +3559,7 @@ impl Work {
             return Ok(());
         }
         let (Some(Some(Proof::Solana(p))), Some(chain)) = (self.proofs.last(), env.posted_chain()) else { return Err("a run without what shows it".into()) };
-        crate::core::executions::provable(chain, &self.state.ledger, p, self.slot()).map_err(|e| format!("nobody can prove this run: {e}"))
+        crate::core::executions::provable(env.execution_profile, chain, &self.state.ledger, p, self.slot()).map_err(|e| format!("nobody can prove this run: {e}"))
     }
 
     /// What shows that the call of `lamports` for `to` with this message does not run here; `None` where it does.
@@ -3589,6 +3594,10 @@ impl Work {
                 if salt != d.what {
                     return Err("another message than the entry's".into());
                 }
+                if env.execution_profile.paired() && !self.batch.claims().is_empty() {
+                    return Err("the next execution needs a new batch".into());
+                }
+                env.execution_profile.check_entry(brings, &address_of(&to), d.amount, self.batch.ledger())?;
                 // Probe the positive witness before the ordinary success path.
                 // A refusal from message(), the host or a proof check never
                 // authorizes a refund. Script replay repeats this same probe.
@@ -3598,7 +3607,7 @@ impl Work {
                     }
                     let chain = env.solana.as_ref().ok_or("no Solana configuration for the posted call")?;
                     if !self.state.svm.contains_key(&address_of(&to))
-                        && let Some(proof) = crate::core::executions::refund(chain, &self.state.ledger, &mut self.batch, index, e)?
+                        && let Some(proof) = crate::core::executions::refund(env.execution_profile, chain, &self.state.ledger, &mut self.batch, index, e)?
                     {
                         self.proofs.push(Some(proof));
                         return Ok(());

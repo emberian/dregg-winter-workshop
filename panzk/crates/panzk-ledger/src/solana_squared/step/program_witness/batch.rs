@@ -36,6 +36,38 @@ pub struct Programs {
 }
 
 impl Programs {
+    /// A single paid pair calls one program in the receiver's genesis chain.
+    /// Replay both instructions and compare the whole atomic step before
+    /// proving it. The custody span separately binds the actual inbox records.
+    pub fn pair(genesis: &Chain, tape: &ProvingTape, proofs: &[Proof]) -> Result<(Self, crate::solana_squared::step::sbpf_evidence_book::PostedRun), String> {
+        use crate::solana_squared::step::{FUEL, batch_statement, chain, sbpf_evidence_book::PostedRun};
+        use dsig_solana_wire::ledger_run::{BACK, CALL};
+
+        let (roots, counters) = initial(genesis, tape)?;
+        let ([claim @ Claim::Evidence { slot, .. }], [Proof::Solana(p)]) = (tape.claims.as_slice(), proofs)
+            else { return Err("expected exactly one paid pair".into()) };
+        if !p.signatures.is_empty() || p.steps.is_some() || !p.runs.is_empty() {
+            return Err("expected just the posted message and its input images".into());
+        }
+        let run = PostedRun::reexecute_pair(genesis, &p.message, &p.before, &p.aside)?;
+        let payer = p.before.first().ok_or("missing paying wallet")?;
+        let mut calls = tape.deposits.iter().filter(|d| d.kind == CALL);
+        let d = calls.next().ok_or("no crossing for the paid pair")?;
+        if calls.next().is_some() || d.to != dg(&payer.pubkey) || d.n == 0 || d.n > payer.lamports
+            || tape.exits.iter().any(|x| x.kind == BACK) || run.claim(*slot) != *claim
+        {
+            return Err("the posted pair does not match its claim and payment".into());
+        }
+        let s = tape.run().map_err(|e| format!("pair tape: {e:?}"))?.statement;
+        let digest = claim.digest(&tape.inst).ok_or("invalid pair claim")?;
+        if s != batch_statement(&tape.inst, &tape.pre, &tape.post, tape.acts, &chain(&[digest]),
+            [&tape.deposits, &tape.exits], [FUEL, s.ret0, s.fuel_out])
+        {
+            return Err("the step does not make the supplied pair claim".into());
+        }
+        Ok((Self { chain: genesis.clone(), pre: tape.pre, roots, counters, records: BTreeMap::new() }, run))
+    }
+
     /// The only program of a failed call must be in the receiver's chain.
     /// Its wallet opens at the BACK step, not at the beginning of the tape.
     /// Verify the step outputs before using any of the supplied claim or flow

@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # After scripts/emit-all, from the project root on a Linux builder:
-# bash panzk/scripts/sbpf_pair_custody_span.sh <new directory>
+# bash panzk/scripts/sbpf_pair_custody_span.sh [--node] <new directory>
+# By default this proves through the ledger and the LiteSVM vault directly.
+# --node starts an isolated network and sends a signed pair through the
+# real queue, committee and proving worker. Both use fresh local test keys.
 # The output directory is local test material. It references this build's
 # auxiliary programs. Only its private copy of slot six selects the pair.
-# This does not configure a network or change the installed keys.
+# The installed network and its keys are left alone.
 set -euo pipefail
 umask 077
+mode=direct
+if [[ ${1:-} == --node ]]; then
+    mode=node
+    shift
+fi
 if [[ $# -ne 1 ]]; then
-    echo "usage: bash $0 <new directory>" >&2
+    echo "usage: bash $0 [--node] <new directory>" >&2
     exit 2
 fi
 mkdir -- "$1"
@@ -76,7 +84,12 @@ sha256sum -c "$r/installed.sha256"
 
 export SSQ_PAIR_ROOT="$r" SSQ_L1_DIR="$d/solana_squared_l1"
 export SOLANA_SQUARED_LAST_PROOF_SO="$q/last_proof_span.so"
-DSIG_PIN=0 cargo test --locked -p solana-squared-runtime --test sbpf_pair_custody_span -- \
-    --ignored --exact paid_pair_settles_in_one_custody_span --nocapture --test-threads=1
+if [[ "$mode" == node ]]; then
+    LAST_PROOF_ROOM="$q" DSIG_PIN=0 cargo test --locked -p solana-squared-node --test paid_pair_live -- \
+        --ignored --exact paid_pair_through_node --nocapture --test-threads=1
+else
+    DSIG_PIN=0 cargo test --locked -p solana-squared-runtime --test sbpf_pair_custody_span -- \
+        --ignored --exact paid_pair_settles_in_one_custody_span --nocapture --test-threads=1
+fi
 sha256sum -c "$r/installed.sha256"
 sha256sum --quiet -c "$r/candidate.sha256"

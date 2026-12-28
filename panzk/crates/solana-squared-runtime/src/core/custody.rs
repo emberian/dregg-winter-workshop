@@ -252,7 +252,7 @@ pub(super) fn job(
         let statement = s.statement.to_bytes().to_vec();
         let first = c.state_before(seq).ok_or("missing initial state of the custody span")?;
         let genesis = c.env.solana.as_ref().ok_or("no Solana configuration")?;
-        let span = super::executions::job(genesis, &first, batches, entries, prefix.1, (&s, approval))?;
+        let span = super::executions::job(c.env.execution_profile, genesis, &first, batches, entries, prefix.1, (&s, approval))?;
         return Ok(ProverJob::Custody { job_id, seq: c.custody_batch, circuit: p.batch_circuit, verifier: p.decider, local_verifiers: Vec::new(), rotation, statement, arena: vec![], span: Some(span) });
     }
     let records = entries.iter().map(L1DepositWire::custody_record).collect::<Result<_, _>>()?;

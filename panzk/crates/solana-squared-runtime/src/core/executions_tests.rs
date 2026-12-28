@@ -113,6 +113,69 @@ fn refund_node_splits_two_waiting_calls_and_certifies_both() {
     }
 }
 
+/// The paired proof fits beside an open step, but not a prior closing.
+/// With all three entries waiting together, the sequencer must offer three
+/// successive prefixes. Settlement proofs are tested in paid_pair_live.
+#[test]
+fn paired_calls_and_refund_get_separate_certified_batches() {
+    use crate::core::executions::{Profile, checked};
+    use dsig_solana_wire::ledger_run::{BACK, CALL};
+    use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, insn};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut names = programs();
+    let target = [0x33; 32];
+    let code = [insn::ldxdw(SbpfVersion::V0, 0, 1, 80), insn::add64_imm(0, -5_000_000), insn::exit()];
+    names.push(ProgramEntry { address_hex: hex::encode(target), elf_hex: hex::encode(refund_program::v0_elf(&code)) });
+    let mut b = counting_with(dir.path(), names);
+    defer_settlement(&mut b);
+    let maker = PeerId::Sequencer;
+    (0..4).map(PeerId::Committee).chain([maker, PeerId::Prover(0)]).for_each(|p| b.up(p));
+    b.until("funding", |b| b.certified.contains(&0));
+    let who = payer(&b.made);
+    let chain = b.made.manifest.programs_chain().unwrap();
+    let add = |by| Instruction { program: COUNTERS, accounts: vec![(COUNTER, false, true), (who, true, false)], data: vec![by] };
+    let first = message(&chain, 10, &who, &[add(2), add(3)]);
+    let second = message(&chain, 11, &who, &[add(5), add(7)]);
+    let refund = message(&chain, 12, &who, &[Instruction { program: target, accounts: vec![(who, true, true)], data: vec![7] }]);
+    assert!(checked(&b.nodes[&maker].common, &first, 5_000).is_err());
+    // Policy injection is local to this scheduler fixture. No changes to
+    // the wire, the manifest or the registry of any actual node.
+    for node in b.nodes.values_mut() {
+        node.common.env.execution_profile = Profile::test_pair();
+    }
+    let ask = |m: &[u8]| checked(&b.nodes[&maker].common, m, 5_000);
+    assert!(ask(&first).is_ok());
+    assert!(ask(&second).is_ok());
+    assert!(ask(&count(&b, 13, 1)).is_ok());
+    assert_eq!(counted(&b), 3);
+    let back = [0x42; 32];
+    for (msg, n) in [(&first, 5_000), (&second, 5_000), (&refund, 5_007)] {
+        b.l1.enqueue(Kind::Public, who, n, Some(back), msg, None).unwrap();
+    }
+    assert_eq!(b.l1.head().unwrap().total, 5);
+    for (seq, expected) in [(1, 8), (2, 20), (3, 20)] {
+        b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
+        b.until("one execution at a time", |b| b.certified.contains(&seq));
+        let v = &b.nodes[&maker].common.views[&seq];
+        assert_eq!(v.state.ledger.inbox, seq + 2);
+        assert_eq!(counted(&b), expected);
+        let member = &b.nodes[&PeerId::Committee(0)].common;
+        let strip = member.shelf.as_ref().unwrap().get(seq).unwrap();
+        assert_eq!(strip.header, v.header);
+        let (payments, exits) = crate::book::flows_of(&strip.data).unwrap();
+        assert_eq!(payments.len(), 1);
+        assert_eq!(payments[0].kind, CALL);
+        if seq < 3 {
+            assert_eq!(payments[0].n, 5_000);
+            assert!(exits.is_empty());
+        } else {
+            assert_eq!(exits.len(), 1);
+            assert_eq!((exits[0].kind, exits[0].recipient, exits[0].amount, exits[0].data), (BACK, back, 5_007, [4, 0, 0, 0]));
+        }
+    }
+}
+
 fn count(b: &Bus, nonce: u64, by: u8) -> Vec<u8> {
     let payer = payer(&b.made);
     let ix = Instruction { program: COUNTERS, accounts: vec![(COUNTER, false, true), (payer, true, false)], data: vec![by] };
