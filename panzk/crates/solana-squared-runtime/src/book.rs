@@ -4394,7 +4394,9 @@ impl Work {
     fn ordered_name(&mut self, env: &Env, op: &[u8]) -> Result<names::Outcome, String> {
         use panzk_zkvm::solana_squared::oblivious_directory_account::Refusal;
         let most = dsig_solana_wire::bridge_vault::MAX_EXITS.min(dsig_solana_wire::bridge_vault::MAX_EXITS_V3);
-        let alone = self.batch.claims().is_empty() && self.batch.exits().len() < most;
+        // The deposit for this entry has already moved the inbox. Even
+        // earlier entries with no claims consume space in the step proof.
+        let alone = self.state.ledger.inbox.checked_add(1) == Some(self.batch.ledger().inbox);
         let full = std::cell::Cell::new(self.batch.exits().len() >= most);
         let refusals = self.state.names.v2.machine.receipts().len();
         let ran = self.try_append(|w| {

@@ -299,6 +299,31 @@ fn a_name_that_l1_ordered_comes_first_and_both_readers_find_it() {
     assert_eq!(restored.names.v2.machine.queue().count(), 0);
 }
 
+/// Earlier entries need no claims to fill a proof. Size the hash budget
+/// for the last part, its registration and its seal, then put one plain
+/// deposit in front of it. Only the smaller draft may take the name.
+#[test]
+fn a_claimless_prefix_cannot_force_a_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = network(dir.path(), false);
+    let (id, parts) = by_l1(&n.register(&principal(7), 17, vec![]));
+    let last = super::directory_l1_proof::forced::pending(&mut n.t, parts);
+    let t = &mut n.t;
+    let w = Draft::new(&mut t.member, &t.state, std::slice::from_ref(&last)).unwrap().w;
+    assert!(!w.batch.claims().is_empty());
+    let mut sealed = w.batch;
+    w.book.preview_seal(&w.state.names, &w.state.studio, &mut sealed, &t.member.bound_names, w.state.seq).unwrap();
+    t.member.room.as_mut().unwrap().hash_ops = sealed.tile_counts().unwrap().hash_ops;
+    let first = Entry { of: Deposit::value(1, solana_key(&[8; 32])), brings: vec![] };
+    let error = Draft::new(&mut t.member, &t.state, &[first.clone(), last.clone()]).err().expect("crowding must shorten the batch");
+    assert!(error.contains(NO_ROOM), "{error}");
+    let a = t.unproved(vec![first], vec![]);
+    assert_eq!(a.deposits.len(), 1);
+    assert!(a.batch.claims().is_empty());
+    let b = t.unproved(vec![last], vec![]);
+    assert_eq!(names_of(&b.data).unwrap().ordered, [(id, names::Outcome::Done)]);
+}
+
 /// The owner of a name that goes by L1's queue seals its record before the names of the batches in between are known. Sealed some slots ahead, it is registered though another name
 /// was first. A batch's own registration is for the next slot and no other, one by L1 is not behind it nor further ahead than any may be, and whoever restores the state goes on
 /// from the same.
