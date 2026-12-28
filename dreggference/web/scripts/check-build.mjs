@@ -17,8 +17,9 @@ const web = resolve(import.meta.dirname, "..");
 const root = resolve(web, "../..");
 const cache = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"), "wallet-wasm");
 const env = { ...process.env, CARGO_TARGET_DIR: cache };
-// The outputs there may be of another commit, whose tree was at this path before.
-if (existsSync(cache)) onlyFrom(cache, root);
+// Record even the first build. Otherwise a second visit cannot distinguish
+// a warm target from another commit's outputs at the same path.
+onlyFrom(cache, root);
 function run(cmd, args, cwd = web, extra = {}) {
   execFileSync(cmd, args, { cwd, env: { ...env, ...extra }, stdio: "inherit" });
 }
@@ -121,7 +122,6 @@ async function spendBudget(stage, bytes) {
 // The browser gates use this same production build, outside the hard-linked sources.
 function buildPage(stage, ...options) {
   const page = join(stage, "dreggference/web");
-  mkdirSync(cache, { recursive: true });
   if (env.WEB_BUILD_TOOLS === "1") tools(stage);
   for (const path of ["docs/guide", "dsig-v2/crates/solana-squared-caller-sbf/src"]) {
     cpSync(join(root, path), join(stage, path), { recursive: true });
@@ -157,7 +157,6 @@ if (process.argv[2] === "--stage") {
   test("the release wallet fits its Brotli budget", () => {
     const stage = mkdtempSync(join(tmpdir(), "wallet-size-"));
     try {
-      mkdirSync(cache, { recursive: true });
       if (env.WEB_BUILD_TOOLS === "1") tools(stage);
       // Only exit 65 guarantees a complete oversized module. Measure that
       // file too, without turning a build failure into a passing test.
@@ -184,7 +183,6 @@ if (process.argv[2] === "--stage") {
     const target = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"));
     const stage = mkdtempSync(join(tmpdir(), "owner-wallet-"));
     try {
-      mkdirSync(cache, { recursive: true });
       if (env.WEB_BUILD_TOOLS === "1") tools(stage);
       run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
       run("bash", ["wallet-ext/module.sh", "prover", stage]);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -91,5 +91,39 @@ test("the first check after migration also rebuilds cached host and wasm units",
     rmSync(input);
     assert.equal(onlyFrom(target, src), true);
     assert.ok(!existsSync(restored));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// Exercise the actual build entry point in a tiny mounted tree. Only its
+// startup runs. The expensive compiler/prover test is outside this fixture.
+test("a fresh wallet build records its inputs before the first Cargo invocation", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wallet-cache-"));
+  try {
+    const web = join(dir, "dreggference/web"), scripts = join(web, "scripts");
+    mkdirSync(scripts, { recursive: true });
+    for (const f of ["check-build.mjs", "cargo-cache.mjs"])
+      cpSync(join(import.meta.dirname, f), join(scripts, f));
+    symlinkSync(join(import.meta.dirname, "../wallet-ext"), join(web, "wallet-ext"), "dir");
+    const env = { ...process.env, CARGO_TARGET_DIR: join(dir, "target") };
+    delete env.NODE_TEST_CONTEXT;
+    const start = () => execFileSync(process.execPath, ["--test", "--test-name-pattern=^startup-only$", "scripts/check-build.mjs"],
+      { env, cwd: web, timeout: 15000 });
+    const manifest = join(dir, "Cargo.toml"), source = join(dir, "lib.rs");
+    writeFileSync(manifest, '[package]\nname = "wallet-local"\n');
+    writeFileSync(source, "old");
+    const old = new Date(Date.now() - 3_600_000);
+    utimesSync(source, old, old);
+    start();
+    const cache = join(env.CARGO_TARGET_DIR, "wallet-wasm");
+    assert.ok(existsSync(join(cache, "sources.json")));
+    const unit = join(cache, "release/.fingerprint/wallet-local-0123456789abcdef");
+    mkdirSync(unit, { recursive: true });
+    writeFileSync(join(unit, "stamp"), "");
+    start();
+    assert.ok(existsSync(unit), "a second visit must preserve unchanged units");
+    writeFileSync(source, "new");
+    utimesSync(source, old, old);
+    start();
+    assert.ok(!existsSync(unit), "an older replacement still invalidates the unit");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
