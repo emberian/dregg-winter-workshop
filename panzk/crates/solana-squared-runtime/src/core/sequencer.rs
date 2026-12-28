@@ -4914,6 +4914,10 @@ impl Sequencer {
             // It was slow, and it was at it.
             let good_for = l.owed.get(&by).copied().unwrap_or(u64::from(took < self.alone(c)(t)));
             self.owes.brought(by, good_for);
+            // Whoever began after it kept the job from nobody, however long it was at it. One that had it before may have.
+            for (id, proofs) in l.owed.iter().filter(|(id, _)| **id != by && l.since(**id).is_some_and(|at| at >= since)) {
+                self.owes.brought(*id, *proofs);
+            }
             if let Some(r) = &mut self.roots {
                 r.pace.proved(t, took);
             }

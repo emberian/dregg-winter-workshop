@@ -1991,12 +1991,16 @@ fn two_provers_at_long_proofs_do_not_wait_for_each_other() {
 /// same. One that goes silent is replaced sooner than a proof takes, and one that only says that it is at it holds back one batch, for twice what a proof takes.
 #[test]
 fn a_slow_prover_is_left_to_its_proof_once_one_was_slow() {
-    const TAKES: u64 = 187_000;
+    // At the second the other prover, which began 120 s later, is past its own time as well when the first one is done.
+    [187_000, 267_000].into_iter().for_each(slow_provers);
+}
+
+fn slow_provers(takes_ms: u64) {
     // Two rounds of everything that is said, a batch's own proof and L1.
     const REST: u64 = 25_000;
     let c = proof_cluster(|_| ());
     let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
-    s.slow = TAKES;
+    s.slow = takes_ms;
     // The next batch, which takes in a deposit: how long until it is settled, and who began a proof of it.
     let next = |s: &mut Sim, deposit: bool, on_the_way: &mut dyn FnMut(&mut Sim)| {
         let (from, begun, had) = (s.now, s.vault().seq, s.runs.len());
@@ -2009,7 +2013,7 @@ fn a_slow_prover_is_left_to_its_proof_once_one_was_slow() {
             // Each says after every step of its proof that it goes on.
             if s.now % 1_000 == 0 {
                 for (p, job_id, at) in s.runs.clone() {
-                    if s.now < at + TAKES && s.nodes[&p].is_some() {
+                    if s.now < at + takes_ms && s.nodes[&p].is_some() {
                         s.feed(p, NodeIn::ProverProgress { job_id });
                     }
                 }
@@ -2025,14 +2029,20 @@ fn a_slow_prover_is_left_to_its_proof_once_one_was_slow() {
     for _ in 0..3 {
         let (ms, by) = next(&mut s, true, &mut |_| ());
         assert_eq!(by.len(), 1, "a proof that takes as long as the last was begun by {by:?}");
-        assert!(ms < TAKES + REST, "{ms} ms");
+        assert!(ms < takes_ms + REST, "{ms} ms");
     }
 
-    // From here on one honest prover, and one that asks for the proof for L1 before it does: until that one has it, the honest one's questions are lost once a batch's own proof is there.
+    // From here on one honest prover, and one that asks for the proof for L1 before it does: until that one has it, the honest one's questions are lost from when it has sent a batch's own proof.
     use solana_squared_node::core::Task;
-    let first = std::rc::Rc::new(std::cell::Cell::new(false));
-    let waits = first.clone();
-    s.cuts.push(Box::new(move |from, _, msg| waits.get() && from == PeerId::Prover(1) && matches!(msg, WireMsg::PollProverJob { .. })));
+    let first = std::rc::Rc::new(std::cell::Cell::new(true));
+    let (waits, sent) = (first.clone(), std::cell::Cell::new(false));
+    s.cuts.push(Box::new(move |from, _, msg| {
+        if from != PeerId::Prover(1) {
+            return false;
+        }
+        sent.set(waits.get() && (sent.get() || matches!(msg, WireMsg::SubmitProverOutput { output: ProverOutput::OffchainStepBatch { .. } })));
+        sent.get() && matches!(msg, WireMsg::PollProverJob { .. })
+    }));
     let certifies = |s: &Sim| {
         let seq = s.vault().seq;
         s.proofs.iter().any(|e| matches!(e, ProofEvent::Proved { task: Task::Committee(n), .. } if *n == seq))
@@ -2044,22 +2054,23 @@ fn a_slow_prover_is_left_to_its_proof_once_one_was_slow() {
     let mut gone = false;
     let (ms, by) = next(&mut s, true, &mut |s| {
         gone = gone || certifies(s) && takes(s, 2);
-        first.set(!gone && certifies(s));
+        first.set(!gone);
     });
     assert!(gone && by == [PeerId::Prover(1)], "gone: {gone}, begun by {by:?}");
-    assert!((TAKES + 30_000..TAKES + TAKES / 2 + REST).contains(&ms), "one that went silent held it for {ms} ms");
+    assert!((takes_ms + 30_000..takes_ms + takes_ms / 2 + REST).contains(&ms), "one that went silent held it for {ms} ms");
+    first.set(true);
     let mut has = false;
     let mut liar = |s: &mut Sim| {
         if certifies(s) {
             has |= takes(s, 3);
         }
-        first.set(!has && certifies(s));
+        first.set(!has);
         tell(s, 3, WireMsg::AtProverJob { prover_id: 3 });
     };
     let (ms, _) = next(&mut s, true, &mut liar);
-    assert!((2 * TAKES..3 * TAKES + REST).contains(&ms), "one that says that it is at it held it for {ms} ms");
+    assert!((2 * takes_ms..3 * takes_ms + REST).contains(&ms), "one that says that it is at it held it for {ms} ms");
     let (ms, _) = next(&mut s, true, &mut liar);
-    assert!(ms < TAKES + REST, "and the next one for {ms} ms");
+    assert!(ms < takes_ms + REST, "and the next one for {ms} ms");
 }
 
 /// A producer that is behind has one question of a prover waiting and not hundreds, and is sent a proof once however often it gives the job: each answer is megabytes, and what the members say would wait behind them.
