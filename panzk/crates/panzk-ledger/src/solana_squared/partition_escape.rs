@@ -57,7 +57,7 @@ impl Market {
             return Err("the market does not keep this note root".into());
         }
         let bind = hash32(b"solana-squared.frozen-claim/v1", &[&self.scope, vault, state, to, &amount.to_le_bytes()]);
-        let (nullifier, proof) = prove_note(owned, at, &path, &root, &self.scope, &bind, tier, seed)?;
+        let (nullifier, proof) = prove_note(owned, at.into(), &path, &root, &self.scope, &bind, tier, seed)?;
         let item = EscapeItem { item: Item::Note { root, nullifier }, to: *to, amount, proof };
         let opening = partition::opening(
             record, &bytes(&self.state.view.commitment()), &self.state.numbers().try_into().expect("three words"),

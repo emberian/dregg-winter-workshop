@@ -12,10 +12,11 @@
 
 use std::sync::OnceLock;
 
-use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, pool5_nullifier};
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, POOL5_QUAD_MAX_DEPTH, pool5_nullifier};
 use dreggference_wire::pool_spend::QuadStep;
 use dsig_field::rng::XofRng;
 use dsig_solana_wire::bridge_vault::EscapeStatementV3;
+use dsig_solana_wire::escape_item::PINS;
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::{ProvedSlab, encode_batched_statements, encode_slbc_vk_payload_for_sbf, extend_slbc_witness, prove_solana_slab_batch_for_sbf};
@@ -31,6 +32,9 @@ use super::step::Root;
 use super::tape::Tape;
 
 const NOTE: (&[u8], &[u8]) = (include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_note.slbc"), include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_note.kept"));
+/// The same for a tree of notes that grew to depth 20.
+const WIDE_NOTE: (&[u8], &[u8]) =
+    (include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_note_wide.slbc"), include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_note_wide.kept"));
 const LEG: (&[u8], &[u8]) = (include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_leg.slbc"), include_bytes!("../../../panzk-zkvm/artifacts/private_defi/escape_leg.kept"));
 const PK_TAG: &[u8] = b"DRGPOOL5/PK/v1";
 const OWN_TAG: &[u8] = b"DRGOWN/v1";
@@ -48,10 +52,29 @@ pub const RUN_SEED: &[u8; 8] = b"SSQESRUN";
 
 type SbfKey = (Vec<u8>, [u8; 32]);
 
-/// The keys of the two circuits on Solana, and the digests they are sealed under there.
+/// The keys of the circuits on Solana, and the digests they are sealed under there. A note has one for each depth of its tree.
 pub fn note_key() -> &'static SbfKey {
     static K: OnceLock<SbfKey> = OnceLock::new();
     K.get_or_init(|| encode_slbc_vk_payload_for_sbf(NOTE.0).expect("the circuit of a note's way out lowers to the verifier on Solana"))
+}
+
+pub fn wide_note_key() -> &'static SbfKey {
+    static K: OnceLock<SbfKey> = OnceLock::new();
+    K.get_or_init(|| encode_slbc_vk_payload_for_sbf(WIDE_NOTE.0).expect("the circuit of a note's way out of a grown tree lowers to the verifier on Solana"))
+}
+
+/// The key of a note's circuit that is sealed under this digest.
+pub fn note_key_of(digest: &[u8]) -> Option<&'static SbfKey> {
+    [note_key(), wide_note_key()].into_iter().find(|k| k.1 == *digest)
+}
+
+/// The circuit that reads a path of this length, and its key.
+fn note_circuit(depth: usize) -> Option<(&'static (&'static [u8], &'static [u8]), &'static SbfKey)> {
+    match depth {
+        POOL5_QUAD_DEPTH => Some((&NOTE, note_key())),
+        POOL5_QUAD_MAX_DEPTH => Some((&WIDE_NOTE, wide_note_key())),
+        _ => None,
+    }
 }
 
 pub fn leg_key() -> &'static SbfKey {
@@ -59,7 +82,7 @@ pub fn leg_key() -> &'static SbfKey {
     K.get_or_init(|| encode_slbc_vk_payload_for_sbf(LEG.0).expect("the circuit of a leg's way out lowers to the verifier on Solana"))
 }
 
-/// What a vault pins beside the program: the ledger's instance, by which nullifiers are scoped, the verifier program, the two circuits, and the least tier of a proof.
+/// What a vault pins beside the program: the ledger's instance, by which nullifiers are scoped, the verifier program, the circuits of a note and of a leg, the least tier of a proof, and the circuit of a note of a grown tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pins {
     pub instance: Root,
@@ -68,11 +91,12 @@ pub struct Pins {
 }
 
 impl Pins {
-    pub fn to_bytes(&self) -> [u8; 136] {
-        let mut b = [0; 136];
+    pub fn to_bytes(&self) -> [u8; PINS] {
+        let mut b = [0; PINS];
         let parts = [bytes(&self.instance), self.verifier, note_key().1, leg_key().1];
         b[..128].copy_from_slice(parts.as_flattened());
         b[128] = self.tier;
+        b[136..].copy_from_slice(&wide_note_key().1);
         b
     }
 
@@ -138,7 +162,7 @@ fn owner(t: &mut Tape, sk: &[u64; 4], guard: &[u64; 4]) -> [u64; 4] {
 }
 
 /// Lean `notePublics` and the trace of `noteCircuit`.
-fn note_trace(owned: &Owned, at: u32, path: &[QuadStep], root: &Hash, scope: &Hash, nullifier: &Hash, bind: &Hash) -> (Vec<u64>, Zeroizing<Vec<u64>>) {
+fn note_trace(owned: &Owned, at: u64, path: &[QuadStep], root: &Hash, scope: &Hash, nullifier: &Hash, bind: &Hash) -> (Vec<u64>, Zeroizing<Vec<u64>>) {
     let n = &owned.note;
     let public = [&words(root)[..], &words(scope), &words(nullifier), &words(&n.asset_id), &[n.amount], &words(bind)].concat();
     // The tape grows once: a copy of the key is not left behind in what it outgrew.
@@ -147,7 +171,7 @@ fn note_trace(owned: &Owned, at: u32, path: &[QuadStep], root: &Hash, scope: &Ha
     let (sk, guard) = (t.words(words(&owned.key)), t.words(words(&owned.guard)));
     let tag = t.words([0; 4]);
     let salt = t.words(salt_words(&n.salt));
-    let at = t.word(at.into());
+    let at = t.word(at);
     let who = owner(&mut t, &sk, &guard);
     let mut cur = t.sponge_parts(NOTE_TAG, &[&words(&n.asset_id), &[n.amount], &who, &tag, &salt]);
     t.sponge_parts(NF_TAG, &[&sk, &cur, &[at], &words(scope)]);
@@ -221,14 +245,15 @@ fn tier(t: u8) -> Result<SolanaSecurityTier, String> {
 }
 
 /// Prove one real, untagged note of the public asset and units under this scope.
-/// The receipt program derives the asset and the binding from the account kind.
-pub fn prove_note(owned: &Owned, at: u32, path: &[QuadStep], root: &Hash, scope: &Hash, bind: &Hash, at_tier: u8, seed: Hash) -> Result<(Hash, ProvedSlab), String> {
-    if path.len() != POOL5_QUAD_DEPTH || owned.note.app_tag != [0; 32] || owner_of(&owned.key, &owned.guard) != owned.note.owner_root {
+/// The receipt program derives the asset and the binding from the account kind. The length of the path says which circuit reads it.
+pub fn prove_note(owned: &Owned, at: u64, path: &[QuadStep], root: &Hash, scope: &Hash, bind: &Hash, at_tier: u8, seed: Hash) -> Result<(Hash, ProvedSlab), String> {
+    let (circuit, key) = note_circuit(path.len()).ok_or("a path of a length that no circuit reads")?;
+    if owned.note.app_tag != [0; 32] || owner_of(&owned.key, &owned.guard) != owned.note.owner_root {
         return Err("expected the opening and spend key of an untagged note".into());
     }
-    let nf = pool5_nullifier(&owned.key, &owned.note.commitment(), at.into(), scope);
+    let nf = pool5_nullifier(&owned.key, &owned.note.commitment(), at, scope);
     let (public, full) = note_trace(owned, at, path, root, scope, &nf, bind);
-    Ok((nf, prove(&NOTE, note_key(), &public, &full, tier(at_tier)?, seed)?))
+    Ok((nf, prove(circuit, key, &public, &full, tier(at_tier)?, seed)?))
 }
 
 impl Shielded {
@@ -240,7 +265,7 @@ impl Shielded {
         let cm = owned.note.commitment();
         let (at, path, root) = self.placed_note(&cm).ok_or("no such note")?;
         let (scope, amount) = (self.scope(), owned.note.amount);
-        let (nullifier, proof) = prove_note(owned, at, &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
+        let (nullifier, proof) = prove_note(owned, at.into(), &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
         Ok(EscapeItem { item: Item::Note { root, nullifier }, to: *to, amount, proof })
     }
 
@@ -284,7 +309,7 @@ impl Shielded {
         if amount == 0 {
             return Err("the note holds zero tokens".into());
         }
-        let (nullifier, proof) = prove_note(owned, at, &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
+        let (nullifier, proof) = prove_note(owned, at.into(), &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
         Ok(EscapeItem { item: Item::TokenNote { root, nullifier, mint: *mint, decimals }, to: *to, amount, proof })
     }
 

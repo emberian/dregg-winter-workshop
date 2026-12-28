@@ -46,7 +46,7 @@ def dVault := 10
 def dRoot := 42
 def dInbox := 74
 def dPins := 82
-def pinsLen := 136
+def pinsLen := 168
 def dTo := dPins + pinsLen
 def dAmount := dTo + 32
 def dItem := dAmount + 8
@@ -61,7 +61,8 @@ def bName := b0 + 616
 def bKind := b0 + 648
 def bMore := b0 + 656
 
-/-- The name of what a vault pins, at `bName`: the ledger's instance, the verifier's program, the digests of the two circuits, and the tier. -/
+/-- The name of what a vault pins, at `bName`: the ledger's instance, the verifier's program, the digests of the circuits of a note and of a leg, the tier, and the digest of a note's circuit
+for a tree that grew (depth 20 in place of 12). -/
 def pins : Stm := .all [putName 0 "SSQESCK1", hash (lit bName) [(lit (nameAt 0), 8), (dat dPins, lit pinsLen)]]
 
 /-- What the proof is bound to: the account's scope, who is paid and how much. -/
@@ -111,8 +112,8 @@ def open_ : Stm :=
     copy 32 nrun (lit pOut) (nk 6), copy 32 nrun (dat dItem) (nk 7), copy 32 nrun (lit bName) (nk 8), copy 32 nrun r (nk 10) 128,
     .st .b8 nrun (nw 0) (at_ bPort), .st .b8 nrun (nw 1) out, .st .b8 nrun (nw 2) (w8 (dat dPins) 128), copy 32 nrun (dat dRoot) nRoot,
     .ite (eq (at_ bKind) (lit kNote))
-      (.all [copy 32 nrun (dat dPins) (nk 5) 64, copy 32 nrun more (nk 9), copy 32 nrun (dat dItem) nItem, .st .b8 nrun (nw 7) (lit pState)])
-      (.all [copy 32 nrun (dat dPins) (nk 5) 96, putName 1 "SSQEPNDM", hash (nrun + lit nItem) [(lit (nameAt 1), 8), (dat dItem, 32)], copy 33 nrun more nClear, .st .b8 nrun (nw 7) (lit pWaits)])]
+      (.all [copy 32 nrun (dat dPins) (nk 5) 64, copy 32 nrun (dat dPins) (nk 11) 136, copy 32 nrun more (nk 9), copy 32 nrun (dat dItem) nItem, .st .b8 nrun (nw 7) (lit pState)])
+      (.all [copy 32 nrun (dat dPins) (nk 5) 96, copy 32 nrun (dat dPins) (nk 11) 96, putName 1 "SSQEPNDM", hash (nrun + lit nItem) [(lit (nameAt 1), 8), (dat dItem, 32)], copy 33 nrun more nClear, .st .b8 nrun (nw 7) (lit pWaits)])]
 
 /-! ## The state, the blocks and the path -/
 
@@ -218,6 +219,10 @@ def resolveBridgedMint (regRoot : E) (asset : E) : Stm := .all [
   Crossing.rise,
   same 1704 32 (lit Crossing.xNode) (lit bRegRoot)]
 
+/-- The verifier's receipt at `b` is under one of the run's two digests. A note has a circuit for each depth of its tree, 12 and 20. The statement is the same for both, and a root of the one
+depth has no opening of the other (`PanZk.Zkvm.FrozenNoteDepths`), so the run asks nobody which it is. Whatever has one circuit has its digest in both places. -/
+def underKey (r : Nat) (b : E) : Stm := need r [eq (keyDiff b nrun 8 (nk 5)) 0, eq (keyDiff b nrun 8 (nk 11)) 0]
+
 /-- Ask the pinned slab verifier to close the proof and return its statement to its writer.
 The caller checks the run, phase, and accounts before this call. -/
 def proof : Stm :=
@@ -226,7 +231,7 @@ def proof : Stm :=
     -- The account of the proof is its writer's, who signs here: the verifier gives its receipt to nobody else.
     ixAccount 0 (acct 0) true true, ixAccount 1 (acct 3) true false, .st .b1 (lit ixData) 0 7, invoke (acct 2 + lit aKey) 2 1 .none,
     zero 88 b, .ask sysReturned [b, 80, lit bBy] bReceiptLen, must 1252 (eq (at_ bReceiptLen) 80), same 1252 32 (lit bBy) nrun 0 (nk 4), must 1252 (eq (w8 b) (.lit (word "PQVERF02"))),
-    same 1253 32 b nrun 8 (nk 5), same 1254 32 b nrun 40 (nk 6), must 1255 (eq (w2 b 72) 1), need 1255 [eq (w1 b 74) 1, eq (w1 b 74) 2], must 1255 (le (nd (nw 2)) (w1 b 74)), must 1255 (eq (w1 b 75) 0)]
+    underKey 1253 b, same 1254 32 b nrun 40 (nk 6), must 1255 (eq (w2 b 72) 1), need 1255 [eq (w1 b 74) 1, eq (w1 b 74) 2], must 1255 (le (nd (nw 2)) (w1 b 74)), must 1255 (eq (w1 b 75) 0)]
 
 /-- A counted proof must be under the actual vault pin before it can reserve any of the port. -/
 def pinnedVault (v : E) : Stm := .all [

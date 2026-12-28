@@ -85,7 +85,7 @@ def tokenKeyed (regRoot : E) : Stm :=
     .call Out.fTakes]
 
 /-- Whole bridged-token escape for an account of the vault's ledger (made or unmade).
-Data: `[32, salt(8), by(1), vault(32), root(32), inbox(8), pins(136), to(32), brought(made(1) || account_opening || unmade?(105) || mint(32) || dec(1) || reg_sibs || shows)]`.
+Data: `[32, salt(8), by(1), vault(32), root(32), inbox(8), pins(168), to(32), brought(made(1) || account_opening || unmade?(105) || mint(32) || dec(1) || reg_sibs || shows)]`.
 Accounts: payer (signer), receipt, System, source buffer (or System if inline), auth account (owner signer / sysvar / consent run). -/
 def accountToken : Stm :=
   let by_ := at_ Out.oKind
@@ -153,7 +153,7 @@ def legStatementGoods (k clear escrow : E) (out : E) : Stm := .all [
 
 /-- Begin a run for a bridged-token private note (`kNote = 1`) or cleared Flow goods leg (`kLeg = 2`)
 from a shielded account whose `kAsset` is a registered bridged L1 token. Continues with standard `items` and `certify`.
-Data: `[34, salt(8), kind(1), vault(32), root(32), inbox(8), pins(136), to(32), amount(8), item(32), more(33), brought(key(287) || account_opening || mint(32) || dec(1) || reg_sibs)]`.
+Data: `[34, salt(8), kind(1), vault(32), root(32), inbox(8), pins(168), to(32), amount(8), item(32), more(33), brought(key(287) || account_opening || mint(32) || dec(1) || reg_sibs)]`.
 Accounts: payer (signer), run, System, source buffer (or System if inline). -/
 def openTokenNote : Stm :=
   let k := at_ bKey
@@ -186,10 +186,10 @@ def openTokenNote : Stm :=
     copy 32 nrun (lit pOut) (nk 6), copy 32 nrun (dat dItem) (nk 7), copy 32 nrun (lit bName) (nk 8), copy 32 nrun r (nk 10) 128,
     .st .b8 nrun (nw 0) (at_ bPort), .st .b8 nrun (nw 1) out, .st .b8 nrun (nw 2) (w8 (dat dPins) 128), copy 32 nrun (dat dRoot) nRoot,
     .ite (eq (at_ bKind) (lit kNote))
-      (.all [copy 32 nrun (dat dPins) (nk 5) 64, copy 32 nrun more (nk 9), copy 32 nrun (dat dItem) nItem,
+      (.all [copy 32 nrun (dat dPins) (nk 5) 64, copy 32 nrun (dat dPins) (nk 11) 136, copy 32 nrun more (nk 9), copy 32 nrun (dat dItem) nItem,
         copy 32 nrun (lit bMint) nClear 0, .st .b1 nrun (nClear + 32) (at_ bDec), .st .b1 nrun nTokenFlag 1,
         .st .b8 nrun (nw 7) (lit pState)])
-      (.all [copy 32 nrun (dat dPins) (nk 5) 96, copy 32 nrun (lit bMint) (nk 9) 0,
+      (.all [copy 32 nrun (dat dPins) (nk 5) 96, copy 32 nrun (dat dPins) (nk 11) 96, copy 32 nrun (lit bMint) (nk 9) 0,
         putName 1 "SSQEPNDG", hash (nrun + lit nItem) [(lit (nameAt 1), 8), (dat dItem, 32)],
         copy 33 nrun more nClear, .st .b1 nrun (nClear + 33) (at_ bDec), .st .b1 nrun nTokenFlag 2,
         .st .b8 nrun (nw 7) (lit pWaits)])]

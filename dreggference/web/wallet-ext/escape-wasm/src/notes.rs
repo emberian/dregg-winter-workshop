@@ -15,12 +15,13 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, pool5_nullifier};
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_MAX_DEPTH, POOL5_QUAD_ZERO_HASHES, pool5_nullifier};
 use dreggference_wire::pool5_banked::{BankedCircuit, banked_sbf_vk};
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash, quad_path_root};
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_field::rng::XofRng;
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+use dsig_solana_wire::escape_item::PINS;
 use dsig_solana_wire::note_out::ANCHORS;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::{
@@ -52,6 +53,10 @@ const NOTE: (&[u8], &[u8]) = (
     include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note.slbc"),
     include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note.kept"),
 );
+const WIDE_NOTE: (&[u8], &[u8]) = (
+    include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note_wide.slbc"),
+    include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_note_wide.kept"),
+);
 const LEG: (&[u8], &[u8]) = (
     include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_leg.slbc"),
     include_bytes!("../../../../../panzk/crates/panzk-zkvm/artifacts/private_defi/escape_leg.kept"),
@@ -77,6 +82,33 @@ pub fn note_key() -> &'static SbfKey {
     })
 }
 
+/// The key of a note's circuit for a tree that grew to depth 20.
+pub fn wide_note_key() -> &'static SbfKey {
+    static K: OnceLock<SbfKey> = OnceLock::new();
+    K.get_or_init(|| {
+        encode_slbc_vk_payload_for_sbf(WIDE_NOTE.0)
+            .expect("escape_note_wide.slbc lowers to the SBF slab verifier")
+    })
+}
+
+pub fn note_key_at(grown: bool) -> &'static SbfKey {
+    if grown { wide_note_key() } else { note_key() }
+}
+
+/// The key that a proof of a note says it is under.
+pub fn note_key_of(digest: &Hash) -> Option<&'static SbfKey> {
+    [false, true].into_iter().map(note_key_at).find(|k| k.1 == *digest)
+}
+
+/// The circuit that reads a path of this length, and its key.
+fn note_circuit(depth: usize) -> Option<(&'static (&'static [u8], &'static [u8]), &'static SbfKey)> {
+    match depth {
+        POOL5_QUAD_DEPTH => Some((&NOTE, note_key())),
+        POOL5_QUAD_MAX_DEPTH => Some((&WIDE_NOTE, wide_note_key())),
+        _ => None,
+    }
+}
+
 pub fn leg_key() -> &'static SbfKey {
     static K: OnceLock<SbfKey> = OnceLock::new();
     K.get_or_init(|| {
@@ -85,11 +117,12 @@ pub fn leg_key() -> &'static SbfKey {
     })
 }
 
-pub fn pins_bytes(instance: &Hash, verifier: &Hash, tier: u8) -> [u8; 136] {
-    let mut b = [0u8; 136];
+pub fn pins_bytes(instance: &Hash, verifier: &Hash, tier: u8) -> [u8; PINS] {
+    let mut b = [0u8; PINS];
     let parts = [*instance, *verifier, note_key().1, leg_key().1];
     b[..128].copy_from_slice(parts.as_flattened());
     b[128] = tier;
+    b[136..].copy_from_slice(&wide_note_key().1);
     b
 }
 
@@ -118,7 +151,7 @@ fn note_trace(
     sk_bytes: &Hash,
     guard_bytes: &Hash,
     note: &DrgPool5Note,
-    at: u32,
+    at: u64,
     path: &[QuadStep],
     root: &Hash,
     scope: &Hash,
@@ -139,7 +172,7 @@ fn note_trace(
     let (sk, guard) = (t.words(words(sk_bytes)), t.words(words(guard_bytes)));
     let tag = t.words([0; 4]);
     let salt = t.words(salt_words(&note.salt));
-    let at_w = t.word(at.into());
+    let at_w = t.word(at);
     let who = owner(&mut t, &sk, &guard);
     let mut cur = t.sponge_parts(NOTE_TAG, &[&words(&note.asset_id), &[note.amount], &who, &tag, &salt]);
     t.sponge_parts(NF_TAG, &[&sk, &cur, &[at_w], &words(scope)]);
@@ -168,7 +201,7 @@ fn prove_note_slab(
     sk_bytes: &Hash,
     guard_bytes: &Hash,
     note: &DrgPool5Note,
-    at: u32,
+    at: u64,
     path: &[QuadStep],
     root: &Hash,
     scope: &Hash,
@@ -176,20 +209,19 @@ fn prove_note_slab(
     tier_tag: u8,
     seed: Hash,
 ) -> Result<(Hash, ProvedSlab), String> {
-    if path.len() != POOL5_QUAD_DEPTH
-        || note.app_tag != [0; 32]
+    let (circuit, key) = note_circuit(path.len()).ok_or("a path of a length that no circuit reads")?;
+    if note.app_tag != [0; 32]
         || owner_of(sk_bytes, guard_bytes) != note.owner_root
     {
         return Err("expected the opening and spend key of an untagged note".into());
     }
     let tier = SolanaSecurityTier::from_tag(tier_tag).ok_or("unknown Solana security tier")?;
-    let nf = pool5_nullifier(sk_bytes, &note.commitment(), at.into(), scope);
+    let nf = pool5_nullifier(sk_bytes, &note.commitment(), at, scope);
     let bind = binding(scope, to, note.amount);
     let (public, full) = note_trace(sk_bytes, guard_bytes, note, at, path, root, scope, &nf, &bind);
-    let key = note_key();
-    let w = kept(&NOTE, &full);
+    let w = kept(circuit, &full);
     let mut rng = XofRng::bound(seed, b"solana-squared/frozen-escape/v1", &[&key.1], &[&w]);
-    let w = Zeroizing::new(extend_slbc_witness(NOTE.0, &w).map_err(|e| format!("note witness extend: {e:?}"))?);
+    let w = Zeroizing::new(extend_slbc_witness(circuit.0, &w).map_err(|e| format!("note witness extend: {e:?}"))?);
     let placed: Vec<(u16, u64)> = (0..).zip(public.iter().copied()).collect();
     let _ = encode_batched_statements(&[&placed]);
     let entropy = bytes(&std::array::from_fn(|_| rng.next_u64()));
@@ -507,7 +539,7 @@ pub fn prove_ssqescn1(job: &[u8]) -> Result<Vec<u8>, String> {
         let asset_id = take_fixed::<32>(&mut b)?;
         let amount = take_u64(&mut b)?;
         let salt = take_fixed::<24>(&mut b)?;
-        let at = take_u32(&mut b)?;
+        let at = take_u64(&mut b)?;
         let expected_nf = take_fixed::<32>(&mut b)?;
         let mint = take_fixed::<32>(&mut b)?;
         let decimals = take_u8(&mut b)?;
@@ -545,7 +577,7 @@ pub fn prove_ssqescn1(job: &[u8]) -> Result<Vec<u8>, String> {
             let made = exit_notes(&owned, amount, (owner_root, salt[..24].try_into().unwrap())).ok_or("invalid change")?;
             let mut spend = Spending {
                 scope, binding: exit_binding(&scope, &words(&to), amount, 0),
-                owned, at, path, second: None, root, made, out: amount,
+                owned, at: at.try_into().map_err(|_| "a place past a tree of depth 12")?, path, second: None, root, made, out: amount,
             };
             let leaving = leaving::Leaving::prove(&spend, &to, tier, note_seed);
             spend.owned.key.zeroize();

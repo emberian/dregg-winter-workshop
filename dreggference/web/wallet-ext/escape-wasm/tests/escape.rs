@@ -166,7 +166,7 @@ fn incomplete_note_run_resets_and_certified_receipt_skips_to_pay() {
             decimals: 0,
             amount: 1_000_000,
             proof: tx::ProvedSlabWire {
-                vk_digest_hex: hex::encode([0u8; 32]),
+                vk_digest_hex: hex::encode(notes::note_key().1),
                 statements_root_hex: hex::encode([0u8; 32]),
                 batch_count: 1,
                 security_tier: 1,
@@ -243,6 +243,7 @@ fn cost_estimate_reflects_notes_and_atas() {
         notes_token: 1,
         missing_atas: 1,
         needs_note_vk_seal: true,
+        grown: false,
         rent_per_byte: 0,
         note_proof_bytes: vec![],
     });

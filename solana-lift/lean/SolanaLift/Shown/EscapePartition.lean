@@ -77,6 +77,8 @@ def partition : Stm := .all [
   .st .b8 nrun aData (.lit (word rTag)), copy 32 nrun (acct 0) (nk 0) aKey,
   copy 32 nrun (dat dVault) (nk 1), copy 32 nrun Crossing.rec_ (nk 2),
   copy 32 nrun (dat dTo) (nk 3), copy 64 nrun (dat dPins) (nk 4) 32,
+  -- A market has its own tree of notes, which is of depth 12 and does not grow.
+  copy 32 nrun (dat dPins) (nk 11) 64,
   copy 32 nrun (lit pOut) (nk 6), copy 32 nrun (dat dItem) (nk 7),
   copy 32 nrun (lit bName) (nk 8), copy 32 nrun (dat dMore) (nk 9),
   copy 32 nrun (at_ header) (nk 10), copy 32 nrun (dat dRoot) nRoot, copy 32 nrun (dat dItem) nItem,

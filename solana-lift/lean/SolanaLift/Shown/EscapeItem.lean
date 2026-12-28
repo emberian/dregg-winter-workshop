@@ -50,7 +50,7 @@ What else has a record is refused: a program's account that was made in the ledg
 The proof of what is private is a slab proof that the verifier's program checks, as it does every spend. What is public is opened here: the state root to the account's record, its key, the notes' state, and then
 the blocks or the path. That is more hashing than one transaction has units for, so it is a run, an account of its own, which `certify` makes into the receipt.
 
-**What a vault pins** is the program and one name (`pins`): the ledger's instance, by which nullifiers are scoped, the verifier's program, the digests that it seals the two circuits under, and the least tier. Whoever opens a run
+**What a vault pins** is the program and one name (`pins`): the ledger's instance, by which nullifiers are scoped, the verifier's program, the digests that it seals the circuits under (a note has one for each depth of its tree, 12 and 20: `PanZk.Zkvm.FrozenNoteDepths`), and the least tier. Whoever opens a run
 shows them, and a receipt that has other ones has another name.
 -/
 

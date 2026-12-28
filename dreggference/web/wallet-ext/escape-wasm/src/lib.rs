@@ -145,6 +145,9 @@ struct ReceiptPdasInput {
     note_nullifiers: Vec<String>,
     #[serde(default)]
     mints: Vec<MintProgramRef>,
+    /// The account has 4^12 notes or more: its tree is of depth 20, and a proof is under the key for that.
+    #[serde(default)]
+    grown: bool,
 }
 
 #[derive(Deserialize)]
@@ -282,7 +285,7 @@ impl Desk {
                     (Some(ph), Some(vh)) => {
                         let payer = tx::decode_hex_exact::<32>("payer", ph)?;
                         let ver = tx::decode_hex_exact::<32>("exitVerifier", vh)?;
-                        let pda = tx::find_program_address(&[wire::VK_SEED, &payer, &notes::note_key().1], &ver).0;
+                        let pda = tx::find_program_address(&[wire::VK_SEED, &payer, &notes::note_key_at(inp.grown).1], &ver).0;
                         Some(json!({ "pdaHex": hex::encode(pda), "pdaBase58": tx::base58_encode(&pda) }))
                     }
                     _ => None,
@@ -291,7 +294,7 @@ impl Desk {
                     (Some(sh), Some(vh)) if !sh.is_empty() => {
                         let sealer = tx::decode_hex_exact::<32>("sealer", sh)?;
                         let ver = tx::decode_hex_exact::<32>("exitVerifier", vh)?;
-                        let pda = tx::find_program_address(&[wire::VK_SEED, &sealer, &notes::note_key().1], &ver).0;
+                        let pda = tx::find_program_address(&[wire::VK_SEED, &sealer, &notes::note_key_at(inp.grown).1], &ver).0;
                         Some(json!({ "pdaHex": hex::encode(pda), "pdaBase58": tx::base58_encode(&pda) }))
                     }
                     _ => None,

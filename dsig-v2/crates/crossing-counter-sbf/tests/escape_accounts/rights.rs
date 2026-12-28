@@ -65,7 +65,7 @@ fn a_cover_pays_the_holder_once() {
             n.send(vec![], PROGRAM, a, data, &[by])
         };
         let data = ask.redeem(&id, None, &held);
-        for off in [10, 42, 218, 250] {
+        for off in [10, 42, 250, 282] {
             let mut other = data.clone();
             other[off] ^= 1;
             assert_eq!(redeem(&mut n, &by, other), Err(Some(1630)), "header {off}");

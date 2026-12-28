@@ -7,7 +7,8 @@ use super::super::shielded_amm::Opening;
 use super::super::shielded_note::{ShieldedKey, WayOut};
 use super::super::step::{short, wide};
 use super::*;
-use dreggference_wire::pool5::DrgPool5Note;
+use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_ZERO_HASHES};
+use dreggference_wire::pool_spend::quad_path_root;
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_solana_wire::bridge_vault as v;
 use dsig_solana_wire::ledger_run::{ZERO, chain_from};
@@ -85,7 +86,7 @@ fn a_notes_trace_is_one_by_the_lean_check() {
     for o in &notes {
         let (at, path, root) = s.placed_note(&o.note.commitment()).unwrap();
         let nf = pool5_nullifier(&o.key, &o.note.commitment(), at.into(), &scope);
-        let trace = |o: &Owned, nf: &Hash, root: &Hash| note_trace(o, at, &path, root, &scope, nf, &[9; 32]);
+        let trace = |o: &Owned, nf: &Hash, root: &Hash| note_trace(o, at.into(), &path, root, &scope, nf, &[9; 32]);
         let holds = |(public, full): (Vec<u64>, Zeroizing<Vec<u64>>)| c.lean_check(&public, &kept(&NOTE, &full));
         assert!(holds(trace(o, &nf, &root)));
         assert!(!holds(trace(o, &[3; 32], &root)) && !holds(trace(o, &nf, &[3; 32])));
@@ -94,7 +95,46 @@ fn a_notes_trace_is_one_by_the_lean_check() {
         assert!(!other(&|x| x.note.amount += 1) && !other(&|x| x.note.asset_id[0] ^= 1) && !other(&|x| x.key[0] ^= 1) && !other(&|x| x.guard[0] ^= 1) && !other(&|x| x.note.salt[0] ^= 1));
         // Another place in the tree gives the note another nullifier: it is not one that the circuit takes.
         let moved = pool5_nullifier(&o.key, &o.note.commitment(), u64::from(at) + 1, &scope);
-        assert!(!holds(note_trace(o, at + 1, &path, &root, &scope, &moved, &[9; 32])));
+        assert!(!holds(note_trace(o, u64::from(at) + 1, &path, &root, &scope, &moved, &[9; 32])));
+    }
+}
+
+/// The path of a note at the left of a tree of depth 12 when that has grown to depth 20, and the root it leads to: the tree is the first of its new row at each level, and the rest is empty.
+fn grown(path: &[QuadStep], cm: &Hash) -> (Vec<QuadStep>, Hash) {
+    let more = (path.len()..POOL5_QUAD_MAX_DEPTH).map(|l| QuadStep { position: 0, siblings: [POOL5_QUAD_ZERO_HASHES[l]; 3] });
+    let path: Vec<_> = path.iter().cloned().chain(more).collect();
+    let root = quad_path_root(cm, &path);
+    (path, root)
+}
+
+/// The circuit for a tree that grew is Lean's as well: the tape of a path of depth 20 is a witness of it, at the first place and at the last that the tree has. It is not one under the root of depth 12 of the same
+/// notes, nor for a place outside of the tree; and neither circuit reads a path of another length.
+#[test]
+fn a_note_of_a_grown_tree_is_one_by_the_lean_check() {
+    let o = owned(1, 1_500_000);
+    let s = Shielded::new(key(), INST, NOTES, 0).shield(vec![o.note], 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let (c, scope, cm) = (circuit(&WIDE_NOTE), s.scope(), o.note.commitment());
+    let (at, path, small) = s.placed_note(&cm).unwrap();
+    let (path, root) = grown(&path, &cm);
+    let holds = |at: u64, path: &[QuadStep], root: &Hash| {
+        let nf = pool5_nullifier(&o.key, &cm, at, &scope);
+        let (public, full) = note_trace(&o, at, path, root, &scope, &nf, &[9; 32]);
+        c.lean_check(&public, &kept(&WIDE_NOTE, &full))
+    };
+    assert!(holds(at.into(), &path, &root));
+    assert!(!holds(at.into(), &path, &small), "the root of depth 12");
+    // The last place: the rightmost child on every level.
+    let last = (1u64 << (2 * POOL5_QUAD_MAX_DEPTH)) - 1;
+    let right: Vec<_> = (0..POOL5_QUAD_MAX_DEPTH).map(|l| QuadStep { position: 3, siblings: [[l as u8 + 1; 32]; 3] }).collect();
+    let far = quad_path_root(&cm, &right);
+    assert!(holds(last, &right, &far));
+    assert!(!holds(last + 1, &right, &far) && !holds(last - 1, &right, &far) && !holds(last & 0xFF_FFFF, &right, &far), "another place, or its low bits");
+    // The proof says which circuit it is of; what no circuit reads is refused where it is made.
+    let prove = |path: &[QuadStep], root: &Hash| prove_note(&o, at.into(), path, root, &scope, &[9; 32], 1, [7; 32]);
+    assert_eq!(prove(&path, &root).unwrap().1.vk_digest, wide_note_key().1);
+    assert_eq!(prove(&path[..POOL5_QUAD_DEPTH], &small).unwrap().1.vk_digest, note_key().1);
+    for n in [0, POOL5_QUAD_DEPTH - 1, POOL5_QUAD_DEPTH + 1, POOL5_QUAD_MAX_DEPTH - 1] {
+        assert!(prove(&path[..n], &quad_path_root(&cm, &path[..n])).is_err(), "a path of {n}");
     }
 }
 
@@ -421,6 +461,65 @@ fn notes_and_cleared_orders_leave_the_frozen_vault() {
     // And another verifier, or another circuit, is another name: the vault takes the programs it pinned.
     assert_ne!(Pins { verifier: [1; 32], ..pins }.circuit_id(), pins.circuit_id());
     assert_ne!(Pins { tier: 2, ..pins }.circuit_id(), pins.circuit_id());
+}
+
+/// A frozen vault pays a note out of a tree that grew to depth 20, on a proof of the circuit for that depth; and a note under a root of depth 12 that the state still keeps, on one of the other. The vault
+/// is not told which. A receipt under a digest that it did not pin, and a proof under one key for the statement of the other's root, are refused.
+#[test]
+fn a_note_of_a_grown_tree_leaves_the_frozen_vault_once() {
+    let notes = [owned(1, 1_500_000), owned(2, 3_000_000)];
+    let made = Shielded::new(key(), INST, NOTES, 0).shield(notes.iter().map(|o| o.note).collect(), 0, Opening { exits: vec![], keys: vec![] }, 1).unwrap().after;
+    let leaves: Vec<Hash> = notes.iter().map(|o| o.note.commitment()).collect();
+    // The state keeps the root from before the tree grew, and the one after.
+    let (at, path, small) = made.placed_note(&leaves[0]).unwrap();
+    let (path, root) = grown(&path, &leaves[0]);
+    let anchors: Vec<Hash> = made.anchors().iter().copied().chain([root]).collect();
+    let s = Shielded::restore(key(), INST, NOTES, 0, &leaves, anchors, &[([0x99; 32], 5)], 5).unwrap();
+    let (state, record) = settled(&s, HELD);
+    let pins = Pins { instance: INST, verifier: VERIFIER.to_bytes(), tier: 1 };
+    let mut c = Chain::new(&state, &pins);
+    let vault = c.vault.to_bytes();
+    let begun = |x: &EscapeItem| s.escape_begun(x, &vault, &state, 3, &pins, &record);
+    let (note_vk, wide_vk) = (c.seal(1, note_key()), c.seal(2, wide_note_key()));
+
+    let bind = binding(&s.scope(), &BOB, notes[0].note.amount);
+    let (nullifier, proof) = prove_note(&notes[0], at.into(), &path, &root, &s.scope(), &bind, 1, [7; 32]).unwrap();
+    let ann = EscapeItem { item: Item::Note { root, nullifier }, to: BOB, amount: notes[0].note.amount, proof };
+    let ben = s.escape_note(&notes[1], &BOB, 1, [8; 32]).unwrap();
+    assert_eq!((ann.proof.vk_digest, ben.proof.vk_digest), (wide_note_key().1, note_key().1));
+    let (ann_stage, ben_stage) = (c.check(wide_vk, wide_note_key(), &ann.proof), c.check(note_vk, note_key(), &ben.proof));
+    c.svm.warp_to_slot(100 + WIND + 1);
+
+    // Ann's note under the root of depth 12: her proof is of the other root's statement.
+    let items = s.escape_items(&ann).unwrap();
+    let (run, _) = c.read(&begun(&EscapeItem { item: Item::Note { root: small, nullifier }, ..ann.clone() }), &items).unwrap();
+    assert_eq!(c.certify(run, ann_stage), Err(Some(1254)));
+    // A run under another's circuit than the vault pinned has a name that the vault does not know, and does not take this proof.
+    let head = begun(&ann);
+    let at_wide = head.windows(32).position(|w| *w == wide_note_key().1).unwrap();
+    let mut other = head.clone();
+    other[at_wide] ^= 1;
+    let (run, _) = c.read(&other, &items).unwrap();
+    assert_eq!(c.certify(run, ann_stage), Err(Some(1253)));
+
+    let had = c.lamports(&BOB);
+    let mut paid = 0;
+    for (out, stage, what) in [(&ann, ann_stage, "of depth 20"), (&ben, ben_stage, "of depth 12")] {
+        let (run, units) = c.read(&begun(out), &s.escape_items(out).unwrap()).unwrap();
+        println!("a note {what}: {units:?} units, the receipt {} units", c.certify(run, stage).unwrap());
+        c.escape(run, &out.item.id(), &BOB).unwrap();
+        paid += out.amount;
+        assert_eq!(c.lamports(&BOB), had + paid, "{what}");
+        assert_eq!(c.escape(run, &out.item.id(), &BOB), Err(Some(22)), "{what}, once");
+        c.close(run).unwrap();
+    }
+    // The nullifier is one for both depths: the note that left at depth 20 does not leave again at depth 12.
+    let again = s.escape_note(&notes[0], &BOB, 1, [9; 32]).unwrap();
+    assert_eq!(again.item.id(), ann.item.id());
+    let stage = c.check(note_vk, note_key(), &again.proof);
+    let (run, _) = c.read(&begun(&again), &items).unwrap();
+    c.certify(run, stage).unwrap();
+    assert_eq!(c.escape(run, &again.item.id(), &BOB), Err(Some(22)));
 }
 
 // --- The vault that checks spends itself (`dsig_solana_wire::note_out`) ---

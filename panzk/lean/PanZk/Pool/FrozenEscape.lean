@@ -23,7 +23,7 @@ namespace PanZk.Pool.FrozenEscape
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Pool.PoolSpend (poolDomain SpongeQuery TraceCollision TraceCollision.pair pathRoot)
-open PanZk.Pool.Pool5Spend (pk5Tag own5Tag note5Tag nf5Tag pkPrf5 ownerRoot5 note5Commit note5Words note5Nullifier ValidInput5 QuadMemberAt four_pow_eq_two_pow pool5Depth)
+open PanZk.Pool.Pool5Spend (pk5Tag own5Tag note5Tag nf5Tag pkPrf5 ownerRoot5 note5Commit note5Words note5Nullifier ValidInput5 QuadMemberAt four_pow_eq_two_pow pool5Depth pool5MaxDepth)
 open PanZk.Pool.CoReceiptFill (turboShake1Block32_eq_hash32Lo quadMerkleStepW quadMerkleStepW_pubIoRev quadMerkleClimbW_sound selectMaskVec selectMaskVec_sound)
 open PanZk.Pool.SwapClear (Word none4)
 open PanZk.Pool.NoteLedger (Input)
@@ -368,20 +368,22 @@ theorem keeper_has_no_key {m : Market} {c : Clear} {binding : List Word} {goods 
 
 /-! ## The circuits that are proved -/
 
-/-- The two circuits without the words that are linear in others. -/
-def noteKey : Option (SlabCircuit × Array Nat) := elimKey (noteCircuit pool5Depth)
+/-- The circuits without the words that are linear in others. A note has one for each depth that the notes' tree has: until it is full, and after it grew. -/
+def noteKeyAt (d : Nat) : Option (SlabCircuit × Array Nat) := elimKey (noteCircuit d)
+def noteKey : Option (SlabCircuit × Array Nat) := noteKeyAt pool5Depth
+def wideNoteKey : Option (SlabCircuit × Array Nat) := noteKeyAt pool5MaxDepth
 def legKey : Option (SlabCircuit × Array Nat) := elimKey legCircuit
 
 theorem key_sound {c key : SlabCircuit} {kept : Array Nat} (h : elimKey c = some (key, kept)) {pubIo : List Word} {w : Nat → Word} (sat : key.Sat pubIo w) :
     ∃ v, c.Sat pubIo v :=
   ⟨_, (Dsig.Compiler.SlabLinElim.elimCompact_sound (elimKey_spec h) pubIo w ⟨sat, by simp⟩).1⟩
 
-theorem noteKey_sound {key : SlabCircuit} {kept : Array Nat} (h : noteKey = some (key, kept)) {root scope nf asset binding : List Word} {amount : Word}
+theorem noteKeyAt_sound {d : Nat} (hd : 2 * d < 64) {key : SlabCircuit} {kept : Array Nat} (h : noteKeyAt d = some (key, kept)) {root scope nf asset binding : List Word} {amount : Word}
     (hr : root.length = 4) (hs : scope.length = 4) (hn : nf.length = 4) (ha : asset.length = 4) {w : Nat → Word}
     (sat : key.Sat (notePublics root scope nf asset amount binding) w) :
-    ∃ x : Input pool5Depth scope, x.anchor = root ∧ x.nf = nf ∧ x.asset = asset ∧ x.value = amount ∧ x.opened.isDummy = false :=
+    ∃ x : Input d scope, x.anchor = root ∧ x.nf = nf ∧ x.asset = asset ∧ x.value = amount ∧ x.opened.isDummy = false :=
   let ⟨_, v⟩ := key_sound h sat
-  noteCircuit_sound (by decide) hr hs hn ha v
+  noteCircuit_sound hd hr hs hn ha v
 
 theorem legKey_sound {key : SlabCircuit} {kept : Array Nat} (h : legKey = some (key, kept)) {m : Market} {c : Clear} {binding : List Word} {goods : Bool}
     {amount : Word} (hm : m.Shaped) {o : Order} (ho : o.Shaped) {w : Nat → Word} (sat : key.Sat (legPublics m c (o.note m) goods amount binding) w) :
@@ -398,5 +400,5 @@ end PanZk.Pool.FrozenEscape
   PanZk.Pool.FrozenEscape.legCircuit_sound
   PanZk.Pool.FrozenEscape.leg_is_the_fill
   PanZk.Pool.FrozenEscape.keeper_has_no_key
-  PanZk.Pool.FrozenEscape.noteKey_sound
+  PanZk.Pool.FrozenEscape.noteKeyAt_sound
   PanZk.Pool.FrozenEscape.legKey_sound

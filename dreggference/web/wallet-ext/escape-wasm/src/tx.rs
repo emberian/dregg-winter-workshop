@@ -19,7 +19,7 @@ use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::notes::{note_key, pins_bytes};
+use crate::notes::{direct_key, note_key_at, note_key_of, pins_bytes};
 
 #[path = "cross_token.rs"]
 pub mod cross_token;
@@ -493,6 +493,9 @@ pub struct CostInput {
     pub missing_atas: u64,
     #[serde(default)]
     pub needs_note_vk_seal: bool,
+    /// The notes are of a tree of depth 20.
+    #[serde(default)]
+    pub grown: bool,
     #[serde(default)]
     pub rent_per_byte: u64,
     /// Optional actual proof byte sizes when notes have already been proved.
@@ -567,7 +570,7 @@ pub fn estimate_cost(c: &CostInput) -> CostEstimate {
 
     // A direct verifier allocates its entire scratch tail when it takes
     // rent. Use the same key, layout and wire calculation as OP_INIT_STAGE.
-    let vk = if c.direct { crate::notes::direct_key().0 } else { note_key().0.as_slice() };
+    let vk = if c.direct { direct_key().0 } else { note_key_at(c.grown).0.as_slice() };
     let tail = if c.direct && !proof_sizes.is_empty() {
         dsig_solana_wire::wprg::VkView::from_frozen(vk).map(|v| wire::slab_tail_len(&v, shape.tier, 0))
     } else {
@@ -682,14 +685,14 @@ pub struct VkStatus {
 
 /// Inspect raw on-chain `WprgVk` bytes using `dsig_solana_wire::wire` offsets (zero magic offsets in JS).
 pub fn inspect_vk(data: &[u8]) -> VkStatus {
-    inspect_key(data, &note_key().1)
+    inspect_key(data, |d| note_key_of(d).is_some())
 }
 
 pub fn inspect_direct_vk(data: &[u8]) -> VkStatus {
-    inspect_key(data, &crate::notes::direct_key().1)
+    inspect_key(data, |d| *d == direct_key().1)
 }
 
-fn inspect_key(data: &[u8], vk_digest: &Address) -> VkStatus {
+fn inspect_key(data: &[u8], ours: impl Fn(&Address) -> bool) -> VkStatus {
     if data.is_empty() {
         return VkStatus { exists: false, valid: false, frozen: false, written: 0, total_len: 0 };
     }
@@ -697,7 +700,7 @@ fn inspect_key(data: &[u8], vk_digest: &Address) -> VkStatus {
         return VkStatus { exists: true, valid: false, frozen: false, written: 0, total_len: 0 };
     }
     // The program writes the digest when it seals the key. Until then the account is known by its address, which is made of the digest.
-    let valid = data[wire::VK_PHASE] == wire::PHASE_WRITING || &data[wire::VK_DIGEST..wire::VK_PHASE] == vk_digest;
+    let valid = data[wire::VK_PHASE] == wire::PHASE_WRITING || data[wire::VK_DIGEST..wire::VK_PHASE].try_into().is_ok_and(|d| ours(&d));
     let frozen = valid && data[wire::VK_PHASE] == wire::PHASE_FROZEN;
     let total_len = u32::from_le_bytes(data[wire::VK_TOTAL_LEN..wire::VK_TOTAL_LEN + 4].try_into().unwrap());
     let written = u32::from_le_bytes(data[wire::VK_WRITTEN..wire::VK_WRITTEN + 4].try_into().unwrap());
@@ -732,9 +735,9 @@ pub fn note_pdas(inp: &NotePdasInput) -> Result<NotePdasOutput, String> {
     let exit_prog = decode_hex_exact::<32>("exitVerifier", &inp.exit_verifier_hex)?;
     let payer = decode_hex_exact::<32>("payer", &inp.payer_hex)?;
     let nullifier_id = decode_hex_exact::<32>("note.nullifier", &inp.note.nullifier_hex)?;
-    let (_, vk_digest) = note_key();
-    let own_vk = find_program_address(&[wire::VK_SEED, &payer, vk_digest], &exit_prog).0;
     let proof_slab = inp.note.proof.to_slab()?;
+    let (_, vk_digest) = note_key_of(&proof_slab.vk_digest).ok_or("a proof under another key")?;
+    let own_vk = find_program_address(&[wire::VK_SEED, &payer, vk_digest], &exit_prog).0;
     let proof_salt = HostKeccak256.keccak256(&proof_slab.proof_bytes);
     let stage = find_program_address(&[wire::STAGE_SEED, &payer, &proof_salt], &exit_prog).0;
     let run = find_program_address(&[RUN_SEED, &payer, &inp.salt.to_le_bytes()], &escape_prog).0;
@@ -1276,13 +1279,13 @@ pub fn plan_note_step(inp: &PlanNoteStepInput) -> Result<NoteStepOutput, String>
         None => TOKEN_PROGRAM,
     };
 
-    let (vk_payload, vk_digest) = note_key();
+    let proof = inp.note.proof.to_slab()?;
+    let (vk_payload, vk_digest) = note_key_of(&proof.vk_digest).ok_or("a proof under another key")?;
     let own_vk = find_program_address(&[wire::VK_SEED, &payer, vk_digest], &exit_prog).0;
     let active_vk = match &inp.sealed_vk_hex {
         Some(h) if !h.is_empty() => decode_hex_exact::<32>("sealedVk", h)?,
         _ => own_vk,
     };
-    let proof = inp.note.proof.to_slab()?;
     let proof_salt = HostKeccak256.keccak256(&proof.proof_bytes);
     let stage = find_program_address(&[wire::STAGE_SEED, &payer, &proof_salt], &exit_prog).0;
     let salt_bytes = inp.salt.to_le_bytes();
@@ -1502,7 +1505,7 @@ fn seal_step(inp: &PlanNoteStepInput, own_vk: Address, vk_payload: &[u8], vk_dig
     let vk_data = decode_hex_vec("vkData", &inp.vk_data_hex)?;
     // Phase 1: Seal escape_note VK on exit_verifier if not already sealed by authority/payer.
     // Resumes half-written VK accounts cleanly by uploading only missing chunks before OP_FREEZE_VK.
-    let vk_status = inspect_key(&vk_data, vk_digest);
+    let vk_status = inspect_key(&vk_data, |d| d == vk_digest);
     let vk_frozen = inp.sealed_vk_hex.as_ref().is_some_and(|h| !h.is_empty()) || vk_status.frozen;
     if !vk_frozen {
         let mut txs = Vec::new();

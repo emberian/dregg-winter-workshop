@@ -22,7 +22,7 @@ namespace PanZk.Zkvm.FrozenPartition
 open PanZk.Zkvm.SolanaSquared.PartitionMarket
 open PanZk.Zkvm.SolanaSquared.MarketRule (Seen)
 open PanZk.Pool.NoteLedger (Notes Input Asked Good Break input_unspent)
-open PanZk.Pool.FrozenEscape (notePublics noteKey noteKey_sound)
+open PanZk.Pool.FrozenEscape (notePublics noteKey noteKeyAt_sound)
 open PanZk.Pool.Pool5Spend (pool5Depth note5Nullifier note5Commit ownerRoot5 pkPrf5)
 open Dsig.Compiler.SlabCircuit
 open PanZk.Bushel.PqSmartWallet (le Bytes)
@@ -65,7 +65,7 @@ theorem from_key {key : SlabCircuit} {kept : Array Nat} (emitted : noteKey = som
     (hn : nf.length = 4) (inside : leg.toNat < M.K) (known : root ∈ anchors) (fresh : nf ∉ spent)
     {w : Nat → BitVec 64} (sat : key.Sat (notePublics root scope nf (legAsset scope leg) units binding) w) :
     ∃ x : Share pool5Depth scope anchors spent M, x.input.nf = nf ∧ x.note = ⟨leg.toNat, units.toNat⟩ := by
-  obtain ⟨x, a, n, asset, v, real⟩ := noteKey_sound emitted hr hs hn rfl sat
+  obtain ⟨x, a, n, asset, v, real⟩ := noteKeyAt_sound (by decide) emitted hr hs hn rfl sat
   refine ⟨⟨x, leg, inside, asset, real, by rw [a]; exact known, by rw [n]; exact fresh⟩, n, ?_⟩
   simp only [Share.note, v]
 

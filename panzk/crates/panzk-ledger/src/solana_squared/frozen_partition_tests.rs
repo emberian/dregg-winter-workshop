@@ -50,7 +50,7 @@ fn partition_note_trace_and_recovery() {
             let (path, root) = restored.opening(&o.note.commitment()).unwrap();
             let scope = restored.scope();
             let bind = hash32(b"solana-squared.frozen-claim/v1", &[&scope, &[8; 32], &state, &BOB, &amount.to_le_bytes()]);
-            let (public, trace) = note_trace(o, i as u32, &path, &root, &scope, &nf, &bind);
+            let (public, trace) = note_trace(o, i as u64, &path, &root, &scope, &nf, &bind);
             let checked = circuit(&NOTE);
             let w = kept(&NOTE, &trace);
             assert!(checked.lean_check(&public, &w));
@@ -99,9 +99,9 @@ fn partition_holders_leave_once() {
             };
             let certify = |c: &mut Chain, run, stage| c.send(PROGRAM,
                 vec![signer(me), rw(run), ro(VERIFIER), rw(stage), ro(c.vault), ro(Address::default()), rw(share), rw(count)], &[CERTIFY]);
-            assert_eq!(begin(&mut c, &x, Some(250)), Err(Some(1368)), "another payout");
+            assert_eq!(begin(&mut c, &x, Some(282)), Err(Some(1368)), "another payout");
             assert!(begin(&mut c, &x, Some(42)).is_err(), "another settled root");
-            for (at, code) in [(218, 1254), (10, 1350)] {
+            for (at, code) in [(250, 1254), (10, 1350)] {
                 let other = begin(&mut c, &x, Some(at)).unwrap();
                 assert_eq!(certify(&mut c, other, stage), Err(Some(code)));
                 c.close(other).unwrap();

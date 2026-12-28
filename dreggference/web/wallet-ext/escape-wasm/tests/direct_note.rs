@@ -53,7 +53,7 @@ fn direct_note_proof_opens_both_nullifiers_and_pays_only_the_named_recipient() {
         job.extend(item);
     }
     job.extend_from_slice(&1u32.to_le_bytes());
-    job.extend([&sk[..], &guard, &note.owner_root, &note.asset_id, &note.amount.to_le_bytes(), &note.salt, &0u32.to_le_bytes()].concat());
+    job.extend([&sk[..], &guard, &note.owner_root, &note.asset_id, &note.amount.to_le_bytes(), &note.salt, &0u64.to_le_bytes()].concat());
     let approved = job.len();
     job.extend([&nf[..], &[0; 32], &[0], &0u32.to_le_bytes(), &[POOL5_QUAD_DEPTH as u8]].concat());
     for step in tree.opening(0).unwrap().0 {
@@ -139,4 +139,67 @@ fn direct_note_proof_opens_both_nullifiers_and_pays_only_the_named_recipient() {
     let pins = notes::pins_bytes(&bytes(&inst), &verifier, 1);
     let head = [&[1][..], &vault, &state[..32], &3u64.to_le_bytes(), &pins, &to, &note.amount.to_le_bytes(), &nf, &root, &[0]].concat();
     assert_eq!(receipt.head_hex, hex::encode(head));
+}
+
+/// A note of an account whose tree grew to depth 20 leaves by the same job with a longer path, and its proof is under the key for that depth. The planner takes the key from the proof, and what it
+/// uploads for a wide proof is the wide key. A path of a length that no circuit reads makes no proof.
+#[test]
+fn a_note_of_a_grown_tree_is_proved_under_the_wide_key() {
+    use dreggference_wire::pool5::{POOL5_QUAD_MAX_DEPTH, POOL5_QUAD_ZERO_HASHES};
+    use dreggference_wire::pool_spend::{QuadStep, quad_path_root};
+    let (vault, to, verifier) = ([8u8; 32], [7u8; 32], [5u8; 32]);
+    let (inst, account) = ([1, 2, 3, 4], [9, 1, 1, 1]);
+    let scope = scope(&inst, &account);
+    let (sk, guard) = ([0x51; 32], [0x52; 32]);
+    let note = DrgPool5Note::standard([0; 32], 900, owner_of(&sk, &guard), [9; 24]);
+    let cm = note.commitment();
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    tree.insert(cm).unwrap();
+    let mut path = tree.opening(0).unwrap().0;
+    path.extend((POOL5_QUAD_DEPTH..POOL5_QUAD_MAX_DEPTH).map(|l| QuadStep { position: 0, siblings: [POOL5_QUAD_ZERO_HASHES[l]; 3] }));
+    let key = ShieldedKey { asset: 7, pool: [4; 50], slack: [4096; 2], floor: 1_000, epoch_slots: 2, out: Some(WayOut::by(verifier, 1)) };
+    let growing = digest50(b"solana-squared.shielded-notes/v1", &[&1u32.to_le_bytes(), &cm]);
+    let job = |depth: usize, magic: &[u8; 8]| {
+        let root = quad_path_root(&cm, &path[..depth]);
+        let commitment = digest50(b"solana-squared.shielded/v3", &[&growing, &root, &GlobalVerifier::new().commitment()]);
+        let rec = [account, dg(&key.digest()[..32]), [5, 3, 0, 0], ZERO, dg(&commitment[..32]), [1, note.amount, 0, 0]];
+        let accounts = lone(digit(&place(&account), 0), chain_from(ZERO, &rec));
+        let a = chain_from(ZERO, &[accounts, [7; 4], [2, 3, 0, 0]]);
+        let state = wide(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]]));
+        let blocks = [[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], EMPTY.as_flattened()].concat();
+        let opening = blocks.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let history = serde_json::json!({"epoch":0, "leaves":[hex::encode(cm)], "anchors":[hex::encode(root)], "spent":[]});
+        let mut b = [&magic[..], &bytes(&inst), &vault, &state[..32], &3u64.to_le_bytes(), &to, &verifier, &[1], &bytes(&account), &scope, &root, &[17; 32]].concat();
+        for item in [key.parts(CIRCUITS.each_ref()).concat(), opening, history.to_string().into_bytes()] {
+            b.extend_from_slice(&(item.len() as u32).to_le_bytes());
+            b.extend(item);
+        }
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend([&sk[..], &guard, &note.owner_root, &note.asset_id, &note.amount.to_le_bytes(), &note.salt, &0u64.to_le_bytes()].concat());
+        b.extend([&pool5_nullifier(&sk, &cm, 0, &scope)[..], &[0; 32], &[0], &0u32.to_le_bytes(), &[depth as u8]].concat());
+        for step in &path[..depth] {
+            b.push(step.position);
+            b.extend_from_slice(step.siblings.as_flattened());
+        }
+        b
+    };
+    let expected = notes::wide_note_key().1;
+    assert_ne!(expected, notes::note_key().1);
+    // A vault that checks spends itself is of a network whose accounts stay at depth 12.
+    assert!(solana2_escape::prove(&job(POOL5_QUAD_MAX_DEPTH, b"SSQESCD1")).is_err());
+    {
+        let magic = b"SSQESCN1";
+        let [w]: [ProvedNoteEscape; 1] = serde_json::from_slice(&solana2_escape::prove(&job(POOL5_QUAD_MAX_DEPTH, magic)).unwrap()).unwrap();
+        assert_eq!(w.proof.to_slab().unwrap().vk_digest, expected);
+        for depth in [POOL5_QUAD_DEPTH - 1, POOL5_QUAD_DEPTH + 1, POOL5_QUAD_MAX_DEPTH - 1] {
+            assert!(solana2_escape::prove(&job(depth, magic)).is_err(), "a path of {depth}");
+        }
+        // The address of the key that this payer would seal is of the proof's own digest.
+        let request = serde_json::json!({
+            "bridgeHex": hex::encode([3; 32]), "vaultHex": hex::encode(vault), "escapeVerifierHex": hex::encode([3; 32]), "exitVerifierHex": hex::encode(verifier),
+            "notesAccountHex": hex::encode(bytes(&account)), "payerHex": hex::encode([1; 32]), "note": w, "salt": 7,
+        });
+        let own = tx::note_pdas(&serde_json::from_value(request).unwrap()).unwrap().own_vk_pda_hex;
+        assert_eq!(own, hex::encode(tx::find_program_address(&[wire::VK_SEED, &[1; 32], &expected], &verifier).0));
+    }
 }

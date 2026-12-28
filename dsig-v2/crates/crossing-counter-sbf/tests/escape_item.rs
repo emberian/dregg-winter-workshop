@@ -126,7 +126,7 @@ fn frozen_case(c: &FrozenCase) -> (Vec<u8>, [Vec<u8>; 2]) {
     let a = chain_from(ZERO, &[accounts, [7; 4], [2, 3, 0, 0]]);
     let root = bytes(&chain_from(ZERO, &[a, [8; 4], [1, 4, 5, 0]]));
     let record = words(&[[&[[7; 4], [8; 4], [1, 2, 4, 5]][..], &rec].concat().as_flattened(), &[1], EMPTY.as_flattened()].concat());
-    let begun = [&[2u8][..], &[8; 32], &root, &3u64.to_le_bytes(), &[31; 128], &c.tier.to_le_bytes(), &[0xB0; 32], &c.out.to_le_bytes(), &escrow(c.at), &clear, &key, &record].concat();
+    let begun = [&[2u8][..], &[8; 32], &root, &3u64.to_le_bytes(), &[31; 128], &c.tier.to_le_bytes(), &[32; 32], &[0xB0; 32], &c.out.to_le_bytes(), &escrow(c.at), &clear, &key, &record].concat();
     (begun, [state, [&base[..], &(c.at as u64).to_le_bytes(), path.as_flattened()].concat()])
 }
 
@@ -150,9 +150,9 @@ fn no_byte_of_what_is_shown_can_be_another() {
     let mut c = Chain::new();
     let (begun, items) = frozen(9, 5);
     // What the run is told and does not check by single-bit flip is in the statement or name: vault, pins (except tier at 201..209), recipient, and amount (checked by bounds below).
-    let told = |at: usize| (1..33).contains(&at) || (73..201).contains(&at) || (209..249).contains(&at);
+    let told = |at: usize| (1..33).contains(&at) || (73..201).contains(&at) || (209..281).contains(&at);
     let mut seen = std::collections::BTreeSet::new();
-    for at in (0..begun.len()).filter(|a| !told(*a)).step_by(13).chain([33, 65, 201, 202, 208, 249, 281, 282, 313, 314]) {
+    for at in (0..begun.len()).filter(|a| !told(*a)).step_by(13).chain([33, 65, 201, 202, 208, 281, 313, 314, 345, 346]) {
         let mut b = begun.clone();
         b[at] ^= 1;
         seen.insert(c.read(&b, &items).expect_err(&format!("byte {at} of the beginning")).1);

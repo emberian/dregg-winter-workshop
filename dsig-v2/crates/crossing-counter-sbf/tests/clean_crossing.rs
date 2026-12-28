@@ -61,7 +61,7 @@ fn alice() -> Keypair {
 /// What the vault pins of the program of its way out, and its name.
 fn pins() -> [u8; item::PINS] {
     let mut p = [31; item::PINS];
-    p[128..].copy_from_slice(&1u64.to_le_bytes());
+    p[128..136].copy_from_slice(&1u64.to_le_bytes());
     p
 }
 fn escape_key() -> [u8; 32] {

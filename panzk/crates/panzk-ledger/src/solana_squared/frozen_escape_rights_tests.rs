@@ -82,7 +82,7 @@ fn pay_next(chain: &mut (Chain, Pins), l: &Ledger, x: StepExit, due: u64, privat
         accounts.extend(counts.map(rw));
     }
     let data = ask.redeem(&id, proof.as_ref().map(|n| &n.anchor), &data);
-    for off in [10, 42, 218, 250] {
+    for off in [10, 42, 250, 282] {
         let mut changed = data.clone();
         changed[off] ^= 1;
         assert_eq!(c.send(PROGRAM, accounts.clone(), &changed), Err(Some(1630)), "offset {off}");

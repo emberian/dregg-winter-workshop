@@ -100,8 +100,8 @@ fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
             return Ok(key);
         }
     }
-    use panzk_zkvm::solana_squared::frozen_escape::{leg_key, note_key};
-    for (payload, id) in [note_key(), leg_key()] {
+    use panzk_zkvm::solana_squared::frozen_escape::{leg_key, note_key, wide_note_key};
+    for (payload, id) in [note_key(), wide_note_key(), leg_key()] {
         if *id == digest {
             return Ok((payload.as_slice(), digest));
         }

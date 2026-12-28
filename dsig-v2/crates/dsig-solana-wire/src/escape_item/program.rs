@@ -338,7 +338,7 @@ pub fn leg_data(
     vk_path: Option<(u64, &[[u8; 32]; 3])>,
     holder_brought: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(259 + 104 + holder_brought.map_or(0, <[u8]>::len));
+    let mut out = Vec::with_capacity(291 + 104 + holder_brought.map_or(0, <[u8]>::len));
     out.push(PROGRAM_LEG);
     out.extend_from_slice(&salt_sol.to_le_bytes());
     out.extend_from_slice(&salt_tok.to_le_bytes());
@@ -361,15 +361,15 @@ pub fn leg_data(
     out
 }
 
-/// Encode instruction data for [`PROGRAM_RECEIPT`] (`38`): `186` bytes.
+/// Encode instruction data for [`PROGRAM_RECEIPT`] (`38`): `218` bytes.
 #[cfg(feature = "std")]
-pub fn receipt_data(salt: u64, pins: &[u8; PINS], k: &Dg, nonce: u64, is_token: bool) -> [u8; 186] {
-    let mut out = [0u8; 186];
+pub fn receipt_data(salt: u64, pins: &[u8; PINS], k: &Dg, nonce: u64, is_token: bool) -> [u8; 218] {
+    let mut out = [0u8; 218];
     out[0] = PROGRAM_RECEIPT;
     out[1..9].copy_from_slice(&salt.to_le_bytes());
-    out[9..145].copy_from_slice(pins);
-    out[145..177].copy_from_slice(bytes(k));
-    out[177..185].copy_from_slice(&nonce.to_le_bytes());
-    out[185] = u8::from(is_token);
+    out[9..177].copy_from_slice(pins);
+    out[177..209].copy_from_slice(bytes(k));
+    out[209..217].copy_from_slice(&nonce.to_le_bytes());
+    out[217] = u8::from(is_token);
     out
 }

@@ -280,7 +280,7 @@ def note : Stm :=
     zero 32 (lit bZero), put bZero (w8 vk), noteStatement anchor (dat dItem) units,
     copy 32 (lit base) vk, put (base + 32) units, put (base + 40) (at_ balance), put (base + 48) debt,
     hash (nrun + lit nClear) [(lit base, 56)], copy 32 nrun (lit owner) nItem,
-    copy 32 (keyAt 4) (dat dPins) 0 32, copy 32 (keyAt 5) (dat dPins) 0 64,
+    copy 32 (keyAt 4) (dat dPins) 0 32, copy 32 (keyAt 5) (dat dPins) 0 64, copy 32 (keyAt 11) (dat dPins) 0 136,
     copy 32 (keyAt 6) (lit pOut), copy 32 (keyAt 7) (dat dItem), copy 32 (keyAt 9) anchor,
     copy 32 (keyAt 10) (lit commitment), setW 0 port, setW 2 (w8 (dat dPins) 128),
     zero 32 nrun (nw 3), setW 7 (lit pState), .st .b1 nrun nShare 2]

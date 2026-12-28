@@ -455,7 +455,7 @@ theorem open_ok {g0 g g' : GuestMem} {c D l n d : Nat} {A L : Nat → Nat}
     Opened g c A D l := by
   have i0 : input = 17179869184 := rfl
   have sl : slices = 12884902192 := rfl
-  have hdm : dMore = 290 := rfl
+  have hdm : dMore = 322 := rfl
   have hml : moreLen = 33 := rfl
   have hkl : keyLen = 287 := rfl
   have haL : aLen = 80 := rfl

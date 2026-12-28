@@ -1,0 +1,4 @@
+frozen-note-depth20	dreggference-wire	lib	-	quad_promotes_left_and_preserves_old_openings refresh_after_old_checkpoint_leaves_the_pool_ring	light	-	--nocapture
+frozen-note-depth20	panzk-ledger	lib	-	solana_squared::frozen_escape::tests::a_note_of_a_grown_tree_is_one_by_the_lean_check	light	-	--exact --nocapture
+frozen-note-depth20	panzk-ledger	lib	-	solana_squared::frozen_escape::tests::a_note_of_a_grown_tree_leaves_the_frozen_vault_once	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture
+frozen-note-depth20	path:dreggference/web/wallet-ext/escape-wasm	test:direct_note	-	a_note_of_a_grown_tree_is_proved_under_the_wide_key	light	-	--exact

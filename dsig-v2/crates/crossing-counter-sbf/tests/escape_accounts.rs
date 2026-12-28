@@ -65,7 +65,7 @@ fn le(l: &[u64]) -> Vec<u8> { l.iter().flat_map(|w| w.to_le_bytes()).collect() }
 
 fn pins() -> [u8; PINS] {
     let mut p = [31; PINS];
-    p[128..].copy_from_slice(&1u64.to_le_bytes());
+    p[128..136].copy_from_slice(&1u64.to_le_bytes());
     p
 }
 

@@ -268,7 +268,7 @@ impl super::SparsePool5Tree {
         let (path, tip) = self
             .opening_at(old - 1, anchor)
             .ok_or(RefreshError::InvalidOpening)?;
-        let leaf = self.node(0, old - 1);
+        let leaf = self.0.node(0, u64::from(old) - 1);
         verify_boundary(leaf, *old_root, tip, |l, _| path[l])?;
         let mut out = [0; PREFIX_PROOF_BYTES];
         out[..4].copy_from_slice(&old.to_le_bytes());

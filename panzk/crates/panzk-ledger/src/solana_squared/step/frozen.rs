@@ -201,7 +201,7 @@ impl StepExit {
         let (at, path, anchor) = pool.placed_note(&note.note.commitment()).ok_or("no such note in this pool")?;
         let scope = pool.scope();
         let bind = right_binding(vault, &scope, &to, asset, self.quote.units);
-        let (nullifier, proof) = prove_note(note, at, &path, &anchor, &scope, &bind, tier, seed)?;
+        let (nullifier, proof) = prove_note(note, at.into(), &path, &anchor, &scope, &bind, tier, seed)?;
         let blocks = pool.shown_unspent_of(&[nullifier])?;
         Ok(CustodyNote { anchor, nullifier, key: pool.key_shown(), blocks, proof })
     }
@@ -222,6 +222,7 @@ impl StepExit {
                 blob(&mut b, piece)?;
             }
             b.push(n.proof.security_tier);
+            b.extend(n.proof.vk_digest);
             b.extend(n.proof.statements_root);
             blob(&mut b, &n.proof.proof_bytes)?;
         }
@@ -255,7 +256,7 @@ impl CustodyNote {
                 let proof = dsig_solana_wire::prover::ProvedSlab {
                     batch_count: 1,
                     security_tier: r.u8()?,
-                    vk_digest: crate::solana_squared::frozen_escape::note_key().1,
+                    vk_digest: crate::solana_squared::frozen_escape::note_key_of(r.take(32)?).ok_or(Refused::Shape)?.1,
                     statements_root: r.take(32)?.try_into().unwrap(),
                     proof_bytes: field(&mut r)?.to_vec(),
                 };

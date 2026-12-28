@@ -490,10 +490,12 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
     }
     setMintPrograms(mp);
 
+    // From 4^12 notes on the tree is of depth 20, and a proof is under the verifier's key for that depth.
+    const grown = (notesData?.leaves.length ?? 0) >= 4 ** 12;
     const pdaRes = await escapeCall<PdaReply>({
       [direct ? "directPdas" : "receiptPdas"]: {
         ...(direct ? { notesAccountHex, unmade: [primaryParsed, ...linkParsedList]
-          .flatMap(x => x && x.nonce == null ? [x.addressHex] : []) } : {}),
+          .flatMap(x => x && x.nonce == null ? [x.addressHex] : []) } : { grown }),
         vaultHex: n.vault,
         bridgeHex: n.bridge,
         toHex: to,
@@ -618,6 +620,7 @@ export function EscapeDoor(p: { chain: Chain; session: Session }) {
         notesToken: unpaidNotes.filter(x => Boolean(x.mintHex)).length,
         missingAtas: missingAtaSet.size,
         needsNoteVkSeal,
+        grown,
         rentPerByte: 0,
       },
     });

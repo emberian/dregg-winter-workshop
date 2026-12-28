@@ -120,7 +120,7 @@ def pReqBond := pBase + 488   -- 8 B
 /-! ## Shared verification helpers -/
 
 /-- Verify `v` is a Clean v3 vault (`len >= 416`), frozen or past `wind_slots`, and pins
-`bName = Keccak256("SSQESCK1" || pins[136])` under `vault.v3EscapeVkHash`. -/
+`bName = Keccak256("SSQESCK1" || pins[168])` under `vault.v3EscapeVkHash`. -/
 def checkFrozenPinnedVault (v pinsPtr : E) : Stm := .all [
   must 1700 (.mk .ge (w8 v aLen) (lit Clean.vaultV3Len)),
   must 1700 (le (w1 v (aData + Clean.v3Frozen)) 1),
@@ -230,25 +230,25 @@ def emitReceipt (dst saltPtr v proofAcctPtr proofStmtPtr itemIdPtr mintPtr toPtr
 
 /-- Accounts (4 or 5): `0: payer (signer)`, `1: progState PDA`, `2: vault`, `3: System`,
 optional `4: data buffer`.
-Data: `[op=35 (1), inbox (8), pins (136), Crossing.brought(...) ]` where the brought stream is:
+Data: `[op=35 (1), inbox (8), pins (168), Crossing.brought(...) ]` where the brought stream is:
 `[account_opening, names (32), terms (32), asset (8), (if asset != 0: mint (32), decimals (1), reg_opening)]`. -/
 def init_ : Stm :=
   let v := acct 2
   let ps := acct 1
   let dInbox_ := ixd + 1
   let dPins_ := ixd + 9
-  let dStream := ixd + 145
+  let dStream := ixd + 177
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (v + lit aKey, 32), (v + lit (aData + Clean.v3StateRoot), 32), (lit Out.oKey, 32)]
   .all [
     need 1700 [eq (at_ countAt) 4, eq (at_ countAt) 5],
-    must 1700 (lt 145 ixl),
+    must 1700 (lt 177 ixl),
     signer 1700 (acct 0),
     isSystem 1700 (acct 3),
     otherKey 1700 (acct 0) ps,
     checkFrozenPinnedVault v dPins_,
     put (bNone + aLen) 0, put xFrom (lit bNone),
     .unless (eq (at_ countAt) 4) <| put xFrom (acct 4),
-    put xAt dStream, put xLeft (ixl - 145), Crossing.brought,
+    put xAt dStream, put xLeft (ixl - 177), Crossing.brought,
     put xAt (at_ xBytes), put xLeft (at_ xLen),
     copy 32 (lit zState) v 0 (aData + Clean.v3StateRoot),
     put zInbox (w8 dInbox_),
@@ -426,10 +426,10 @@ def verifyLedgerHolderTx (v txSaltPtr kPtr toPtr : E) : Stm :=
   `8: tokReceipt (rw)`, `9: tokCount (rw)`,
   optional `10: holderAuth (signer for mode 1, finished SSQRUN01 Consent run for mode 2)`,
   optional `11: buffer (ro, iff mode ∈ {1, 2})`.
-Data header (`259` bytes):
-  `[0] op=36`, `[1..9] saltSol`, `[9..17] saltTok`, `[17..153] pins (136)`, `[153..185] k (32)`,
-  `[185..217] to (32)`, `[217..225] l1_slot (8)`, `[225..257] tx_salt (32)`,
-  `[257] mode (0|1|2)`, `[258] has_vk_path (0|1)`,
+Data header (`291` bytes):
+  `[0] op=36`, `[1..9] saltSol`, `[9..17] saltTok`, `[17..185] pins (168)`, `[185..217] k (32)`,
+  `[217..249] to (32)`, `[249..257] l1_slot (8)`, `[257..289] tx_salt (32)`,
+  `[289] mode (0|1|2)`, `[290] has_vk_path (0|1)`,
   then optional `[vk_index (8), sib0..2 (96)]` if `has_vk_path == 1`,
   then optional `Crossing.brought([inbox (8), h_opening])` if `mode ∈ {1, 2}`. -/
 def leg_ : Stm :=
@@ -441,17 +441,17 @@ def leg_ : Stm :=
   let dSaltSol := ixd + 1
   let dSaltTok := ixd + 9
   let dPins_ := ixd + 17
-  let dK := ixd + 153
-  let dTo_ := ixd + 185
-  let dSlot := ixd + 217
-  let dTxSalt := ixd + 225
-  let dMode := ixd + 257
-  let dHasPath := ixd + 258
-  let dTail := ixd + 259
+  let dK := ixd + 185
+  let dTo_ := ixd + 217
+  let dSlot := ixd + 249
+  let dTxSalt := ixd + 257
+  let dMode := ixd + 289
+  let dHasPath := ixd + 290
+  let dTail := ixd + 291
   let since : E := w8 v (aData + Clean.v3LastSettleSlot)
   let lvSeeds : List (E × E) := [(lit (nameAt 0), 8), (v + lit aKey, 32), (v + lit (aData + Clean.v3StateRoot), 32), (dK, 32), (lit pNonce, 8)]
   .all [
-    must 1719 (le 259 ixl),
+    must 1719 (le 291 ixl),
     signer 1719 payer,
     isSystem 1719 (acct 4),
     otherKey 1719 payer ps,
@@ -471,7 +471,7 @@ def leg_ : Stm :=
       same 1726 32 ps payer psLockPayer aKey,
     put pBond (w8 ps psLockBond),
     -- Parse optional `vkPath` from tail.
-    put xAt dTail, put xLeft (ixl - 259),
+    put xAt dTail, put xLeft (ixl - 291),
     .unless (eq (at_ pHasPath) 0) <| .all [
       Crossing.next 1724 pPtr 104,
       put pVkIdx (w8 (at_ pPtr)),
@@ -564,21 +564,21 @@ def leg_ : Stm :=
 
 /-- Accounts (5): `0: payer (signer, rw)`, `1: legVoucher PDA (ro)`, `2: receipt PDA (rw)`,
 `3: vault (ro)`, `4: System (ro)`.
-Data (`186` bytes): `[0] op=38`, `[1..9] salt`, `[9..145] pins (136)`, `[145..177] k (32)`,
-`[177..185] nonce (8)`, `[185] is_token (0|1)`. -/
+Data (`218` bytes): `[0] op=38`, `[1..9] salt`, `[9..177] pins (168)`, `[177..209] k (32)`,
+`[209..217] nonce (8)`, `[217] is_token (0|1)`. -/
 def receipt_ : Stm :=
   let lv := acct 1
   let dst := acct 2
   let v := acct 3
   let dSalt := ixd + 1
   let dPins_ := ixd + 9
-  let dK := ixd + 145
-  let dNonce := ixd + 177
-  let dIsTok := ixd + 185
+  let dK := ixd + 177
+  let dNonce := ixd + 209
+  let dIsTok := ixd + 217
   let lvSeeds : List (E × E) := [(lit (nameAt 0), 8), (v + lit aKey, 32), (v + lit (aData + Clean.v3StateRoot), 32), (dK, 32), (dNonce, 8)]
   .all [
     must 1745 (eq (at_ countAt) 5),
-    must 1745 (eq ixl 186),
+    must 1745 (eq ixl 218),
     signer 1745 (acct 0),
     isSystem 1745 (acct 4),
     checkFrozenPinnedVault v dPins_,

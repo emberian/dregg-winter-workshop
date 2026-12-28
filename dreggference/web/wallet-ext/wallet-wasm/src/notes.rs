@@ -400,7 +400,7 @@ impl NoteKeys {
             buf.extend_from_slice(&o.note.asset_id);
             buf.extend_from_slice(&o.note.amount.to_le_bytes());
             buf.extend_from_slice(&o.note.salt);
-            buf.extend_from_slice(&at.to_le_bytes());
+            buf.extend_from_slice(&u64::from(at).to_le_bytes());
             buf.extend_from_slice(&nf);
             buf.extend_from_slice(&mint);
             buf.push(decimals);

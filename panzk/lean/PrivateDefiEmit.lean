@@ -20,7 +20,8 @@ import PanZk.Zkvm.SolanaSquaredFold
 `private-defi-emit self-settle OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfKey` and `selfCircuit`.
 `private-defi-emit self-settle-words OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfWordKey` and `SlabMulWords.expand selfCircuit`,
 which has no multiplication rows.
-`private-defi-emit escape-note OUT.slbc OUT.kept`, `escape-leg OUT.slbc OUT.kept`: what leaves a frozen vault, the same of `PanZk.Pool.FrozenEscape.noteKey` and `legKey`.
+`private-defi-emit escape-note OUT.slbc OUT.kept`, `escape-note-wide OUT.slbc OUT.kept`, `escape-leg OUT.slbc OUT.kept`: what leaves a frozen vault, the same of
+`PanZk.Pool.FrozenEscape.noteKey`, `wideNoteKey` and `legKey`.
 `private-defi-emit flow-order-admit-compact OUT.slbc OUT.kept`: the packed SLBC4 template
 and offsets of the verifier's weights (u32 LE) of `FlowOrderAdmission.Compact`.
 `private-defi-emit dispatch DIR`: `PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit` and `sumCircuit` of each of `planShapes` and `sumShapes`,
@@ -132,6 +133,10 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.FrozenEscape.noteKey | throw (IO.userError "the linear words of a note's way out do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit "escape-note" out key
+  | ["escape-note-wide", out, words] =>
+    let some (key, kept) := PanZk.Pool.FrozenEscape.wideNoteKey | throw (IO.userError "the linear words of a note's way out of a grown tree do not eliminate")
+    IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
+    emit "escape-note-wide" out key
   | ["escape-leg", out, words] =>
     let some (key, kept) := PanZk.Pool.FrozenEscape.legKey | throw (IO.userError "the linear words of a leg's way out do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)

@@ -82,8 +82,9 @@ pub fn buffered(size: u32) -> Vec<u8> {
     [&[1][..], &BUFFER_HEADER.to_le_bytes(), &size.to_le_bytes()].concat()
 }
 
-/// Bytes of what a vault pins, as the program is shown them.
-pub const PINS: usize = 136;
+/// Bytes of what a vault pins, as the program is shown them: the ledger's instance, the verifier program, the digests of the circuits of a note and of a leg, the least tier in eight bytes, and the digest of
+/// a note's circuit for a tree that grew to depth 20.
+pub const PINS: usize = 168;
 
 /// The id under which the account at `key` leaves, whatever its kind: made or not, it is one account. One that came down has the digest of its record for an id ([`crate::crossing::marked`]).
 pub fn account_id(h: &impl Keccak256Oracle, key: &Dg) -> Digest {
