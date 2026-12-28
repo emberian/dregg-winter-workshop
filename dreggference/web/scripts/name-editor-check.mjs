@@ -3,6 +3,8 @@
 // session counts private lookups independently of the signed lease checks
 // exercised with a wallet in wallet-ext/tests/ledger.test.mjs.
 import test from "node:test";
+import assert from "node:assert/strict";
+import { paidName } from "./kept-settlement.mjs";
 import { createServer } from "vite";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
@@ -245,6 +247,27 @@ test("name management reads only on demand, checks again before signing and refr
     check("leaving the page cancels a pending read", checked.length === 3 && starts.length === 1);
     return passed;
   });
+  // A read can have finished in a different outcome while the original
+  // button is back at idle. The lease must be visible for this handle.
+  await page.setContent(`<section aria-label="Your name">
+    <ul class="activity"><li><strong>@post</strong><p>Lease payment of 0.001 SOL in batch 15.</p></li></ul>
+    <p id="checked" class="outcome" data-is="done">Registered @post.</p>
+    <div class="go"><button>Register a name</button><p class="outcome" data-is="idle"></p></div>
+  </section>`);
+  const read = (handle = "post", price = "0.001 SOL") =>
+    page.getByRole("region", { name: "Your name" }).evaluate(paidName, { handle, price });
+  assert.equal(await read(), "15");
+  assert.equal(await read("other"), undefined);
+  await assert.rejects(read("post", "0.002 SOL"), /Unexpected lease payment/);
+  await page.locator("strong").evaluate(el => { el.innerText = "@post2"; });
+  assert.equal(await read(), undefined);
+  await page.locator("strong").evaluate(el => { el.innerText = "@post"; });
+  await page.locator("#checked").evaluate(el => { el.hidden = true; });
+  assert.equal(await read(), undefined);
+  await page.locator("#checked").evaluate(el => { el.hidden = false; el.dataset.is = "unconfirmed"; });
+  assert.equal(await read(), undefined);
+  await page.locator("#checked").evaluate(el => { el.dataset.is = "failed"; el.innerText = "Lease failed"; });
+  await assert.rejects(read(), /Lease failed/);
   if (errors.length) throw errors[0];
   for (const label of passed) t.diagnostic(label);
 });

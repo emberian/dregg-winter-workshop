@@ -153,3 +153,28 @@ test("only the local directory proof receives more time after the change", () =>
   assert.equal(proofBudget(node, "credentials", 300, env), 300);
   assert.equal(proofBudget(node + "/other", "directoryV2", 300, env), 300);
 });
+
+test("a recovered lease also needs the proof of its own batch if the directory advanced", async t => {
+  const seen = [];
+  let advanced = false, missing = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url === "/manifest") return Response.json({ ok: { execution } });
+    if (url === "/names") return Response.json({ ok: advanced ? after : {
+      ...before, account: { key_hex: key, commitment_hex: room, seq: "4" },
+    } });
+    if (url === "/state") return Response.json({ ok: { venueProofs: [{ venue: "directoryV2", address: key, proofMode: "l1_proof" }] } });
+    if (url === "/status") return Response.json({ ok: { settled_by: "proof", l1_seq: 8 } });
+    const seq = Number(url.split("/").at(-1));
+    seen.push(seq);
+    return Response.json({ ok: { seq, settled: { first: seq, seq, by: "proof", proof_bytes: 77,
+      key_digest: missing && seq === 5 ? key : root } } });
+  });
+  const settled = await watchChange("", "directoryV2", 5000);
+  advanced = true;
+  await assert.rejects(settled(4n), /outside/);
+  await assert.rejects(settled(8n), /outside/);
+  await settled(5n);
+  assert.deepEqual(seen, [7, 5]);
+  missing = true;
+  await assert.rejects(settled(5n), /unexpected settlement key/);
+});

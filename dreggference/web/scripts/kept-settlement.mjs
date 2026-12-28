@@ -52,6 +52,27 @@ export function proofBudget(url, venue, remaining, env = process.env) {
   return Math.max(remaining, 1_200_000);
 }
 
+// This runs in the page against a single snapshot of the owner panel.
+// The signed request can complete in its own outcome or in the separate
+// readback after a pending reply. Require both the name and its paid row.
+export function paidName(panel, { handle, price }) {
+  const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+  const outcomes = [...panel.querySelectorAll(".outcome")].filter(visible);
+  const failure = outcomes.find(e => e.dataset.is === "failed" && e.innerText.trim());
+  if (failure) throw Error(failure.innerText);
+  if (!outcomes.some(e => e.dataset.is === "done" && e.innerText.trim() === "Registered @" + handle + ".")) return;
+  const rows = [...panel.querySelectorAll("ul.activity li")].filter(li => {
+    const who = li.querySelector("strong");
+    return who && visible(who) && who.innerText.trim() === "@" + handle;
+  });
+  if (rows.length > 1) throw Error("More than one paid name row for the same handle");
+  const text = rows[0]?.querySelector("p");
+  if (!text || !visible(text)) return;
+  const match = /^Lease payment of (.+) in batch (0|[1-9][0-9]*)\.$/.exec(text.innerText.trim());
+  if (!match || match[1] !== price) throw Error("Unexpected lease payment: " + text.innerText);
+  return match[2];
+}
+
 // Take the first snapshot immediately before a successful action. The
 // script checks its specific effect (piece, vote, etc.) in the page.
 export async function watchChange(url, venue, timeout = 300_000) {
@@ -62,7 +83,7 @@ export async function watchChange(url, venue, timeout = 300_000) {
     return { key_hex: account, account: await getJson(url + "/light/account/" + account) };
   };
   const [before, manifest] = await Promise.all([look(), getJson(url + "/manifest")]);
-  return async () => {
+  return async (paidBatch = undefined) => {
     const end = Date.now() + timeout;
     const openingEnd = ["studio", "studioMove", "directoryV2", "credentials"].includes(venue) ? end : Math.min(end, Date.now() + 15_000);
     let after = await look();
@@ -71,6 +92,11 @@ export async function watchChange(url, venue, timeout = 300_000) {
       after = await look();
     }
     const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
+    if (paidBatch !== undefined) {
+      assert.equal(venue, "directoryV2");
+      assert.ok(typeof paidBatch === "bigint" && paidBatch > BigInt(before.account?.seq ?? -1) && paidBatch <= seq,
+        "lease payment outside the observed directory update");
+    }
     const started = Date.now();
     const budget = proofBudget(url, venue, end - started);
     assert.ok(budget > 0, "the account change missed its deadline");
@@ -78,6 +104,11 @@ export async function watchChange(url, venue, timeout = 300_000) {
     if (timed) console.log(venue, "waiting for proof settlement of batch", String(seq));
     try {
       await waitForProof(url, seq, manifest.execution, budget);
+      if (paidBatch !== undefined && paidBatch !== seq) {
+        const left = budget - (Date.now() - started);
+        assert.ok(left > 0, "no time left to verify the lease batch");
+        await waitForProof(url, paidBatch, manifest.execution, left);
+      }
     } finally {
       if (timed) console.log(venue, "proof wait for batch", String(seq), Date.now() - started, "ms");
     }

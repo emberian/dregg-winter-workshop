@@ -14,7 +14,7 @@ import { observeClaim } from "./credential-credit.mjs";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
 import { agentProof } from "../src/lib/agent_proof.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { waitForProof, watchChange } from "./kept-settlement.mjs";
+import { paidName, waitForProof, watchChange } from "./kept-settlement.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { preview } from "vite";
@@ -525,15 +525,20 @@ async function takesName(v, name) {
   assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
   const settled = await watchChange(NODE, "directoryV2", T);
   await until("the page can register @" + name, () => register.isEnabled());
-  const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
-  await register.click();
-  const result = await until(`${v.who}: Register @${name}`, async () => {
-    const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
-    if (["done", "failed"].includes(now.is)) return now;
-    if (!now.here) throw new Error(`${v.who}: Register @${name}: the page dropped the form before it said what came of it`);
-  });
-  assert.equal(result.is, "done", `${v.who}: Register @${name}: ${result.text}`);
-  return settled;
+  const price = sol(BigInt(names.v2.lease.lamports));
+  const panel = v.panel("Your name");
+  let posts = 0;
+  const posted = r => { if (r.method() === "POST" && new URL(r.url()).pathname.endsWith("/names/v2/submit")) posts++; };
+  v.page.on("request", posted);
+  try {
+    await register.click();
+    const seq = await until(v.who + ": paid lease for @" + name, async () => {
+      await v.noFailure();
+      if (await panel.isVisible()) return panel.evaluate(paidName, { handle: name, price });
+    });
+    assert.equal(posts, 1, "the checked lease must come from one registration request");
+    return () => settled(BigInt(seq));
+  } finally { v.page.off("request", posted); }
 }
 
 row("name: a name is taken, and somebody with no wallet finds its account by it", async (t, visitor) => {
