@@ -1,1 +1,3 @@
 shared-book-recovery	solana-squared-node	test:all_protocol_journeys	-	shared_book::partial_bid_invalidates_an_unexpired_collection	light	-	--exact --nocapture
+shared-book-recovery	solana-squared-node	test:all_protocol_journeys	-	shared_book::localnet::independent_makers_recover_after_a_public_sweep	heavy	GATE_GB=36	--exact --nocapture --test-threads=1
+shared-book-recovery	solana-squared-node	test:all_protocol_journeys	-	shared_book::localnet::restarted_wallet_signs_the_updated_receipt	light	-	--exact --nocapture

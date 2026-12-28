@@ -77,3 +77,6 @@ fn partial_bid_invalidates_an_unexpired_collection() {
     assert!(!sig_ok(&maker.vk(), 2, &digest(&now), &sig));
     assert!(shared::preview(&now.after, &key, cancel).is_err());
 }
+
+#[path = "shared_book_localnet.rs"]
+mod localnet;
