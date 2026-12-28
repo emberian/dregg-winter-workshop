@@ -574,6 +574,25 @@ pub(crate) struct GenesisFlow {
     pub seating: crate::slots::Seating,
 }
 
+/// The account key in a root-checked genesis snapshot. A wallet request
+/// should not rebuild the whole ledger or load the proving descriptors.
+/// Keep one public registration, indexed by both snapshot and address.
+fn genesis_note_vk(snapshot: &str, address: Root) -> Option<[u8; 50]> {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(blake3::Hash, Root, [u8; 50])>> = Mutex::new(None);
+    let snapshot = snapshot.trim();
+    let id = blake3::hash(snapshot.as_bytes());
+    if let Some((seen, at, vk)) = *LAST.lock().ok()?
+        && seen == id && at == address
+    {
+        return Some(vk);
+    }
+    let ledger = step::Ledger::from_snapshot_bytes(&hex::decode(snapshot).ok()?)?;
+    let vk = ledger.get(&address)?.as_vk()?.vk;
+    *LAST.lock().ok()? = Some((id, address, vk));
+    Some(vk)
+}
+
 impl NetworkManifest {
     /// The programs of a network whose batches L1 settles by a proof: custody, the stake and the calls out are a program each there. The client and the nodes go by this one answer, so that what a
     /// watchtower finds is what the client can show the stake's program.
@@ -1131,8 +1150,12 @@ impl NetworkManifest {
                 (self.program_id().ok()?, None, Some(hex::encode(self.note_ledger_name().ok()?)))
             }
         };
-        // Lightweight pure derivation directly from genesis_pool (no PoolEnv::of / VK loading per /network request).
-        let notes_key_shown = self.genesis_pool.as_ref().and_then(|g| {
+        // The market's quote asset cannot identify a MASP or another
+        // registered program. Only name an exit whose key the ledger used.
+        let note_exit = self.genesis_pool.as_ref().and_then(|g| {
+            use panzk_zkvm::solana_squared::evidence::VkDesc;
+            use step::claims::{key_of, vk_of};
+            let address = key_of(&decode_hex_exact("notes_address_hex", &g.notes_address_hex).ok()?);
             let pool_addr: [u8; 32] = decode_hex_exact("pool_address_hex", &g.pool_address_hex).ok()?;
             let sk = panzk_zkvm::solana_squared::shielded_amm::ShieldedKey {
                 asset: g.usd_asset,
@@ -1140,24 +1163,26 @@ impl NetworkManifest {
                 slack: g.shielded_slack,
                 floor: g.shielded_floor,
                 epoch_slots: g.epoch_slots,
-                out: g.way_out().ok(),
+                out: Some(g.way_out().ok()?),
             };
-            Some(hex::encode(
-                sk.parts(panzk_zkvm::solana_squared::shielded_note::CIRCUITS.each_ref())
-                    .concat(),
-            ))
+            if sk.is_masp() || genesis_note_vk(&self.genesis_ledger_hex, address)? != wide(&vk_of(&VkDesc::Shielded(sk))) {
+                return None;
+            }
+            let parts = sk.parts(panzk_zkvm::solana_squared::shielded_note::CIRCUITS.each_ref());
+            Some((g, hex::encode(parts.concat())))
         });
+        let registered = note_exit.as_ref().map(|(g, _)| *g);
         Some(serde_json::json!({
             "verifier": hex::encode(verifier),
             "circuit": circuit,
             "direct": direct,
             "named": named,
             "authority": self.authority_pubkey_hex,
-            "exitVerifier": self.genesis_pool.as_ref().map(|g| g.exit_verifier_hex.trim().to_ascii_lowercase()),
-            "exitTier": self.genesis_pool.as_ref().map(|g| g.exit_tier),
+            "exitVerifier": registered.map(|g| g.exit_verifier_hex.trim().to_ascii_lowercase()),
+            "exitTier": registered.map(|g| g.exit_tier),
             "notesAccount": self.genesis_pool.as_ref().map(|g| g.notes_address_hex.trim().to_ascii_lowercase()),
-            "poolAsset": self.genesis_pool.as_ref().map(|g| g.usd_asset.to_string()),
-            "notesKeyShown": notes_key_shown,
+            "poolAsset": registered.map(|g| g.usd_asset.to_string()),
+            "notesKeyShown": note_exit.map(|(_, shown)| shown),
             "sealer": (!self.sealer_pubkey_hex.is_empty()).then(|| self.sealer_pubkey_hex.trim().to_ascii_lowercase()),
         }))
     }
@@ -1582,6 +1607,23 @@ pub fn load_solana_keypair(path: impl AsRef<Path>) -> Result<Keypair, String> {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn note_registration_tracks_both_snapshot_and_address() {
+        let (a, b) = ([11; 4], [12; 4]);
+        let snapshot = |key| {
+            let accounts = vec![(a, step::account(&key, &[7; 4])), (b, step::account(&[2; 4], &[8; 4]))];
+            hex::encode(step::Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes())
+        };
+        let first = snapshot([1; 4]);
+        assert_eq!(genesis_note_vk(&first, a), Some(wide(&[1; 4])));
+        assert_eq!(genesis_note_vk(&first, b), Some(wide(&[2; 4])));
+        assert!(genesis_note_vk(&first, [13; 4]).is_none());
+        let mut other = snapshot([3; 4]);
+        assert_eq!(genesis_note_vk(&other, a), Some(wide(&[3; 4])));
+        other.truncate(other.len() - 2);
+        assert!(genesis_note_vk(&other, a).is_none());
+    }
 
     #[test]
     fn a_profile_that_is_none_does_not_read_as_the_weaker_one() {

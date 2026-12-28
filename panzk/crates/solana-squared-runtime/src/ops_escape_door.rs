@@ -831,7 +831,20 @@ mod tests {
         let pool = PoolEnv::of(m).unwrap().unwrap();
         let usdc = l1_asset(&dg(&USDC), DEC);
         assert_eq!(pool.shielded.asset, usdc);
-        // Verify config::as_named().escape.notesKeyShown matches PoolEnv::of(m).shielded.parts(..) byte-for-byte!
+        // The manifest changed but the registration has not. Retain the
+        // notes address for discovery without advertising a different key.
+        let named = m.as_named().unwrap();
+        assert!(named["escape"]["notesAccount"].is_string());
+        for field in ["notesKeyShown", "poolAsset", "exitVerifier", "exitTier"] {
+            assert!(named["escape"][field].is_null(), "{field}");
+        }
+
+        let mut accounts: Vec<_> = m.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
+        let Account::Vk(notes_acc) = &mut accounts.iter_mut().find(|(k, _)| *k == pool.notes).unwrap().1 else { panic!("notes") };
+        notes_acc.vk = panzk_zkvm::solana_squared::step::wide(&vk_of(&VkDesc::Shielded(pool.shielded)));
+        let genesis = Ledger::genesis_of(accounts, &[note_box_vk()], &[], &[(dg(&USDC), DEC)]).unwrap();
+        m.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
+
         let named = m.as_named().unwrap();
         let expected_key_shown = hex::encode(
             pool.shielded
@@ -839,12 +852,6 @@ mod tests {
                 .concat(),
         );
         assert_eq!(named["escape"]["notesKeyShown"].as_str(), Some(expected_key_shown.as_str()));
-
-        let mut accounts: Vec<_> = m.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
-        let Account::Vk(notes_acc) = &mut accounts.iter_mut().find(|(k, _)| *k == pool.notes).unwrap().1 else { panic!("notes") };
-        notes_acc.vk = panzk_zkvm::solana_squared::step::wide(&vk_of(&VkDesc::Shielded(pool.shielded)));
-        let genesis = Ledger::genesis_of(accounts, &[note_box_vk()], &[], &[(dg(&USDC), DEC)]).unwrap();
-        m.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
 
         let pins = escape_pins(m).unwrap();
         let p = m.custody.as_mut().unwrap();
