@@ -202,7 +202,7 @@ fn shown_account(m: &NetworkManifest, bearer: &str, gateway: &str, key: &Root, v
     let seq = num(&v["seq"]);
     let (header, cert, availability, _) = served_batch(m, bearer, seq);
     assert_eq!(header.seq, seq);
-    assert_eq!(seq.checked_add(1), Some(vault.seq), "the account must be from the last settled batch");
+    assert_eq!(header.inbox, vault.inbox, "the opened batch must have consumed the settled inbox prefix");
     assert_eq!(header.post_state.as_slice(), vault.state.as_slice(), "the certified root must be the one Solana accepted");
     let opening = AccountOpening::from_bytes(&unhex(&v["opening_hex"])).expect("opening");
     let walk = solana_squared_node::terms::read_steps(&unhex(&v["walk_hex"])).expect("walk");

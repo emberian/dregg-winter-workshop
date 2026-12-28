@@ -99,8 +99,8 @@ impl Live {
             }
             let next = num(&ask("GET", &format!("{}/status", self.sequencer), None).ok()?["next_seq"]);
             let v = self.l1.observe_vault().ok()?;
-            let seen = num(&ask("GET", &format!("{}/state", self.gateway), None).ok()?["batches"]);
-            (v.seq == next && seen == next && v.inbox == v.deposits_total_count).then_some(next)
+            let state = ask("GET", &format!("{}/state", self.gateway), None).ok()?;
+            (num(&state["batches"]) == next && unhex(&state["commitment"]) == v.state && v.inbox == v.deposits_total_count).then_some(next)
         })
     }
 
@@ -188,7 +188,7 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     assert_eq!(said.lines().last(), Some(Pubkey::new_from_array(program).to_string().as_str()));
     // The program and the price paid for it must open under the same settled root.
     let deployed = n.l1.observe_vault().unwrap();
-    assert_eq!(deployed.seq, after);
+    assert!(deployed.seq > funded.seq);
     let (there, ..) = n.shown(&home, &deployed);
     let v = there.as_vk().unwrap();
     assert_eq!((v.vk, v.commitment), (wide(&deployed::vk()), wide(&checked.name)));
@@ -202,7 +202,7 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     assert_eq!(seen["address"], address);
     assert_eq!(seen["name_hex"], hex::encode(above(&checked.name)));
     assert_eq!(seen["ledger_root_hex"], hex::encode(&deployed.state));
-    assert_eq!(seen["settled_batches"], after.to_string());
+    assert_eq!(seen["settlements"], deployed.seq.to_string());
     let other = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../solana-lift/programs/spl_token.so");
     let mismatch = verify(other).unwrap_err();
     assert!(mismatch.contains("different name"), "{mismatch}");
