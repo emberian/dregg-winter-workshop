@@ -2336,7 +2336,7 @@ impl Server {
                 _ => None,
             };
             match self.door.admit(&socket, peer) {
-                Ok(most) => most,
+                Ok(most) => outside_body_limit(most, self.role, &req),
                 Err(why) => return refuse(StatusCode::TOO_MANY_REQUESTS, why),
             }
         } else if path == "/peer" || prover {
@@ -2358,6 +2358,14 @@ impl Server {
         if length.is_some_and(|n| n > most as u64) {
             return too_large();
         }
+        // Limit in-flight uploads before collecting bodies. The member also
+        // limits evaluation separately in note_sync::sync_request.
+        let upload = if self.outside && most == WITNESS_BODY && length.is_none_or(|n| n > QUESTION as u64) {
+            match WITNESS_UPLOADS.try_acquire() {
+                Ok(slot) => Some(slot),
+                Err(_) => return refuse(StatusCode::TOO_MANY_REQUESTS, "note witness busy"),
+            }
+        } else { None };
         let admission = if path.starts_with("/names/v2/toprf/") {
             match self.local_names.as_ref().and_then(|local| local.evaluation.clone().try_acquire_owned().ok()) {
                 Some(permit) => Some(permit),
@@ -2371,6 +2379,7 @@ impl Server {
             Ok(Err(e)) => return refuse(StatusCode::BAD_REQUEST, &format!("the body: {e}")),
             Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, "the body did not come"),
         };
+        drop(upload);
         if let Some(by) = speaker {
             return self.peer(by, &parts.headers, &body).await;
         }
@@ -2424,6 +2433,24 @@ struct MemberDoor {
 
 /// Open questions (`peers::is_open`) fit even with full-width numbers and the JSON envelope.
 const QUESTION: usize = 1024;
+
+/// collect_read posts a packed query, 32 challenge bytes and an 8-byte
+/// minute. The receiver checks the exact size against its own archive.
+const WITNESS_BODY: usize = 512 << 10;
+static WITNESS_UPLOADS: Semaphore = Semaphore::const_new(4);
+
+/// Keep the public connection and rate limits for this member RPC. The
+/// large body is only for a committee member's projection attestations.
+fn outside_body_limit<B>(admitted: usize, role: RoleKind, req: &Request<B>) -> usize {
+    if role == RoleKind::Committee && req.method() == Method::POST
+        && req.uri().path() == note_sync::WITNESS && req.uri().query().is_none()
+    {
+        WITNESS_BODY
+    } else {
+        admitted
+    }
+}
+
 /// A peer sends from two queues, each in order, with room for the connections of one that began again.
 const PER_SEAT: usize = 4;
 
@@ -3210,6 +3237,35 @@ mod tests {
     #[test]
     fn peer_flow_burst_is_bounded_and_recovers_missing_orders() {
         frame::burst();
+    }
+
+    #[tokio::test]
+    async fn outside_member_accepts_packed_note_witness_only_on_its_post_route() {
+        use oblivious_naming::remote::notes::NoteSketch;
+        use panzk_zkvm::solana_squared::shielded_note::sync::PATH_WIDTH;
+
+        let limit = |role, method: Method, path: &str| {
+            let req = Request::builder().method(method).uri(path).body(()).unwrap();
+            outside_body_limit(QUESTION, role, &req)
+        };
+        let member = RoleKind::Committee;
+        let most = limit(member, Method::POST, note_sync::WITNESS);
+        // NoteSketch doubles the number of blocks above 1024, 4096
+        // and 16384 rows. Check the largest queries before each jump.
+        for rows in [1, 1024, 1025, 4096, 16384, (64 << 20) / PATH_WIDTH] {
+            let sketch = NoteSketch::new(&[1; 32], rows, PATH_WIDTH).unwrap();
+            let len = sketch.query_len() + 32 + 8;
+            assert!(len > QUESTION && len <= most, "{rows} rows need {len} bytes");
+            let body = Full::new(Bytes::from(vec![0; len]));
+            assert_eq!(Limited::new(body, most).collect().await.unwrap().to_bytes().len(), len);
+        }
+        let over = Full::new(Bytes::from(vec![0; most + 1]));
+        assert!(Limited::new(over, most).collect().await.is_err());
+        assert_eq!(limit(member, Method::GET, note_sync::WITNESS), QUESTION);
+        assert_eq!(limit(RoleKind::Sequencer, Method::POST, note_sync::WITNESS), QUESTION);
+        for path in ["/peer", "/sync/witness?x=1", "/sync/probe/0", crate::l1_snapshot::WITNESS] {
+            assert_eq!(limit(member, Method::POST, path), QUESTION);
+        }
     }
 
     #[test]
