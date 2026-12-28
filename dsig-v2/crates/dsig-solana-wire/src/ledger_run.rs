@@ -27,6 +27,18 @@ use crate::places::{EMPTY, Rise, element, place};
 /// Lean `Dg`: four words.
 pub type Dg = [u64; 4];
 
+/// A batch's data before its optional directory, after the caller has removed
+/// program files and account images. Both directory formats end with a tag
+/// and the number of preceding payload words. Never scan user data for a tag.
+pub fn before_directory(data: &[u8]) -> Option<&[u8]> {
+    let Some((body, tail)) = data.split_last_chunk::<16>() else { return Some(data) };
+    if !matches!(&tail[..8], b"ssq-dir2" | b"ssq-dir3") {
+        return Some(data);
+    }
+    let words = usize::try_from(u64::from_le_bytes(*tail.last_chunk::<8>()?)).ok()?;
+    body.get(..body.len().checked_sub(words.checked_mul(8)?)?)
+}
+
 pub const ZERO: Dg = [0; 4];
 /// Levels of a tree of the ledger's maps, and of the tree of one-time keys (Lean `keyDepth`).
 pub const DEPTH: usize = crate::places::LEVELS;

@@ -411,9 +411,7 @@ fn extra(mut b: &[u8], images: bool) -> Option<ExtraFrame<'_>> {
     if images {
         b = b.get(..b.len().checked_sub(end(b)?.checked_add(1)?.checked_mul(8)?)?)?;
     }
-    if b.last_chunk::<16>().is_some_and(|c| c[..8] == *b"ssq-dir2") {
-        b = b.get(..b.len().checked_sub(end(b)?.checked_add(2)?.checked_mul(8)?)?)?;
-    }
+    let b = dsig_solana_wire::ledger_run::before_directory(b)?;
     let Some(tail) = b.last_chunk::<16>() else {
         return Some(ExtraFrame::Empty);
     };
@@ -1196,6 +1194,17 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    #[test]
+    fn a_directory_cannot_claim_more_words_than_the_batch_has() {
+        for mark in [b"ssq-dir2", b"ssq-dir3"] {
+            let mut data = tape(false, false);
+            data.extend(mark);
+            data.extend(u64::MAX.to_le_bytes());
+            assert!(extra(&data, false).is_none());
+            assert!(browser::frame(&data).is_err());
+        }
+    }
+
     /// The browser reads what this writes: old frames and then new ones, more roots than the account keeps, records with a payout's seal, escrows that come
     /// and go and a reserve, under the names' directory, Solana images and deployed programs too. It comes to the history that this reader has.
     /// Whoever deploys a program chooses how its file ends, and this one ends as a frame of notes does.
@@ -1231,14 +1240,27 @@ mod tests {
             } else {
                 encode_v2_trailer(seq, Some(&pre), Some(&post), had[0], &leaves, had[1], &spent, &records, &[], [&Below::new(); 2]).unwrap()
             });
-            // After it a directory of names of three words, then images of three, then programs of three.
+            // Exercise the actual publisher as well as a legacy directory and no directory.
             let part = |end: &[u8; 8]| [&[9u8; 16][..], end, &3u64.to_le_bytes()].concat();
             let (images, programs) = (seq % 4 > 1, seq % 5 > 2);
             let mut data = [tape(images, programs), frame].concat();
-            if seq % 3 > 0 { data.extend([&[9u8; 24][..], b"ssq-dir2", &3u64.to_le_bytes()].concat()) }
+            match seq % 3 {
+                0 => {}
+                1 => data.extend([&[9u8; 24][..], b"ssq-dir2", &3u64.to_le_bytes()].concat()),
+                _ => {
+                    let mut book = crate::names::Book::default();
+                    book.answer([9; 32], crate::names::Outcome::Refused);
+                    let directory = book.published();
+                    assert!(!directory.is_empty());
+                    data.extend(roots_to_bytes(&directory));
+                }
+            }
             if images { data.extend(part(b"SSQEXIT2")) }
             if programs { data.extend(part(b"SSQEXIT1")) }
-            rec.extend(seq, extra(without_programs(&data).unwrap().0, images).unwrap()).unwrap();
+            let frame = extra(without_programs(&data).unwrap().0, images).unwrap();
+            assert!(!matches!(frame, ExtraFrame::Empty), "lost note frame at {seq}");
+            assert!(browser::frame(&data).unwrap().is_some(), "browser lost note frame at {seq}");
+            rec.extend(seq, frame).unwrap();
             there.batch(seq, &data).unwrap();
             // A batch in which nothing happened to notes, and what is no batch.
             there.batch(seq, &tape(false, false)).unwrap();
@@ -1708,7 +1730,10 @@ impl Recovered {
     pub(crate) fn take(&mut self, seq: u64, data: &[u8]) -> Result<(), String> {
         let images = accounts_of(data).ok_or("invalid recovered account images")?;
         self.ledger.replay(data).map_err(|e| format!("batch {seq} replay: {e:?}"))?;
-        extra(data, !images.is_empty()).and_then(|f| self.extend(seq, f)).ok_or("invalid escape data")?;
+        without_programs(data)
+            .and_then(|d| extra(d.0, !images.is_empty()))
+            .and_then(|f| self.extend(seq, f))
+            .ok_or("invalid escape data")?;
         self.held.extend(images);
         self.held.retain(|k, h| self.ledger.data_of(&key_of(k)) == Some(h.digest()));
         Ok(())

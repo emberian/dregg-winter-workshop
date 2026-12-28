@@ -110,18 +110,15 @@ fn beside(data: &[u8]) -> Option<(bool, bool)> {
     }
 }
 
-/// The frame in a batch's data. After it come the names' directory, the images and the programs, where the batch has them. The last word of each counts its words before that one.
+/// The frame in a batch's data. After it come the names' directory, the images and the programs, where the batch has them. The framing of each is read from the end.
 pub fn frame(data: &[u8]) -> Result<Option<Frame<'_>>, String> {
-    let less = |b: &'_ [u8], words: usize| end(b)?.checked_add(words)?.checked_mul(8).and_then(|n| b.len().checked_sub(n));
     let notes = || {
         let ((images, programs), mut b) = (beside(data)?, data);
         for _ in 0..usize::from(images) + usize::from(programs) {
-            b = &b[..less(b, 1)?];
+            let bytes = end(b)?.checked_add(1)?.checked_mul(8)?;
+            b = b.get(..b.len().checked_sub(bytes)?)?;
         }
-        if b.last_chunk::<16>().is_some_and(|t| &t[..8] == b"ssq-dir2") {
-            b = &b[..less(b, 2)?];
-        }
-        Some(b)
+        dsig_solana_wire::ledger_run::before_directory(b)
     };
     last(notes().ok_or("its data does not read")?)
 }
