@@ -25,6 +25,9 @@ pub(super) use crate::l1::clean::stake_epoch::{seating_for, threshold};
 use crate::slots::Seating;
 use crate::wire::{HexBytes, WireMsg};
 
+#[path = "flow_prepare.rs"]
+mod prepare;
+
 type Hash = [u8; 32];
 const TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -562,6 +565,8 @@ pub(super) fn local_subset(
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Action {
+    /// Pre-deal one contiguous standalone producer window. Does not install it.
+    Prepare(prepare::Prepare),
     /// Serve one TCP exchange. Each operator brings its own checked allocation.
     Relay {
         #[arg(long)]
@@ -637,6 +642,7 @@ pub enum Action {
 impl Action {
     pub fn run(self) -> Result<(), String> {
         match self {
+            Self::Prepare(args) => args.run(),
             Self::Relay { listen, seats, old_dealers, min_dealers, cutoff_secs } => {
                 let listener = TcpListener::bind(listen).map_err(io)?;
                 // With port zero, announce the bound endpoint. A readiness probe would
@@ -775,6 +781,10 @@ fn check_quorum(instance: Hash, old: &Public, quorum: &[u16]) -> Result<(), Stri
 /// The pinned parent authenticates each old dealer by its Flow signing key
 /// and prover root. The receiving roster need not have the same owners.
 fn old_deals(path: &Path, old: &Public, quorum: &[u16]) -> Result<Vec<FlowSeatSecret>, String> {
+    selected_deals(path, old, quorum, None)
+}
+
+fn selected_deals(path: &Path, old: &Public, quorum: &[u16], owned: Option<std::ops::Range<u32>>) -> Result<Vec<FlowSeatSecret>, String> {
     let mut file = fs::File::open(path).map_err(io)?;
     let len = file.metadata().map_err(io)?.len();
     // A private bundle can exceed one network frame. Above ten seats a
@@ -791,6 +801,9 @@ fn old_deals(path: &Path, old: &Public, quorum: &[u16]) -> Result<Vec<FlowSeatSe
     }
     let mut shares = flow_member::decode(&bytes)?;
     drop(bytes);
+    if owned.is_some_and(|range| !shares.iter().map(|s| u32::from(s.seat)).eq(range)) {
+        return Err("expected the entire old Flow bundle of this identity".into());
+    }
     let checks = old.checks();
     for share in &shares {
         if !share.is_of(old.key()) || !share.share_prover(checks.first, checks.slots)
@@ -1328,6 +1341,143 @@ mod tests {
             .err().unwrap().contains("one-seat-per-member"));
     }
 
+    fn original_sum(old: &Public) -> FlowBatchAggregate {
+        let venue = [0x47; 32];
+        let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 55, limit_tick: 60 };
+        let payee = FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [3; 24] };
+        let note = DrgPool5Note {
+            amount: 55, owner_root: [4; 32], asset_id: [5; 32], salt: [6; 24],
+            app_tag: flow_escrow_app_tag(&venue, &flow_terms(&spec, &payee), 1),
+        };
+        let (ct, _) = encrypt_flow_limit_order(old.key(), venue, spec, 1, note, payee, &[12; 32]).unwrap();
+        sum_flow_batch(&[ct])
+    }
+
+    // The first successor has the same owners. The second replaces a
+    // selected old dealer and changes to a one-seat-per-producer table.
+    fn prepare_round(
+        made: &GeneratedCluster, network: &Path, previous: &Path, old: &Public, seating: &Seating,
+        replacement: Option<(PathBuf, PathBuf)>,
+    ) -> (PathBuf, Public) {
+        let next = previous.parent().unwrap().join(format!("window-{}", old.epoch() + 1));
+        fs::create_dir(&next).unwrap();
+        let n = made.manifest.members.len();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = listener.local_addr().unwrap();
+        let quorum: Vec<u16> = (0..seating.threshold as u16).collect();
+        let selected = |i: usize| seating.of(i as u32).start < seating.threshold;
+        let dealers = (0..n).filter(|&i| selected(i)).count();
+        assert!(dealers < n && dealers < quorum.len());
+        let args = |i: usize| prepare::Prepare {
+            network: network.to_owned(), relay, attempt: format!("prepare-{}", old.epoch() + 1),
+            previous: previous.join("0/flow.public"), pin: hex::encode(old.digest()), quorum: quorum.clone(),
+            identity: made.keys_dir.join(format!("committee-{i}.ed25519.key")),
+            old_share: selected(i).then(|| bundle(previous, i)),
+            out_dir: Some(next.join(i.to_string())),
+            current_roster: (old.epoch() > 0).then(|| previous.join("0/flow.roster.json")),
+            next_roster: replacement.as_ref().map(|(table, _)| table.clone()),
+        };
+        let mut wrong = args(0);
+        wrong.old_share = Some(bundle(previous, 1));
+        assert!(wrong.run().unwrap_err().contains("entire old Flow bundle"));
+        let mut wrong = args(0);
+        wrong.pin = "00".repeat(32);
+        assert!(wrong.run().unwrap_err().contains("WrongRound"));
+        if old.epoch() > 0 {
+            let mut wrong = args(0);
+            wrong.current_roster = None;
+            assert!(wrong.run().unwrap_err().contains("current-roster"));
+        }
+        assert_eq!(fs::read_dir(&next).unwrap().count(), 0);
+        let mut actions = (0..n).map(&args).collect::<Vec<_>>();
+        if let Some((_, identity)) = &replacement {
+            let mut arriving = args(0);
+            arriving.identity = identity.clone();
+            arriving.old_share = None;
+            actions[0].out_dir = None;
+            actions.push(arriving);
+        }
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || relay_once(listener, n, dealers));
+            let clients = actions.into_iter().map(|args| {
+                std::thread::Builder::new().stack_size(16 << 20)
+                    .spawn_scoped(scope, move || Action::Prepare(args).run()).unwrap()
+            }).collect::<Vec<_>>();
+            for client in clients { client.join().unwrap().unwrap(); }
+            server.join().unwrap().unwrap();
+        });
+        let read_file = |i: usize, name: &str| fs::read(next.join(i.to_string()).join(name)).unwrap();
+        let descriptor: serde_json::Value = serde_json::from_slice(&read_file(0, "flow.next.json")).unwrap();
+        let pin = fs::read_to_string(next.join("0/flow.digest")).unwrap();
+        let public = Public::from_bytes(decode_hex_exact("pin", &pin).unwrap(), &read_file(0, "flow.public")).unwrap();
+        assert_eq!(descriptor["parent"]["digest"], hex::encode(old.digest()));
+        assert_eq!(descriptor["successor"]["digest"], pin);
+        assert_eq!(descriptor["successor"]["epochRef"], hex::encode(public.checks().epoch_ref(public.epoch(), public.key())));
+        assert_eq!(descriptor["successor"]["first"], descriptor["parent"]["endExclusive"]);
+        assert_eq!(descriptor["successor"]["endExclusive"], (2 * (public.epoch() + 1)).to_string());
+        assert_eq!(public.epoch(), old.epoch() + 1);
+        assert_eq!((public.checks().first, public.checks().slots), (public.epoch() * 2, 2));
+        assert_eq!(public.key().b_agg, old.key().b_agg);
+        assert_eq!(public.key().matrix_seed, old.key().matrix_seed);
+        assert_ne!(public.key().seat_pubkeys[0], old.key().seat_pubkeys[0]);
+        assert_ne!(public.checks().keys[0], old.checks().keys[0]);
+        for i in 0..n {
+            assert_eq!(read_file(i, "flow.public"), public.to_bytes());
+            assert_eq!(read_file(i, "flow.epoch"), public.key().to_bytes());
+            assert_eq!(read_file(i, "flow.checks"), public.checks().to_bytes());
+            assert_eq!(read_file(i, "flow.next.json"), read_file(0, "flow.next.json"));
+            assert_eq!(read_file(i, "flow.roster.json"), read_file(0, "flow.roster.json"));
+            assert_eq!(fs::read_dir(next.join(format!("{i}/keys"))).unwrap().count(), 1);
+            assert!(!next.join(format!("{i}/network.toml")).exists());
+        }
+        (next, public)
+    }
+
+    #[test]
+    fn flow_prepare_weighted_successors() {
+        assert!(prepare::successor(u64::MAX, 0, 1).is_err());
+        assert!(prepare::successor(1, u64::MAX, 1).is_err());
+        assert!(prepare::successor(1, u64::MAX - 1, 1).is_err());
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let options = KeygenOptions {
+                producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 0,
+                max_seqs: 16_384, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
+                ..KeygenOptions::new(dir.join("weighted"))
+            };
+            let made = generate_with_flow(&options, false, true).unwrap();
+            let first = dir.join("first");
+            let old = exchange(&made, &first, None);
+            let network = first.join("0/network.toml");
+            let manifest = NetworkManifest::load(&network).unwrap();
+            let seating = seating_for(5, &manifest.stakes()).unwrap();
+            assert!(deal_window(&seating, manifest.max_seqs_per_epoch, true).is_err());
+            let (new_dir, new) = prepare_round(&made, &network, &first, &old, &seating, None);
+
+            let entrant = SigningKey::from_bytes(&[38; 32]);
+            let identity = dir.join("entrant.key");
+            write_private(&identity, &Zeroizing::new(entrant.to_bytes())[..]).unwrap();
+            let table = dir.join("replace.json");
+            let mut ids = manifest.member_pubkeys().unwrap();
+            ids[0] = entrant.verifying_key().to_bytes();
+            let stake = manifest.stakes()[2];
+            let owners: Vec<_> = ids.iter().map(|id| serde_json::json!({"identity": hex::encode(id), "stake": stake})).collect();
+            fs::write(&table, serde_json::to_vec(&owners).unwrap()).unwrap();
+            let (changed_dir, changed) = prepare_round(&made, &network, &new_dir, &new, &seating, Some((table, identity)));
+            assert_eq!(NetworkManifest::load(&network).unwrap(), manifest);
+            let actual: serde_json::Value = serde_json::from_slice(&fs::read(changed_dir.join("0/flow.roster.json")).unwrap()).unwrap();
+            assert_eq!(actual, serde_json::Value::Array(owners));
+
+            // An aggregate encrypted with the original key still opens with
+            // the newly proved shares. This does not authorize an order.
+            let sum = original_sum(&old);
+            open(&first, &old, &seating, &sum);
+            open(&new_dir, &new, &seating, &sum);
+            open(&changed_dir, &changed, &seating_for(5, &[stake; 5]).unwrap(), &sum);
+        }).unwrap().join().unwrap();
+    }
+
     #[test]
     fn flow_ceremony_weighted_tcp_reshare_to_equal_owners() {
         std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
@@ -1340,15 +1490,7 @@ mod tests {
                 .err().unwrap().contains("one-seat-per-member"));
             let first = dir.join("first");
             let old = exchange(&made, &first, None);
-            let venue = [0x47; 32];
-            let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 55, limit_tick: 60 };
-            let payee = FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [3; 24] };
-            let note = DrgPool5Note {
-                amount: 55, owner_root: [4; 32], asset_id: [5; 32], salt: [6; 24],
-                app_tag: flow_escrow_app_tag(&venue, &flow_terms(&spec, &payee), 1),
-            };
-            let (ct, _) = encrypt_flow_limit_order(old.key(), venue, spec, 1, note, payee, &[12; 32]).unwrap();
-            let sum = sum_flow_batch(&[ct]);
+            let sum = original_sum(&old);
             open(&first, &old, &seating, &sum);
 
             // Skip seat 1 inside the first owner's bundle. Only selected
