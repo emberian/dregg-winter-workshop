@@ -120,6 +120,7 @@ enum CoreCmd {
     Event(NodeIn),
     Peer { from: PeerId, msg: WireMsg, reply: PeerReply },
     Rpc { req: RpcRequest, reply: oneshot::Sender<RpcResponse> },
+    AgentOpening { key: Root, reply: oneshot::Sender<RpcResponse> },
     Stop,
 }
 
@@ -524,6 +525,9 @@ fn core_loop(
             CoreCmd::Peer { from, msg, reply } => {
                 peer(core, fx, NodeIn::Net { from, msg }, from, reply);
                 publish_studio(core);
+            }
+            CoreCmd::AgentOpening { key, reply } => {
+                let _ = reply.send(core.agent_opening(&key).map_or_else(RpcResponse::Err, RpcResponse::Ok));
             }
             CoreCmd::Rpc { mut req, reply } => {
                 // Producers already gossip the whole order to each other.
@@ -1389,9 +1393,13 @@ fn next_proposal(status: &Value) -> Option<Value> {
 
 impl Server {
     async fn ask(&self, req: RpcRequest) -> Result<RpcResponse, Reply> {
+        self.ask_core(|reply| CoreCmd::Rpc { req, reply }).await
+    }
+
+    async fn ask_core(&self, make: impl FnOnce(oneshot::Sender<RpcResponse>) -> CoreCmd) -> Result<RpcResponse, Reply> {
         let (reply, got) = oneshot::channel();
         let gone = || refuse(StatusCode::SERVICE_UNAVAILABLE, "the node is stopping");
-        self.core.send(CoreCmd::Rpc { req, reply }).await.map_err(|_| gone())?;
+        self.core.send(make(reply)).await.map_err(|_| gone())?;
         match tokio::time::timeout(ANSWER_TIMEOUT, got).await {
             Ok(r) => r.map_err(|_| gone()),
             Err(_) => Err(refuse(StatusCode::GATEWAY_TIMEOUT, "no answer yet: the request may still be carried out")),
@@ -1999,16 +2007,7 @@ impl Server {
             Ok(k) => k,
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
-        let found = match self.desk_list("agents").await {
-            Ok(l) => l.into_iter().find(|a| a["address"] == address),
-            Err(r) => return r,
-        };
-        let Some(agent) = found else { return answer(RpcResponse::Ok(Value::Null)) };
-        match self.ask(RpcRequest::GetAccountLightProof { account_key }).await {
-            Ok(RpcResponse::Ok(account)) => answer(RpcResponse::Ok(json!({ "agent": agent, "account": account }))),
-            Ok(r) => answer(r),
-            Err(r) => r,
-        }
+        self.ask_core(|reply| CoreCmd::AgentOpening { key: account_key, reply }).await.map_or_else(|r| r, answer)
     }
 
     async fn route(&self, method: &Method, path: &str, q: Option<&str>, body: Vec<u8>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> Reply {

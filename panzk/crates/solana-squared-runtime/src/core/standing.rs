@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What `GET /status` and `GET /light/batch/<seq>` say of a network's producers, its final blocks and its sealed orders.
+//! What `GET /status`, `GET /light/batch/<seq>` and `GET /light/agent/<address>` show from the node's checked state.
 //!
 //! All of it is what this node has checked itself: L1's table of stakes, the blocks of its chain, the certificates of the stake, and what a locked batch's keys made
 //! of its orders. A field that this node cannot answer is `null`.
@@ -69,6 +69,25 @@ fn needed(total: u64) -> u64 {
 fn signer_positions(keys: &[[u8; 32]], signed: impl Iterator<Item = [u8; 32]>) -> Vec<usize> {
     let signed: BTreeSet<_> = signed.collect();
     keys.iter().enumerate().filter_map(|(i, key)| signed.contains(key).then_some(i)).collect()
+}
+
+impl super::NodeCore {
+    /// One read on the core thread. No batch can arrive between rendering the
+    /// agent and opening the account whose commitment authenticates it.
+    pub(crate) fn agent_opening(&self, key: &super::Root) -> Result<Value, String> {
+        let c = &self.common;
+        if let Some(why) = c.lacks_state() {
+            return Err(why);
+        }
+        let state = c.state();
+        let Some(kept) = state.agents.get(key) else { return Ok(Value::Null) };
+        let account = c.account_proof(key)?;
+        if !account.is_null() && account["commitment_hex"] != hex::encode(&kept.agent.commitment()[..32]) {
+            return Err("the agent does not match its account proof".into());
+        }
+        let agent = crate::agent::shown(key, kept, state.ledger.slot + 1, &c.beacon);
+        Ok(json!({ "agent": agent, "account": account }))
+    }
 }
 
 impl Common {
@@ -236,6 +255,76 @@ impl Follower {
 mod tests {
     use super::needed;
     use dsig_solana_wire::finality::quorum;
+
+    #[test]
+    fn light_agent_and_account_advance_together_on_funding() {
+        use crate::agent::{DESK_LAMPORTS, word};
+        use crate::book::{Entry, PLAIN, PublicPart, address_of, assemble};
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        use crate::config::{RoleConfig, load_ed25519_signing_key};
+        use crate::core::{Certificate, NodeCore, View, cert_message, digest_of};
+        use crate::wire::{AgentAct, AgentParty, MempoolAction};
+        use ed25519_dalek::Signer as _;
+        use panzk_zkvm::solana_squared::{Deposit, agent::Move, solana_key, step::{Keys, home_of, wide}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: false, ticket_bits: 0, max_seqs: 4, max_rounds: 1, agent_lamports: DESK_LAMPORTS,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = &made.manifest;
+        let mut node = NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), m).unwrap();
+        let mut state = node.common.state().clone();
+        let (&key, _) = state.agents.first_key_value().unwrap();
+        assert!(node.agent_opening(&key).is_err(), "no certified state yet");
+        let payer = Keys::new([73; 32]);
+        let account = home_of(&payer.vk(), None, &PLAIN, 0);
+        let deposit = |(to, n)| Entry { of: Deposit::value(n, solana_key(&to)), brings: vec![] }.to_bytes().into();
+        let mut public = PublicPart {
+            slot: 1, prices: [1, 1, 1_000],
+            deposits: vec![deposit(m.genesis_agent.as_ref().unwrap().deposit().unwrap()), deposit((address_of(&account), 10_000))],
+            items: vec![MempoolAction::CreateAccount { vk: payer.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }.into()],
+            ..Default::default()
+        };
+        let certify = |node: &mut NodeCore, state: &mut crate::book::DeskState, public: &PublicPart| {
+            let b = assemble(&mut node.common.env, state, public, &[], false).unwrap();
+            assert!(b.results[0].is_ok(), "{:?}", b.results);
+            let msg = cert_message(&digest_of(&b.header));
+            let signatures = (0..m.members.len()).map(|i| {
+                let sk = load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap();
+                (i as u32, sk.sign(&msg).to_bytes())
+            }).collect();
+            let cert = Certificate { members: m.member_pubkeys().unwrap(), stakes: m.stakes(), signatures };
+            *state = b.after;
+            node.common.show(View { header: b.header, cert, availability: b.availability, state: state.clone().into() });
+        };
+        certify(&mut node, &mut state, &public);
+        assert!(node.agent_opening(&account).unwrap().is_null(), "a regular account is not an agent");
+        let before = node.agent_opening(&key).unwrap();
+        let old = state.agents[&key].clone();
+        let nonce = state.ledger.get(&account).unwrap().as_vk().unwrap().nonce;
+        let fund = Move::Fund { from: wide(&account), lamports: 5_000 };
+        let msg = word(&node.common.env.inst, &key, &old.agent, &fund, 1, &account, -5_000, (PLAIN, nonce, 2), payer.vk()).unwrap();
+        let with = Some(AgentParty { account, new_commitment: PLAIN, auth_hex: hex::encode(payer.sign(nonce, &msg).unwrap().to_bytes()), signer_pubkey_hex: None });
+        public.slot = 2;
+        public.inbox = state.ledger.inbox;
+        public.deposits.clear();
+        public.items = vec![MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Fund { lamports: 5_000 }, number: 1, with }.into()];
+        certify(&mut node, &mut state, &public);
+        let after = node.agent_opening(&key).unwrap();
+        for (v, seq, held) in [(&before, "0", DESK_LAMPORTS), (&after, "1", DESK_LAMPORTS + 5_000)] {
+            assert_eq!(v["account"]["seq"], seq);
+            assert_eq!(v["account"]["lamports"], held.to_string());
+            assert_eq!(v["agent"]["held"], v["account"]["lamports"]);
+            assert_eq!(v["agent"]["address"], v["account"]["key_hex"]);
+        }
+        assert_ne!(before["account"]["nonce"], after["account"]["nonce"]);
+        assert_ne!(before["account"]["commitment_hex"], after["account"]["commitment_hex"]);
+        // Reproduce the exact mismatch the old pair of HTTP reads could return.
+        let latest = node.common.views.get_mut(&1).unwrap();
+        std::sync::Arc::make_mut(&mut latest.state).agents.insert(key, old);
+        assert!(node.agent_opening(&key).unwrap_err().contains("does not match"));
+    }
 
     #[test]
     fn signer_positions_keep_roster_order_and_duplicate_keys() {
