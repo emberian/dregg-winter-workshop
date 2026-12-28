@@ -4975,7 +4975,7 @@ impl Sequencer {
                     t
                 } else if closed {
                     // What it was asked for as a child is here for L1 at once, unless something is folded with it by now.
-                    if first != last || !self.roots.as_ref().is_some_and(|r| r.by_itself(first)) {
+                    if first != last || !self.roots.as_ref().is_some_and(|r| r.takes_closing(first)) {
                         return Ok(vec![]);
                     }
                     Task::Child(first)

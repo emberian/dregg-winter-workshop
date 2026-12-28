@@ -3820,9 +3820,9 @@ pub(crate) fn prove_spanned(tape: &ProvingTape, room: &str, shown: &[(usize, &Pr
     // Every companion and prefix is the result of the preceding planned
     // closing. Keep the seed ranges for programs, trades and children disjoint.
     let mut ahead: Option<(usize, Result<closing::ProgramCall, String>)> = None;
-    // Close the span's next claims. The last closing of all is for L1 where that is asked for and fits.
-    macro_rules! close {
-        ($index:expr, $closes:expr, $seed:expr) => {{
+    // The last closing of all is for L1 where that is asked for and fits.
+    macro_rules! last_for_l1 {
+        ($index:expr, $closes:expr, $seed:expr) => {
             if for_l1 && below.is_empty() && $index + 1 == inside.len() {
                 let book = closing_root()?;
                 let made = on_device(gpu, || book.prove_l1_if_it_fits(&tape.inst, &keys, &span, &$closes, Opening1::EVERYDAY, $seed))?.map_err(why)?;
@@ -3830,6 +3830,12 @@ pub(crate) fn prove_spanned(tape: &ProvingTape, room: &str, shown: &[(usize, &Pr
                     return Ok(Spanned::Closed(p));
                 }
             }
+        };
+    }
+    // Close the span's next claims.
+    macro_rules! close {
+        ($index:expr, $closes:expr, $seed:expr) => {{
+            last_for_l1!($index, $closes, $seed);
             span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &$closes, $seed))?.map_err(why)?;
         }};
     }
@@ -3894,6 +3900,9 @@ pub(crate) fn prove_spanned(tape: &ProvingTape, room: &str, shown: &[(usize, &Pr
                     let legs = calls.iter().map(|(at, of, call)| {
                         Ok((left.binary_search(at).map_err(|_| "missing program claim")?, *of, call))
                     }).collect::<Result<Vec<_>, String>>()?;
+                    let mut closes = vec![Closes::Left; left.len()];
+                    for (place, of, call) in &legs { closes[*place] = Closes::Transmitted(of, call); }
+                    last_for_l1!(index, closes, seed(program_seed));
                     let (next, used) = on_device(gpu, || closing::closing_book().prove_calls(
                         &tape.inst, &keys, &span, &legs, seed(program_seed),
                     ))?.map_err(why)?;

@@ -51,6 +51,56 @@ fn signed_lease(t: &mut Two, keys_dir: &std::path::Path) -> (Setup, Root, [u8; 5
     (setup, payer, key, name)
 }
 
+/// A new network's setup of the directory, which every name waits for, is one proof for L1: the closing that takes the seal in, with no root over it.
+#[test]
+#[ignore = "a closing's proof, of some 100 CPU seconds; see directory-setup-closes.tsv"]
+fn a_setup_settles_by_its_closing_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1, pool: false,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    let mut t = Two::proof(m, dir.path());
+    let (_, action) = configure(&t, &made.keys_dir);
+    let a = t.batch(&[], vec![action], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert_eq!(legs(&a).iter().map(|l| l.1.kind()).collect::<Vec<_>>(), [Kind::Seal]);
+
+    let L1ExecutionKind::L1ZkProof { closing: Some(closing), .. } = &m.execution else { panic!("a new network names the key of closings") };
+    let job = ProverJob::Child {
+        job_id: 7,
+        seq: a.header.seq,
+        room_name: crate::core::SPAN_ROOM.into(),
+        tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
+        inside: taken_in(&a.proofs).map(|(i, p)| (i as u32, hex::encode(encode_claim_proof(p).unwrap()))).collect(),
+        closing_key: Some(closing.clone()),
+    };
+    let started = std::time::Instant::now();
+    let made = crate::core::execute_prover_job(&job, m.bin_profile(), 0, false).unwrap();
+    eprintln!("the setup's proof: {:?}", started.elapsed());
+    let ProverOutput::L1TransparentSpan { first_seq, last_seq, key_hex, proof_words, post_root, .. } = made else {
+        panic!("a batch and the directory's seal fit one closing for L1")
+    };
+    assert_eq!((first_seq, last_seq, &key_hex, post_root), (a.header.seq, a.header.seq, closing, a.tape.post));
+
+    let (takes, [key, book]) = (Takes::of(m).unwrap(), crate::core::closing_key().unwrap());
+    let claim = Claimed {
+        header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox,
+        deposits: &a.tape.deposits, exits: &a.tape.exits, shown: None,
+    };
+    let verify = |proof: &[u64], of: &Claimed<'_>| check(&takes, Words { key: &key, book: &book, proof }, of);
+    verify(&proof_words, &claim).unwrap();
+    // Of the state that this batch began from, and of no other.
+    assert!(verify(&proof_words, &Claimed { pre: &a.header.post_state, ..claim }).is_err());
+    let [roots, rows] = crate::core::root_key().unwrap();
+    assert!(check(&takes, Words { key: &roots, book: &rows, proof: &proof_words }, &claim).is_err(), "a closing under the key of roots");
+    let mut damaged = proof_words.clone();
+    damaged[proof_words.len() / 2] ^= 1;
+    assert!(verify(&damaged, &claim).is_err());
+}
+
 #[test]
 fn ordinary_paid_edit_positions_and_refusals() {
     use crate::core::{SPAN_ROOM, directory_proofs::next_edit, inside, plan, tree_keys};

@@ -1,0 +1,1 @@
+directory-setup-closes	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::clock::a_setup_settles_by_its_closing_alone	heavy	GATE_GB=12 RUST_MIN_STACK=16777216	--ignored --exact --nocapture

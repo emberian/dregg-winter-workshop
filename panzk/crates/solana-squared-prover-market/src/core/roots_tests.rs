@@ -524,6 +524,18 @@ fn a_batch_by_itself_settles_by_its_closing() {
     r.add(1, 0, told(1, 0), true);
     plan(&mut r, false);
     assert!(!r.by_itself(0) && !r.by_itself(1));
+    // The closing that a prover began before that settles it all the same, and the later one is asked for as it was.
+    assert!(r.takes_closing(0));
+    r.closed(0);
+    assert!(r.is_alone(0) && !r.takes_closing(0));
+    assert_eq!(plan(&mut r, true), [Task::Child(1)]);
+    // With its child here it goes by a root.
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    r.direct = 4;
+    r.add(0, 0, told(0, 0), true);
+    plan(&mut r, false);
+    r.take(&Task::Child(0), child());
+    assert!(!r.takes_closing(0));
     let mut r = Roots::new(MOST_AT_ONCE, LEASE);
     r.direct = 4;
     r.add(0, 0, told(0, 0), true);

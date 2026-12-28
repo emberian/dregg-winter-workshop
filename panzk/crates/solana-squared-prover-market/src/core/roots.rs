@@ -654,6 +654,12 @@ impl Roots {
         joined(seq) && self.goal.is_none() && self.says(&Task::Child(seq)).is_some() && !seq.checked_sub(1).is_some_and(joined) && !joined(seq + 1)
     }
 
+    /// Whether the closing of the batch `seq`, made while it was [by itself](Self::by_itself), may still settle it. A batch joined after it meanwhile takes nothing from that: they can be folded
+    /// only when this one's child is here, and it is not.
+    pub fn takes_closing(&self, seq: u64) -> bool {
+        self.goal.is_none() && self.says(&Task::Child(seq)).is_some()
+    }
+
     /// The batch `seq` has a proof for L1 of its own: nothing is folded with it, and there is no root over it.
     pub fn closed(&mut self, seq: u64) {
         if let Some(b) = self.batches.get_mut(&seq) {
