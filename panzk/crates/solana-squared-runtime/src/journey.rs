@@ -85,6 +85,19 @@ fn patiently<T>(f: impl Fn() -> Result<T, String>) -> Result<T, String> {
     }
 }
 
+/// Check the same logical sequence as admission, before constructing a
+/// new order. A slot number or a count of L1 settlements is not that index.
+fn fresh_flow_offer(pool: &PoolEnv, next: u64) -> Result<(), String> {
+    if crate::inputs::pool_opens_sums_at(pool, next) {
+        return Ok(());
+    }
+    let range = pool.flow_checks.as_ref().map(|k| {
+        let end = u128::from(k.first) + u128::from(k.slots);
+        format!(", installed proof window [{}, {end})", k.first)
+    }).unwrap_or_default();
+    Err(format!("{} (next batch {next}{range})", crate::inputs::NO_PAD))
+}
+
 /// Whether the network says by `e` that what was signed is no signature for the account as it is: then another one-time key signs. Anything else is said of the door or of the batch, and what
 /// was signed is still good.
 fn void(e: &str) -> bool {
@@ -737,6 +750,8 @@ impl Journey {
         let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
         let [buyer_gives, seller_gives] = least_offers(&ladder).ok_or("flow ladder collateral")?;
 
+        // Do not request funds for an order this deal can never open.
+        fresh_flow_offer(pool_env, self.certified()?.0)?;
         let mut seller = ShieldedWallet::open(dir, "shielded-seller")?;
         let seller_payee = seller.next_payee();
         let mut asked = false;
@@ -761,9 +776,13 @@ impl Journey {
         let mut offered: [Vec<Offered>; 2] = [vec![], vec![]];
         // Since when one of the two is met and the other is not, and the note that its owner took back then.
         let (mut alone, mut back) = (None, None);
+        // An exhausted deal is a terminal result of the wait. Transport
+        // errors still go through until's normal retry and reconciliation.
         self.until("both flow orders to be met", || {
-            self.certified()?;
+            let (next, _) = self.certified()?;
             let state = self.ask("/state", None)?;
+            let seen = num(&state["batches"])?;
+            if seen < next { return Ok(None); }
             let leaves = state["of"]["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
             for (went, done) in offered.iter().zip([&mut bought, &mut sold]) {
                 if done.is_none() {
@@ -771,20 +790,35 @@ impl Journey {
                 }
             }
             if bought.is_some() && sold.is_some() || back.is_some_and(|cm: [u8; 32]| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(cm)))) {
-                return Ok(Some(()));
+                return Ok(Some(Ok(())));
+            }
+            let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
+            // A late reply can still leave change to find or a payout to
+            // collect. One leg already met may take back the other as usual.
+            if let Err(why) = fresh_flow_offer(pool_env, seen) {
+                if bought.is_none() && sold.is_none() {
+                    let earlier = if offered.iter().all(Vec::is_empty) { "" } else {
+                        ". A previous submission may have run. Check its notes before signing again"
+                    };
+                    return Ok(Some(Err(format!("{why}{earlier}"))));
+                }
+                if !gives_up { return Ok(None); }
             }
             let slot = num(&state["slot"])?;
             let (buyer_notes, tree) = buyer.scan(&state, pool_env.amm.asset)?;
             let (seller_notes, _) = seller.scan(&state, pool_env.amm.asset)?;
-            let buy_owned = *buyer_notes.iter().find(|(_, o)| o.note.commitment() == buyer_note_cm).ok_or("shielded buyer note not found in /state")?;
-            let sell_owned = *seller_notes
-                .iter()
+            // A matched side already spent its input. Only an outstanding
+            // side needs an unspent note for renewal or another offer.
+            let buy_owned = bought.is_none().then(|| buyer_notes.iter()
+                .find(|(_, o)| o.note.commitment() == buyer_note_cm)
+                .ok_or("shielded buyer note not found in /state")).transpose()?;
+            let sell_owned = sold.is_none().then(|| seller_notes.iter()
                 .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= seller_gives)
-                .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
+                .ok_or("seller USD note from /faucet not found or too small for 1 lot")).transpose()?;
             let mut made_new = false;
-            let gives_up = bought.is_some() != sold.is_some() && alone.get_or_insert_with(Instant::now).elapsed() >= ALONE;
-            for (who, (at, owned), asset, wants) in [(&mut *buyer, &buy_owned, NATIVE, bought.is_none()), (&mut seller, &sell_owned, pool_env.amm.asset, sold.is_none())] {
-                if wants && (gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at)) {
+            for (who, input, asset) in [(&mut *buyer, buy_owned, NATIVE), (&mut seller, sell_owned, pool_env.amm.asset)] {
+                let Some((at, owned)) = input else { continue };
+                if gives_up || crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at) {
                     let (spending, [record, rest]) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
                     let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
                     self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record), "rest": wallet_record_json(&rest) })))?;
@@ -800,8 +834,8 @@ impl Journey {
             if made_new {
                 return Ok(None);
             }
-            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
-            let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
+            let buy = buy_owned.map(|input| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, input, &tree, FlowSide::Buy, buyer_gives, BUY_TICK, slot)).transpose()?;
+            let sell = sell_owned.map(|input| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, input, &tree, FlowSide::Sell, seller_gives, SELL_TICK, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
                 went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
             }
@@ -820,9 +854,9 @@ impl Journey {
             }
             match wrong {
                 Some(e) => Err(e),
-                None => Ok((bought.is_some() && sold.is_some()).then_some(())),
+                None => Ok((bought.is_some() && sold.is_some()).then_some(Ok(()))),
             }
-        })?;
+        })??;
         let last = self.certified()?.0;
         let clearing = self.ask("/state", None)?;
         let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = match (bought, sold) {
@@ -1075,6 +1109,51 @@ mod tests {
             assert_eq!(lots_for(&ladder, side, limit_tick, give, give), Ok(1));
             assert!(lots_for(&ladder, side, limit_tick, give, give - 1).is_err());
         }
+    }
+
+    /// Last covered batch, first uncovered batch and a later arrival,
+    /// using the same uneven stakes as the multi-producer rehearsal.
+    #[test]
+    fn expired_flow_window_stops_before_funding_or_proving() {
+        use std::io::{BufRead as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
+            producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 256,
+            max_seqs: 2, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
+            ..crate::cli::KeygenOptions::new(dir.path().join("weighted"))
+        }).unwrap();
+        let mut manifest = made.manifest;
+        let pool = PoolEnv::of(&manifest).unwrap().unwrap();
+        fresh_flow_offer(&pool, 1).unwrap();
+        assert!(fresh_flow_offer(&pool, 2).unwrap_err().contains("[0, 2)"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        manifest.light_client_url = format!("http://{}", listener.local_addr().unwrap());
+        manifest.save(&made.network).unwrap();
+        // An advertised longer interval cannot extend the pinned keys.
+        let mut network = manifest.as_named().unwrap();
+        network["flow"]["proofWindow"]["endExclusive"] = json!("512");
+        let client = Journey::open(&made.network, &made.keys_dir.join("payer.key"), Duration::from_secs(3)).unwrap();
+        let mut buyer = ShieldedWallet::open(dir.path(), "shielded-buyer").unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, body) in [("/next", json!({"seq":"79","slot":"1"})), ("/status", json!({"batches":79}))] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().take(2).collect::<Vec<_>>(), ["GET", path]);
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() <= 2 { break; }
+                }
+                let reply = json!({"ok":body}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let err = client.exercise_flow_curve_clearing(dir.path(), &mut buyer, [0; 32], &pool, &network).unwrap_err();
+        assert!(err.contains(crate::inputs::NO_PAD) && err.contains("next batch 79"), "{err}");
+        server.join().unwrap();
+        assert!(!dir.path().join("keys/user-shielded-seller.key").exists());
     }
 
     /// Whoever waits for a batch asks for a number, and never for the history of the notes.

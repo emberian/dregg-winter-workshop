@@ -232,7 +232,12 @@ pub(crate) const NO_PAD: &str = "this network takes no private order any more: w
 /// Whether the members can open a sum of private orders in batch `seq`. Seats beyond ten have a pad for each of a set number of batches, dealt with the key: a batch after those that had a sum in it would be
 /// locked and never opened, and it would be the last.
 pub(crate) fn opens_sums_at(env: &Env, seq: u64) -> bool {
-    let Some(p) = &env.pool else { return true };
+    env.pool.as_ref().is_none_or(|p| pool_opens_sums_at(p, seq))
+}
+
+/// This decision uses the installed key and its proof rows. A finite
+/// advertised interval alone does not rule out unweighted opening.
+pub(crate) fn pool_opens_sums_at(p: &crate::book::PoolEnv, seq: u64) -> bool {
     // Even a one-seat owner in a weighted deal needs a proof. Small deals
     // may have unlimited pads, but their committed proof window still ends.
     if p.flow_seating.as_ref().is_some_and(|s| s.seats.iter().any(|&n| n != 1)) {
