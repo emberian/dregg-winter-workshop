@@ -111,10 +111,11 @@ pub struct Beside {
 pub fn beside(m: &NetworkManifest) -> Result<Vec<Beside>, String> {
     let Some(p) = m.proof_programs() else { return Ok(vec![]) };
     let trampoline = m.trampoline_program_id()?.ok_or("a proof vault without the program of its calls out")?;
+    let verifier = if m.execution.custody_span() { "last_proof_span.so" } else { "last_proof.so" };
     let mut all = vec![
         Beside { so: "stake.so", key: "stake.key", var: STAKE_SO_ENV, id: p.stake },
         Beside { so: "trampoline.so", key: "trampoline.key", var: TRAMPOLINE_SO_ENV, id: trampoline },
-        Beside { so: "last_proof.so", key: "decider.key", var: LAST_PROOF_SO_ENV, id: p.decider },
+        Beside { so: verifier, key: "decider.key", var: LAST_PROOF_SO_ENV, id: p.decider },
     ];
     all.extend(p.escape_verifier.map(|id| Beside { so: "escape_item.so", key: "escape.key", var: ESCAPE_SO_ENV, id }));
     all.extend(crossing_id(m)?.map(|id| Beside { so: "crossing.so", key: "crossing.key", var: CROSSING_SO_ENV, id }));
@@ -137,14 +138,15 @@ impl Beside {
 
     /// The program itself: what its variable names, or the emitted one.
     pub fn load(&self) -> Result<Vec<u8>, String> {
-        let of = match self.so {
-            "stake.so" => stake_of,
-            "trampoline.so" => trampoline_of,
-            "last_proof.so" => last_proof_of,
-            "escape_item.so" => escape_of,
-            _ => crossing_of,
+        let bytes = match self.so {
+            "stake.so" => stake_of(None),
+            "trampoline.so" => trampoline_of(None),
+            "last_proof.so" | "last_proof_span.so" => last_proof_file(None, self.so),
+            "escape_item.so" => escape_of(None),
+            "crossing.so" => crossing_of(None),
+            _ => return Err(format!("unknown vault companion {}", self.so)),
         };
-        of(None)?.ok_or_else(|| format!("no {}: ${} names it, or scripts/emit-all writes it", self.so, self.var))
+        bytes?.ok_or_else(|| format!("no {}: ${} names it, or scripts/emit-all writes it", self.so, self.var))
     }
 }
 
@@ -217,7 +219,12 @@ pub fn circuits_named(m: &NetworkManifest) -> Result<(), String> {
 
 /// Only a verifier for this network's circuit can be used here.
 pub fn last_proof_of(named: Option<&Path>) -> Result<Option<Vec<u8>>, String> {
-    let bytes = load(named, LAST_PROOF_SO_ENV, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts/last_proof.so"))?;
+    last_proof_file(named, "last_proof.so")
+}
+
+fn last_proof_file(named: Option<&Path>, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts");
+    let bytes = load(named, LAST_PROOF_SO_ENV, dir.join(file))?;
     if let Some(so) = &bytes {
         check_network_verifier(so)?;
     }
@@ -482,6 +489,11 @@ mod tests {
         let ids = |m: &NetworkManifest| beside(m).unwrap().iter().map(|b| (b.so, b.id)).collect::<Vec<_>>();
         let tramp = committee.trampoline_program_id().unwrap().unwrap();
         assert_eq!(ids(&of(&programs)), [("stake.so", [1; 32]), ("trampoline.so", tramp), ("last_proof.so", [2; 32])]);
+        let span = NetworkManifest {
+            execution: L1ExecutionKind::custody_span_of(&hex::encode(programs.batch_circuit)).unwrap(),
+            ..of(&programs)
+        };
+        assert_eq!(ids(&span)[2], ("last_proof_span.so", programs.decider));
         assert_eq!((programs.verifier(false), programs.verifier(true)), ([2; 32], [2; 32]));
         let two = crate::l1::clean::Programs { escape_verifier: Some([7; 32]), ..programs };
         assert_eq!(ids(&of(&two))[3], ("escape_item.so", [7; 32]));

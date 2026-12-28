@@ -148,7 +148,7 @@ pub(super) struct Seat {
     qax: BTreeMap<u64, SeatQAxSigner>,
     /// Its one-time keys for the settlements of a custody vault, or why it has none.
     step: Option<Result<SeatKeys, String>>,
-    /// What each of the last batches that it certified settles as, for a settlement of several. After a restart there are none of those before.
+    /// The certified batches still ahead of the vault, including those older than one span. After a restart there are none of those before.
     parts: BTreeMap<u64, Part>,
     /// When it last said its next one.
     step_ms: u64,
@@ -1701,23 +1701,33 @@ impl Seat {
         match quorum_seat::settlement_for(&quorum, &c.manifest.vault_shares(), &c.env.inst, made, l1, public)? {
             Some(s) => {
                 let seq = made.header.seq;
-                self.parts.insert(seq, Part::of(s, made)?);
-                self.parts = self.parts.split_off(&(seq + 1).saturating_sub(1 << quorum_seat::MOST_LEVEL));
-                keys.sign(s.nonce, &s.word).map(drop)
+                let part = Part::of(s, made)?;
+                keys.sign(s.nonce, &s.word)?;
+                self.parts = self.parts.split_off(&l1.seq);
+                self.parts.insert(seq, part);
+                Ok(())
             }
             None => Ok(()),
         }
     }
 
-    /// Sign what the `2^level` batches that end with `last` settle as at once. This member certified each of them, and the number that it signs with is of these batches alone.
-    fn sign_span(&mut self, c: &Common, from: PeerId, last: u64, level: u64) -> Result<Effects, String> {
-        let keys = self.step.as_mut().ok_or("no custody vault")?.as_mut().map_err(|e| e.clone())?;
+    /// Sign only a prefix of the vault this member sees. A retry after
+    /// progress must never repurpose an endpoint's one-time signature.
+    fn sign_span(&mut self, c: &Common, from: PeerId, first: u64, last: u64) -> Result<Effects, String> {
+        if !matches!((from, &c.chain), (PeerId::Sequencer, None) | (PeerId::Producer(_), Some(_))) {
+            return Err("only a producer requests settlement".into());
+        }
+        let l1 = c.l1.as_ref().filter(|l| !l.frozen && l.seq == first).ok_or("not the current custody prefix")?;
         let shares = c.manifest.vault_shares();
-        let span = quorum_seat::span_of(&shares, last, level).filter(|_| level > 0).ok_or("no batches that settle at once")?;
-        let parts = span.map(|n| self.parts.get(&n).cloned().ok_or_else(|| format!("this member does not have what batch {n} settles as"))).collect::<Result<Vec<_>, _>>()?;
+        quorum_seat::span_nonce(&shares, first, last).ok_or("no batches that settle at once")?;
+        let parts = (first..=last).map(|n| self.parts.get(&n).cloned().ok_or_else(|| format!("this member does not have what batch {n} settles as"))).collect::<Result<Vec<_>, _>>()?;
         let s = quorum_seat::joined(&shares, &c.env.inst, &parts)?;
+        if l1.state.get(..32) != Some(s.statement.pre_root.as_slice()) {
+            return Err("the span starts at another vault state".into());
+        }
+        let keys = self.step.as_mut().ok_or("no custody vault")?.as_mut().map_err(|e| e.clone())?;
         let signature_hex = hex::encode(keys.sign(s.nonce, &s.word)?.to_bytes());
-        Ok(vec![send(from, WireMsg::SpanSigned { member: self.index, last, level, signature_hex })])
+        Ok(vec![send(from, WireMsg::SpanSigned { member: self.index, first, last, signature_hex })])
     }
 
     // The places of the committee whose word the vault consumes. Where
@@ -2077,7 +2087,7 @@ impl Seat {
             WireMsg::CertifySettledBatch { at_seq, inbox, pre_state_hex, settled_wire_hex, sequencing, .. } => {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, settled_wire_hex.as_slice(), &sequencing)
             }
-            WireMsg::AskSpan { last, level } => self.sign_span(c, from, last, level),
+            WireMsg::AskSpan { first, last } => self.sign_span(c, from, first, last),
             WireMsg::PublishDaStrip { .. } => self.strip(c, from, &msg),
             WireMsg::SampleDa { seq, include_full_data } => Ok(super::sample(c, from, seq, include_full_data)),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),

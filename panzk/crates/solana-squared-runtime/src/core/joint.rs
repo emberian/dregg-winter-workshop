@@ -9,11 +9,10 @@ use crate::quorum_seat::{Part, Quorum, Settlement, joined};
 use crate::terms::Shares;
 use crate::wire::WireMsg;
 
-/// The batches `first..=last`, of which there are `2^level`, and what the members said of them so far.
+/// The batches `first..=last` and what the members said of them so far.
 pub(super) struct Joint {
     pub first: u64,
     pub last: u64,
-    pub level: u64,
     pub settles: Settlement,
     words: BTreeMap<u32, Signature>,
     since_ms: u64,
@@ -24,7 +23,12 @@ impl Joint {
     pub fn new(shares: &Shares, inst: &Root, parts: &[Part], now_ms: u64) -> Result<Self, String> {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err("no batch".into()) };
         let settles = joined(shares, inst, parts)?;
-        Ok(Joint { first: first.seq, last: last.seq, level: u64::from(parts.len().trailing_zeros()), settles, words: BTreeMap::new(), since_ms: now_ms, asked_ms: None })
+        Ok(Joint { first: first.seq, last: last.seq, settles, words: BTreeMap::new(), since_ms: now_ms, asked_ms: None })
+    }
+
+    /// Try half as many after a timeout, down to the signed singleton.
+    pub fn shorter(&self) -> usize {
+        (self.last - self.first + 1) as usize / 2
     }
 
     /// Whom to ask now, and what: the members that said nothing yet, again after `every_ms`.
@@ -33,12 +37,12 @@ impl Joint {
             return vec![];
         }
         self.asked_ms = Some(now_ms);
-        (0..members).filter(|i| !self.words.contains_key(i)).map(|i| (i, WireMsg::AskSpan { last: self.last, level: self.level })).collect()
+        (0..members).filter(|i| !self.words.contains_key(i)).map(|i| (i, WireMsg::AskSpan { first: self.first, last: self.last })).collect()
     }
 
     /// A member's signature. One of other batches is none of this span's, and is passed over.
-    pub fn hears(&mut self, quorum: &Quorum, member: u32, last: u64, level: u64, signature: &[u8]) -> Result<(), String> {
-        if (last, level) != (self.last, self.level) || self.words.contains_key(&member) {
+    pub fn hears(&mut self, quorum: &Quorum, member: u32, first: u64, last: u64, signature: &[u8]) -> Result<(), String> {
+        if (first, last) != (self.first, self.last) || self.words.contains_key(&member) {
             return Ok(());
         }
         let by = Signature::from_bytes(signature).ok_or("not a one-time signature")?;
@@ -81,19 +85,19 @@ mod tests {
             Part { seq, settlement: Settlement { statement, data: [seq as u8; 32], nonce: nonce_of(&shares, seq, 0).unwrap(), word: [seq; 4] }, exits: vec![] }
         };
         let mut j = Joint::new(&shares, &inst, &[part(4), part(5)], 0).unwrap();
-        assert_eq!((j.first, j.last, j.level), (4, 5, 1));
+        assert_eq!((j.first, j.last), (4, 5));
         assert_eq!(j.asks(3, 0, 100).len(), 3);
         assert!(j.asks(3, 99, 100).is_empty());
         let signs = |i: usize, nonce, word: &Root| members[i].sign(nonce, word).unwrap().to_bytes();
         let (nonce, word) = (j.settles.nonce, j.settles.word);
-        assert!(j.hears(&quorum, 0, 5, 1, &signs(1, nonce, &word)).is_err(), "another member's");
-        assert!(j.hears(&quorum, 0, 5, 1, &signs(0, nonce_of(&shares, 5, 0).unwrap(), &word)).is_err(), "by the number of the batch alone");
-        j.hears(&quorum, 0, 5, 2, &signs(0, nonce, &word)).unwrap();
+        assert!(j.hears(&quorum, 0, 4, 5, &signs(1, nonce, &word)).is_err(), "another member's");
+        assert!(j.hears(&quorum, 0, 4, 5, &signs(0, nonce_of(&shares, 5, 0).unwrap(), &word)).is_err(), "by the number of the batch alone");
+        j.hears(&quorum, 0, 3, 5, &signs(0, nonce, &word)).unwrap();
         assert_eq!(j.asks(3, 100, 100).len(), 3, "what is of other batches says nothing of these");
-        j.hears(&quorum, 0, 5, 1, &signs(0, nonce, &word)).unwrap();
+        j.hears(&quorum, 0, 4, 5, &signs(0, nonce, &word)).unwrap();
         assert!(j.approval(&quorum).is_none() && !j.is_late(&quorum, 399, 400) && j.is_late(&quorum, 400, 400));
         assert_eq!(j.asks(3, 200, 100).iter().map(|a| a.0).collect::<Vec<_>>(), [1, 2]);
-        j.hears(&quorum, 2, 5, 1, &signs(2, nonce, &word)).unwrap();
+        j.hears(&quorum, 2, 4, 5, &signs(2, nonce, &word)).unwrap();
         j.approval(&quorum).unwrap().check(&quorum.root(), &word).unwrap();
         assert!(!j.is_late(&quorum, 1_000, 400));
         // Batches that do not follow are no span.

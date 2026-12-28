@@ -14,7 +14,7 @@ use crate::l1::BridgeHandoffWire;
 use crate::l1::clean::qax_tests::handover_circuit;
 use crate::l1::clean::{Frame, Kind, Rotation};
 use crate::l1::{InMemoryLiteSvmL1, L1Adapter as _};
-use crate::quorum_seat::{Part, Quorum, SeatKeys, Settlement, joined, nonce_of, span_of};
+use crate::quorum_seat::{Part, Quorum, SeatKeys, Settlement, joined, nonce_of};
 use crate::wire::{PeerId, ProverJob, WireMsg, WsEvent};
 
 struct Bus {
@@ -28,7 +28,7 @@ struct Bus {
     lost: u32,
     /// Every settlement signature that a member sent, by member.
     sent: Vec<(u32, String)>,
-    /// Every signature of a settlement of several batches: the member, the last batch, the level.
+    /// Every signature of a settlement of several batches: the member, the first and last batch.
     spans: Vec<((u32, u64, u64), String)>,
     /// The batches whose headers the sequencer had certified.
     certified: Vec<u64>,
@@ -65,27 +65,27 @@ impl Bus {
                 self.lost += 1;
             }
         }
-        if let WireMsg::SpanSigned { member, last, level, signature_hex } = &msg {
-            self.spans.push(((*member, *last, *level), signature_hex.clone()));
+        if let WireMsg::SpanSigned { member, first, last, signature_hex } = &msg {
+            self.spans.push(((*member, *first, *last), signature_hex.clone()));
         }
         let Some(msg) = (match &mut self.drops { Some(f) => f(from, to, msg), None => Some(msg) }) else { return };
         self.queue.push_back((to, NodeIn::Net { from, msg }));
     }
 
-    /// The members' answers to whoever asks them to sign the `2^level` batches that end with `last`.
-    fn ask(&mut self, last: u64, level: u64) -> BTreeMap<u32, String> {
+    /// The members' answers to whoever asks them to sign `first..=last`.
+    fn ask(&mut self, first: u64, last: u64) -> BTreeMap<u32, String> {
         self.spans.clear();
         for p in self.nodes.keys().copied().collect::<Vec<_>>() {
             if !matches!(p, PeerId::Committee(_)) {
                 continue;
             }
-            let input = NodeIn::Net { from: PeerId::Sequencer, msg: WireMsg::AskSpan { last, level } };
+            let input = NodeIn::Net { from: PeerId::Sequencer, msg: WireMsg::AskSpan { first, last } };
             match self.nodes.get_mut(&p).unwrap().handle(input) {
                 Ok(effects) => self.carry(p, effects),
                 Err(e) => println!("{p:?} refused: {e}"),
             }
         }
-        self.spans.iter().map(|((m, l, v), s)| { assert_eq!((*l, *v), (last, level)); (*m, s.clone()) }).collect()
+        self.spans.iter().map(|((m, l, v), s)| { assert_eq!((*l, *v), (first, last)); (*m, s.clone()) }).collect()
     }
 
     fn carry(&mut self, p: PeerId, effects: Vec<NodeEffect>) {
@@ -305,9 +305,9 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
     assert_eq!((head.batch, both.statement.pre_root, both.statement.post_root), (0, head.state, parts[1].settlement.statement.post_root));
     assert_eq!((both.statement.consumed_to, both.statement.consumed_inbox_chain), (2, b.l1.inbox_record(1).unwrap().chain));
 
-    let words = b.ask(1, 1);
+    let words = b.ask(0, 1);
     assert_eq!(words.len(), 4);
-    assert_eq!(b.ask(1, 1), words, "asked again, a member gives the same");
+    assert_eq!(b.ask(0, 1), words, "asked again, a member gives the same");
     let quorum = b.nodes[&PeerId::Sequencer].common.quorum_at(1).unwrap().unwrap();
     let by = words.iter().map(|(i, s)| (*i, panzk_zkvm::solana_squared::step::Signature::from_bytes(&hex::decode(s).unwrap()).unwrap())).collect();
     let a = quorum.approval(&by, both.nonce).unwrap();
@@ -317,11 +317,11 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
         assert!(p.settlement.nonce != both.nonce && a.check(&head.committee, &p.settlement.word).is_err());
     }
     // Four batches there are not, and one batch is signed with its header.
-    assert!(span_of(&shares, 1, 2).is_none() && b.ask(1, 2).is_empty() && b.ask(1, 0).is_empty());
+    assert!(b.ask(0, 3).is_empty() && b.ask(0, 0).is_empty() && b.ask(1, 2).is_empty());
 
     b.nodes.remove(&PeerId::Committee(1));
     b.up(PeerId::Committee(1));
-    let after = b.ask(1, 1);
+    let after = b.ask(0, 1);
     assert_eq!(after.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
     assert!(after.iter().all(|(i, s)| words[i] == *s));
 }
@@ -432,7 +432,7 @@ mod custody {
         b.until("a joint approval at the prover", |b| !b.custody.is_empty());
         assert_eq!(b.custody.len(), 1);
         for i in 0..3 {
-            assert!(b.spans.iter().any(|(key, _)| *key == (i, 1, 1)));
+            assert!(b.spans.iter().any(|(key, _)| *key == (i, 0, 1)));
         }
         let job = b.custody.pop().unwrap();
         let frame = crate::core::custody::frame(&job).unwrap();
