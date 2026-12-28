@@ -516,7 +516,7 @@ class Shares(unittest.TestCase):
         g = self.gate(lent[0])
         self.assertFalse(I.for_hbox(g))
         self.assertTrue(I.for_hbox(self.gate(next(n for n in range(200) if n not in lent))))
-        for k in ({"env": "X=/tank/a"}, {"features": "last-proof"}, {"target": "browser"}, {"crate": "path:x"}, {"class": "light"}, {"request": "r"}):
+        for k in ({"env": "X=/tank/a"}, {"features": "last-proof"}, {"target": "browser"}, {"crate": "path:x"}, {"class": "light"}, {"request": "r"}, {"crate": "dark-fhe-active"}):
             self.assertFalse(I.lent(g | k), k)
 
     def test_each_plain_heavy_gate_has_one_machine(self):

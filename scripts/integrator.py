@@ -2179,10 +2179,13 @@ def share(g):
     return int(hashlib.sha256(g["id"].encode()).hexdigest(), 16) % 2
 
 
+NEEDS_A_USER = {"dark-fhe-active"}          # it tests what a directory refuses, and the loop of the light gates is root's
+
+
 def lent(g):
     """Every second plain one goes to the machine of the light gates. On 2026-12-27 some 210 stood in line on the box of the heavy ones at its load
     limit for hours, and the other was half idle. One that does not fit there goes back by `elsewhere`."""
-    return plain_heavy(g) and share(g) == 0
+    return plain_heavy(g) and share(g) == 0 and g["crate"] not in NEEDS_A_USER
 
 
 # Of the other half hbox takes these. The tests of the node and of the runtime stay on the box: with them a target is 100 GB, more than hbox's disk has.
