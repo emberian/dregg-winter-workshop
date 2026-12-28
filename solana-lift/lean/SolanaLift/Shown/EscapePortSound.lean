@@ -21,6 +21,13 @@ variable {S : Runtime} {fs : List Stm} {n d : Nat} {m m' : GuestMem}
 def Equal32 (g : GuestMem) (a b : E) (oa ob : Nat) : Prop :=
   ∀ i, i < 4 → ∃ x, (w8 a (oa + 8 * i)).val g = some x ∧ (w8 b (ob + 8 * i)).val g = some x
 
+/-- A successful 32-byte comparison preserves the input memory and supplies
+all four word pairs there, including when the two offsets differ. -/
+theorem Equal32.of_same {r oa ob : Nat} {a b : E}
+    (h : (same r 32 a b oa ob).eval S fs (n + 1) d m = .ok m') :
+    m' = m ∧ Equal32 m a b oa ob :=
+  same_words h
+
 structure Finished (g : GuestMem) (r device : E) : Prop where
   owner : Equal32 g r pid aOwner 0
   size : (w8 r aLen).val g = some (.ofNat Consent.runLen)
@@ -54,7 +61,7 @@ private theorem approval_ok {r dev : E}
   unfold Consent.isRun at run
   obtain ⟨_, own, h2⟩ := all_ok run
   unfold owned at own
-  obtain ⟨rfl, owner⟩ := same_words own
+  obtain ⟨rfl, owner⟩ := Equal32.of_same own
   obtain ⟨_, h3, h4⟩ := all_ok h2
   obtain ⟨rfl, size⟩ := literal h3
   obtain ⟨rfl, magic⟩ := literal h4
@@ -63,10 +70,10 @@ private theorem approval_ok {r dev : E}
   obtain ⟨_, h7, h8⟩ := all_ok h6
   obtain ⟨rfl, complete⟩ := literal h7
   obtain ⟨_, h9, h10⟩ := all_ok h8
-  obtain ⟨rfl, vault⟩ := same_words h9
+  obtain ⟨rfl, vault⟩ := Equal32.of_same h9
   obtain ⟨_, h11, h12⟩ := all_ok h10
-  obtain ⟨rfl, msg⟩ := same_words h11
-  obtain ⟨rfl, key⟩ := same_words h12
+  obtain ⟨rfl, msg⟩ := Equal32.of_same h11
+  obtain ⟨rfl, key⟩ := Equal32.of_same h12
   obtain ⟨rfl, leaf⟩ := literal last
   exact ⟨rfl, owner, size, magic, kind, complete, vault, msg, key, leaf⟩
 
@@ -172,6 +179,6 @@ theorem accepted_port {out : Assembled} (b : image = .ok out)
   | zero => cases r
   | succ n => exact ⟨n, take_checked r⟩
 
-#assert_std_axioms take_checked accepted_port
+#assert_std_axioms Equal32.of_same take_checked accepted_port
 
 end SolanaLift.Shown.EscapeItem.PortOut
