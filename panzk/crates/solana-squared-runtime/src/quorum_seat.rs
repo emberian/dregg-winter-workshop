@@ -9,10 +9,9 @@
 //! ([`crate::holder`]). A generation of keys is one epoch of the vault. Its first three quarters are dealt to the epoch's batches in equal shares, and each batch has the first of its own: what
 //! it settles as follows from the batch and the vault ([`settlement`]), so a member signs it with the batch's header, unasked.
 //!
-//! **Several batches in one settlement.** A member signs only a prefix of its current vault, with a nonzero slot of the last
-//! batch ([`span_nonce`]). Distinct prefixes at that frontier end at different batches. After the vault advances a request ending
-//! at a previously signed batch may find its slot occupied. The durable record still refuses a second word. A shorter prefix
-//! uses another batch's slot, down to the already signed singleton.
+//! **Several batches in one settlement.** The slots of a prefix belong to its first batch, the current vault frontier.
+//! An approval abandoned before submission cannot use up the slots of the next frontier, even when both spans end
+//! together. A shorter retry goes to the next lower slot, down to the already signed singleton.
 //!
 //! **A one-time key signs one message.** `<file>.signed` has a line for each number with the instance before it and the message after it, durable before the signature is given to anybody. A
 //! second message for a number is refused by the compiled `hc_holder_record_decide`, and the same one is signed again. The file is made with the secret. A member whose record is gone does
@@ -58,20 +57,23 @@ pub fn numbers_each(batches: u64) -> u64 {
     CHANGE_FROM / batches.max(1)
 }
 
-/// A slot belongs to one final batch. Slot zero is always reserved for that batch alone.
-pub fn nonce_of(shares: &Shares, last: u64, slot: u64) -> Option<u64> {
-    let epoch = shares.epoch_of(last);
+/// Each starting header has its own slots. Slot zero is always reserved for that batch alone.
+pub fn nonce_of(shares: &Shares, first: u64, slot: u64) -> Option<u64> {
+    let epoch = shares.epoch_of(first);
     let of = shares.numbers(epoch);
     let each = numbers_each(of.end - of.start);
-    (of.contains(&last) && slot < each && slot <= u64::from(MAX_SPAN.ilog2())).then_some(())?;
-    epoch.checked_mul(GENERATION)?.checked_add((last - of.start) * each + slot)
+    (of.contains(&first) && slot < each && slot <= u64::from(MAX_SPAN.ilog2())).then_some(())?;
+    epoch.checked_mul(GENERATION)?.checked_add((first - of.start) * each + slot)
 }
 
-/// The number for a multi-batch approval. Keep existing powers of two in
-/// their original slots. Larger prefixes share the last available slot at
-/// their endpoint. Only the accounting of [`SeatKeys::sign`] can authorize
-/// its use. An epoch with just one slot per batch takes singletons only.
+/// A multi-batch prefix has a nonzero slot at its starting header. The
+/// largest slot covers all remaining lengths when numbers are scarce.
+/// Each slot may sign only one word, enforced durably by [`SeatKeys::sign`].
 pub(crate) fn span_nonce(shares: &Shares, first: u64, last: u64) -> Option<u64> {
+    nonce_of(shares, first, span_slot(shares, first, last)?)
+}
+
+pub(crate) fn span_slot(shares: &Shares, first: u64, last: u64) -> Option<u64> {
     let len = last.checked_sub(first)?.checked_add(1)?;
     (2..=MAX_SPAN as u64).contains(&len).then_some(())?;
     let epoch = shares.epoch_of(first);
@@ -79,8 +81,7 @@ pub(crate) fn span_nonce(shares: &Shares, first: u64, last: u64) -> Option<u64> 
     if !of.contains(&last) { return None }
     let slots = numbers_each(of.end - of.start);
     let slot = u64::from(len.next_power_of_two().ilog2()).min(slots.saturating_sub(1));
-    if slot == 0 { return None }
-    nonce_of(shares, last, slot)
+    (slot > 0).then_some(slot)
 }
 
 /// The members' keys of one generation, how many places each has, and how many places have to sign.
@@ -371,7 +372,7 @@ pub fn span_data(roots: &[[u8; 32]]) -> [u8; 32] {
 }
 
 /// What the batches `parts` settle as at once: from the root before the first to the root after the last, with the exits of all in their order, and with the last entry of the inbox that one of them took. A successor
-/// is the last one's, since no other batch of an epoch names any. The members sign it by the last batch's number for so many ([`span_nonce`]).
+/// is the last one's, since no other batch of an epoch names any. The members sign it with a number of the first batch ([`span_nonce`]).
 pub fn joined(shares: &Shares, inst: &Root, parts: &[Part]) -> Result<Settlement, String> {
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err("no batch".into()) };
     if parts.len() == 1 {
@@ -535,7 +536,7 @@ mod tests {
         SeatKeys::create(&dir.join(format!("committee-{i}.step.key")), &[i; 32], &INST).unwrap()
     }
 
-    /// No two endpoint slots have a number in common, none is in a generation's last quarter, and the generation is the epoch.
+    /// No two frontier slots have a number in common, none is in a generation's last quarter, and the generation is the epoch.
     #[test]
     fn a_number_is_of_one_batch() {
         for (first, each) in [(256, 256), (5, 768), (1, 1), (700, 100)] {
@@ -553,43 +554,54 @@ mod tests {
     }
 
     #[test]
-    fn every_prefix_uses_its_own_endpoint_in_one_epoch() {
-        let shares = Shares { first: 256, each: 256 };
-        for first in [0, 192, 256, 292] {
-            let mut used = std::collections::BTreeSet::new();
-            for len in 2..=64 {
-                let last = first + len - 1;
-                let n = span_nonce(&shares, first, last).unwrap();
-                assert!(used.insert(n));
-                assert_ne!(Some(n), nonce_of(&shares, last, 0));
-                assert_eq!(n / GENERATION, shares.epoch_of(first));
+    fn different_frontiers_have_disjoint_numbers_even_for_the_same_end() {
+        for shares in [Shares { first: 256, each: 256 }, Shares { first: 100, each: 384 }] {
+            let mut signed = std::collections::BTreeMap::new();
+            for first in 0..shares.first + shares.each {
+                let epoch = shares.epoch_of(first);
+                let single = nonce_of(&shares, first, 0).unwrap();
+                for len in 2..=64 {
+                    let last = first + len - 1;
+                    let n = span_nonce(&shares, first, last);
+                    if shares.epoch_of(last) != epoch {
+                        assert_eq!(n, None);
+                        continue;
+                    }
+                    let n = n.unwrap();
+                    assert_eq!(*signed.entry(n).or_insert(first), first);
+                    assert_ne!(n, single);
+                    assert_eq!(n / GENERATION, epoch);
+                }
+                assert_eq!(span_nonce(&shares, first, first + 64), None);
+                assert_eq!(span_nonce(&shares, first, first), None);
             }
-            assert_eq!(span_nonce(&shares, first, first + 64), None);
-            assert_eq!(span_nonce(&shares, first, first), None);
         }
-        assert_eq!(span_nonce(&shares, 254, 256), None);
+        let shares = Shares { first: 256, each: 256 };
         assert_eq!(span_nonce(&shares, 9, 8), None);
         assert_eq!(span_nonce(&shares, 0, u64::MAX), None);
         assert_eq!(span_nonce(&Shares { first: 768, each: 768 }, 0, 1), None);
     }
 
     #[test]
-    fn advancing_the_frontier_cannot_reuse_a_signed_slot() {
+    fn an_abandoned_approval_does_not_block_the_suffix_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let shares = Shares { first: 256, each: 256 };
         let mut parts = vec![];
-        for seq in 0..5 { parts.push(part(seq, &parts, vec![], 1)); }
+        for seq in 0..4 { parts.push(part(seq, &parts, vec![], 1)); }
         let full = joined(&shares, &INST, &parts).unwrap();
         let suffix = joined(&shares, &INST, &parts[1..]).unwrap();
-        assert_eq!(full.nonce, suffix.nonce);
-        assert_ne!(full.word, suffix.word);
+        assert_ne!(full.nonce, suffix.nonce);
         let mut signer = seat(dir.path(), 0);
         signer.sign(full.nonce, &full.word).unwrap();
+        let first = &parts[0].settlement;
+        let word = settlement_word(&first.statement, &first.data, first.nonce, &INST);
+        signer.sign(first.nonce, &word).unwrap();
         drop(signer);
         let mut signer = SeatKeys::open(&dir.path().join("committee-0.step.key"), &INST).unwrap();
-        assert!(signer.sign(suffix.nonce, &suffix.word).is_err());
-        let shorter = joined(&shares, &INST, &parts[1..4]).unwrap();
-        signer.sign(shorter.nonce, &shorter.word).unwrap();
+        signer.sign(suffix.nonce, &suffix.word).unwrap();
+        let competing = joined(&shares, &INST, &parts[..3]).unwrap();
+        assert_eq!(competing.nonce, full.nonce);
+        assert!(signer.sign(competing.nonce, &competing.word).is_err());
     }
 
     fn part(seq: u64, of: &[Part], exits: Vec<clean::ExitLeaf>, takes: u64) -> Part {
@@ -646,7 +658,7 @@ mod tests {
         assert_eq!((s.exits_count, s.exits_sol_total), (3, 18));
         assert_eq!(s.exits_merkle_root, clean::root(&[1; 32], &[leaf(5), leaf(6), leaf(7)]).unwrap());
         assert_eq!((s.consumed_to, s.consumed_inbox_chain, s.l1_ref_slot), (3, [41; 32], 103));
-        assert_eq!((all.nonce, all.word), (nonce_of(&shares, 3, 2).unwrap(), settlement_word(&s, &all.data, all.nonce, &INST)));
+        assert_eq!((all.nonce, all.word), (nonce_of(&shares, 0, 2).unwrap(), settlement_word(&s, &all.data, all.nonce, &INST)));
         for i in 0..4 {
             let mut other = parts.clone();
             other[i].settlement.data = [9; 32];

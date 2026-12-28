@@ -238,7 +238,7 @@ fn an_approval_covers_the_data_but_not_the_prior_cut() {
         let mut s = statement(&history);
         s.statement.proved_committee_root = quorum.root();
         s.statement.exits_merkle_root = clean::root(&ctx.vault, &[]).unwrap();
-        s.nonce = nonce_of(&ctx.custody, past - 1, level).unwrap();
+        s.nonce = nonce_of(&ctx.custody, cut.next, level).unwrap();
         s.word = settlement_word(&s.statement, &s.data, s.nonce, &ctx.step);
         let signed = seats.iter_mut().enumerate().map(|(i, k)| (i as u32, k.sign(s.nonce, &s.word).unwrap())).collect();
         let approval = quorum.approval(&signed, s.nonce).unwrap();

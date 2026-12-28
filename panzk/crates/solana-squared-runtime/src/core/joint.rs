@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use panzk_zkvm::solana_squared::step::approval::Approval;
 use panzk_zkvm::solana_squared::step::{Root, Signature, sig_ok};
 
-use crate::quorum_seat::{Part, Quorum, Settlement, joined};
+use crate::quorum_seat::{Part, Quorum, Settlement, joined, span_slot};
 use crate::terms::Shares;
 use crate::wire::WireMsg;
 
@@ -14,6 +14,7 @@ pub(super) struct Joint {
     pub first: u64,
     pub last: u64,
     pub settles: Settlement,
+    slot: u64,
     words: BTreeMap<u32, Signature>,
     since_ms: u64,
     asked_ms: Option<u64>,
@@ -22,13 +23,15 @@ pub(super) struct Joint {
 impl Joint {
     pub fn new(shares: &Shares, inst: &Root, parts: &[Part], now_ms: u64) -> Result<Self, String> {
         let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err("no batch".into()) };
+        let slot = span_slot(shares, first.seq, last.seq).ok_or("no joint slot for this prefix")?;
         let settles = joined(shares, inst, parts)?;
-        Ok(Joint { first: first.seq, last: last.seq, settles, words: BTreeMap::new(), since_ms: now_ms, asked_ms: None })
+        Ok(Joint { first: first.seq, last: last.seq, settles, slot, words: BTreeMap::new(), since_ms: now_ms, asked_ms: None })
     }
 
-    /// Try half as many after a timeout, down to the signed singleton.
+    /// A timed-out request might already have used its slot. Skip every
+    /// length in that slot, even when it covers all lengths from 3 to 64.
     pub fn shorter(&self) -> usize {
-        (self.last - self.first + 1) as usize / 2
+        1 << (self.slot - 1)
     }
 
     /// Whom to ask now, and what: the members that said nothing yet, again after `every_ms`.
@@ -86,6 +89,15 @@ mod tests {
         };
         let mut j = Joint::new(&shares, &inst, &[part(4), part(5)], 0).unwrap();
         assert_eq!((j.first, j.last), (4, 5));
+        assert_eq!(j.shorter(), 1);
+        let ordinary = Shares { first: 256, each: 256 };
+        let parts = (0..64).map(part).collect::<Vec<_>>();
+        for n in 3..=64 {
+            let long = Joint::new(&ordinary, &inst, &parts[..n], 0).unwrap();
+            assert_eq!(long.shorter(), 2);
+            let retry = Joint::new(&ordinary, &inst, &parts[..long.shorter()], 0).unwrap();
+            assert_ne!(long.settles.nonce, retry.settles.nonce);
+        }
         assert_eq!(j.asks(3, 0, 100).len(), 3);
         assert!(j.asks(3, 99, 100).is_empty());
         let signs = |i: usize, nonce, word: &Root| members[i].sign(nonce, word).unwrap().to_bytes();
