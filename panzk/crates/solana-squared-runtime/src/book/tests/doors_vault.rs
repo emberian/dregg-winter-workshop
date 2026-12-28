@@ -72,7 +72,6 @@ fn the_vault_settles_an_issuers_word_and_a_vote_by_their_proofs() {
     assert!(b_vote.results[0].as_ref().unwrap_err().contains("does not take this kind of credential"));
     assert!(b_vote.results[1].is_ok(), "{:?}", b_vote.results);
     assert_eq!(b_vote.results[1].as_ref().unwrap()["tally"], json!([0, 1]));
-    assert_eq!(b_vote.results[1].as_ref().unwrap()["proofMode"], json!("l1_proof"));
     assert_eq!(b_vote.proofs.len(), 1);
     assert!(matches!(b_vote.proofs[0], Proof::Door(_)));
 

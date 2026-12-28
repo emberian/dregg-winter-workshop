@@ -3303,6 +3303,22 @@ impl Work {
         Ok(())
     }
 
+    /// Put down what a prover makes the proofs of the doors' legs from ([`crate::core::prove_span`]).
+    fn show_doors(&mut self, env: &Env) -> Result<(), String> {
+        for (idx, prepared) in std::mem::take(&mut self.pending_doors) {
+            let b = &env.doors.as_ref().ok_or("this network has no credentials")?.bound;
+            let shapes = [b.word_shape, b.act_shape, b.pass_shape];
+            let work = match prepared.as_ref() {
+                doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
+                doors::BoundDoorPrepared::Act(c, _) => c.work(shapes),
+                doors::BoundDoorPrepared::Pass(c) => c.work(shapes),
+            };
+            work.check(&env.inst, self.batch.claims().get(idx).ok_or("missing credential claim")?)?;
+            self.set_proof(idx, Proof::Door(Box::new(work)));
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_recursive(&mut self) {
         self.recursive = true;
     }
@@ -6519,22 +6535,6 @@ impl Draft {
         }
     }
 
-    /// Put down what a prover makes the proofs of the doors' legs from ([`crate::core::prove_span`]).
-    fn show_doors(&mut self, env: &Env) -> Result<(), String> {
-        for (idx, prepared) in std::mem::take(&mut self.w.pending_doors) {
-            let b = &env.doors.as_ref().ok_or("this network has no credentials")?.bound;
-            let shapes = [b.word_shape, b.act_shape, b.pass_shape];
-            let work = match prepared.as_ref() {
-                doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
-                doors::BoundDoorPrepared::Act(c, _) => c.work(shapes),
-                doors::BoundDoorPrepared::Pass(c) => c.work(shapes),
-            };
-            work.check(&env.inst, self.w.batch.claims().get(idx).ok_or("missing credential claim")?)?;
-            self.w.set_proof(idx, Proof::Door(Box::new(work)));
-        }
-        Ok(())
-    }
-
     /// What the house does next in this batch, if anything.
     pub fn house_next(&self, env: &Env, sealed: bool) -> Option<MempoolAction> {
         markets::house_next(env, &self.w, sealed).map(|act| MempoolAction::Market { act })
@@ -6837,7 +6837,8 @@ fn tried_with<R, T: Clone>(
             }
             return Ok(());
         }
-        // An action by itself brings all of its proofs: what a maker's alone can show is made where the batch is.
+        // An action by itself brings all of its proofs: what a maker's alone can show is made where the batch is. Of a pass here is what its program read, as in a batch.
+        alone.show_doors(env)?;
         let shown = std::mem::take(&mut alone.proofs).into_iter().collect::<Option<Vec<_>>>().ok_or("an action that leaves a claim to its maker")?;
         env.shows(alone.batch.claims(), &shown)?;
         alone.state.shown_to(env);
@@ -7544,7 +7545,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     });
     d.trade_proved(env, prove);
     d.trade_ladders(env, prove);
-    if prove { d.show_doors(env)?; }
+    if prove { d.w.show_doors(env)?; }
     for (at, act) in std::mem::take(&mut d.dealers) {
         let result = d.w.try_append(|w| {
             let told = w.issue_claim(env, &act, prove)?;
