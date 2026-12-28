@@ -4658,14 +4658,14 @@ impl Work {
             }
             env.has_room(&mut self.batch, 0)?;
             if self.book.is_empty() {
-                let extra = self.book.published().len();
+                let extra = self.book.advice_blocks();
                 return if extra == 0 || env.room.is_none() { Ok(()) } else { env.has_room(&mut self.batch, extra) };
             }
             // A preview always rolls back, including when the sealed batch fits.
             self.batch.try_append(|batch| {
                 let sealed = self.book.preview_seal(&self.state.names, &self.state.studio, batch, &env.bound_names, self.state.seq);
                 Err(sealed.and_then(|()| {
-                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.published().len()) }
+                    if env.room.is_none() { Ok(()) } else { env.has_room(batch, self.book.advice_blocks()) }
                 }))
             }).unwrap_err()
         })
@@ -7198,9 +7198,18 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let proofs = finish_proofs(prove, env.venues, recursive, &mut tape, proofs)?;
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
+    let after_advice = tape.far.len();
     tape.far.extend(book.published());
     tape.far.extend(accounts);
     let mut data = tape.published();
+    // The seal and any edits are proved as before. No tape
+    // pointer refers to the publication trailers. A setup can exceed
+    // the entire arena, so send those trailers in the prover job's
+    // beside_hex, in their original order. Keep the complete data for
+    // ZODA, header certification, member replay and recovery.
+    if book.configures() {
+        tape.far.truncate(after_advice);
+    }
     // A program's file goes to whoever reads the batch and not to whoever proves it: the proof has its name, and a room for a proof has no place for a file.
     data.extend(programs_beside(&tape, &state.programs)?);
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();

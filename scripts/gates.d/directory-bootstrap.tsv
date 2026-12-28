@@ -1,0 +1,1 @@
+directory-bootstrap	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::fresh_directory_setup_fits_and_replays	heavy	GATE_GB=12	--exact --nocapture

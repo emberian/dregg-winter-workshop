@@ -153,6 +153,8 @@ impl Outcome {
 #[derive(Clone, Default)]
 pub struct Book {
     v2_ops: Vec<Vec<u8>>,
+    /// Size of the one accepted Configure in this batch, including its parameters.
+    setup_bytes: usize,
     /// A lease ends in this batch's slot.
     v2_expiry: bool,
     /// The claims of the changes, which are in the batch and which the child's program has run on. [`Book::seal`] proves them.
@@ -276,6 +278,16 @@ impl Book {
         }
         let mut proofs = vec![None; batch.claims().len()];
         self.seal(&mut Arc::new(names.clone()), studio, batch, &mut proofs, &mut false, env, seq, false, [0; 32])
+    }
+
+    pub(crate) fn configures(&self) -> bool {
+        self.setup_bytes != 0
+    }
+
+    /// The step does not read the setup file. Reserve room for all other
+    /// entries as before, including framing and any partial block.
+    pub(crate) fn advice_blocks(&self) -> usize {
+        self.published().len() - self.setup_bytes / 32
     }
 
     /// What of this goes into the batch's data: blocks of four words, of which the last ends in a mark and the number of words before the two.

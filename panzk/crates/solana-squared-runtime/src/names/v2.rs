@@ -1106,7 +1106,10 @@ impl Book {
     /// Run an operation, and have each change of the directory that it makes. `ordered` is whether L1's queue brought it: then it takes no room from the batch's own.
     pub(crate) fn v2(&mut self, names: &mut Arc<Names>, authority: &Hash, slot: u64, payload: &[u8], ordered: bool) -> Result<Vec<RecordedEdit>, String> {
         if !ordered { self.room()?; }
-        let paid = matches!(Op::decode(payload)?, Op::Register { lease_payment: Some(_), .. });
+        let (configuring, paid) = match Op::decode(payload)? {
+            Op::Configure { .. } => (true, false),
+            Op::Register { lease_payment, .. } => (false, lease_payment.is_some()),
+        };
         let came = match (ordered, paid) {
             (false, false) => Came::Batch,
             (false, true) => Came::DirectPaid,
@@ -1125,6 +1128,7 @@ impl Book {
         let next = Arc::new(next);
         next.closed(names.here(), slot)?;
         Arc::make_mut(names).v2 = next;
+        if configuring { self.setup_bytes = payload.len(); }
         self.v2_ops.push(payload.to_vec());
         if !ordered { self.acts += 1; }
         Ok(edits)

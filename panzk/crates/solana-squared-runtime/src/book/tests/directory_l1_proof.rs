@@ -50,6 +50,57 @@ fn item(op: Op) -> MempoolAction {
     }
 }
 
+/// Reconstruct the two wire fields read by an OffchainStepBatch worker.
+fn check_setup_publication(a: &Assembled, setup: Vec<u8>) {
+    let wire = encode_proving_tape(&a.tape);
+    let mut data = crate::wire::decode_proving_tape(&wire).unwrap().published();
+    let beside_hex = hex::encode(&a.data[a.tape.published().len()..]);
+    assert!(!beside_hex.is_empty());
+    data.extend(hex::decode(beside_hex).unwrap());
+    assert!(data == a.data);
+    assert!(names_of(&data).unwrap().v2_ops == [setup]);
+}
+
+/// Exercise the actual empty draft. Assembly alone can replay an item
+/// that the producer never had room to admit.
+#[test]
+fn fresh_directory_setup_fits_and_replays() {
+    for room in ["claims", crate::cli::ROOM] {
+        for producers in [vec![], vec![30, 25, 20, 15, 10]] {
+            let dir = tempfile::tempdir().unwrap();
+            let o = KeygenOptions {
+                max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
+                pool: false, tickets: 8, seats: 20, producers,
+                execution: L1ExecutionKind::in_room(room),
+                ..KeygenOptions::new(dir.path().join("net"))
+            };
+            let made = generate_cluster_configs(&o).unwrap();
+            let mut t = Two::proof(&made.manifest, dir.path());
+            let (_, action) = configure(&t, &made.keys_dir);
+            let MempoolAction::Name { tx_hex } = &action else { unreachable!() };
+            let payload = hex::decode(tx_hex).unwrap();
+            let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+            let item = draft.item(&t.sequencer, action, None).unwrap();
+            draft.offer(&mut t.sequencer, item.clone()).unwrap();
+            let public = PublicPart { slot: 1, prices: [1, 1, 1_000], items: vec![item], ..Default::default() };
+            let mut a = assemble(&mut t.sequencer, &t.state, &public, &[], false).unwrap();
+            assert!(a.results[0].is_ok(), "{:?}", a.results);
+            assert!(a.after.names.v2.setup.is_some());
+            check_setup_publication(&a, payload);
+            let before = a.tape.published();
+            assert!(a.data.starts_with(&before) && a.data.len() > before.len());
+            let run = a.tape.run().unwrap();
+            assert!(panzk_zkvm::sem_vm::SemTileCounts::of(&run).fits(t.member.room.as_ref().unwrap()));
+            assert!(!a.batch.claims().is_empty());
+            a.replays(&mut t.member, &t.state, &public, &[], NonZeroU64::MAX).unwrap();
+            assert!(a.availability.binds(&a.header, &a.data));
+            a.data[before.len()] ^= 1;
+            assert!(!a.availability.binds(&a.header, &a.data));
+            assert!(a.replays(&mut t.member, &t.state, &public, &[], NonZeroU64::MAX).is_err());
+        }
+    }
+}
+
 /// Sign a direct L2 atomic 2-leg `LeasePayment` matching `wallet-wasm`'s `What::DirectoryLease`
 /// and `DirectoryEditChild::leasePaidTx` bit-for-bit.
 fn sign_lease_payment(
@@ -290,6 +341,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         signature: hex::encode(authority.sign(&setup.message(&scope)).to_bytes()),
         setup: setup.clone(),
     };
+    let expected_setup = configure.encode();
     let payer1_keys = Keys::new([0x31; 32]);
     let payer2_keys = Keys::new([0x32; 32]);
     let payer1 = home_of(&payer1_keys.vk(), None, &PLAIN, 0);
@@ -310,6 +362,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         &[],
     );
     assert!(a0.results.iter().all(Result::is_ok), "{:?}", a0.results);
+    check_setup_publication(&a0, expected_setup);
     assert!(OnL1::of(&t.member, a0.batch.claims(), &a0.proofs).unwrap().is_none());
     all_shown(&mut t.member, a0.batch.claims(), &a0.proofs).unwrap();
 
