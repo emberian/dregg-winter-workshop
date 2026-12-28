@@ -6,6 +6,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
 import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, actionJson, type Receipt } from "./node.ts";
+import { evidence } from "./tape.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
 export type VaultHead = {
@@ -121,8 +122,13 @@ export function valueExitProof(vault: string, batch: bigint, exits: NodeBatch["e
   const x = exits[index];
   if (!x || x.kind === 1 || exits.length > 2048 || (mint === undefined ? isToken(x) : !isToken(x) || x.what_hex !== mint || x.tokens == null))
     throw new Error(mint === undefined ? "No native value exit at this index." : "No matching token exit at this index.");
+  const { to, siblings } = exitPath(vault, exits, index);
+  return { batch, index: BigInt(index), recipient: to(x), amount: BigInt(mint === undefined ? x.lamports : x.tokens!), ...(mint ? { mint } : {}), siblings };
+}
+
+function exitPath(vault: string, exits: NodeBatch["exits"], index: number) {
   const settler = hex(tag("SSQ exit to whoever settled this"));
-  const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
+  const to = (e: NodeBatch["exits"][number]) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
   const leaf = concat([tag("SSQEXIT3"), unhex(vault)]), zero = unhex(SOL);
   const leafOf = (i: number, mint: Uint8Array, amount: bigint, decimals: bigint, to: Uint8Array, call: Uint8Array) => keccak_256(concat([leaf, le(BigInt(i)), mint, le(amount), le(decimals), to, call]));
   let layer = exits.map((e, i) => {
@@ -141,7 +147,82 @@ export function valueExitProof(vault: string, batch: bigint, exits: NodeBatch["e
     layer = next;
     empty = parent(empty, empty);
   }
-  return { batch, index: BigInt(index), recipient: to(x), amount: BigInt(mint === undefined ? x.lamports : x.tokens!), ...(mint ? { mint } : {}), siblings };
+  return { to, siblings, root: layer[0] && hex(layer[0]) };
+}
+
+type PayoutHeader = {
+  prevState: string; postState: string; epoch: string; inbox: string; exits: NodeBatch["exits"];
+};
+type Payout = { proof: ExitProof; claimed: boolean };
+
+/** Like l1::custody_payout, check every possible placement of an outbox, including
+ * placements which omit the requested header. The V3 counter numbers proofs. An
+ * outbox commits to the ordered leaves, but contains no logical header number.
+ * Inputs must come from checked headers and the pinned Solana accounts. */
+export async function locateTokenExit(vault: string, head: VaultHead, seq: bigint, index: number, mint: string,
+  read: (seq: bigint) => Promise<PayoutHeader>, record: (id: bigint) => Promise<Uint8Array | undefined>): Promise<Payout | undefined> {
+  const count = BigInt(head.batchSeq), width = 64n; // quorum_seat::MOST_LEVEL = 6
+  if (seq < 0n || seq >= count * width || !Number.isInteger(index) || index < 0) return;
+  const atHead = (b: PayoutHeader) => b.postState.slice(0, 64) === head.stateRoot && b.inbox === head.consumedSeq;
+  const seen = new Map<bigint, PayoutHeader>();
+  const get = async (n: bigint) => {
+    const saved = seen.get(n);
+    if (saved) return saved;
+    if (seen.size >= 128) throw new Error("Custody history too long to establish this payout.");
+    const b = await read(n);
+    seen.set(n, b);
+    return b;
+  };
+  const own = await get(seq);
+  if (!own.exits[index] || own.exits[index]!.what_hex !== mint || !isToken(own.exits[index]!)) return;
+  let last = seq >= count - 1n && atHead(own) ? seq : count - 1n;
+  while (last < count * width && !atHead(await get(last))) last++;
+  if (last === count * width || seq > last) return;
+  const extra = last + 1n - count, high = seq < count ? seq : count - 1n;
+  const low = seq === last ? count - 1n : seq / width > seq - extra ? seq / width : seq - extra;
+  // A missing record, a gap or a range too wide to check in the wallet
+  // is inconclusive. In particular it never means "already paid".
+  if (high - low >= 64n || last - low >= 128n) return;
+  for (let n = last; n > low; n--) {
+    if ((await get(n)).prevState !== (await get(n - 1n)).postState) return;
+  }
+  let exact: Payout | undefined, work = 0;
+  for (let id = high; id >= low; id--) {
+    const data = await record(id);
+    if (!data) continue;
+    if (data.length !== 344 || hex(data.subarray(0, 8)) !== hex(tag("SSQOUTBX"))) throw new Error("Invalid custody outbox.");
+    const root = hex(data.subarray(8, 40)), size = new DataView(data.buffer, data.byteOffset).getBigUint64(72, true);
+    if (size === 0n || size > 2048n) throw new Error("Invalid outbox count.");
+    const later = count - id - 1n;
+    let includes = false, excludes = false;
+    for (let len = 1n; len <= width && len <= extra + 1n; len *= 2n) {
+      for (let first = id; first <= id * width && first + len <= id + extra + 1n; first++) {
+        const back = first + len - 1n;
+        if (last - back < later || last - back > later * width) continue;
+        const all: NodeBatch["exits"] = [];
+        let offset = -1, valid = true;
+        const epoch = (await get(first)).epoch;
+        for (let n = first; n <= back; n++) {
+          const b = await get(n);
+          if (b.epoch !== epoch || all.length + b.exits.length > Number(size)) { valid = false; break; }
+          if (n === seq) offset = all.length + index;
+          all.push(...b.exits);
+        }
+        if (!valid || all.length !== Number(size)) continue;
+        work += all.length + 11;
+        if (work > 32768) return;
+        const path = exitPath(vault, all, Math.max(0, offset));
+        if (path.root !== root) continue;
+        if (offset < 0) { excludes = true; continue; }
+        includes = true;
+        if (exact && (exact.proof.batch !== id || exact.proof.index !== BigInt(offset))) return;
+        const proof = valueExitProof(vault, id, all, offset, mint);
+        exact = { proof, claimed: (data[88 + (offset >> 3)]! & (1 << (offset & 7))) !== 0 };
+      }
+    }
+    if (includes && excludes) return;
+  }
+  return exact;
 }
 
 /** A client for one pinned vault. The program checks the accounts again on execution. */
@@ -402,6 +483,26 @@ export class CleanVault {
       );
     } finally { random.fill(0); message.fill(0); }
     return this.#enqueue(s, { force: { envelope, slot: currentSlot } });
+  }
+
+  /** Read the actual token payout. An exit index is local to its header until
+   * the ordered exits prove which outbox and bit represent it. */
+  async tokenPayout(node: Node, seq: bigint, index: number, mint: string): Promise<Payout | undefined> {
+    const s = await this.#read(), pins = this.#pins, anchor = this.#network.anchor;
+    return locateTokenExit(pins.vault, s.head, seq, index, mint, async n => {
+      const b = await node.batch(n), { package: light, data } = evidence(b);
+      const head = this.#wallet.core.call<Omit<PayoutHeader, "exits"> & { seq: string; instance: string }>(
+        { verifyBatch: { anchor, light: light.length } }, concat([light, data]));
+      if (head.seq !== String(n) || head.instance !== pins.vault) throw new Error("Wrong vault or header.");
+      const of = { header: b.header_hex, exits: b.exits.map(x => ({
+        to: x.recipient_hex, lamports: x.tokens ?? x.lamports, kind: String(x.kind), data: x.what_hex,
+      })) };
+      this.#wallet.core.call({ exits: { pins, of, to: SOL } });
+      return { ...head, exits: b.exits };
+    }, id => {
+      const head = this.#wallet.core.call<VaultHead>({ vaultV3: { pins, seq: id } }, s.data);
+      return this.#record({ ...s, head }, id, "outbox", true);
+    });
   }
 
   /** The program closes the outbox when the last exit is paid. */

@@ -597,10 +597,21 @@ export class Ledger {
       }
     }
     const exitsPromise = Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
-      const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
-      const claimed = a.exit!.claimed || (settled && await failing(l1.clean
-        ? new CleanVault(this.wallet, n).claimed(BigInt(a.seq!), a.exit!.index)
-        : this.#claim(a).then(x => x.claimed)) === true);
+      let settled = !!a.exit!.claimed, claimed = settled;
+      if (!claimed && !("error" in l1)) {
+        if (l1.clean && a.exit!.token) {
+          const x = a.exit!, token = x.token!;
+          const result = await failing(new CleanVault(this.wallet, n).tokenPayout(node, BigInt(a.seq!), x.index, token.mint));
+          if (result && !("error" in result) && result.proof.recipient === x.to && result.proof.amount === BigInt(token.amount)) {
+            settled = true;
+            claimed = result.claimed;
+          }
+        } else if (BigInt(l1.settled) > BigInt(a.seq!)) {
+          settled = true;
+          claimed = await failing(l1.clean ? new CleanVault(this.wallet, n).claimed(BigInt(a.seq!), a.exit!.index)
+            : this.#claim(a).then(x => x.claimed)) === true;
+        }
+      }
       // Somebody else had it paid, as the network's faucet does.
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, ...(a.exit!.token && { token: a.exit!.token }), to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
@@ -3210,21 +3221,26 @@ export class Ledger {
   /** Have L1 pay an exit to the address that it names. Whoever asks, `by` or the wallet, pays the fee of a transaction and gets nothing by it. */
   claim(id: string, by?: Payer): Promise<Entry> {
     return this.#do("Paid out on Solana", async () => {
-      const a = (await this.activity()).find(e => e.id === id), { n, solana, me } = await this.#pinned();
+      const a = (await this.activity()).find(e => e.id === id), { n, solana, me, node } = await this.#pinned();
       if (!a?.exit || a.seq === undefined) throw new Error("There is no such exit.");
       const vault = await this.#settled(n, solana);
-      if (BigInt(vault.settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
-      if (vault.data.length === CLEAN_VAULT_BYTES) {
-        const client = new CleanVault(this.wallet, n), batch = BigInt(a.seq);
-        if (!await client.claimed(batch, a.exit.index)) {
-          const b = await new Node(n.sequencer).batch(batch);
-          const proof = valueExitProof(n.vault, batch, b.exits, a.exit.index, a.exit.token?.mint);
-          if (proof.recipient !== a.exit.to || proof.amount !== BigInt(a.exit.token?.amount ?? a.exit.lamports)) throw new Error("The exit has changed.");
+      const clean = vault.data.length === CLEAN_VAULT_BYTES;
+      if (!(clean && a.exit.token) && BigInt(vault.settled) <= BigInt(a.seq)) throw new Error("Its batch is not settled on Solana yet.");
+      if (clean) {
+        const client = new CleanVault(this.wallet, n), seq = BigInt(a.seq), x = a.exit;
+        if (x.claimed) return { seq: a.seq, detail: "It was paid already." };
+        const token = x.token;
+        const payout = token ? await client.tokenPayout(node, seq, x.index, token.mint) : undefined;
+        if (token && !payout) throw new Unconfirmed("No unique token payout is visible in the Solana vault yet.");
+        if (payout && (payout.proof.recipient !== x.to || payout.proof.amount !== BigInt(token!.amount))) throw new Error("The exit has changed.");
+        if (!(payout?.claimed ?? await client.claimed(seq, x.index))) {
+          const proof = payout?.proof ?? valueExitProof(n.vault, seq, (await node.batch(seq)).exits, x.index);
+          if (proof.recipient !== x.to || proof.amount !== BigInt(token?.amount ?? x.lamports)) throw new Error("The exit has changed.");
           const signature = await client.claimExit(proof, undefined, by);
-          await this.#note(id, { exit: { ...a.exit, claimed: true } });
-          return { seq: a.seq, signature, detail: a.exit.token ? `${a.exit.token.amount} base units arrived on Solana.` : `${a.exit.lamports} lamports arrived at the address on Solana.` };
+          await this.#note(id, { exit: { ...x, claimed: true } });
+          return { seq: a.seq, signature, detail: token ? token.amount + " base units arrived on Solana." : x.lamports + " lamports arrived at the address on Solana." };
         }
-        await this.#note(id, { exit: { ...a.exit, claimed: true } });
+        await this.#note(id, { exit: { ...x, claimed: true } });
         return { seq: a.seq, detail: "It was paid already." };
       }
       if (a.exit.token) throw new Error("SPL withdrawals require a proof vault.");

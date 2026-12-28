@@ -6,7 +6,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { keccak_256, shake256 } from "@noble/hashes/sha3.js";
 import { Core } from "../src/core.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, nativeExitProof, valueExitProof, submitOrEnqueue } from "../src/custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, locateTokenExit, nativeExitProof, valueExitProof, submitOrEnqueue } from "../src/custody.ts";
 import { Node, Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
 import { base58, hex, unhex } from "../src/wire.ts";
 import { readNetwork } from "../src/wallet.ts";
@@ -266,4 +266,44 @@ test("SOL and token payouts sign only the pinned vault, outbox, refund or checke
   set(receipt,rcpt);
   await assert.rejects(client.escapeFrozen(hex(receipt)),/wrong owner/);
   assert.equal(sent.length,10);
+});
+
+test("a token in header one can be leaf one of outbox zero", async () => {
+  const mint = hex(key(77)), recipient = hex(key(5));
+  const token = { kind: 5 + 6 * 256, recipient_hex: recipient, lamports: "0", tokens: "7", what_hex: mint };
+  const sol = { kind: 0, recipient_hex: hex(key(3)), lamports: "11" };
+  const data = bytes(344);
+  data.write("SSQOUTBX");
+  const leaf = (i, m, amount, d, to) => hash(Buffer.from("SSQEXIT3"), vault, le(i), key(m), le(amount), le(d), key(to), key(0));
+  const parent = (l, r) => hash(Buffer.from("SSQENOD3"), l, r);
+  const set = (leaves) => {
+    data.set(le(leaves.length), 72);
+    let empty = key(0);
+    for (let depth = 0; depth < 11; depth++) {
+      leaves = [parent(leaves[0], leaves[1] ?? empty)];
+      empty = parent(empty, empty);
+    }
+    data.set(leaves[0], 8);
+  };
+  const read = async i => ({ prevState: hex(key(Number(i))), postState: hex(key(Number(i + 1n))), epoch: "0",
+    inbox: String(i + 1n), exits: i === 0n ? [sol] : [token] });
+  const head = { batchSeq: "1", stateRoot: hex(key(2)), consumedSeq: "2" };
+  const get = (load = read, record = async () => data) => locateTokenExit(hex(vault), head, 1n, 0, mint, load, record);
+  set([leaf(0,0,11,0,3), leaf(1,77,7,6,5)]);
+  const result = await get();
+  assert.deepEqual(result.proof, valueExitProof(hex(vault), 0n, [sol, token], 1, mint));
+  assert.equal(result.claimed, false);
+  data[88] = 2;
+  assert.equal((await get()).claimed, true);
+  assert.equal(await get(read, async () => undefined), undefined, "absence cannot prove payment");
+  assert.equal(await get(async i => ({ ...await read(i), prevState: hex(key(44)) })), undefined);
+  assert.equal(await get(async i => ({ ...await read(i), epoch: String(i) })), undefined);
+  set([leaf(0,77,7,6,5), leaf(1,0,11,0,3)]);
+  assert.equal(await get(), undefined, "wrong exit order");
+  // Four headers and three proofs. Record one could cover [1] or [2].
+  // Repeated leaves in different placements must not authorize the wrong bit.
+  const other = async i => ({ ...await read(i), exits: i === 0n ? [] : [token] });
+  const next = { batchSeq: "3", stateRoot: hex(key(4)), consumedSeq: "4" };
+  set([leaf(0,77,7,6,5)]);
+  assert.equal(await locateTokenExit(hex(vault), next, 1n, 0, mint, other, async i => i === 1n ? data : undefined), undefined);
 });
