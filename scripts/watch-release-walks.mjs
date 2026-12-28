@@ -12,6 +12,9 @@ import { verifyEvidence } from "./verify-release-walk.mjs";
 
 const [root, state, worker] = process.argv.slice(2, 5).map(p => realpathSync(p));
 const seconds = Number(process.argv[5]);
+const scope = process.env.RELEASE_WALK_SCOPE ?? "both";
+assert.ok(["both", "public"].includes(scope), "RELEASE_WALK_SCOPE must be public or both");
+const modes = scope === "public" ? ["public"] : ["public", "private"];
 assert.ok(Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 2147483);
 const revision = /^[a-f0-9]{40}$/;
 const ledger = join(state, "results.tsv"), done = new Set(), queued = new Set();
@@ -65,7 +68,7 @@ function enqueue(pin) {
   queued.add(pin);
   const base = join(state, pin);
   tail = tail.then(async () => {
-    for (const mode of ["public", "private"]) await run(pin, base, mode);
+    for (const mode of modes) await run(pin, base, mode);
     // Only the private snapshot is released. Results survive rotation.
     rmSync(join(base, "bundle"), { recursive: true, force: true });
   });
@@ -78,7 +81,7 @@ function inspect() {
     const pin = readFileSync(join(dir, "COMMIT"), "utf8").trim();
     assert.ok(revision.test(pin) && dir === join(root, pin.slice(0, 9)), "inconsistent publication path");
     if (pin === process.env.RELEASE_WALK_AFTER || queued.has(pin) ||
-        (done.has(pin + "/public") && done.has(pin + "/private"))) return;
+        modes.every(mode => done.has(pin + "/" + mode))) return;
     const base = join(state, pin);
     if (!existsSync(join(base, "bundle"))) {
       const disk = statfsSync(state);

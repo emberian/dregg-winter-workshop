@@ -72,7 +72,7 @@ test("rotation dispatches each walk once, retains a failure, and refuses a missi
   const state = join(root, "watch"), worker = join(root, "work"), current = join(root, "current");
   const watch = fileURLToPath(new URL("./watch-release-walks.sh", import.meta.url));
   const run = (after = "") => execFileSync("bash", [watch, root, state, worker, "0"],
-    { env: { ...process.env, RELEASE_WALK_AFTER: after }, encoding: "utf8" });
+    { env: { ...process.env, RELEASE_WALK_SCOPE: "both", RELEASE_WALK_AFTER: after }, encoding: "utf8" });
   const offer = build => {
     const dir = join(root, build.slice(0, 9));
     mkdirSync(dir);
@@ -147,8 +147,27 @@ if [[ $2 == ${pin} && $4 == public ]]; then
 fi
 exit 17
 `, { mode: 0o700 });
-  const output = execFileSync("bash", [watch, root, state, worker, "2"], { encoding: "utf8" });
+  const output = execFileSync("bash", [watch, root, state, worker, "2"],
+    { env: { ...process.env, RELEASE_WALK_SCOPE: "both", RELEASE_WALK_AFTER: "" }, encoding: "utf8" });
   assert.deepEqual(output.trim().split("\n").map(line => line.split("\t").slice(1)),
     [pin, next].flatMap(build => ["public", "private"].map(mode => [build, mode, "failed", "17"])));
   assert.equal(readFileSync(join(root, "retired", "COMMIT"), "utf8"), next);
+});
+
+test("public-only observation never schedules or credits another walk", t => {
+  const root = mkdtempSync(join(tmpdir(), "public-release-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "state"), worker = join(root, "work"), offered = join(root, pin.slice(0, 9));
+  const watch = fileURLToPath(new URL("./watch-release-walks.sh", import.meta.url));
+  mkdirSync(offered);
+  writeFileSync(join(offered, "COMMIT"), pin);
+  symlinkSync(offered, join(root, "current"));
+  writeFileSync(worker, '#!/bin/bash\necho "$4" >> "$(dirname "$0")/runs"\nexit 17\n', { mode: 0o700 });
+  const run = scope => execFileSync("bash", [watch, root, state, worker, "0"],
+    { env: { ...process.env, RELEASE_WALK_SCOPE: scope, RELEASE_WALK_AFTER: "" }, encoding: "utf8", stdio: "pipe" });
+  assert.throws(() => run("typo"), e => e.stderr.toString().includes("RELEASE_WALK_SCOPE"));
+  assert.match(run("public"), /public\tfailed\t17/);
+  assert.equal(run("public"), "");
+  assert.equal(readFileSync(join(root, "runs"), "utf8"), "public\n");
+  assert.equal(readFileSync(join(state, "results.tsv"), "utf8").trim().split("\n").length, 1);
 });

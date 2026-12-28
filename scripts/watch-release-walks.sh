@@ -3,6 +3,8 @@
 # Run on the release receiver. WORKER queues one job through the scheduler,
 # waits and returns its exit status. Its arguments are the reserved bundle,
 # full pin, new evidence directory and public or private.
+# RELEASE_WALK_SCOPE=public schedules just the six-step walk. By default
+# both walks run. A narrower scope never completes an unrequested row.
 # DURATION_SECONDS bounds discovery. Already scheduled work drains under
 # the worker's time limit. Use 0 for a single inspection. RELEASE_WALK_AFTER
 # excludes the exact revision already being exercised during a handover.
