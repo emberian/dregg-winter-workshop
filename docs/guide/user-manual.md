@@ -7,27 +7,27 @@ For whoever has money here or thinks about it: a visitor with a tenth of a SOL, 
 | Network | What works there |
 |---|---|
 | Public Devnet, [solsqrd.dregg.pro](https://solsqrd.dregg.pro/) | Public accounts: open one, add SOL from Solana, pay, withdraw. Solana checks a proof of each batch |
-| Separate committee Playground, where offered | Private notes, the markets, names, the studio. Its Solana is a test process of the operator's, and its committee's word settles a batch |
-| [A network of your own](localnet.md#start-it) | The features you enabled and for which you installed matching programs and a wallet |
+| Playground at `/play/node` | Check which ledger the site serves here before you use it |
+| [A network of your own](localnet.md#start-it) | Check the programs and wallet installed with the network |
 
-A site can also mount one proof network at both `/node` and `/play/node`. Compare the vault and anchor returned by `GET /node/network` and `GET /play/node/network` before moving funds. On the chosen node, `GET /network` has `flow` if it takes private orders, `tickets` if it takes sealed envelopes, `settledBy`, and `credentials`. What is missing or `null` there, the network does not have.
+**Check the vault and anchor.** Compare `vault` and `anchor` in `GET /node/network` and `GET /play/node/network` with the manifest you trust. Both paths can serve the same ledger. The page name alone tells you nothing about where your funds will go.
+
+Every network made by the current node settles by proof. In the chosen node's `GET /network` response, expect `settledBy` to be `"proof"` and `l1Proved` to be `true`. Stop if either field is missing or differs. Check `flow` for the private order key, `tickets` for the digest of the first ticket slab and `credentials` for credential support.
 
 ## The system on one page
 
 **On Solana** a vault holds the SOL. It keeps the settled state root and an ordered queue of deposits. On public Devnet it is the Rust program `solana_squared_sbf.so`, which checks each batch's proof itself and holds the producers' stakes too. No theorem is about that program. [There are others](architecture.md#two-kinds-of-vault), and what gets out of a stopped vault differs between them.
 
-**Off Solana** there are machines that others run. A sequencer puts actions in a batch. A committee signs the batch inputs and supplies shares to open the selected ciphertexts. Opening needs a quorum. Provers prove that the batch followed the rules. Somebody hands the result to the vault.
+**Off Solana** a sequencer or a group of producers makes batches. Committee members sign the inputs and release shares for the sealed actions in a locked batch. Provers show that the ledger followed its rules. The vault checks the proof itself or checks a receipt from the verifier beside it. Committee signatures alone cannot settle a batch.
 
-**With you** there are your keys, in a browser wallet or the extension. The wallet signs, and makes the proofs that spend private notes, on your device. It checks what a node shows it against the signatures of the committee that it knows.
+**With you** are your keys, in a browser wallet or the extension. The wallet signs and makes private note spend proofs on your device.
 
-What the machines in the middle can do to you depends on [how the vault settles](architecture.md#two-kinds-of-vault):
-
-| They could | Vault that settles by a proof | Vault that settles by a quorum |
-|---|---|---|
-| Spend from your account, or make money from nothing | No: the vault refuses the batch | Yes, if a quorum of the committee agrees to it |
-| Leave your payment or withdrawal out | Yes | Yes |
-| Keep out for good what you sent to the queue on Solana | No: a batch that leaves your deposit waiting longer than the vault's window does not settle. If the producers stop, anybody can send it back with `reclaim` after the freeze | The same |
-| Stop | Yes. [Recovery](#g-leave-and-leave-when-everybody-is-gone) requires the data, a supported asset and an escape proof | Check the deployed program |
+| What the operators do | What that means for you |
+|---|---|
+| Certify a batch that spends without authorization | The batch still needs a valid proof under the vault's rules |
+| Omit a payment or withdrawal from a batch | You may have to wait or submit it again |
+| Leave a deposit waiting in the Solana queue | Once the deadline passes, the vault refuses a batch that leaves the deposit waiting. Once the vault freezes, `reclaim` returns a deposit that no batch took |
+| Stop producing batches or withhold the data | [Recovery](#g-leave-and-leave-when-everybody-is-gone) depends on the data you kept and the [exit paths your vault supports](architecture.md#what-you-keep-when-everybody-is-gone) |
 
 **You cannot force a withdrawal.** Whoever makes the batches can leave yours out for as long as they go on. Others can prove and settle a batch that the producers have certified, and cannot put anything into one. The queue on Solana takes deposits. Only a vault beside a verifier has a [force window](operating.md#when-the-inbox-falls-behind), and no public network has that vault. Whoever holds the upgrade authority of the programs can change every rule.
 
@@ -53,7 +53,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 | Pay into a private note | The node: all of it | The same | Which account paid, and how much | The same |
 | Private order | The page and wallet, and every producer where the vault checks proofs itself; elsewhere a keeper you allow | The committee opens the batch sum | Sum, price, count, public pool trade, commitments and the link between escrow and payout | The node, unless you use relays |
 | Take SOL from a note to Solana | The node: address and amount. Not whose note | The same | Address and amount | The node, unless you use relays |
-| Sealed envelope | Its length and ticket | Opened after more than two thirds have signed the inputs | What was in it, if it was opened | The node, unless you use relays |
+| Sealed envelope | Its length and ticket | Opened after a quorum locks the inputs | What was in it, if it was opened | The node, unless you use relays |
 | Envelope that was left out | Its length and ticket | Stays sealed | Nothing | The same |
 | Trade at a door with a credential | As a private order, and the attributes that the door asks for | The same | Those attributes. No tag that links two trades | The node, unless you use relays |
 | Deposit on Solana | Everybody | Everybody | Your Solana address, the account, the amount | Solana's RPC: your IP address |
@@ -85,7 +85,7 @@ solana-squared deposit --manifest network.toml --payer-key solana.json --to <you
 
 The lamports wait in the vault's queue until a batch takes them in. If none does before the vault is frozen, `reclaim` gives them back to the key that paid, or to the address that `--refund-to` names. **Make the account first**, and check the address. What you sent before is yours when you make the account. What you send to a mistyped address is somebody else's or nobody's.
 
-**Several devices for one account.** On a network that settles by quorum, several ML-DSA-65 devices can share a wallet and guardians can replace lost devices. **No command takes this wallet out of a frozen vault.** The [WalletBook program](architecture.md) can check a recovery and a payment in the VM. That path requires moving the wallet under the book's key while batches still settle. Keep another way to reach your funds.
+**A [wallet of three devices](http-api.md#a-wallet-of-three-devices)** requires `programCalls` in `GET /network` to be `true`. Its terms fix the three device keys, spending limits and one Solana payee. One or two devices can pay within their limits. All three can pay beyond those limits. You cannot replace a lost device on this wallet. **Withdraw while the network still settles batches.** The current frozen exit cannot withdraw this wallet, even with all three devices.
 
 **From Ethereum, without SOL.** You would lock ETH in an escrow with one transaction. A solver makes your deposit on Solana and is paid the ETH, and your wallet moves what arrived into a private note. **This cannot be used.** No escrow is deployed on Ethereum or Base, and no solver runs. The escrow's gate checks a certificate of Solana's validators, and takes the word of one authority for which orders were filled. [Orders from Ethereum](ethereum-orders.md) has the contract and what is proved of it.
 
@@ -119,13 +119,13 @@ The first relay sees your IP address. The node sees what you ask. Even a small l
 | Place | Good for | What others see |
 |---|---|---|
 | Private order (`POST /swap`) | Size that must not move the market before it is filled | The batch's sum |
-| Public pool | A small trade at once, on a network whose committee settles. One that settles by a proof takes no public order here: use the concentrated pool | The order |
-| Concentrated pool | A trade that is filled whole at your limit or not at all; earning fees with a range | The order, the range |
+| Public pool | A [one-time-key order](trading.md#what-an-order-is) from a program where `GET /state` shows `provedPool` | The order |
+| Concentrated pool | A trade that fills in full within your limit and the batch's step budget | The order, the range |
 | Order book | A resting offer at your price | The offer |
 | Hall | A bundle of goods, all or nothing, at one price a good | The order |
 | Markets of claims | Loans, hedges and forecasts that nobody can liquidate | The order. Not who holds a claim |
 
-On a network that settles by a proof you can take from the concentrated pool and the house's book, and rest offers in a book of your own where `ownBookProofMode` in `GET /markets` is `l1_proof`. An offer that still rests when the network stops for good [has no way out](architecture.md#what-you-keep-when-everybody-is-gone), so take it back before. Its plain pool takes orders under one-time keys from a program, and the web wallet sends none. You cannot own a range, or use the hall and the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
+You can take from the concentrated pool and the house's book, and rest offers in a book of your own where `ownBookProofMode` in `GET /markets` is `l1_proof`. An offer that still rests when the network stops for good [has no way out](architecture.md#what-you-keep-when-everybody-is-gone), so take it back before. Use a program to send a plain pool order. The web wallet does not send one. You cannot own a range, or use the hall and the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
 
 ### What a private order is
 
@@ -166,9 +166,11 @@ On a [network you started](localnet.md#start-it), run `solana-squared journey --
 For what somebody could copy or get ahead of: a name that is free, the certificate for a bounty, a payment that others wait for. On a network with `tickets`:
 
 1. Make a signing key for this one envelope and ask `GET /ggm/ticket?owner=<its public key>`. The answer has a ticket that nobody else is given, each member's public key for it, and the members' signatures that the ticket is your key's.
-2. Check the keys against the digest that `/network` has as `tickets`, and that you know from elsewhere; keys of a later epoch against the signatures of its committee, which the vault's hand-overs lead to. Then a node that shows other keys gets nothing that it could read. Check that as many members as open an envelope signed the ticket over to your key. A member signs for one key a ticket, so then the node cannot have given the same ticket to somebody else and read your envelope by having theirs opened.
+2. Verify the ticket against the first slab digest pinned in your manifest. For a later slab, follow the committee handovers and check the registered keys. Verify the lease signatures for your key, vault, epoch, slab and ticket. On a stake-weighted committee, distinct signers must represent **more than two thirds of the total stake**. On a committee with equal votes, you need at least `N − f` distinct signers, where `N` is the committee size and `f` its fault bound. If only some members supplied keys on a stake-weighted committee, check the quorum's signatures on that set too.
 3. Seal the action, sign the envelope with your key, and post it to `/submit` as `sealed_gg_envelope`. The wallet does steps 1 to 3 for you. The header is 1,888 bytes for 4 seats, 2,062 for 27 and 2,432 for 64. Without an optional token, allow another 29 bytes of framing and 16 bytes of authentication plus the contents.
-4. More than two thirds of the committee sign the batch's inputs. Then members release their keys of the tickets in it, once, and delete them. The contents run in that same batch.
+4. Once a quorum locks the batch inputs, members release the keys for the tickets in that batch and delete those keys. The batch then processes the contents.
+
+**Count stake when checking a lease.** Suppose five members hold 30%, 25%, 20%, 15% and 10%. On a full slab, three shares suffice to open the envelope. The three smallest members hold only 45%, so their signatures cannot lease the ticket. The three largest hold 75% and can lease it. The lease rule still uses the full stake table when some members are absent.
 
 **If it is left out, it stays shut**: honest members never release a ticket's key for a batch that does not have it (`excluded_single_use_ticket_stays_sealed`, under the hardness of the lattice problem and fewer corrupt members than it takes to open). Whoever makes the batch can still leave it out. Take a new ticket and send it again.
 
