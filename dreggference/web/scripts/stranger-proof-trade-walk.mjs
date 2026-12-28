@@ -17,7 +17,8 @@ import { directoryProof } from "../src/lib/directory_proof.ts";
 import { token } from "../src/format.ts";
 import { address32, base58 } from "../wallet-ext/src/wire.ts";
 import { settledBatches, settledKey, signedAction } from "./settled-action.mjs";
-import { checkPublicTrade } from "./public-trade-receipt.mjs";
+import { checkPublicTrade, rpcMessage } from "./public-trade-receipt.mjs";
+import { checkCoverage, settlementLinks } from "./settlement-link.mjs";
 import { doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 as name58, unbase58 } from "./l1-fault.mjs";
 
@@ -47,19 +48,31 @@ const rpc = async (method, params) => {
 const lamports = async at => BigInt((await rpc("getBalance", [at, { commitment: "confirmed" }])).value);
 const fresh = () => base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url").toString("hex"));
 const program = name58(Buffer.from(manifest.program_id_hex, "hex")), vault = name58(Buffer.from(net.vault, "hex"));
-const SETTLE = 34, CHECK_SETTLE = 50;       // dsig_solana_wire::bridge_vault
-/** Every settlement that the vault took, read from its transactions: none may be without a check of a proof in the same transaction. The node's own word on how it settles is not asked. */
+// Compare the pinned program, vault and initial handoff before interpreting
+// any RPC evidence. Only the direct sender layout is understood here.
+assert.deepEqual([manifest.program_id_hex, manifest.vault_address_hex, manifest.handoff_hex],
+  [net.bridge, net.vault, net.anchor]);
 async function settlements() {
-  const told = { settled: 0, last: -1n, refused: 0, bare: [] };
+  const told = { settled: 0, refused: 0, links: [] }, seen = new Set();
+  const commitment = FAULT ? "finalized" : "confirmed";
   for (let before; ;) {
-    const page = await rpc("getSignaturesForAddress", [vault, { limit: 1000, commitment: "confirmed", ...(before && { before }) }]);
-    for (const { signature, err } of page) {
-      const { message: m } = (await rpc("getTransaction", [signature, { encoding: "json", commitment: "confirmed", maxSupportedTransactionVersion: 1 }])).transaction;
-      const data = m.instructions.filter(i => m.accountKeys[i.programIdIndex] === program).map(i => unbase58(i.data)), of = op => data.find(d => d[0] === op);
-      if (!of(SETTLE)) continue;
-      if (err) { told.refused++; continue; }
+    const page = await rpc("getSignaturesForAddress", [vault, { limit: 1000, commitment, ...(before && { before }) }]);
+    for (const row of page) {
+      const { signature, slot, err } = row;
+      assert.ok(!seen.has(signature), "repeated transaction on a vault page");
+      seen.add(signature);
+      const result = await rpc("getTransaction", [signature, { encoding: "json", commitment, maxSupportedTransactionVersion: 1 }]);
+      const message = rpcMessage(row, result);
+      if (err !== null) {
+        // A refused attempt is diagnostic only. It cannot cover a header.
+        if (message.instructions.some(i => message.accountKeys[i.programIdIndex] === program && unbase58(i.data)[0] === 34)) told.refused++;
+        continue;
+      }
+      const reading = settlementLinks(message, vault, program, manifest);
+      if (reading.kind === "none") continue;
+      assert.equal(reading.kind, "linked", "unsupported settlement " + signature + ": " + reading.reason);
       told.settled++;
-      if (!of(CHECK_SETTLE)) told.bare.push(signature);
+      for (const link of reading.links) told.links.push({ signature, slot, ...link });
     }
     if (page.length < 1000) return told;
     before = page.at(-1).signature;
@@ -327,28 +340,31 @@ try {
 
   const batches = await allSettled(), chain = await settlements();
   assert.ok(chain.settled > 0);
-  assert.deepEqual(chain.bare, [], "a batch settled without a proof in its transaction");
   for (const p of people) await until(p.who + " hears of batches again", p.hears, 60_000);
   for (const p of people) assert.deepEqual(p.wrong, [], `${p.who}: what the page or the node said that it should not`);
-  step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
   let payments;
+  if (FAULT && !Object.keys(unwalked).length) assert.ok(receipt, "missing the two parties to the personal order");
   if (receipt) {
     // Each batch is read again outside both browser profiles. The local
     // direct vault keeps the whole short walk in its digest history.
-    const history = [];
+    const history = [], heads = [];
     let tip;
     for await (const { head, tape } of settledBatches(ask, net, 0n)) {
       tip ??= head;
       assert.equal(head.instance, net.vault);
       history.push(tape);
+      heads.push({ seq: head.seq, digest: head.digest });
     }
     assert.equal(history.length, batches);
+    checkCoverage(chain.links, heads);
     const account = async address => settledKey(net, address, await ask("/light/account/" + address));
     const [makerAccount, takerAccount] = await Promise.all([account(receipt.maker), account(receipt.taker)]);
     payments = checkPublicTrade(history.reverse(), { ...receipt, tip, stages: walked, makerAccount, takerAccount });
     console.log("Checked final account effects", JSON.stringify(payments));
   }
-  const report = { payments, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
+  step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
+  const approvals = chain.links.map(({ first, seq, ...link }) => ({ ...link, first: String(first), seq: String(seq) }));
+  const report = { payments, approvals, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
   if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
   const six = ["account", "deposit", "name", "swap", "rest", "withdraw"], done = six.filter(n => walked.some(w => w.name === n));
   assert.deepEqual([...done, ...Object.keys(unwalked)].sort(), [...six].sort(), "each of the six steps is walked, or named as not walked");

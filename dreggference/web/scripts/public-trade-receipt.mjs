@@ -103,3 +103,17 @@ export function checkPublicTrade(history, { tip, pool, poolOrder, makerAccount, 
   return { seq: tip.seq, digest: tip.digest, bookTransactions: ids, poolEffect: swap.digest,
     makerLamports: makerAccount.lamports, takerLamports: takerAccount.lamports };
 }
+
+// The index and transaction RPCs must identify the same result. Addresses
+// supplied outside the static message are not supported by this walk.
+export function rpcMessage({ signature, slot, err }, result) {
+  assert.ok(typeof signature === "string" && signature.length > 0);
+  assert.ok(Number.isSafeInteger(slot) && slot >= 0);
+  assert.ok(err === null || (err && ["string", "object"].includes(typeof err)));
+  assert.equal(result.transaction.signatures[0], signature);
+  assert.equal(result.slot, slot);
+  assert.deepEqual(result.meta.err, err);
+  if (result.meta.loadedAddresses !== undefined)
+    assert.deepEqual(result.meta.loadedAddresses, { readonly: [], writable: [] });
+  return result.transaction.message;
+}

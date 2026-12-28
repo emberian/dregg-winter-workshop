@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { base58, hex } from "../wallet-ext/src/wire.ts";
 import { stepWord } from "../wallet-ext/src/polytope.ts";
-import { checkPublicTrade, listingId } from "./public-trade-receipt.mjs";
+import { checkPublicTrade, listingId, rpcMessage } from "./public-trade-receipt.mjs";
 
 const words = i => [BigInt(i), 0n, 0n, 0n];
 const key = i => hex(stepWord(...words(i)));
@@ -67,5 +67,23 @@ test("no substitution of matching amounts, signing terms, recipients, fees, or a
     const h = structuredClone(history), p = structuredClone(params);
     change(h, p);
     assert.throws(() => checkPublicTrade(h, p), assert.AssertionError);
+  }
+});
+
+test("a transaction has to belong to this RPC row without dynamically loaded keys", () => {
+  const row = { signature: "example", slot: 77, err: null };
+  const message = { accountKeys: [] };
+  const result = { transaction: { signatures: [row.signature], message }, meta: { err: null }, slot: row.slot };
+  assert.equal(rpcMessage(row, result), message);
+  result.meta.loadedAddresses = { readonly: [], writable: [] };
+  assert.equal(rpcMessage(row, result), message);
+  for (const change of [
+    r => { r.transaction.signatures.unshift("different"); }, r => { r.slot++; },
+    r => { r.meta.err = "failed"; }, r => { delete r.meta.err; },
+    r => { r.meta.loadedAddresses.writable.push("extra"); },
+  ]) {
+    const copy = structuredClone(result);
+    change(copy);
+    assert.throws(() => rpcMessage(row, copy));
   }
 });
