@@ -2359,6 +2359,12 @@ def needs_emission(diff):
     return diff is None or any(x.endswith(".lean") or registries.matches(x, registries.ARTIFACTS) for x in diff)
 
 
+def of_another(arts, c):
+    """Whether the artifacts of `arts` are others than those of the commit `c`. The commits themselves need not be one: until 2026-12-28 the browser gates
+    asked for that, and stood for hours on a day when somebody landed a page or a Rust file after every emission."""
+    return arts != c and (not arts or needs_emission(changed(arts, c)))
+
+
 def aim(tip):
     """The commit whose light gates are to be judged: the one the stored artifacts are of, when Lean has changed since or `tip` declares files that are not
     here. Until 2026-12-26 it was always the tip, and 33 of 38 reds were of tests newer than their artifacts, which says nothing about main. When no
@@ -2605,7 +2611,7 @@ def batch_of(c, wide, asked, alone):
             reason = missing_browser
             if not reason and says(g["line"], 0) > MEM_SUM << 10:
                 reason = f"browser gate needs more than this worker's {MEM_SUM} GB limit"
-            if not reason and arts != c:
+            if not reason and of_another(arts, c):
                 reason = "waiting for the batch of the emitted artifacts"
             elif not reason and swaps:
                 reason = "waiting for a batch without source substitutions"

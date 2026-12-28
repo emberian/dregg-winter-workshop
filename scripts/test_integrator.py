@@ -305,6 +305,13 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
             sbf["SOLANA_SQUARED_SBF_SO"]["status"] = "red"
             self.assertIn("SOLANA_SQUARED_SBF_SO", I.browser_programs(frozen))
 
+    def test_browser_gates_ask_for_the_same_artifacts_and_not_for_the_same_commit(self):
+        for diff, other in (([], False), (["dreggference/web/src/session.ts"], False), (["panzk/lean/PanZk/Zkvm/A.lean"], True), (None, True)):
+            with patch.object(I, "changed", lambda a, b, diff=diff: diff):
+                self.assertEqual(I.of_another("a" * 40, "b" * 40), other, diff)
+        self.assertFalse(I.of_another("a" * 40, "a" * 40))
+        self.assertTrue(I.of_another(None, "a" * 40))
+
     def test_queued_siblings_keep_the_page_under_construction(self):
         old = {"tree": "first", "own": "shell-first"}
         g = {"id": "shell", "target": "browser", "sha": "second"}
