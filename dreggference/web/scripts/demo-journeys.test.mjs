@@ -6,7 +6,7 @@
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
 // The row "tree" gives its receipt to the program at CHECK_NAME_RECEIPT (`cargo build -p oblivious-naming --bin check-name-receipt`), if it is set.
-// The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The rows: account, tree, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, solana_programs, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
@@ -28,10 +28,11 @@ import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkCl
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
-const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
+const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") || only?.includes("solana_programs") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
-// Run spl_crossing alone with the custody verifier. The normal venues vault has no SPL reserve.
+// Run spl_crossing or solana_programs alone, with the custody verifier. The normal venues vault has no SPL reserve, and its ledger runs no programs.
 const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
+const programs = only?.length === 1 && only[0] === "solana_programs" && !env.DEMO_NODE && !env.DEMO_SITE, custody = spl || programs;
 const batch = { timeout: T };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
@@ -51,14 +52,14 @@ before(async () => {
     const bin = env.SOLANA_SQUARED_BIN, program = env.SOLANA_SQUARED_SBF_SO;
     assert.ok(bin && program, "Name a network that runs (DEMO_SITE, DEMO_NODE), or the node and the vault program to start one (SOLANA_SQUARED_BIN, SOLANA_SQUARED_SBF_SO).");
     const dir = mkdtempSync(join(tmpdir(), "demo-journeys-"));
-    const feeds = !spl && env.DEMO_BEARER_FEEDS;
-    let base = spl || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
-    if (spl || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
+    const feeds = !custody && env.DEMO_BEARER_FEEDS;
+    let base = custody || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
+    if (custody || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
     while (!(await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean)) base = 23_000 + ((base - 23_000 + 96) % 28_000);
     let faucet;
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
-    const mode = spl ? ["--bridge-mint", spl.address + ":6", "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
+    const mode = custody ? [...spl ? ["--bridge-mint", spl.address + ":6"] : [], "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
     if (feeds) mode.push("--bearer-feeds", resolve(feeds), "--no-agent", "--relays", "0", "--max-seqs", "64");
     execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
@@ -69,7 +70,7 @@ before(async () => {
       ? join(dir, "net/keys/credential-faucet.key")
       : join(dir, "net/keys/faucet.key");
     faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", faucetKey,
-      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
+      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", programs ? "400000000" : "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
     proxy = localProxy(NODE, port);
   }
   if (!SITE) {
@@ -79,12 +80,12 @@ before(async () => {
     if (proxy) NODE = SITE + "/node";
   }
   // An unfunded custody network can wait for its first payment before making any batch.
-  if (!spl) NODE = await readyNode(SITE, NODE, T);
+  if (!custody) NODE = await readyNode(SITE, NODE, T);
   net = await ask("/network");
-  if (spl) {
+  if (custody) {
     assert.ok(env.SOLANA_SQUARED_BATCH_CIRCUIT);
     proofNetwork(net, await ask("/manifest"), await ask("/status"), env.SOLANA_SQUARED_BATCH_CIRCUIT);
-    assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
+    if (spl) assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
   }
   browser = await chromium.launch();
 });
@@ -940,6 +941,8 @@ test("markets: the hall, the concentrated pool, the order books and the markets 
 });
 
 script("pages: every page has its heading, fits a desk and a phone, and says nothing on the console", () => undefined, () => check("pages-check.mjs", SITE, shots ?? "", NODE));
+script("solana_programs: a visitor deploys a Solana program from the page, and Solana takes the batch by its proof", () => !programs && "run DEMO_ONLY=solana_programs on a fresh localnet with its custody verifier",
+  () => check("solana-programs-check.mjs", SITE, env.DEMO_PROGRAM ?? join(web, "../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"), ...pictures()));
 script("bridge: a funding order for each chain and asset, and the least that the way back pays", () => !net.notes && "this network has no notes", () => check("bridge-check.mjs", SITE, NODE));
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));

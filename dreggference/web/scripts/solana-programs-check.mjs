@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// A visitor deploys a Solana program from the page and reads it back, in Chromium, on a network with a custody vault, which settles by proof (docs/guide/localnet.md, "A vault beside a verifier"):
-//   solana-squared localnet up --dir net --no-pool --program vault_node.so, a faucet whose --here covers the program's price, and the built app in front of both
+// A visitor deploys a Solana program from the page and reads it back, in Chromium, on a network with a custody vault, which settles by proof. It starts such a network itself as
+//   DEMO_ONLY=solana_programs node --test scripts/demo-journeys.test.mjs
+// with the environment of docs/guide/localnet.md, "Bring an SPL token in and take it out". On one that runs, with a faucet that pays more than the program's price:
 //   PLAYWRIGHT=~/tools/playwright/node_modules/playwright/index.mjs node scripts/solana-programs-check.mjs http://127.0.0.1:8080 PROGRAM.so [directory for screenshots]
 // Where the network's proof takes calls, the program is crossing_counter.so and the visitor counts with it. Where it does not, the page has to say so before anything is paid.
 import assert from "node:assert/strict";
@@ -10,13 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { programPrice } from "../wallet-ext/src/programs.ts";
-import { getJson, optionalLine, readyNode, refusals, waitForSettlement } from "./demo-checks.mjs";
+import { getJson, optionalLine, refusals, waitForSettlement } from "./demo-checks.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 
 const [at, so, shots] = process.argv.slice(2);
 if (!at || !so) throw new Error("Name the address of the app, and a program's file.");
-const elf = readFileSync(so), node = await readyNode(at), before = await getJson(node + "/solana/programs");
-assert.equal(before.runs, true, "the ledger has to run programs");
+const elf = readFileSync(so), T = Number(process.env.DEMO_PATIENCE_MS ?? 1_200_000), node = at.replace(/\/+$/, "") + "/node", before = await getJson(node + "/solana/programs");
+assert.equal(before.runs, true, "the ledger has to run programs"); assert.equal((await getJson(node + "/status")).settled_by, "proof");
 const browser = await chromium.launch(), page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors = refusals(page), begun = Date.now();
 page.on("pageerror", e => errors.push(String(e)));
 page.on("console", m => { if (m.type() === "error" && !optionalLine(m) && !/WebSocket|status of 400/.test(m.text())) errors.push(m.text()); });
@@ -27,7 +28,7 @@ const shot = async name => { if (shots) await page.screenshot({ path: join(shots
 try {
   await page.goto(at + "/#/you/pay");
   await press(page, "Open an account"); await press(page, "Open an account here");
-  await page.locator(".balance").filter({ hasText: /[1-9]/ }).waitFor({ timeout: 180_000 });
+  await page.locator(".balance").filter({ hasText: /[1-9]/ }).waitFor({ timeout: T });
   say("the visitor has an account and test SOL");
 
   await page.goto(at + "/#/apps");
@@ -49,13 +50,13 @@ try {
   if (!before.calls) { assert.match(terms, /Nobody can call a program on this network yet/); assert.match(await page.locator("main").innerText(), /does not take calls of programs yet/); }
   await shot("terms");
   await deploy.getByRole("button", { name: /^Deploy for/ }).click();
-  await deploy.getByText("The program is in the ledger").waitFor({ timeout: 180_000 });
+  await deploy.getByText("The program is in the ledger").waitFor({ timeout: T });
   say("deployed");
   const all = await getJson(node + "/solana/programs"), made = all.programs.find(p => !before.programs.some(q => q.address_hex === p.address_hex));
   assert.ok(made, "the node has the program"); assert.equal(made.bytes, elf.length);
   const one = await getJson(node + "/solana/programs/" + made.address_hex);
   assert.ok(Buffer.from(one.elf_hex, "hex").equals(elf), "and its file");
-  await waitForSettlement(node, (await getJson(node + "/state")).batches);
+  await waitForSettlement(node, (await getJson(node + "/state")).batches, T);
   say(`Solana has settled the batch; it cost ${programPrice(elf.length)} lamports`);
 
   await deploy.getByRole("link", { name: /^(Call it|See it)$/ }).click();
@@ -68,7 +69,7 @@ try {
     await derive.getByText(/^Bump /).waitFor();
     const counter = await derive.locator("[title], .copy").last().getAttribute("title");
     await call.getByLabel("Accounts").fill(`${counter}:w\npayer:ws\nsystem`); await call.getByLabel("Data").fill("0405");
-    await press(call, "Sign and call"); await call.getByText(/^It ran in/).waitFor({ timeout: 180_000 });
+    await press(call, "Sign and call"); await call.getByText(/^It ran in/).waitFor({ timeout: T });
     const read = panel("Read an account");
     await read.getByLabel("Address").fill(counter); await press(read, "Read it");
     await read.getByText(/0500000000000000$/).waitFor(); await read.getByText(base58(made.address_hex).slice(0, 6)).first().waitFor();
