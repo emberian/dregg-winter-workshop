@@ -1,2 +1,2 @@
-studio	solana-squared-runtime	lib	-	a_batch_that_mints_pieces	light	-	--nocapture
+studio	solana-squared-runtime	lib	-	book::tests::studio_l1_proof::a_batch_that_mints_pieces_preserves_its_last_accepted_root	heavy	GATE_GB=32	--exact --nocapture
 studio	solana-squared-node	test:multi_node_e2e	-	studio::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1

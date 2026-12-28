@@ -256,3 +256,69 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
         true,
     );
 }
+
+/// Each accepted private mint needs its own bound claim. Refusing the
+/// first excess mint must leave both the book and the ledger unchanged.
+#[test]
+fn a_batch_that_mints_pieces_preserves_its_last_accepted_root() {
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use dreggference_wire::pool5::pool5_pk_prf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        relays: Some(0),
+        slot_len: 1,
+        pool: false,
+        credentials: false,
+        max_seqs: 8,
+        max_rounds: 1,
+        ticket_bits: 0,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let m = generate_cluster_configs(&options).unwrap().manifest;
+    assert!(matches!(&m.execution, L1ExecutionKind::L1ZkProof { root: Some(_), .. }));
+    let mut env = Env::new(&m, None, &dir.path().join("member")).unwrap();
+    let initial = DeskState::genesis(&env, &m).unwrap();
+    let mut draft = Draft::new(&mut env, &initial, &[]).unwrap();
+    let acct = names::studio_of(&env.inst);
+    let holder = Wallet::from_seed(&[42; 32], &pool5_pk_prf(&[29; 32]));
+    let to = holder.address(&holder.index(&[43; 8]));
+    let key = &initial.studio.key;
+    let root = |d: &Draft| {
+        let held = d.w.batch.ledger().get(&names::account()).unwrap().as_vk().unwrap();
+        (held.nonce, held.commitment, d.w.state.studio.state().commitment())
+    };
+    let claims = draft.w.batch.claims().len();
+    for i in 0..=names::MOST_PIECES {
+        let kind = (i % 3) as u8;
+        let secret = Secret { seed: [3 + i as u64, 4, 5, 6], settings: 91 };
+        let piece = NewPiece::make(
+            key, &acct, kind, &secret, false, &to, m.bin_profile(), &[7 + i as u8; 32], [28 + i as u8; 32],
+        ).unwrap();
+        let proof = names::studio_bound::drawing_guest(kind).unwrap()
+            .mint(key, &acct, &piece, &secret, [37 + i as u8; 32]).unwrap();
+        let action = MempoolAction::Piece {
+            given_hex: hex::encode(Given::New(Box::new(piece)).to_bytes()),
+            word_proof_hex: Some(hex::encode(proof.to_wire_bytes())),
+        };
+        let before = root(&draft);
+        let item = draft.item(&env, action, None).unwrap();
+        let result = draft.offer(&mut env, item);
+        if i < names::MOST_PIECES {
+            result.unwrap();
+            let after = root(&draft);
+            assert_eq!(after.0, before.0 + 1);
+            assert_ne!(after.1, before.1);
+            assert_ne!(after.2, before.2);
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("no room left"), "{error}");
+            assert_eq!(root(&draft), before);
+        }
+        let accepted = (i + 1).min(names::MOST_PIECES);
+        assert_eq!(draft.w.state.studio.records.len(), accepted);
+        assert_eq!(draft.w.book.pending_studio.len(), accepted);
+        assert_eq!(draft.w.batch.claims().len(), claims + accepted);
+    }
+}
