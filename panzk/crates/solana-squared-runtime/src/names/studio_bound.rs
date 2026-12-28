@@ -13,7 +13,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use panzk_zkvm::solana_squared::collection::{
     Book as Studio, CollectionKey, CollectionLeg, CollectionMove, Given, Handover, Record,
-    move_program, piece_program, word_guest::{self, HandoverProof, WordGuest},
+    piece_program, word_guest::{self, HandoverProof, WordGuest},
 };
 use panzk_zkvm::solana_squared::step::claims::Claim;
 use panzk_zkvm::solana_squared::step::closing::directory::{
@@ -34,15 +34,7 @@ pub const MAX_STUDIO_WORD_PROOF_BYTES: usize = 2 << 20;
 pub fn move_word_guest() -> Result<&'static WordGuest<'static>, String> {
     static GUEST: OnceLock<Result<WordGuest<'static>, String>> = OnceLock::new();
     GUEST.get_or_init(|| {
-        const KEY: &[u8] = include_bytes!(
-            "../../../panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.words.slbc"
-        );
-        const ORDER: &[u8] = include_bytes!(
-            "../../../panzk-zkvm/artifacts/rvlift_art/gen_art_move/guest.words.slrn"
-        );
-        let src = move_program();
-        let pin = WordGuest::registration(src, KEY, ORDER);
-        WordGuest::load(src, KEY, ORDER, &pin)
+        WordGuest::delivery()
     }).as_ref().map_err(Clone::clone)
 }
 
@@ -108,7 +100,7 @@ pub fn handover_context(
 }
 
 /// Decode, verify (`machine::record`), and record the four hiding verifier streams for a
-/// Studio handover's `WordGuest` (`gen_art_move`) proof.
+/// Studio handover's `WordGuest` (`move_envelope`) proof.
 pub fn verify_and_record_handover_streams(
     key: &CollectionKey,
     studio_account: &Digest,
@@ -126,7 +118,7 @@ pub fn verify_and_record_handover_streams(
     let proof = word_guest::Proof::decode(&raw)
         .ok_or_else(|| "invalid Studio handover word proof".to_string())?;
     let context = handover_context(key, studio_account, h)?;
-    let public: Vec<u64> = h.before.holder.iter().copied().map(u64::from).collect();
+    let public: Vec<u64> = h.public_words().to_vec();
     handover_streams(
         move_word_guest()?,
         &HandoverProof {
@@ -164,7 +156,7 @@ fn studio_seed(entropy: [u8; 32], seq: u64, idx: usize) -> [u8; 32] {
 /// Admit a Studio mint (`Given::New`) or handover (`Given::On`) onto a bound-key
 /// `L1ZkProof` account:
 /// - Refuses any mint or handover missing or failing `word_proof_hex` against the pinned
-///   word circuit (`gen_art_{agate,bloom,weave}` or `gen_art_move`);
+///   word circuit (`gen_art_{agate,bloom,weave}` or `move_envelope`);
 /// - Appends the single-leg `Moves::lamports(0)` `Auth::Claimed` transition to `batch`
 ///   and validates `Candidate::studio` before mutating `studio`.
 #[allow(clippy::too_many_arguments)]

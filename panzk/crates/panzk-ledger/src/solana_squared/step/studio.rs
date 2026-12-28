@@ -73,16 +73,16 @@ impl Update {
                 let p = &m.piece;
                 let (r, _) = minted(p.kind, &p.written, p.shown, p.holder);
                 let b = mint_binding(&leg.key, &account, &r, &p.envelope);
-                (r, &p.envelope, &m.path, u64::from(p.kind), &p.written[..], b)
+                (r, &p.envelope, &m.path, u64::from(p.kind), p.written.to_vec(), b)
             }
             CollectionMove::Transfer(t) => {
                 let p = &t.piece;
                 let r = moved(&p.before, p.holder)?;
                 let b = move_binding(&leg.key, &account, &tx, p.number, [&p.before, &r], &p.envelope);
-                (r, &p.envelope, &t.path, 3, &p.before.holder[..], b)
+                (r, &p.envelope, &t.path, 3, p.public_words().into_iter().flat_map(u64::to_le_bytes).collect(), b)
             }
         };
-        let request = short(&digest50_framed(b"solana-squared.studio.request/v1", &[&program.to_le_bytes(), &key, &account, io, &binding]));
+        let request = short(&digest50_framed(b"solana-squared.studio.request/v1", &[&program.to_le_bytes(), &key, &account, &io, &binding]));
         tape.extend([leg.before.count, u64::from(record.kind), u64::from(record.shown)]);
         for d in [&record.art, &record.traits, &record.cipher, &record.content, &record.holder] {
             tape.extend(digest50_to_words(d));
@@ -115,6 +115,7 @@ impl Update {
                 tape.push(t.piece.number);
                 tape.extend(digest50_to_words(&t.piece.before.holder));
                 tape.push(t.piece.before.moves);
+                tape.extend(crate::solana_squared::collection::words4(&t.piece.recipient));
             }
         }
         tape.resize(tape.len().next_multiple_of(4), 0);
@@ -195,6 +196,6 @@ mod tests {
         }
         let held = studio.envelopes[1].open(&wallet, &pk, &studio.records[1]).unwrap();
         let leg = studio.transfer(&account, &[0; 50], 1, &held, &sk, &to, profile, &[12; 32], [22; 32]).unwrap();
-        take(&mut studio, leg, &[0, 4, 8, 43, 71, 78, 285, 425, 426, 433]);
+        take(&mut studio, leg, &[0, 4, 8, 43, 71, 78, 285, 425, 426, 433, 434, 437]);
     }
 }

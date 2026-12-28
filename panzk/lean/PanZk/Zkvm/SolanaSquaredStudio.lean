@@ -275,10 +275,11 @@ structure Request where
   account : Words
   publicIO : List Words
   binding : Words
+  whole : Words
 
 def Request.commit (r : Request) : SemM DW := do
   short (← framed "solana-squared.studio.request/v1"
-    [num r.program, dg r.collection, dg r.account, ← pack (r.publicIO.map dg), dg r.binding])
+    [num r.program, dg r.collection, dg r.account, ← pack (r.publicIO.map dg ++ r.whole.map num), dg r.binding])
 
 def Request.checkAccount (r : Request) (inst : DW) : SemM Unit := do
   sameL r.account (← framed "solana-squared.studio/v1" [(32, inst.wires)])
@@ -370,7 +371,7 @@ def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) :
         pure (inserted, appended, record)
     let binding ← framed "solana-squared.collection.mint/v1" [dg collection, dg account, dg record, dg envelope]
     let io := art :: process :: fields.drop 1
-    return (← frame (← state inserted appended free), ⟨kind, collection, account, io, binding⟩)
+    return (← frame (← state inserted appended free), ⟨kind, collection, account, io, binding, []⟩)
   else
     let number ← word 425
     let before ← digest 426
@@ -384,7 +385,9 @@ def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) :
     -- The shared ledger transaction is bound separately by boundEntry.
     let binding ← framed "solana-squared.collection.move/v1"
       [dg collection, dg account, dg zero, num number, dg old, dg new, dg envelope]
-    return (← frame (← state processes changed count), ⟨← k 3, collection, account, [before], binding⟩)
+    let recipient ← readWords 434 4
+    let io := before ++ fields.getD 3 [] ++ fields.getD 1 [] ++ holder ++ envelope ++ recipient
+    return (← frame (← state processes changed count), ⟨← k 3, collection, account, [], binding, io⟩)
 
 private def entry (mint : Bool) : SemM Wire := do
   let (after, request) ← transitionM mint

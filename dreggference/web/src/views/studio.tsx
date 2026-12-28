@@ -175,11 +175,11 @@ async function save(x: Held): Promise<void> {
 
 // --- The programs ---
 
-const DOES = ["Draws an Agate", "Draws a Bloom", "Draws a Weave", "Shows that its prover holds a piece", "Shows that a trait is within bounds"];
+const DOES = ["Draws an Agate", "Draws a Bloom", "Draws a Weave", "Shows that a trait is within bounds"];
 function Programs() {
   const [all] = createResource(() => studio.programs());
   return <details class="programs"><summary>Drawing programs and mint proofs</summary>
-    <p class="note">Your browser proves the pinned word circuit for a drawing program on a seed and settings it keeps private. Anyone can check the mint proof on the piece’s page, and on proof-settled networks L1 checks that pinned word circuit through the Studio transition proof. Both rely on the published circuit key and assumptions about the verifier. <a href="#/docs/private-programs/an-example-that-uses-it">How the studio works</a></p>
+    <p class="note">Your browser proves the pinned word circuit for a drawing program on a seed and settings it keeps private. Anyone can check the mint proof on the piece’s page, and on proof-settled networks L1 checks that pinned word circuit through the Studio transition proof. A handover proves that the new envelope encrypts the committed key and traits for the chosen recipient. Both rely on the published circuit key and assumptions about the verifier. <a href="#/docs/private-programs/an-example-that-uses-it">How the studio works</a></p>
     <Show when={!all.error && all()} fallback={<p class="empty">{all.error ? said(all.error) : "Loading them…"}</p>}>{l => <ul class="rows"><For each={l()}>{(x, i) => <li><strong>{x.name}</strong><div><span>{DOES[i()]}</span><small>{count(x.instructions)} instructions in a run. SHA-256 of the program <Copy text={x.elfSha256} what="the program's SHA-256" />, digest of its circuit <Copy text={x.key} what="the circuit's digest" /></small></div>
       <button type="button" onClick={() => void studio.elf(i()).then(b => keep(b, x.name + ".elf"))}>Download, {size(x.elfBytes)}</button></li>}</For></ul>}</Show></details>;
 }

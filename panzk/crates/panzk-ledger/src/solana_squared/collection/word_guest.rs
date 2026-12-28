@@ -26,7 +26,7 @@ pub struct HandoverProof {
 
 pub struct WordGuest<'a> {
     source: &'a Guest,
-    key: LoadedSlabCircuit,
+    translated: Option<LoadedSlabCircuit>,
     order: &'a [u8],
 }
 
@@ -44,30 +44,36 @@ impl<'a> WordGuest<'a> {
         if key.pub_io_words() != source.key.pub_io_words() || key.num_words() < source.words() {
             return Err("wrong Studio guest layout".into());
         }
-        Ok(Self { source, key, order })
+        Ok(Self { source, translated: Some(key), order })
     }
 
     /// A creator also pins the source witness order. The original Studio
     /// uses a compiled-in order and retains its existing registration.
     pub fn drawing_pin(&self) -> Digest {
         digest50(b"solana-squared.studio.drawing/v1",
-            &[&self.source.digest(), &self.source.run, self.key.digest50(), self.order])
+            &[&self.source.digest(), &self.source.run, self.circuit().digest50(), self.order])
     }
 
     pub fn circuit(&self) -> &LoadedSlabCircuit {
-        &self.key
+        self.translated.as_ref().unwrap_or(&self.source.key)
+    }
+
+    /// Delivery is already a word circuit. There is no ARX translation step.
+    pub fn delivery() -> Result<WordGuest<'static>, String> {
+        Ok(WordGuest { source: super::delivery_guest()?, translated: None, order: &[] })
     }
 
     pub(crate) fn run(&self, input: &[u64]) -> Result<Vec<u64>, String> {
         let base = self.source.key.run(&self.source.run, input).map_err(|e| format!("guest execution: {e:?}"))?;
-        self.key.run(self.order, &base).map_err(|e| format!("word execution: {e:?}"))
+        let Some(key) = &self.translated else { return Ok(base) };
+        key.run(self.order, &base).map_err(|e| format!("word execution: {e:?}"))
     }
 
     pub fn prove(&self, input: &[u64], written: &[u8], binding: &Digest, seed: [u8; 32]) -> Result<Proof, String> {
         let w = self.run(input)?;
         let io: Vec<u64> = written.iter().copied().map(u64::from).collect();
-        let mut rng = XofRng::bound(seed, b"solana-squared.studio.words/canopy/v1", &[binding, self.key.digest50()], &[&w]);
-        machine::prove(&self.key, &io, &w, binding, &mut rng)
+        let mut rng = XofRng::bound(seed, b"solana-squared.studio.words/canopy/v1", &[binding, self.circuit().digest50()], &[&w]);
+        machine::prove(self.circuit(), &io, &w, binding, &mut rng)
             .map_err(|e| format!("prove Studio words: {e:?}"))
     }
 
@@ -93,22 +99,31 @@ impl<'a> WordGuest<'a> {
 
     /// Additional evidence for a free Studio handover under the bound
     /// account. The owner makes it at the same time as the ordinary proof.
+    #[allow(clippy::too_many_arguments)]
     pub fn handover(&self, key: &super::CollectionKey, account: &Digest, piece: &super::Handover,
-                    held: &super::Held, sk: &[u8; 32], seed: [u8; 32]) -> Result<HandoverProof, String> {
-        use super::{move_binding, move_program, moved, words4};
-        if !std::ptr::eq(self.source, move_program()) {
-            return Err("the registered guest is not Move".into());
+                    held: &super::Held, sk: &[u8; 32], to: &super::Payee, m: &[u8; 32],
+                    seed: [u8; 32]) -> Result<HandoverProof, String> {
+        if self.translated.is_some() || !std::ptr::eq(self.source, key.moves()?) {
+            return Err("wrong Studio delivery guest".into());
         }
-        let after = moved(&piece.before, piece.holder)?;
-        let context = move_binding(key, account, &[0;50], piece.number, [&piece.before, &after], &piece.envelope);
-        let input = [words4(sk), words4(&held.guard), held.blind].concat();
-        let proof = self.prove(&input, &piece.before.holder, &context, seed)?;
-        Ok(HandoverProof { proof, context, public: piece.before.holder.iter().copied().map(u64::from).collect() })
+        let after = super::moved(&piece.before, piece.holder)?;
+        let context = super::move_binding(key, account, &[0;50], piece.number, [&piece.before, &after], &piece.envelope);
+        let public = piece.public_words().to_vec();
+        let w = self.run(&super::move_envelope_input(sk, held, to, m))?;
+        let mut rng = XofRng::bound(seed, b"solana-squared.studio.words/canopy/v1", &[&context, self.circuit().digest50()], &[&w]);
+        let proof = machine::prove(self.circuit(), &public, &w, &context, &mut rng)
+            .map_err(|e| format!("prove Studio delivery: {e:?}"))?;
+        Ok(HandoverProof { proof, context, public })
+    }
+
+    pub fn verify_words(&self, io: &[u64], binding: &Digest, proof: &Proof) -> Result<(), String> {
+        machine::record(self.circuit(), io, binding, proof).map(|_| ())
+            .map_err(|e| format!("verify Studio words: {e:?}"))
     }
 
     pub fn verify(&self, written: &[u8], binding: &Digest, proof: &Proof) -> Result<(), String> {
         let io: Vec<u64> = written.iter().copied().map(u64::from).collect();
-        machine::record(&self.key, &io, binding, proof).map(|_| ())
+        machine::record(self.circuit(), &io, binding, proof).map(|_| ())
             .map_err(|e| format!("verify Studio words: {e:?}"))
     }
 }
@@ -116,7 +131,7 @@ impl<'a> WordGuest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{move_program, piece_program};
+    use super::super::{piece_program};
 
     fn check(source: &Guest, name: &str, input: &[u64], key: &[u8], order: &[u8], prove: bool) {
         let pin = WordGuest::registration(source, key, order);
@@ -166,7 +181,8 @@ mod tests {
                     include_bytes!(concat!("../../../../panzk-zkvm/artifacts/rvlift_art/", $name, "/guest.words.slrn")), $prove)
             };
         }
-        guest!(move_program(), "gen_art_move", &[1; 12], true);
+        let delivery = WordGuest::delivery().unwrap();
+        assert_eq!(delivery.circuit().pub_io_words().len(), super::super::delivery::MOVE_ENVELOPE_PUB_WORDS);
         let input = [u64::MAX, 0, 1 << 63, 0x42de197c3ef8431, 0xff];
         guest!(piece_program(0).unwrap(), "gen_art_agate", &input, false);
         guest!(piece_program(1).unwrap(), "gen_art_bloom", &input, false);

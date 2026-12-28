@@ -121,13 +121,13 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     assert!(OnL1::of(&t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap().is_none());
     all_shown(&mut t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap();
 
-    // 5. Build a real handover from `ben` to `ana` (`gen_art_move` -> `studio_move_bound`).
+    // 5. Build a real handover from `ben` to `ana` (`move_envelope` -> `studio_move_bound`).
     let moved = Handover::make(
         &t.state.studio.key, &studio_acct, &[0; 50], 0, &t.state.studio.records[0],
         &held, &ben_sk, &ana_to, profile, &[9; 32], [10; 32],
     ).unwrap();
     let word_hp = names::studio_bound::move_word_guest().unwrap()
-        .handover(&t.state.studio.key, &studio_acct, &moved, &held, &ben_sk, [37; 32])
+        .handover(&t.state.studio.key, &studio_acct, &moved, &held, &ben_sk, &ana_to, &[9; 32], [37; 32])
         .unwrap();
     let move_given_hex = hex::encode(Given::On(Box::new(moved)).to_bytes());
     let word_proof_bytes = word_hp.proof.to_wire_bytes();

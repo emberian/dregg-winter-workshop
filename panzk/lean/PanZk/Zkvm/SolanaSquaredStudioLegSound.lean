@@ -916,13 +916,13 @@ theorem mintWritesM_bwp {dom : UInt8} {processes pieces : List (W .u64)}
 
 #assert_std_axioms mintWritesM_bwp
 
-/-- One 50-byte digest per public guest result, and the 50-byte
-binding as seven words. This distinguishes 257-word mint statements
-from 57-word handover statements even if the totals are padded. -/
+/-- A mint writes five digests as bytes. A handover writes the 39 full
+words of the delivery statement. Both append seven binding words, for
+257 and 46 output words respectively. -/
 theorem fields_length (r : Request) :
-    r.fields.length = 50 * r.publicIO.length + r.binding.length := by
+    r.fields.length = 50 * r.publicIO.length + (r.whole.length + r.binding.length) := by
   unfold Request.fields
-  rw [List.length_append,List.length_map]
+  rw [List.length_append,List.length_map,List.length_append]
   congr 1
   induction r.publicIO with
   | nil => rfl
@@ -936,13 +936,14 @@ theorem studio_receiver {mint : Bool} {dom : UInt8} {base : Word} {shape : Dg} {
     (pin : shape = dgS (fun j => (nameOf 12 D).getD j 0#64) 0)
     (c : PanZk.Zkvm.TransparentHiding.Circuit) (p : Dsig.Spine.BinPcsShape)
     (hc : HidingChildOf c child) (hwf : CircuitWf c) (hsh : OpeningShapeOk c.sh p)
-    (pub : c.publicWords = if mint then 250 else 50) (context : c.contextBytes = 50)
-    (io : r.publicIO.length = if mint then 5 else 1) (binding : r.binding.length = 7) :
+    (pub : c.publicWords = if mint then 250 else 39) (context : c.contextBytes = 50)
+    (io : r.publicIO.length = if mint then 5 else 0) (whole : r.whole.length = if mint then 0 else 39)
+    (binding : r.binding.length = 7) :
     (readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
       ∃ S : Streams, IsProof child S ∧ HidingVerified c p
         (r.fields.map fun f => (f.value V).toNat) S := by
   refine received_hiding (bound_machine mint) received D child desc pin c p hc hwf hsh ?_
-  rw [hc.stated,fields_length,io,binding]
+  rw [hc.stated,fields_length,io,whole,binding]
   simp only [PanZk.Zkvm.TransparentHiding.Circuit.stated,List.length_append,List.length_range',
     PanZk.Zkvm.TransparentHiding.Circuit.contextWords,context,pub]
   cases mint <;> rfl
@@ -968,8 +969,9 @@ theorem receiveM_verified {mint : Bool} {dom : UInt8} {base : W .u64} {shape : D
     (pin : shape.v V = dgS (fun j => (nameOf 12 D).getD j 0#64) 0)
     (c : PanZk.Zkvm.TransparentHiding.Circuit) (p : Dsig.Spine.BinPcsShape)
     (hc : HidingChildOf c child) (hwf : CircuitWf c) (hsh : OpeningShapeOk c.sh p)
-    (pub : c.publicWords = if mint then 250 else 50) (context : c.contextBytes = 50)
-    (io : r.publicIO.length = if mint then 5 else 1) (binding : r.binding.length = 7) :
+    (pub : c.publicWords = if mint then 250 else 39) (context : c.contextBytes = 50)
+    (io : r.publicIO.length = if mint then 5 else 0) (whole : r.whole.length = if mint then 0 else 39)
+    (binding : r.binding.length = 7) :
     SemBWP mem (realSponge 12 dom) (BookSem (boundBook mint) mem (realSponge 12 dom))
       V g true n es (receiveM base shape r) (fun _ _ _ =>
         (readBy mem (V base.id).toNat ≠ D ∧ nameOf 12 (readBy mem (V base.id).toNat) = nameOf 12 D) ∨
@@ -977,7 +979,7 @@ theorem receiveM_verified {mint : Bool} {dom : UInt8} {base : W .u64} {shape : D
           (r.fields.map fun f => (f.value V).toNat) S) :=
   ⟨fun len guard on agree ok log =>
     studio_receiver (received_of_run hb hs hr len guard on agree ok log)
-      D child desc pin c p hc hwf hsh pub context io binding⟩
+      D child desc pin c p hc hwf hsh pub context io whole binding⟩
 
 #assert_std_axioms climbs_of_run received_of_run receiveM_verified
 

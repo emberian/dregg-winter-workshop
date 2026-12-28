@@ -164,20 +164,16 @@ fn hiding_machine_flow_self_settle() {
 
 #[test]
 fn hiding_machine_move() {
-    use crate::solana_squared::collection::{move_program, word_guest::WordGuest};
-    let source = move_program();
-    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/rvlift_art/gen_art_move");
-    let key = std::fs::read(dir.join("guest.words.slbc")).unwrap();
-    let order = std::fs::read(dir.join("guest.words.slrn")).unwrap();
-    let pin = WordGuest::registration(source, &key, &order);
-    let guest = WordGuest::load(source, &key, &order, &pin).unwrap();
-    let input = [1; 12];
+    use crate::solana_squared::collection::word_guest::WordGuest;
+    use dsig_field::rng::XofRng;
+    let guest = WordGuest::delivery().unwrap();
+    let input = [1; 223];
     let trace = guest.run(&input).unwrap();
     let c = guest.circuit();
     let public = c.pub_io_words().iter().map(|&i| trace[i]).collect::<Vec<_>>();
-    let written = public.iter().map(|&x| u8::try_from(x).unwrap()).collect::<Vec<_>>();
+    assert_eq!(public.len(), 39);
     let binding = [123; 50];
-    let p = guest.prove(&input, &written, &binding, [9; 32]).unwrap();
-    guest.verify(&written, &binding, &p).unwrap();
+    let p = machine::prove(c, &public, &trace, &binding, &mut XofRng::from_seed([9; 32])).unwrap();
+    guest.verify_words(&public, &binding, &p).unwrap();
     assert_child("move", c, &public, &binding, &p);
 }

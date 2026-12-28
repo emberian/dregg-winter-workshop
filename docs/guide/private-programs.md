@@ -107,11 +107,13 @@ It does not follow that the program is the one whose source you read. Build the 
 A collection of generative art whose process stays the artist's (`PanZk`'s ledger account `solana_squared::collection`):
 
 * **Mint.** Three programs draw: `gen_art_agate` folds a smooth random landscape into contour lines, `gen_art_bloom` grows four cells by two rules, and `gen_art_weave` lets noise wind itself into spirals. Each takes a secret seed and two settings, a palette and a detail, and writes five digests: the picture, the process, the traits, the picture under a content key, and that key. Which program it was is public. The process's digest goes into a tree that takes a key once, so one seed with its settings is one piece of a program.
-* **Move.** `gen_art_move` shows that the prover holds the piece's spend key. The holder is a blinded tag, new at each move. That a piece moved is public, and between whom is not.
+* **Move.** The sender proves knowledge of the current holder's spend key. The same proof shows that the new envelope encrypts the committed content key and traits for the recipient using ML-KEM-1024. Compare the public SHA3-256 digest with the digest of the address you gave the sender. Reusing an address makes those handovers linkable. The former holder can keep a copy of the content key.
 * **Trait.** `gen_art_trait` shows that one trait is between two bounds, which may be equal, for whoever asked, and nothing else of the piece.
-* The holder gets the content key and the traits in an encrypted envelope, and checks them against the piece's record. No proof is made of the envelope: open it before you pay.
+* At mint, open the first envelope and check its contents against the piece's record. The delivery proof applies to later handovers.
 
-The committee keeps one collection beside the ledger in the web app's *studio*. There each member checks every mint and move, and one account's state has the root. Solana's proof does not cover those checks. Anybody can check a mint's proof for themselves, and the app does it in the browser.
+In the web app's *Studio*, the directory account commits to the collection state. The proof that settles on Solana checks the registered word circuit for each drawing or handover and the Studio transition. Anybody can also check a mint's proof on the piece's page.
+
+To deploy your own collection, follow `creator_mint_closes` in `panzk/crates/panzk-ledger/src/solana_squared/step/closing/custom_collection.rs`. Use the Rust API to register one to 64 distinct RV64 drawings, deploy a bound program account and submit a proven public mint. Keep the public book and program registrations so other people can verify the account commitment. This API supports public mints only. The creator must establish which ELF each registered circuit implements.
 
 The app proves a mint in the browser too. A run is 477,023 instructions for an Agate, 853,073 for a Bloom and 838,815 for a Weave, and a proof at 80 bits is 420 to 470 KB. On an M2 Max, busy with other work, one took 1.9 to 3.2 s in Chromium and WebKit, and 2.6 s in Firefox. The page says how long yours took.
 

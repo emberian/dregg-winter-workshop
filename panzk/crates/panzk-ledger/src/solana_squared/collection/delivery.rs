@@ -84,12 +84,27 @@ mod tests {
         let io = move_envelope_public_io(&before, &holder, &env, &sha3_256(&to.0));
         let trace = circuit.run(order, &input).unwrap();
         circuit.check_witness(&io, &trace).unwrap();
+        let guest = super::super::word_guest::WordGuest::delivery().unwrap();
+        assert_eq!(guest.circuit().digest50(), circuit.digest50());
+        assert_eq!(guest.circuit().pub_io_words(), circuit.pub_io_words());
+        assert_eq!(guest.run(&input).unwrap(), trace);
+        // Hold the public statement fixed. A different owner, content key,
+        // trait word, recipient address or encapsulation randomness cannot
+        // explain the original delivery.
+        for i in [0, 12, 16, 21, 219] {
+            let mut wrong = input;
+            wrong[i] ^= 1;
+            if let Ok(w) = guest.run(&wrong) {
+                assert!(circuit.check_witness(&io, &w).is_err(), "input {i}");
+            }
+        }
         let key = CollectionKey::new(STUDIO);
+        assert_eq!(&key.moving, circuit.digest50());
         let binding = |envelope: &Envelope| move_binding(&key, &[9; 50], &[0; 50], 0, [&before, &after], envelope);
         let context = binding(&env);
         let proof = machine::prove(&circuit, &io, &trace, &context, &mut XofRng::from_seed([99; 32])).unwrap();
         machine::record(&circuit, &io, &context, &proof).unwrap();
-        for i in [0, 7, 14, 21, 28, 35, 38] {
+        for i in [0, 7, 14, 21, 28, 35, 36, 37, 38] {
             let mut bad = io;
             bad[i] ^= 1;
             assert!(machine::record(&circuit, &bad, &context, &proof).is_err(), "word {i}");

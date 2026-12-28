@@ -17,7 +17,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 use dsig_realcrypto::mlkem_diversified::Wallet;
 use panzk_zkvm::solana_squared::{
-    collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, piece_program, word_guest::WordGuest},
+    collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, piece_program, word_guest::WordGuest},
     credentials::{CredentialPolicy, Issuer, door, no_grants, scope_id},
     oblivious_directory_account::{
         Action, Directory, GLOBAL_REGISTER_CONTEXT, Judge, LeasePolicy, Mode, NotarylessJudge,
@@ -282,15 +282,11 @@ fn main() {
     let frame_after_mint = Frame { studio: studio_after_words[..4].try_into().unwrap(), ..frame };
     let held = studio.envelopes[0].open(&wallet, &pk, &studio.records[0]).unwrap();
     let moved = studio.transfer(&account, &[0; 50], 0, &held, &sk, &to, profile, &[9; 32], [10; 32]).unwrap();
-    let move_dir = at.join("rvlift_art/gen_art_move");
-    let move_key = std::fs::read(move_dir.join("guest.words.slbc")).unwrap();
-    let move_order = std::fs::read(move_dir.join("guest.words.slrn")).unwrap();
-    let move_pin = WordGuest::registration(move_program(), &move_key, &move_order);
-    let move_guest = WordGuest::load(move_program(), &move_key, &move_order, &move_pin).unwrap();
+    let move_guest = WordGuest::delivery().unwrap();
     let CollectionMove::Transfer(t) = &moved.action else { unreachable!() };
     let move_streams = handover_streams(
         &move_guest,
-        &move_guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37; 32]).unwrap(),
+        &move_guest.handover(&moved.key, &account, &t.piece, &held, &sk, &to, &[9; 32], [37; 32]).unwrap(),
     )
     .unwrap();
     let handover = Candidate::studio(pins, keys, here, frame_after_mint, &moved, profile).unwrap();

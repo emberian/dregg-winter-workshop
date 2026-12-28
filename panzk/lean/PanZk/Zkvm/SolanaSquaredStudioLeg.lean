@@ -28,7 +28,7 @@ inductive OutputField where
 
 def Request.fields (r : Request) : List OutputField :=
   (r.publicIO.flatMap fun d => (List.range 50).map fun i =>
-    .byte d[i/8]? (UInt8.ofNat (8*(i%8)))) ++ r.binding.map OutputField.whole
+    .byte d[i/8]? (UInt8.ofNat (8*(i%8)))) ++ (r.whole ++ r.binding).map OutputField.whole
 
 def OutputField.readM (z mask : W .u64) : OutputField → SemM (W .u64)
   | .byte x shift => do andW (← shrW (x.getD z) shift) mask

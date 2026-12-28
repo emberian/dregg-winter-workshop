@@ -118,7 +118,7 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     assert!(book.envelopes[0].open(&friend.wallet, &friend.pk, &book.records[0]).is_none());
     let give = |to: &Payee, r: u8| {
         let h = Handover::make(&key, &account, &[0; 50], 0, &book.records[0], &held, &artist.sk, to, profile, &[r; 32], [r; 32]).unwrap();
-        let word = studio_bound::move_word_guest().unwrap().handover(&key, &account, &h, &held, &artist.sk, [r ^ 0x2a; 32]).unwrap().proof.to_wire_bytes();
+        let word = studio_bound::move_word_guest().unwrap().handover(&key, &account, &h, &held, &artist.sk, to, &[r; 32], [r ^ 0x2a; 32]).unwrap().proof.to_wire_bytes();
         (Given::On(Box::new(h)), word)
     };
     n.act(|_| piece(&give(&friend.address(1), 21)));

@@ -1,32 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A collection of generative pieces whose process is a secret of the artist's.
 //!
-//! The account's key ([`CollectionKey`]) names four RISC-V programs by the digests of their keys
-//! (`rvlift/guests`: `gen_art_agate`, `gen_art_bloom`, `gen_art_weave`, which draw, and `gen_art_move`), and its commitment is the collection's [`State`]. A leg is
-//! one of two moves, and moves no lamports:
+//! The Studio account names three RISC-V drawing programs (Agate, Bloom
+//! and Weave) and the word circuit for delivery. Its commitment is the
+//! collection state. Neither operation moves lamports.
 //!
 //! * **Mint.** A hiding proof that one of the three programs, on some private seed and settings, halted having written
 //!   five digests: of the picture, of the process, of its traits, of the picture under a content key, and of that
 //!   key (Lean `RvLift.Arx.registered_received`). The process's digest goes into a sorted-gap tree, which takes a
 //!   key once, so one seed with its settings is one piece of a program's. The leg carries the canvas, in the clear or encrypted, and a
 //!   receiver hashes it.
-//! * **Move.** A hiding proof that the prover knows the spend key behind the holder's tag. It is bound to the
-//!   transaction, the piece as it was and the piece as it is after, so a payment in the same transaction and the piece
-//!   change hands together or not at all.
+//! * **Move.** The prover knows the spend key behind the old holder tag.
+//!   The binding commits to the transaction, both records and the envelope.
+//!   The registered Studio handover uses the zero payment context.
 //!
-//! **Who holds a piece** is a tag: the owner root of a payment address of the pool under a blind that is new at each
-//! move, so nobody but the two parties can tell whose address it is or that two pieces have one holder. That a piece
-//! moved, and when, is public.
+//! Every move creates a fresh blinded holder tag. The recipient address
+//! digest is public, so repeated use of one address links those moves.
 //!
-//! **What the holder is given** ([`Envelope`]) is an encapsulation to that address: the content key, the traits and their
-//! salt. No proof is made of it. Whoever opens it checks each against the piece's record ([`Envelope::open`]), and what
-//! passes is what the program made; an envelope that does not open is seen by its receiver alone, who should look before
-//! paying. A former holder keeps what they were given: the content key does not change.
+//! **Delivery.** Handovers prove that the new envelope contains the
+//! committed content key and traits under the recipient address hash.
+//! A recipient should check this hash against the intended address.
+//! Mint envelopes are checked when opened. A former holder retains the
+//! content key, which stays the same across a transfer.
 
 use std::sync::OnceLock;
 
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
+use dsig_field::keccak::sha3_256;
 use dsig_realcrypto::mlkem_diversified::Address as Payee;
 use dsig_sheetpan::sorted_gap_nft::{
     BatchInsertStatement, BatchInsertWitness, GapLeaf, GapRun, SlotUpdateWitness, merkle_root_from_path, nft_state_digest,
@@ -41,8 +42,6 @@ use crate::bushel_host::digest50;
 mod held;
 #[path = "collection/store.rs"]
 mod store;
-#[path = "collection/delivery.rs"]
-pub mod delivery;
 #[path = "collection/word_guest.rs"]
 pub mod word_guest;
 pub use store::{Column, Pieces};
@@ -89,16 +88,32 @@ impl Guest {
         self.key.num_words()
     }
 
+    pub fn circuit(&self) -> &LoadedSlabCircuit {
+        &self.key
+    }
+
+    pub fn run_witness(&self, input: &[u64]) -> Result<Vec<u64>, String> {
+        self.key.run(&self.run, input).map_err(|e| format!("the program's run: {e:?}"))
+    }
+
     fn prove(&self, input: &[u64], written: &[u8], binding: &Digest, profile: BinZkProfile, seed: Hash) -> Result<SlabCircuitProof, String> {
         let io: Vec<u64> = written.iter().map(|&b| b.into()).collect();
-        let w = self.key.run(&self.run, input).map_err(|e| format!("the program's run: {e:?}"))?;
-        let mut rng = XofRng::bound(seed, b"solana-squared/collection/v1", &[binding], &[&w]);
-        prove_slab_circuit(&self.key, &io, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("{e:?}"))
+        self.prove_words(input, &io, binding, profile, seed)
     }
 
     fn check(&self, written: &[u8], binding: &Digest, profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
         let io: Vec<u64> = written.iter().map(|&b| b.into()).collect();
-        verify_slab_circuit(&self.key, &io, binding, profile, Destination::Offchain, proof).map_err(|e| format!("the program's proof: {e:?}"))
+        self.check_words(&io, binding, profile, proof)
+    }
+
+    pub fn prove_words(&self, input: &[u64], io: &[u64], binding: &Digest, profile: BinZkProfile, seed: Hash) -> Result<SlabCircuitProof, String> {
+        let w = self.run_witness(input)?;
+        let mut rng = XofRng::bound(seed, b"solana-squared/collection/v1", &[binding], &[&w]);
+        prove_slab_circuit(&self.key, io, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("{e:?}"))
+    }
+
+    pub fn check_words(&self, io: &[u64], binding: &Digest, profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
+        verify_slab_circuit(&self.key, io, binding, profile, Destination::Offchain, proof).map_err(|e| format!("the program's proof: {e:?}"))
     }
 }
 
@@ -116,6 +131,45 @@ pub fn piece_program(kind: u8) -> Option<&'static Guest> {
     static G: [OnceLock<Guest>; 3] = [const { OnceLock::new() }; 3];
     let load = [|| guest!("gen_art_agate"), || guest!("gen_art_bloom"), || guest!("gen_art_weave")];
     Some(G.get(usize::from(kind))?.get_or_init(load[usize::from(kind)]))
+}
+
+#[path = "collection/delivery.rs"]
+pub mod delivery;
+use delivery::{MOVE_ENVELOPE_PUB_WORDS, move_envelope_input, move_envelope_public_io};
+
+static DELIVERY: OnceLock<Guest> = OnceLock::new();
+
+/// The native and browser proofs share the exact circuit and witness order.
+/// In a browser the pair is authenticated by the caller before installation.
+pub fn delivery_guest() -> Result<&'static Guest, String> {
+    if let Some(g) = DELIVERY.get() { return Ok(g); }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let key = include_bytes!("../../../panzk-zkvm/artifacts/studio_move/move_envelope.slbc");
+        let run = include_bytes!("../../../panzk-zkvm/artifacts/studio_move/move_envelope.slrn");
+        install_delivery(key, (&run[..]).into())?;
+    }
+    DELIVERY.get().ok_or_else(|| "missing Studio delivery program".into())
+}
+
+pub(super) fn install_delivery(bytes: &[u8], run: std::borrow::Cow<'static, [u8]>) -> Result<(), String> {
+    let key = LoadedSlabCircuit::from_slbc_bytes(bytes).map_err(|e| format!("delivery circuit: {e:?}"))?;
+    if key.pub_io_words().len() != MOVE_ENVELOPE_PUB_WORDS {
+        return Err("wrong Studio delivery layout".into());
+    }
+    #[cfg(target_arch = "wasm32")]
+    if *key.digest50() != crate::delivery_digest() {
+        return Err("unregistered Studio delivery circuit".into());
+    }
+    let _ = DELIVERY.set(Guest { key, run });
+    Ok(())
+}
+
+fn move_envelope_digest() -> Digest {
+    #[cfg(target_arch = "wasm32")]
+    { crate::delivery_digest() }
+    #[cfg(not(target_arch = "wasm32"))]
+    { delivery_guest().expect("registered Studio delivery").digest() }
 }
 
 pub fn move_program() -> &'static Guest {
@@ -143,7 +197,7 @@ pub struct CollectionKey {
 impl CollectionKey {
     /// A collection of the pieces of the program this crate has.
     pub fn new(name: &str) -> Self {
-        CollectionKey { name: name.into(), pieces: drawing(), moving: move_program().digest() }
+        CollectionKey { name: name.into(), pieces: drawing(), moving: move_envelope_digest() }
     }
 
     pub fn digest(&self) -> Digest {
@@ -152,7 +206,7 @@ impl CollectionKey {
 
     /// Whether its programs are those this receiver has.
     fn known(&self) -> Result<(), String> {
-        if self.pieces != drawing() || self.moving != move_program().digest() {
+        if self.pieces != drawing() || self.moving != move_envelope_digest() {
             return Err("a collection of programs this receiver does not have".into());
         }
         Ok(())
@@ -164,7 +218,8 @@ impl CollectionKey {
     }
 
     fn moves(&self) -> Result<&'static Guest, String> {
-        self.known().map(|()| move_program())
+        self.known()?;
+        delivery_guest()
     }
 }
 
@@ -214,6 +269,7 @@ pub struct NewPiece {
 /// A piece as its holder hands it on.
 #[derive(Clone, Debug)]
 pub struct Handover {
+    pub recipient: Hash,
     pub number: u64,
     pub before: Record,
     pub holder: Digest,
@@ -337,6 +393,10 @@ impl NewPiece {
 }
 
 impl Handover {
+    pub fn public_words(&self) -> [u64; MOVE_ENVELOPE_PUB_WORDS] {
+        move_envelope_public_io(&self.before, &self.holder, &self.envelope, &self.recipient)
+    }
+
     /// Give piece `number`, whose record is `before` and which is `held` under the spend key `sk`, to the address `to` in the transaction `tx`.
     #[allow(clippy::too_many_arguments)]
     pub fn make(
@@ -346,9 +406,11 @@ impl Handover {
         let (envelope, holder) = Envelope::seal(to, &held.content_key, held.trait_word, &held.trait_salt, m)?;
         let after = moved(before, holder)?;
         let binding = move_binding(key, account, tx, number, [before, &after], &envelope);
-        let input = [words4(sk), words4(&held.guard), held.blind].concat();
-        let proof = program.prove(&input, &before.holder, &binding, profile, seed)?;
-        Ok(Handover { number, before: *before, holder, envelope, proof })
+        let recipient = sha3_256(&to.0);
+        let input = move_envelope_input(sk, held, to, m);
+        let io = move_envelope_public_io(before, &holder, &envelope, &recipient);
+        let proof = program.prove_words(&input, &io, &binding, profile, seed)?;
+        Ok(Handover { number, before: *before, holder, envelope, recipient, proof })
     }
 
     /// The move of `job`, in the transaction `tx`.
@@ -361,7 +423,7 @@ impl Handover {
     pub fn check(&self, key: &CollectionKey, account: &Key, tx: &Digest, profile: BinZkProfile) -> Result<Record, String> {
         let program = key.moves()?;
         let after = moved(&self.before, self.holder)?;
-        program.check(&self.before.holder, &move_binding(key, account, tx, self.number, [&self.before, &after], &self.envelope), profile, &self.proof)?;
+        program.check_words(&self.public_words(), &move_binding(key, account, tx, self.number, [&self.before, &after], &self.envelope), profile, &self.proof)?;
         Ok(after)
     }
 }
@@ -507,6 +569,7 @@ impl Handover {
         b.extend(self.number.to_le_bytes());
         self.before.write(b);
         b.extend(self.holder);
+        b.extend(self.recipient);
         self.envelope.write(b);
     }
 }
@@ -547,8 +610,8 @@ impl Given {
                 Given::New(Box::new(NewPiece { kind, written, shown, canvas, holder, envelope, proof: proof(r.0)? }))
             }
             [1] => {
-                let (number, before, holder, envelope) = (r.u64()?, r.record()?, r.take()?, r.envelope()?);
-                Given::On(Box::new(Handover { number, before, holder, envelope, proof: proof(r.0)? }))
+                let (number, before, holder, recipient, envelope) = (r.u64()?, r.record()?, r.take()?, r.take()?, r.envelope()?);
+                Given::On(Box::new(Handover { number, before, holder, recipient, envelope, proof: proof(r.0)? }))
             }
             _ => return None,
         })

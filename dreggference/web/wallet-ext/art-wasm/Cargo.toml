@@ -52,4 +52,5 @@ opt-level = "s"
 opt-level = 3
 
 [build-dependencies]
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 sha2 = { version = "0.10", default-features = false }

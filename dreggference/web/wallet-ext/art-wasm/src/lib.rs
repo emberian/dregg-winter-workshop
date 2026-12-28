@@ -47,7 +47,11 @@ mod bushel_host {
 
 use collection::{Book, CANVAS_WORDS, CollectionKey, Given, Handover, MoveJob, NewPiece, STUDIO, Secret, TraitProof, art, pixels, word_guest::WordGuest, words4};
 
-const STUDIO_WORD_PINS_RAW: &[u8; 128] = include_bytes!(concat!(env!("OUT_DIR"), "/studio_pins.bin"));
+const STUDIO_WORD_PINS_RAW: &[u8; 178] = include_bytes!(concat!(env!("OUT_DIR"), "/studio_pins.bin"));
+
+fn delivery_digest() -> [u8; 50] {
+    STUDIO_WORD_PINS_RAW[128..].try_into().unwrap()
+}
 
 fn studio_word_pin(index: usize) -> [u8; 32] {
     let start = index * 32;
@@ -57,7 +61,7 @@ fn studio_word_pin(index: usize) -> [u8; 32] {
 /// Authenticate the whole length-delimited `(guest.words.slbc, guest.words.slrn)` pair
 /// against its compile-time SHA-256 pin before loading either file. The caller cannot
 /// supply a different witness schedule for a pinned drawing or move word circuit.
-fn load_word_guest<'a>(src: &'static collection::Guest, expected_pin: [u8; 32], blob: &'a [u8]) -> Result<WordGuest<'a>, String> {
+fn authenticated_pair(expected_pin: [u8; 32], blob: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if <[u8; 32]>::from(Sha256::digest(blob)) != expected_pin {
         return Err("The Studio word circuit does not match this wallet.".into());
     }
@@ -73,17 +77,27 @@ fn load_word_guest<'a>(src: &'static collection::Guest, expected_pin: [u8; 32], 
     if order_len != order.len() {
         return Err("Invalid Studio witness order.".into());
     }
-    let pin = WordGuest::registration(src, key, order);
-    WordGuest::load(src, key, order, &pin)
+    Ok((key, order))
 }
 
 fn mint_guest(kind: u8, blob: &[u8]) -> Result<WordGuest<'_>, String> {
     let src = collection::piece_program(kind).ok_or("No such drawing program.")?;
-    load_word_guest(src, studio_word_pin(usize::from(kind)), blob)
+    let (key, order) = authenticated_pair(studio_word_pin(usize::from(kind)), blob)?;
+    let pin = WordGuest::registration(src, key, order);
+    WordGuest::load(src, key, order, &pin)
 }
 
-fn move_guest(blob: &[u8]) -> Result<WordGuest<'_>, String> {
-    load_word_guest(collection::move_program(), studio_word_pin(3), blob)
+fn move_guest(blob: &[u8]) -> Result<WordGuest<'static>, String> {
+    let (key, order) = authenticated_pair(studio_word_pin(3), blob)?;
+    #[cfg(target_arch = "wasm32")]
+    collection::install_delivery(key, order.to_vec().into())?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (key, order);
+    let guest = WordGuest::delivery()?;
+    if *guest.circuit().digest50() != delivery_digest() {
+        return Err("Unregistered delivery program.".into());
+    }
+    Ok(guest)
 }
 
 /// Magic prefix for a bundled Studio handover/mint returned by `ssq_prove` / `Call::Mint`:
@@ -109,18 +123,16 @@ macro_rules! program {
 }
 /// The programs that are proved, as `rvlift/guests` builds them: name, ELF, and the instructions of a run, which are the same for every input. Those that draw are first,
 /// in the order of `collection::KINDS`.
-pub const PROGRAMS: [(&str, &[u8], u64); 5] = [
+pub const PROGRAMS: [(&str, &[u8], u64); 4] = [
     program!("gen_art_agate", 477_023),
     program!("gen_art_bloom", 853_073),
     program!("gen_art_weave", 838_815),
-    program!("gen_art_move", 11_285),
     program!("gen_art_trait", 3_798),
 ];
 
 fn guest(program: usize) -> &'static collection::Guest {
     match program {
-        3 => collection::move_program(),
-        4 => collection::trait_program(),
+        3 => collection::trait_program(),
         k => collection::piece_program(k as u8).expect("a program of PROGRAMS"),
     }
 }
@@ -265,7 +277,7 @@ pub fn encode_bound_handover(given: &[u8], word_proof: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Prove a framed `DRGAJBW1` [`MoveJob`] + side-loaded SHA-256-pinned `gen_art_move` word
+/// Prove a framed `DRGAJBW1` [`MoveJob`] + side-loaded SHA-256-pinned delivery word
 /// circuit, producing BOTH `Given::On(moved).to_bytes()` and the hiding `WordGuest`
 /// (`Common128` `BinExt192` `CanopyPaths`) handover proof for `studio_move_bound` ClosingBook
 /// lane-18 discharge. Always zeroizes `sk` and `seed` before returning.
@@ -286,7 +298,7 @@ pub fn prove_with_words(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         let moved = Handover::of_job(&key, &[0; 50], &job)
             .map_err(|e| format!("The move was not proved: {e}."))?;
         let word = guest
-            .handover(&key, &job.account, &moved, &job.held, &job.sk, word_seed)
+            .handover(&key, &job.account, &moved, &job.held, &job.sk, &job.to, &job.m, word_seed)
             .map_err(|e| format!("The lane-18 move was not proved: {e}."))?;
         Ok::<_, String>((guest, moved, word))
     })();
@@ -297,7 +309,7 @@ pub fn prove_with_words(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         .check(&key, &job.account, &[0; 50], collection::level(job.level)?)
         .map_err(|_| "The proof does not check. Nothing was sent.")?;
     guest
-        .verify(&moved.before.holder, &word.context, &word.proof)
+        .verify_words(&moved.public_words(), &word.context, &word.proof)
         .map_err(|_| "The lane-18 move proof does not check. Nothing was sent.")?;
     Ok((Given::On(Box::new(moved)).to_bytes(), word.proof.to_wire_bytes()))
 }
@@ -573,7 +585,7 @@ mod tests {
         for k in 0..3 {
             assert_eq!(programs[k]["key"], hex::encode(studio().pieces[k]));
         }
-        assert_eq!(programs[3]["key"], hex::encode(studio().moving));
+        assert_eq!(delivery_digest(), studio().moving);
         let secret = json!({ "seed": hex::encode([9; 32]), "palette": 5, "detail": 9 });
         let (traits, picture) = ask(&mut d, json!({ "draw": { "kind": 0, "secret": secret } }), &[]);
         assert_eq!(picture.len(), 4 * 128 * 128);
@@ -631,9 +643,9 @@ mod tests {
         let job_bytes = job.to_bytes();
         // Bare unframed DRGAJOB1 without side-loaded pinned move word circuit is refused.
         assert!(prove_with_words(&job_bytes).is_err());
-        let move_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_move"));
-        let move_slbc = std::fs::read(move_dir.join("guest.words.slbc")).unwrap();
-        let move_slrn = std::fs::read(move_dir.join("guest.words.slrn")).unwrap();
+        let move_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../panzk/crates/panzk-zkvm/artifacts/studio_move"));
+        let move_slbc = std::fs::read(move_dir.join("move_envelope.slbc")).unwrap();
+        let move_slrn = std::fs::read(move_dir.join("move_envelope.slrn")).unwrap();
         let mut move_blob = Vec::with_capacity(8 + move_slbc.len() + move_slrn.len());
         move_blob.extend_from_slice(&(move_slbc.len() as u32).to_le_bytes());
         move_blob.extend_from_slice(&move_slbc);
@@ -664,13 +676,18 @@ mod tests {
             &[&studio().digest(), &account, &[0; 50], &0u64.to_le_bytes(), &h_moved.before.leaf(), &after_rec.leaf(), &h_moved.envelope.digest()],
         );
         let mg = move_guest(&move_blob).unwrap();
-        mg.verify(&h_moved.before.holder, &ctx, &parsed_wp).unwrap();
-        let mut bad_holder = h_moved.before.holder;
+        mg.verify_words(&h_moved.public_words(), &ctx, &parsed_wp).unwrap();
+        let mut bad_holder = h_moved.public_words();
         bad_holder[0] ^= 1;
-        assert!(mg.verify(&bad_holder, &ctx, &parsed_wp).is_err());
+        assert!(mg.verify_words(&bad_holder, &ctx, &parsed_wp).is_err());
+        for i in [7, 14, 21, 28, 35, 38] {
+            let mut altered = h_moved.public_words();
+            altered[i] ^= 1;
+            assert!(mg.verify_words(&altered, &ctx, &parsed_wp).is_err(), "delivery word {i}");
+        }
         let mut bad_ctx = ctx;
         bad_ctx[49] ^= 1;
-        assert!(mg.verify(&h_moved.before.holder, &bad_ctx, &parsed_wp).is_err());
+        assert!(mg.verify_words(&h_moved.public_words(), &bad_ctx, &parsed_wp).is_err());
 
         let leg = book.place(Given::from_bytes(&moved).unwrap()).unwrap();
         book.take(&account, &[0; 50], &leg, collection::level(0).unwrap()).unwrap();

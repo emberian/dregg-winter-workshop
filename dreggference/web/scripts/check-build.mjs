@@ -126,12 +126,18 @@ function buildPage(stage, ...options) {
   for (const path of ["docs/guide", "dsig-v2/crates/solana-squared-caller-sbf/src"]) {
     cpSync(join(root, path), join(stage, path), { recursive: true });
   }
-  for (const kind of ["agate", "bloom", "weave", "move"]) {
+  for (const kind of ["agate", "bloom", "weave"]) {
     for (const ext of ["slbc", "slrn"]) {
       const rel = `panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_${kind}/guest.words.${ext}`;
       mkdirSync(join(stage, `panzk/crates/panzk-zkvm/artifacts/rvlift_art/gen_art_${kind}`), { recursive: true });
       cpSync(join(root, rel), join(stage, rel));
     }
+  }
+  const delivery = "panzk/crates/panzk-zkvm/artifacts/studio_move";
+  mkdirSync(join(stage, delivery), { recursive: true });
+  for (const ext of ["slbc", "slrn"]) {
+    const rel = `${delivery}/move_envelope.${ext}`;
+    cpSync(join(root, rel), join(stage, rel));
   }
   cpSync(web, page, {
     recursive: true,

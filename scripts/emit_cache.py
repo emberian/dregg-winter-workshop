@@ -284,7 +284,7 @@ COMMANDS = {
     "panzk/recorded-custody": "73cdb180bde5a13f79195ede",
     "panzk/recorded-fold": "31538781294037f33db82e24",
     "panzk/verifier-fold": "f16a3d42a63eb077b7ce4b62",
-    "panzk/recorded-hiding": "16e05c330f793a94807153eb",
+    "panzk/recorded-hiding": "c49b2452a89bac982c8a999d",
     "panzk/verifier-hiding": "412cab27b447ab003559a490",
     "panzk/recorded-320": "f6ccac0b8afaa39e63670372",
     "panzk/verifier320": "d39bbe1265b45d111051ceac",

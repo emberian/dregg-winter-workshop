@@ -511,6 +511,13 @@ impl Candidate {
             room.activations[6] = 196_608;
             room.arena_words = 2_228_224;
         }
+        if self.kind == Kind::Move {
+            // The delivery receiver has 21,688 descriptor blocks, 159,213
+            // gate pairs and a 1,752,584-word block before the Studio tape.
+            room.activations[1] = 22_528;
+            room.activations[6] = 163_840;
+            room.arena_words = 1_835_008;
+        }
         room.activations.truncate(10);
         if self.kind == Kind::Scoped {
             // Region 10 (`dir_limb_step`): 4 limbs × 64 levels = 256 dual-tree Merkle steps.
@@ -523,7 +530,7 @@ impl Candidate {
     }
 
     pub fn opening(&self) -> LastOpening {
-        if self.kind == Kind::Mint {
+        if matches!(self.kind, Kind::Mint | Kind::Move) {
             let mut mint = crate::solana_squared::step::fold::FOLD_OPENING;
             // Same Common128 policy and fold schedule. At rate 2^-7
             // the verifier opens 31 queries under a depth-five canopy.
@@ -896,14 +903,10 @@ mod tests {
         let binding = Binding::for_batch(&batch, AT.account, salt).unwrap();
         let transfer = Candidate::studio(pins, keys, binding, c.after(), &moved, profile).unwrap();
         refuses_guest_omission(&transfer, keys.0[3]);
-        use crate::solana_squared::collection::{CollectionMove, move_program, word_guest::WordGuest};
+        use crate::solana_squared::collection::{CollectionMove, word_guest::WordGuest};
         let CollectionMove::Transfer(t) = &moved.action else { unreachable!() };
-        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/rvlift_art/gen_art_move");
-        let key = std::fs::read(path.join("guest.words.slbc")).unwrap();
-        let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
-        let pin = WordGuest::registration(move_program(), &key, &order);
-        let guest = WordGuest::load(move_program(), &key, &order, &pin).unwrap();
-        let ss = handover_streams(&guest, &guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap()).unwrap();
+        let guest = WordGuest::delivery().unwrap();
+        let ss = handover_streams(&guest, &guest.handover(&moved.key, &account, &t.piece, &held, &sk, &to, &[9; 32], [37;32]).unwrap()).unwrap();
         let mut arena = transfer.arena.clone();
         arena[10] = descriptor.append_main_block(&mut arena, &ss).unwrap();
         let run = transfer.execute(arena).unwrap();
@@ -2007,7 +2010,7 @@ mod tests {
 
     #[test]
     fn studio_move_bound_settles_under_6_shape_closing_book() {
-        use crate::solana_squared::collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, word_guest::WordGuest};
+        use crate::solana_squared::collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, word_guest::WordGuest};
         use crate::solana_squared::step::{Ledger, account, last_wire::tests::descriptor};
         use dreggference_wire::pool5::pool5_pk_prf;
         use dsig_realcrypto::mlkem_diversified::Wallet;
@@ -2061,13 +2064,9 @@ mod tests {
         let held = studio.envelopes[0].open(&wallet, &pk, &studio.records[0]).unwrap();
         let moved = studio.transfer(&account_50, &[0; 50], 0, &held, &sk, &to, profile, &[9; 32], [10; 32]).unwrap();
         let cand_move = Candidate::studio(pins, keys, bind1, frame1, &moved, profile).unwrap();
-        let move_path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/rvlift_art/gen_art_move");
-        let move_key = std::fs::read(move_path.join("guest.words.slbc")).unwrap();
-        let move_order = std::fs::read(move_path.join("guest.words.slrn")).unwrap();
-        let move_pin = WordGuest::registration(move_program(), &move_key, &move_order);
-        let move_guest = WordGuest::load(move_program(), &move_key, &move_order, &move_pin).unwrap();
+        let move_guest = WordGuest::delivery().unwrap();
         let CollectionMove::Transfer(t_leg) = &moved.action else { unreachable!() };
-        let mut move_streams = handover_streams(&move_guest, &move_guest.handover(&moved.key, &account_50, &t_leg.piece, &held, &sk, [37; 32]).unwrap()).unwrap();
+        let mut move_streams = handover_streams(&move_guest, &move_guest.handover(&moved.key, &account_50, &t_leg.piece, &held, &sk, &to, &[9; 32], [37; 32]).unwrap()).unwrap();
         // Negative control: 1-bit stream flip must fail.
         move_streams[0][0] ^= 1;
         assert!(cand_move.prove_studio(&move_desc, &move_streams, [42; 32]).is_err());
