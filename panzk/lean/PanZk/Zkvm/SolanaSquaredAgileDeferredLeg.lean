@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredAgileDagLinked
 import PanZk.Zkvm.SolanaSquaredAgileEntryDefer
+import PanZk.Zkvm.SolanaSquaredBook.ChildSettles
 
 /-!
 # The account and the three certificates of one deferred upgrade
@@ -220,17 +221,41 @@ private theorem pair_updates {l l' : Ledger} {x y : Leg P} {digest : Digest} {ti
   exact ⟨a, b, ha, hb, by rw [get_put, ite_eq_right distinct.symm, get_put, ite_eq_left rfl],
     by rw [get_put, ite_eq_left rfl]⟩
 
+/-- The transaction digest names the finder in either order. The ledger
+must touch each name, so a second leg at any other key will not do.
+The name lookup only needs to agree on this move's queries. -/
+theorem Paid.recipient (paid : Paid t pre post tx key inst nonce slot d0 d1 left im w new)
+    (bc : BookCfg (comp hashBlock) (asked (queried (state entryId t))) cfg)
+    (ran : exec cfg be s e = some s') (writes : e.writes = [])
+    (pair : e.legs = [payer, finder] ∨ e.legs = [finder, payer])
+    (matchLeg : v.states e.tx s.slot payer = legSt tx key post d0 asset d1 pre nonce slot)
+    (other : B (heapOf t.arena) 12 ≠ key) :
+    finder.key = wide (B (heapOf t.arena) 12) := by
+  let m := heapOf t.arena
+  let parties := if (B m 17).c ≠ 0#64 then [B m 12, B m 10] else [B m 10, B m 12]
+  obtain ⟨_, _, atTx, _, _, _, _, agreed, _⟩ := paid
+  obtain ⟨_, _, _, txEq, requests⟩ := agreed
+  have names : cfg.names e.tx = some (parties.map wide) := by
+    have tid : e.tx = wide tx := congrArg LegStatement.tx matchLeg
+    rw [tid, ← atTx, txEq]
+    exact bc.names _ parties requests
+  have named : wide (B m 12) ∈ parties.map wide := by unfold parties; split <;> simp
+  have pk : payer.key = wide key := congrArg LegStatement.key matchLeg
+  exact other_leg_named ran writes pair names named (by rw [pk]; exact fun h => other (wide_inj h))
+
 /-- In an accepted two-account execution without writes or exits, identify
 the paying leg by its exact kernel statement and the receiving leg by the
 finder key named in the checked goal. The finder gets the prize less the
 fee. Both account updates are conclusions, in either leg order. -/
 theorem Paid.settled (paid : Paid t pre post tx key inst nonce slot d0 d1 left im w new)
+    (bc : BookCfg (comp hashBlock) (asked (queried (state entryId t))) cfg)
     (ran : exec cfg be s e = some s') (writes : e.writes = []) (exits : e.exits = [])
     (pair : e.legs = [payer, finder] ∨ e.legs = [finder, payer])
-    (distinct : payer.key ≠ finder.key)
     (old : get payer.key s.accounts = some (.vk v))
     (matchLeg : v.states e.tx s.slot payer = legSt tx key post d0 asset d1 pre nonce slot)
-    (recipient : finder.key = wide (B (heapOf t.arena) 12)) :
+    (other : B (heapOf t.arena) 12 ≠ key) :
+    finder.key = wide (B (heapOf t.arena) 12) ∧
+    be.leg v.vk (legSt tx key post d0 asset d1 pre nonce slot) payer.proof = true ∧
     ∃ u : VkAccount, get (wide (B (heapOf t.arena) 12)) s.accounts = some (.vk u) ∧
       get (wide (B (heapOf t.arena) 12)) s'.accounts = some (.vk (u.after finder)) ∧
       get (wide key) s'.accounts = some (.vk (v.after payer)) ∧
@@ -238,6 +263,14 @@ theorem Paid.settled (paid : Paid t pre post tx key inst nonce slot d0 d1 left i
       ∃ prize : Nat, left.toNat + prize = (B (heapOf t.arena) 1).a.toNat ∧
         net (v.after payer).port native = net v.port native - prize ∧
         net (u.after finder).port native + e.fee = net u.port native + prize := by
+  have recipient := paid.recipient bc ran writes pair matchLeg other
+  have k : payer.key = wide key := congrArg LegStatement.key matchLeg
+  have distinct : payer.key ≠ finder.key := by
+    rw [recipient, k]
+    exact fun h => other (wide_inj h.symm)
+  have accepts := two_leg_checked ran writes pair distinct old
+  rw [matchLeg] at accepts
+  refine ⟨recipient, accepts, ?_⟩
   obtain ⟨_, _, _, _, _, _, _, _, noAsset, _, _, prize, _, _, remaining, debit⟩ := paid
   obtain ⟨_, _, l, written, l', emptyWrites, moves, balancedFlow, _, rfl⟩ := clear_some (exec_clears ran).2
   rw [writes, writeAll] at emptyWrites
@@ -254,7 +287,6 @@ theorem Paid.settled (paid : Paid t pre post tx key inst nonce slot d0 d1 left i
       obtain rfl := Account.vk.inj (Option.some.inj (ha.symm.trans old))
       exact ⟨b,hb,hb',ha'⟩
   obtain ⟨u, h, h', hv⟩ := update
-  have k : payer.key = wide key := congrArg LegStatement.key matchLeg
   have deltas : payer.deltas = deltasOf d0 asset d1 := congrArg LegStatement.deltas matchLeg
   have withdrawn : net (ofDeltas payer.deltas) native = -(prize : Int) := by
     rw [deltas, noAsset]
@@ -272,6 +304,6 @@ theorem Paid.settled (paid : Paid t pre post tx key inst nonce slot d0 d1 left i
     · simp [flow, exits, rev, amounts, net_append, net, withdrawn] at even
       omega
 
-#assert_std_axioms Paid.settled
+#assert_std_axioms Paid.recipient Paid.settled
 
 end PanZk.Zkvm.SolanaSquared.Agile.Dag.Receiver
