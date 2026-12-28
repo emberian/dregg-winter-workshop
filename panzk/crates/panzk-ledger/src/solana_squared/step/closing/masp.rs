@@ -27,7 +27,7 @@ use crate::solana_squared::shielded_note::{
 use crate::solana_squared::shielded_spend::{Proven, Spend, spend_circuit};
 use crate::solana_squared::step::rights_proof::{self, OWNERS as MAX_RIGHTS_OWNERS, RightsTx};
 use crate::solana_squared::step::{
-    FUEL, LIMIT, Moves, Root, StepError, ZERO, chain, h, short,
+    FUEL, LIMIT, Moves, Root, StepError, ZERO, chain, short,
     last_wire::{LastOpening, LastWireProof, hiding}, tx_of, wide,
 };
 use crate::solana_squared::{Asset, Digest, NATIVE};
@@ -182,7 +182,7 @@ impl RightsTxWitness {
             return Err(StepError::Refused);
         }
         let tx = rtx.digest();
-        let recomputed_tx = names.iter().fold(h(recomputed_salt, ZERO), |acc, n| h(acc, *n));
+        let recomputed_tx = tx_of(&recomputed_salt, &[], names.iter().copied());
         if recomputed_tx != tx {
             return Err(StepError::Refused);
         }
@@ -590,6 +590,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(witness.tx, rtx.digest());
+            // The first block is folded into ZERO before the ordered accounts.
+            let mut blocks = vec![crate::solana_squared::step::h(rtx.salt(), ZERO)];
+            blocks.extend_from_slice(&witness.names);
+            assert_eq!(witness.tx, chain(&blocks));
+            let unwrapped = witness.names.iter().copied().fold(blocks[0], crate::solana_squared::step::h);
+            assert_ne!(witness.tx, unwrapped);
+            assert!(RightsTxWitness::from_rights_tx(
+                rtx.number(), &[bob_addr, masp_addr], masp_addr, home, kind, out, &rtx
+            ).is_err());
             assert_eq!(witness.masp_owner_idx, 0);
             assert_eq!(witness.names.last(), Some(&rights_proof::home()));
 

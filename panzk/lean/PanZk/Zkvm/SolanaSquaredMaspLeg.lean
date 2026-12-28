@@ -626,7 +626,8 @@ def transitionM (tx account inst post : DW) (opKind amt0 fee outExit pubOut : Wi
   let rightsSalt ← rightsSaltLoop account myRights numOwners maspOwnerIdx isRightPay
     (List.range maxRightsOwners) saltHead
   let rHome ← rightsHomeM z
-  let rightsTx0 ← hashD rightsSalt z
+  -- A transaction folds the salt and empty exits block into zero before its account names.
+  let rightsTx0 ← chainM z [← hashD rightsSalt z]
   whenW isRightPay (do
     requireLtW zero numOwners
     requireLeW numOwners (← k maxRightsOwners)

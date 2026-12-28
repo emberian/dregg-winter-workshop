@@ -597,8 +597,17 @@ fn unified_masp_four_assets_shield_transfer_swap_exit_and_frozen_escape() {
         marks: BTreeSet::new(),
     };
     assert_eq!(frozen_consumer.settle_sol(&run_sol, &rcpt_sol).unwrap(), 6_995_000);
-    // Replaying the exact same SOL run is refused by the nullifier mark PDA set!
-    assert_eq!(frozen_consumer.settle_sol(&run_sol, &rcpt_sol), Err(NoteOutRefused::Order));
+    // A second payment exceeds the 10M port before the consumer gets to the marks.
+    assert_eq!(frozen_consumer.settle_sol(&run_sol, &rcpt_sol), Err(NoteOutRefused::Amount));
+    // Isolate replay protection with unused port capacity and the actual marks.
+    let mut marked = FrozenMaspSettlement {
+        went: BTreeMap::new(),
+        reserves: BTreeMap::from([(NATIVE, sol_port)]),
+        marks: frozen_consumer.marks.clone(),
+    };
+    assert_eq!(marked.settle_sol(&run_sol, &rcpt_sol), Err(NoteOutRefused::Order));
+    assert_eq!(marked.reserves[&NATIVE], sol_port);
+    assert!(marked.went.is_empty());
     assert_eq!(frozen_consumer.reserves[&NATIVE], sol_port - 6_995_000);
 
     for &(label, owned_tok, asset_id, mint, dec, in_record_pt, seed_b) in &[
