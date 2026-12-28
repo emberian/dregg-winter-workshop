@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One weighted network. The first two batches close the old window. A
-//! third, empty batch settles without opening any order under a new deal.
+//! third settles without orders. One case leaves that header empty, the
+//! other writes the executed candidate into the staged Step accounts.
 
 use super::*;
+use crate::core::flow::register::{Installation, Proposal, Vote};
+use crate::book::PublicItem;
+use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
+use dsig_solana_wire::claim_run::dg;
+use panzk_zkvm::solana_squared::{
+    NATIVE, blind_seq::Weights, step::{Keys, Moves, Root, chain, claims::Claim, home_of, tx_of},
+};
 use super::super::{History, Pin, PoolEnv, Public, RoleConfig, load_ed25519_signing_key, tests::{pin, staged}};
 use crate::again::Script;
 use crate::book::{Assembled, Env, PublicPart, assemble, why};
@@ -206,8 +214,109 @@ fn accounts_and_history(
     Ok(())
 }
 
+// Dedicated fixture keys bound in physical roster order. Never use
+// committee signing keys as the one-time keys of an ordinary account.
+struct Voters {
+    installation: Installation,
+    keys: Vec<Keys>,
+    stage: Root,
+}
+
+impl Voters {
+    fn new(m: &NetworkManifest, parent: &Public, next: &Public, checked: &CheckedReshare, c: &Common) -> Result<Self, String> {
+        let p = Policy::of(m, &PoolEnv::of(m)?.ok_or("no pool")?)?;
+        let history = History::genesis(m, p.clone(), pin(parent), parent)?;
+        let prefix = CheckedGrantCandidate::stage(m, &history, parent, next, checked, &c.env, &c.genesis)?;
+        let keys = p.owners.iter().map(|owner| {
+            let mut seed = blake3::Hasher::new_derive_key("ssq fixture register key v1");
+            seed.update(&p.roster.instance).update(owner);
+            Keys::new(seed.finalize().into())
+        }).collect::<Vec<_>>();
+        let installation = Installation {
+            step: p.step, vault: p.roster.instance, parent: parent.digest(), generation: parent.epoch(),
+            owners: p.owners.iter().zip(&keys).map(|(owner,k)| (*owner, k.vk())).collect(),
+            weights: Weights { total: p.stakes.iter().sum(), of: p.stakes, before: vec![] },
+        };
+        let scope = installation.scope().ok_or("invalid Flow register")?;
+        let stage = Proposal { staged: prefix, cut: pin(next).first, end: pin(next).end }.stage(scope);
+        Ok(Self { installation, keys, stage })
+    }
+
+    fn id(&self, i: usize) -> Root {
+        home_of(&self.keys[i].vk(), None, &self.installation.scope().unwrap(), i as u64)
+    }
+
+    fn actions(&self, slot: u64, anchor: Option<Hash>) -> Vec<PublicItem> {
+        let item = |action| PublicItem { action, seed_hex: None, paid_hex: None };
+        let mut items = Vec::new();
+        let scope = self.installation.scope().unwrap();
+        let (before, value, nonce) = match anchor {
+            None => {
+                for i in 0..3 {
+                    items.push(item(MempoolAction::CreateAccount {
+                        vk: self.keys[i].vk(), commitment: scope, number: i as u64, signer_pubkey_hex: None,
+                    }));
+                }
+                (scope, self.stage, 0)
+            }
+            Some(d) => (self.stage, chain(&[self.stage, dg(&d)]), 1),
+        };
+        let tx = tx_of(&value, &[], (0..3).map(|i| self.id(i)));
+        let legs = (0..3).map(|i| {
+            let account = self.id(i);
+            let claim = Claim::Leg { tx, key: account, before, commitment: value,
+                moves: Moves::lamports(0), vk: self.keys[i].vk(), nonce, slot };
+            let msg = claim.digest(&self.installation.step).unwrap();
+            AcrossLeg {
+                account, commitment: value, lamports: 0, asset: NATIVE, amount: 0,
+                shown: AcrossProof::OneTime(hex::encode(self.keys[i].sign(nonce, &msg).unwrap().to_bytes())),
+            }
+        }).collect();
+        items.push(item(MempoolAction::AcrossInstances { salt: value, legs, fee: 0 }));
+        items
+    }
+}
+
+// Reconstruct every path after restart. Only the externally pinned voter
+// installation survives. No signing keys or account table are needed.
+fn reopen_votes(c: &Common, dir: &Path, rows: &[Header], installation: &Installation) -> Result<(Vec<Vote>, Vec<u8>), String> {
+    let scope = installation.scope().ok_or("invalid pin")?;
+    let verifier = tempfile::tempdir_in(dir).map_err(why)?;
+    let mut env = Env::new(&c.manifest, None, verifier.path())?;
+    let mut head = (*c.genesis).clone();
+    let mut votes: Vec<_> = (0..3).map(|index| Vote { index, paths: Default::default() }).collect();
+    let mut published = Vec::new();
+    if rows.len() != 3 { return Err("expected the three fixture headers".into()); }
+    for (i, h) in rows.iter().enumerate() {
+        let raw = fs::read(dir.join(format!("script-{i}"))).map_err(why)?;
+        let script = Script::from_bytes(&raw).ok_or("missing original publication")?;
+        let public = PublicPart::from_bytes(&script.public)?;
+        let b = panzk_zkvm::checked::here(|| assemble(&mut env, &head, &public, &script.opened, false))?;
+        if b.header != *h || b.script.to_bytes() != raw {
+            return Err("wrong register history".into());
+        }
+        for vote in &mut votes {
+            let vk = installation.owners[vote.index as usize].1;
+            let id = home_of(&vk, None, &scope, u64::from(vote.index));
+            vote.paths[i] = b.after.ledger.open(&id).to_bytes();
+        }
+        head = b.after;
+        published = script.public;
+    }
+    Ok((votes, published))
+}
+
 #[test]
 fn settled_restart() -> Result<(), String> {
+    exercise(false)
+}
+
+#[test]
+fn settled_register_restart() -> Result<(), String> {
+    exercise(true)
+}
+
+fn exercise(register: bool) -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(why)?;
     let dir = tmp.path();
     let (made, m, old, next, out, checked) = GeneratedCluster::weighted_flow_fixture(dir);
@@ -226,21 +335,30 @@ fn settled_restart() -> Result<(), String> {
         NodeCore::open(&cfg, &m)
     }).collect::<Result<Vec<_>, _>>()?;
     let c = &mut observer.common;
+    let voters = Voters::new(&m, &old, &next, &checked, c)?;
     let mut head = (*c.genesis).clone();
     let mut headers = vec![];
     let mut blocks = vec![];
-    let mut observed = None;
+    let mut observed: Option<(Hash, Final)> = None;
     for n in 0..3 {
         l1.warp_slots(m.slot_len)?;
         let seen = l1.observe_vault()?;
         assert_eq!(seen.seq, n);
         assert_eq!(seen.pending_deposits.is_empty(), n != 0);
+        let items = match (register, n) {
+            (true, 0) => voters.actions(head.ledger.slot + 1, None),
+            (true, 2) => voters.actions(head.ledger.slot + 1, Some(observed.unwrap().0)),
+            _ => vec![],
+        };
         let public = PublicPart {
+            items,
             slot: head.tip.slot + 1, inbox: head.ledger.inbox, prices: [1, 1, 1_000],
             deposits: seen.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect(),
             ..PublicPart::default()
         };
         let batch = assemble(&mut c.env, &head, &public, &[], true)?;
+        assert_eq!(batch.results.len(), public.items.len());
+        assert!(batch.results.iter().all(Result::is_ok), "{:?}", batch.results);
         let h = batch.header;
         fs::write(dir.join(format!("header-{n}")), h.to_bytes()).map_err(why)?;
         fs::write(dir.join(format!("script-{n}")), batch.script.to_bytes()).map_err(why)?;
@@ -266,12 +384,14 @@ fn settled_restart() -> Result<(), String> {
             assert_eq!(got.at_cut(), got.through());
             assert_eq!(got.header(1), Some(&h));
             assert!(got.header(2).is_none());
+            assert_eq!(super::super::eligible(&got, &voters.installation, &[], &[]), None);
             assert!(got.candidate().claim().boundary == Cut::at(&head));
             observed = Some((got.candidate().commitment(), got.at_cut()));
         }
     }
     let (commitment, at_cut) = observed.unwrap();
-    drop((observer, members, old, next, head, headers));
+    let installation = voters.installation;
+    drop((observer, members, old, next, head, headers, voters.keys));
 
     // No cached vault or verification result crosses the restart.
     let opened = || NodeCore::open(&cfg, &m);
@@ -282,6 +402,20 @@ fn settled_restart() -> Result<(), String> {
     let rows = (0..3).map(|n| files.header(n)).collect::<Result<Vec<_>, _>>()?;
     let got = settled(&candidate, &rows, c, &l1, &image)?;
     assert_eq!(got.at_cut(), at_cut);
+    assert_eq!(super::super::eligible(&got, &installation, &[], &[]), None);
+    if register {
+        let (mut votes, published) = reopen_votes(c, dir, &rows, &installation)?;
+        assert!(super::super::eligible(&got, &installation, &votes, &[]).is_none());
+        let accepts = |v: &[Vote]| super::super::eligible(&got, &installation, v, &published);
+        assert_eq!(accepts(&votes), Some(3));
+        let mut different = PublicPart::from_bytes(&published)?;
+        different.prices[0] += 1;
+        assert!(super::super::eligible(&got, &installation, &votes, &different.to_bytes()).is_none());
+        assert_eq!(accepts(&votes[..2]), None);
+        votes[2].paths[2] = votes[2].paths[1].clone();
+        assert_eq!(accepts(&votes), None);
+        eprintln!("Settled Flow register matched 3 owners over 3 headers after restart, earliest use at 3");
+    }
     assert_eq!(got.through().number, 3);
     assert!(at_cut.followed_by(&HostKeccak256, &got.through()));
     let after = got.header(at_cut.number).ok_or("missing first suffix header")?;

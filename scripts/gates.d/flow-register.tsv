@@ -1,0 +1,1 @@
+flow-register	solana-squared-runtime	lib	-	core::flow::register::stage_then_anchor_after_the_executed_cut	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture

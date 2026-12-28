@@ -321,3 +321,7 @@ mod tests {
 mod successor;
 #[cfg(test)]
 pub(super) use successor::{Pending, SuccessorStatus};
+
+#[cfg(test)]
+#[path = "flow_register.rs"]
+mod register;

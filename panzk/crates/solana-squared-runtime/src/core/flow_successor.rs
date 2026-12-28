@@ -35,6 +35,64 @@ use authorization::CheckedGrantCandidate;
 #[path = "flow_successor/finality.rs"]
 mod finality;
 
+// Compare authenticated openings only. Signer installation, parent consumption
+// and the rule selecting this proposal are independent.
+#[cfg(feature = "litesvm-backend")]
+fn eligible(
+    execution: &finality::SettledExecution<'_>,
+    pinned: &super::register::Installation,
+    votes: &[super::register::Vote],
+    public: &[u8],
+) -> Option<u64> {
+    let candidate = execution.candidate();
+    let g = candidate.claim();
+    let p = &g.policy;
+    let n = g.boundary.next;
+    if execution.at_cut().number != n || execution.through().number <= n || execution.through().number >= g.successor.end
+        || pinned.generation != g.parent.generation || pinned.parent != g.parent.public
+        || pinned.step != p.step || pinned.vault != p.roster.instance
+        || pinned.owners.iter().map(|x| x.0).ne(p.owners.iter().copied())
+        || pinned.weights.of != p.stakes
+        || pinned.weights.total != p.stakes.iter().try_fold(0u64, |a, b| a.checked_add(*b))?
+        || g.parent.end != n || g.successor.first != n
+    {
+        return None;
+    }
+    let old = execution.header(n.checked_sub(1)?)?;
+    let anchor = execution.header(n)?;
+    if old.post_state != g.boundary.state || anchor.trail != g.boundary.trail
+        || old.inbox != g.boundary.inbox || old.inbox_chain != g.boundary.link
+    {
+        return None;
+    }
+    let proposal = super::register::Proposal { staged: candidate.staged(), cut: n, end: g.successor.end };
+    // Only one ordinary zero-value, one-time-signed transaction in
+    // the extra header. No other public or sealed orders use sequence n.
+    use crate::book::PublicPart;
+    use crate::wire::{AcrossProof, MempoolAction};
+    use panzk_zkvm::solana_squared::step::{chain, home_of};
+    if PublicPart::digest(public) != execution.anchor_public()? { return None; }
+    let body = PublicPart::from_bytes(public).ok()?;
+    let [item] = &body.items[..] else { return None };
+    let MempoolAction::AcrossInstances { salt, legs, fee: 0 } = &item.action else { return None };
+    let scope = pinned.scope()?;
+    let value = chain(&[proposal.stage(scope), dsig_solana_wire::claim_run::dg(&candidate.commitment())]);
+    if *salt != value || item.seed_hex.is_some() || item.paid_hex.is_some() || votes.len() != legs.len() { return None; }
+    for (leg, vote) in legs.iter().zip(votes) {
+        let vk = pinned.owners.get(vote.index as usize)?.1;
+        if leg.account != home_of(&vk, None, &scope, u64::from(vote.index))
+            || leg.commitment != value || (leg.lamports, leg.asset, leg.amount) != (0, 0, 0)
+            || !matches!(leg.shown, AcrossProof::OneTime(_))
+        {
+            return None;
+        }
+    }
+    let allowed = PublicPart { slot: anchor.tip.slot, inbox: old.inbox, prices: body.prices,
+        items: body.items, ..PublicPart::default() };
+    if allowed.to_bytes() != public { return None; }
+    pinned.first_after(proposal, candidate.commitment(), old, anchor, votes)
+}
+
 type Hash = [u8; 32];
 
 /// Deliberately limited to the unchanged, weighted producer roster. Even a

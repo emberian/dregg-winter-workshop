@@ -10,11 +10,14 @@ pub(in crate::core::flow::successor) fn exercise(
     headers: &[Header], scripts: &[Script],
 ) -> Result<(), String> {
     assert_eq!(headers.len(), 2);
+    let prefix = CheckedGrantCandidate::stage(m, history, parent, next, checked, env, start)?;
     let mut verify = |begin: &DeskState, hs: &[Header], ss: &[Script]| {
         CheckedGrantCandidate::check(m, history, parent, next, checked, env, begin, hs, ss)
     };
     let original = verify(start, headers, scripts)?;
     assert_eq!(original.headers(), headers);
+    assert_eq!(original.staged(), prefix);
+    assert_ne!(prefix, original.commitment());
     assert_eq!(original.claim().boundary.next, headers[1].seq + 1);
     assert!(verify(start, &headers[1..], &scripts[1..]).is_err());
     assert!(verify(start, headers, &scripts[..1]).is_err());

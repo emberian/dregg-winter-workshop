@@ -25,11 +25,13 @@ pub(super) struct SettledExecution<'a> {
     history: &'a [Header],
     at_cut: Final,
     through: Final,
+    anchor_public: Option<panzk_zkvm::solana_squared::Digest>,
 }
 
 impl SettledExecution<'_> {
     pub(super) fn candidate(&self) -> &CheckedGrantCandidate { self.candidate }
     pub(super) fn at_cut(&self) -> Final { self.at_cut }
+    pub(super) fn anchor_public(&self) -> Option<panzk_zkvm::solana_squared::Digest> { self.anchor_public }
     pub(super) fn through(&self) -> Final { self.through }
 
     /// Zero-based. The header at the boundary's next number is the first
@@ -207,6 +209,7 @@ pub(super) fn settled<'a>(
     let program = Pubkey::new_from_array(l1.program_id);
     let mut before = Final::genesis(p.roster.instance, finality::genesis_digest(&HostKeccak256, &p.genesis.state));
     let mut at_cut = None;
+    let mut anchor_public = None;
     let mut previous_slot = word(v, vault::V_GENESIS);
     let mut clock = Tip::GENESIS;
     for h in headers {
@@ -237,6 +240,16 @@ pub(super) fn settled<'a>(
             return Err("wrong historical Flow lock".into());
         }
         c.com.certified_by(&lock, &|members| votes.reached(members)).map_err(crate::book::why)?;
+        if h.seq == g.boundary.next {
+            // Bind the original public part to the locked batch. Only
+            // the no-order, no-reservation form is an anchor candidate.
+            let (prev, pair) = chain.before(h.seq).ok_or("missing anchor predecessor")?;
+            let named = crate::core::producers::proposed_by(&block.public, &block.producer, block.slot(), block.fast_view);
+            let (empty, _) = panzk_zkvm::solana_squared::blind_seq::BlindBatch::new(
+                c.com.lane(h.seq, 0), prev, pair, vec![], vec![], named,
+            ).map_err(crate::book::why)?;
+            if block.names(&empty) { anchor_public = Some(block.public); }
+        }
         before = cert.named.statement;
         if before.number == g.boundary.next {
             at_cut = Some(before);
@@ -255,7 +268,7 @@ pub(super) fn settled<'a>(
     if before != last || samasika::tip(v) != clock || previous_slot != word(v, vault::V_SETTLED) {
         return Err("different finalized Flow history".into());
     }
-    Ok(SettledExecution { candidate, history: headers, at_cut: at_cut.ok_or("missing Flow cut")?, through: last })
+    Ok(SettledExecution { candidate, anchor_public, history: headers, at_cut: at_cut.ok_or("missing Flow cut")?, through: last })
 }
 
 #[path = "finality/tests.rs"]

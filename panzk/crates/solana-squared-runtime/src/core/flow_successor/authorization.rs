@@ -14,6 +14,7 @@ use crate::cli::CheckedReshare;
 pub(super) struct CheckedGrantCandidate {
     claim: Authorized,
     headers: Vec<Header>,
+    staged: Hash,
     commitment: Hash,
 }
 
@@ -105,33 +106,22 @@ fn execute(
 }
 
 impl CheckedGrantCandidate {
+    pub(super) fn staged(&self) -> Hash { self.staged }
     pub(super) fn commitment(&self) -> Hash { self.commitment }
     pub(super) fn claim(&self) -> &Authorized { &self.claim }
     pub(super) fn headers(&self) -> &[Header] { &self.headers }
 
-    /// The first independent successor starts at the actual genesis.
-    /// Use a dedicated verifier environment. Reassembly may warm its
-    /// caches, and never writes the running node's state or pool.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn check(
+    /// The same installed policy, two pins and checked ceremony as the
+    /// full candidate, before any header or script is absorbed.
+    fn prefix(
         m: &NetworkManifest, h: &History, parent: &Public, next: &Public,
-        checked: &CheckedReshare, env: &mut Env, start: &DeskState,
-        headers: &[Header], scripts: &[Script],
-    ) -> Result<Self, String> {
+        checked: &CheckedReshare, env: &Env, start: &DeskState,
+    ) -> Result<(Policy, Pin, Pin, blake3::Hasher), String> {
         if !h.previous.is_empty() || h.current.pin.generation != 0 || h.start != h.policy.genesis
             || start.to_bytes() != DeskState::genesis(env, m)?.to_bytes()
         {
             return Err("Flow grant does not begin at installed genesis".into());
         }
-        Self::from_installed(m, h, parent, next, checked, env, start, headers, scripts)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_installed(
-        m: &NetworkManifest, h: &History, parent: &Public, next: &Public,
-        checked: &CheckedReshare, env: &mut Env, start: &DeskState,
-        headers: &[Header], scripts: &[Script],
-    ) -> Result<Self, String> {
         let policy = Policy::of(m, &PoolEnv::of(m)?.ok_or("missing Flow pool")?)?;
         let pool = env.pool.as_ref().ok_or("missing verifier pool")?;
         let before = pin(parent)?;
@@ -148,7 +138,6 @@ impl CheckedGrantCandidate {
             return Err("wrong independent Flow installation or verifier".into());
         }
         if h.start != Cut::at(start) || h.start.next != before.first
-            || before.end.checked_sub(before.first) != Some(headers.len() as u64)
             || before.end != after.first || before.generation.checked_add(1) != Some(after.generation)
             || parent.key().matrix_seed != next.key().matrix_seed || parent.key().b_agg != next.key().b_agg
         {
@@ -158,12 +147,37 @@ impl CheckedGrantCandidate {
         Window::checked(&policy, before, parent, h.current.pool.clone())?;
         Window::checked(&policy, after, next, h.current.pool.clone())?;
         let hash = statement(&policy, &before, &after, ceremony);
+        Ok((policy, before, after, hash))
+    }
+
+    pub(super) fn stage(
+        m: &NetworkManifest, h: &History, parent: &Public, next: &Public,
+        checked: &CheckedReshare, env: &Env, start: &DeskState,
+    ) -> Result<Hash, String> {
+        let (_, _, _, h) = Self::prefix(m, h, parent, next, checked, env, start)?;
+        Ok(h.finalize().into())
+    }
+
+    /// The first independent successor starts at the actual genesis.
+    /// Use a dedicated verifier environment. Reassembly may warm its
+    /// caches, and never writes the running node's state or pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check(
+        m: &NetworkManifest, h: &History, parent: &Public, next: &Public,
+        checked: &CheckedReshare, env: &mut Env, start: &DeskState,
+        headers: &[Header], scripts: &[Script],
+    ) -> Result<Self, String> {
+        let (policy, before, after, hash) = Self::prefix(m, h, parent, next, checked, env, start)?;
+        if before.end.checked_sub(before.first) != Some(headers.len() as u64) {
+            return Err("wrong Flow header count".into());
+        }
+        let staged = hash.finalize().into();
         let (boundary, made, commitment) = execute(env, start, &policy.roster, headers, scripts, hash)?;
         if boundary.next != after.first {
             return Err("Flow grant ends outside the proposed cut".into());
         }
         let claim = Authorized { policy, parent: before, successor: after, start: h.start, boundary, made };
-        Ok(Self { claim, headers: headers.to_vec(), commitment })
+        Ok(Self { claim, headers: headers.to_vec(), staged, commitment })
     }
 }
 
