@@ -300,7 +300,7 @@ Options:
   --producer-hours N          Busy hours of fees for each producer's purse (default: the program's).
   --stage-bind HOST:PORT      Staged front bind address (default: 127.0.0.1:18847).
   --vk-cache-dir PATH         Vulkan `DSIG_VULKAN_CACHE_DIR` (e.g. /tank/.../vk-cache).
-  --no-gpu                    Disable GPU proving on prover nodes.
+  --no-gpu                    No prover uses a graphics card, also not one that its build finds by itself.
   --credentials               Enable genesis test credential issuer (`--credentials`).
   --sweep-to ADDRESS          With `teardown`: where the SOL goes that comes back.
   --give-up-vault             With `--sweep-to`: also where the vault still owes, the pool's own SOL for one. Nobody
@@ -778,6 +778,7 @@ DSIG_VULKAN_CACHE_DIR=${VK_CACHE_DIR}
 VK_DRIVER_FILES=${VK_DRIVER_FILES_VAL}
 RAYON_NUM_THREADS=${RAYON_THREADS}
 DSIG_THREADS=${PROVER_THREADS}
+SOLANA_SQUARED_GPU=${USE_GPU}
 EOF
 }
 
