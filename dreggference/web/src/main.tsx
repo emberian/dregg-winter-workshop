@@ -12,7 +12,7 @@ import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
 import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryWrite, doors, families, kinds, label, objectHref, recordLink, usableReserves } from "./objects";
 import { medianMs, settlementSeries } from "./views/explorer/pace";
-import { Badge, DepthBar, Metric, MetricStrip, SparklineSvg, bad } from "./ui";
+import { Badge, DepthBar, Metric, MetricStrip, SparklineSvg, bad, onceOpen } from "./ui";
 import { Names } from "./views/names";
 import { Receipts } from "./views/name-tree";
 import { Tagged } from "./views/links";
@@ -292,12 +292,14 @@ function AppDeck(p: { chain: Chain }) {
 function FirstVisit(p: Context) {
   const { chain, session } = p, did = (...titles: string[]) => session.view()?.activity.some(e => e.status === "done" && titles.includes(e.title)) ?? false;
   const swaps = () => directory(chain).all().find(t => t.kind === "notes");
+  // A step that is offered stays, also while the newest batch is not verified yet.
+  const names = onceOpen(() => directoryWrite(chain, "directoryV2"));
   const steps = createMemo(() => [
     { name: "Open an account", href: "#/you", done: !!session.me() && session.view()?.account != null, says: "A key in this browser, and test SOL from the faucet." },
     { name: "Deposit from Solana", href: "#/you/crossing", done: did("Added from Solana"), says: "SOL at your Solana address moves into the vault." },
-    ...(directoryWrite(chain, "directoryV2") ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took." }] : []),
+    ...(names() ? [{ name: "Take a name", href: "#/apps/names", done: !!session.view()?.names.length || did("Took a name", "Directory registration"), says: "Others can pay you privately by it. The batch does not say which name you took." }] : []),
     { name: "Make a private note", href: "#/you/notes", done: did("Paid into the private balance"), says: "The deposit is public. What you do with the note is not." },
-    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
+    { name: "Swap privately", href: swaps() ? objectHref(swaps()!) : "#/markets/notes", done: did("Private swap", "Private swap (trade now)", "Collect a private swap"), says: swapPrivacySummary((chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs) },
     { name: "Withdraw to Solana", href: "#/you/pay", done: did("Sent to Solana", "Shielded exit"), says: "Solana pays once it has checked the proof of the batch." },
   ]);
   const next = () => steps().findIndex(x => !x.done);
