@@ -1,0 +1,1 @@
+panzk/solana-squared-sbpf-evidence-pair	lean	panzk/lean	ssq-closing-emit	--sbpf-evidence-pair @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_sbpf_evidence_pair.semstate panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_sbpf_evidence_pair.digest	8	-
