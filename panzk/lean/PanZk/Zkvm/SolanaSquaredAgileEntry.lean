@@ -42,6 +42,17 @@ theorem weaken_chain {Q' : Block64 → Prop} (incl : ∀ b, Q b → Q' b) {x : D
   | nil => exact fun _ => trivial
   | cons _ _ ih => exact fun h => ⟨incl _ h.1, ih h.2⟩
 
+/-- Recover the enabled result from the VM evaluation and all of its log
+checks. This rule is used at the dictionary and at the guarded Step call. -/
+theorem Executed.of_eval {α : Type} (body : SemM α) (g : W .mask) (es : ESt)
+    (len : es.vals.length = n) (lt : g.id < n) (active : (V g.id).getLsbD 0 = true)
+    (agree : Agree V (evalSOps (runSem body g n).2.2 es))
+    (ok : (evalSOps (runSem body g n).2.2 es).status = 0#64)
+    (log : ∀ qr ∈ (evalSOps (runSem body g n).2.2 es).log,
+      EnvLogOk mem sponge (BookSem agileBook mem sponge) qr) :
+    Executed mem sponge V n body (runSem body g n).1 :=
+  ⟨g, es, len, lt, active, agree, ok, log, rfl⟩
+
 theorem Executed.apply {α : Type} {body : SemM α} {o : α} {P : α → Prop}
     (h : Executed mem sponge V n body o)
     (rule : ∀ g es, SemBWP mem sponge (BookSem agileBook mem sponge) V g true n es body (fun x _ _ => P x)) :
@@ -55,7 +66,7 @@ private theorem keepRun {α : Type} {body : SemM α} {P : α → Nat → Prop}
       n ≤ m ∧ P o m ∧ (gVal = true → Executed mem sponge V n body o)) := ⟨by
   intro len lt gate agree ok log
   exact ⟨((body g).wf n 0 []).2.2.2.2.1, rule.hold len lt gate agree ok log,
-    fun t => ⟨g, es, len, lt, gate.trans t, agree, ok, log, rfl⟩⟩⟩
+    fun t => Executed.of_eval body g es len lt (gate.trans t) agree ok log⟩⟩
 
 def StepRan (mem : Heap) (sponge : SpongeRel)
     (curRoot s steward cfg tx at_ me inst newRoot flows swept ptrsB idAst newSteward impl : Dg)
@@ -355,6 +366,6 @@ theorem agile_took {rec : SRec}
         rw [← hfilt]
         exact List.mem_filterMap.mpr ⟨qr, hqr, hcr⟩)⟩
 
-#assert_std_axioms Executed.apply entry_bwp agile_took
+#assert_std_axioms Executed.of_eval Executed.apply entry_bwp agile_took
 
 end PanZk.Zkvm.SolanaSquared.Agile

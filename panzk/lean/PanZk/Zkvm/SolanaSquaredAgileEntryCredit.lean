@@ -75,6 +75,25 @@ theorem agile_credits (sem : BookSem agileBook mem (SemSponge H) rec) (entry : r
   obtain ⟨blocks, q, took⟩ := agile_took sem entry ok
   exact ⟨blocks, q, took, took.credits⟩
 
+/-- Read both gains and the location of a Fund directly from the return
+pointers of the successful call. -/
+theorem fund_published (sem : BookSem agileBook mem (SemSponge H) rec)
+    (entry : rec.region = 19#64) (ok : rec.status = 0#64) (kind : (B mem 1).d = 1#64) :
+    Published mem rec.ret (recAt mem (mem rec.ret).1) (B mem 9).c 0#64
+      (B mem 8) (B mem 9).a (B mem 9).b (B mem 10) (B mem 11) := by
+  obtain ⟨_, _, _, fund, _⟩ := agile_credits sem entry ok
+  obtain ⟨_, _, _, _, _, settled, _⟩ := fund kind
+  exact settled.published
+
+/-- The same return layout carries both deposited amounts for Deposit. -/
+theorem deposit_published (sem : BookSem agileBook mem (SemSponge H) rec)
+    (entry : rec.region = 19#64) (ok : rec.status = 0#64) (kind : (B mem 1).d = 2#64) :
+    Published mem rec.ret (recAt mem (mem rec.ret).1) (B mem 9).c (B mem 9).d
+      (B mem 8) (B mem 9).a (B mem 9).b (B mem 10) (B mem 11) := by
+  obtain ⟨_, _, _, _, deposit⟩ := agile_credits sem entry ok
+  obtain ⟨_, _, _, _, _, settled, _⟩ := deposit kind
+  exact settled.published
+
 /-- Even an amount which fits alone must be refused when the resulting
 counter would reach the limit. The comparisons here precede any reduction to words. -/
 theorem refuses_overflow (sem : BookSem agileBook mem (SemSponge H) rec) (entry : rec.region = 19#64)
@@ -193,11 +212,12 @@ theorem agile_public {obl : Bool} {w : Nat → Word}
     fun x y h => ⟨(settle.published.2 1 g0 rfl).symm.trans (h.2 1 x rfl),
       (settle.published.2 2 g1 rfl).symm.trans (h.2 2 y rfl)⟩
   refine ⟨?_, fun k => transfer _ _ _ _ _ (t.credits.1 k), fun k => transfer _ _ _ _ _ (t.credits.2 k),
-    i, r, st, b, u, v, g0, g1, ?_, pub.2, fun k => gain _ _ (selected.fund k).published,
-    fun k => gain _ _ (selected.deposit k).published⟩
+    i, r, st, b, u, v, g0, g1, ?_, pub.2, fun k => gain _ _ (fund_published sem entry ok k),
+    fun k => gain _ _ (deposit_published sem entry ok k)⟩
   · rw [← t.terms.1]; rfl
   · exact pub.1.trans (congrArg Dg.words settle.held.1)
 
-#assert_std_axioms agile_credits refuses_overflow Credit.bind Published.public_words agile_public
+#assert_std_axioms agile_credits fund_published deposit_published refuses_overflow Credit.bind
+#assert_std_axioms Published.public_words agile_public
 
 end PanZk.Zkvm.SolanaSquared.Agile
