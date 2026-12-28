@@ -527,19 +527,29 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     c.stands(&n);
 }
 
+#[path = "unpaid.rs"]
+mod unpaid;
+
+const PRIZE: u64 = 6 * REWARD;
+
 /// The owner keeps the manifest, address, wallet seed and signing journal at funding.
 /// No live owner or cached opening survives the improvement and committee handover.
 /// The independent follower retains the public history. The final escape has only
 /// its saved account page, a fee payer, the returned wallet and the frozen L1.
 #[test]
 fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
+    offline_owner(None);
+}
+
+/// The two histories are identical through handover. In the second an independent
+/// reader also keeps the public contract openings and the operator stops here.
+fn offline_owner(archive: Option<&Path>) {
     use super::follow::{Follower, key_file};
     use sha2::{Digest as _, Sha256};
     use solana_squared_node::{config::write_private, holder::Holder};
     use std::fs;
 
     const EPOCH: u64 = 9;
-    const PRIZE: u64 = 6 * REWARD;
     let n = Net::with(|o| {
         o.pool = false;
         o.provers = 1;
@@ -608,7 +618,7 @@ fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
         (mine, key)
     };
     let address = hex_of(&contract_key);
-    {
+    let finder_account = {
         let finder = Keys::new([0x56; 32]);
         let theirs = home_of(&finder.vk(), None, &COMMITMENT, 0);
         n.act(|_| MempoolAction::CreateAccount {
@@ -618,6 +628,10 @@ fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
         let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
         let row = state["provenContracts"].as_array().unwrap().iter().find(|v| v["address"] == address).unwrap();
         let bytes = unhex(&row["opening"]);
+        if let Some(dir) = archive {
+            fs::write(dir.join("funded"), &bytes).unwrap();
+            account(contract_key, &n.gateway, &dir.join("funded.json"));
+        }
         let pinned = ProvenContractEnv::load_strict(&artifact_dir).unwrap();
         let mut opening = &bytes[64..];
         let terms = contract::read_terms(&mut opening).unwrap();
@@ -647,7 +661,8 @@ fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
         assert_eq!(n.shown(&theirs).lamports, PRIZE);
         refused_at(&n, "/improve", "a paid improvement replayed", |_| change.clone());
         assert_eq!(n.shown(&theirs).lamports, PRIZE);
-    }
+        theirs
+    };
 
     // Drive the remaining epoch with unrelated deposits. The owner does not
     // have to sign or supply a witness, even for the handover.
@@ -663,6 +678,10 @@ fn an_offline_owner_keeps_the_original_payment_across_handover_and_freeze() {
     assert_eq!(rotated.epoch, anchor.epoch + 1);
     assert_eq!(n.shown(&mine).lamports, 0);
     assert_eq!(n.shown(&contract_key).lamports, PAYS);
+
+    if let Some(dir) = archive {
+        return unpaid::after_loss(&n, backup.path(), dir, &manifest_hash, contract_key, finder_account);
+    }
 
     // Restore in a fresh directory. Only old material and the public endpoint
     // reach the CLI. It reopens the current contract and uses the original rule.
