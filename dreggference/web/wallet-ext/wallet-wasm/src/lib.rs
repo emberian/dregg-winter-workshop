@@ -164,6 +164,8 @@ choice! {
         Places { pins: intent::Pins, seq: Option<json::Num>, account: Option<Hex<32>> },
         /// What the pinned vault's account on L1 says. The blob is its data.
         Vault,
+        /// A proof-settled batch still in this Solana vault's history. No result for a merely certified batch.
+        SettledDigest { seq: json::Num },
         /// V3 account and record addresses. The blob is the pinned vault account.
         VaultV3 { pins: intent::Pins, seq: Option<json::Num> },
         /// Seal a forced L1 entry to its clock window (`slot >> seal_window_log2`). The blob is the pinned vault account.
@@ -310,6 +312,10 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         }
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
         Call::Vault => out(node::vault(blob)?),
+        Call::SettledDigest { seq } => {
+            node::vault(blob)?;
+            out(dsig_solana_wire::bridge_vault::settled_digest(blob, seq.0).map(Hex))
+        }
         Call::VaultV3 { pins, seq } => out(custody::head(&pins, blob, seq)?),
         Call::SealL1 { pins, key, slot, columns, plaintext, random, me } => {
             out(custody::seal(&pins, blob, &key.0, slot.0, &columns, asker(me)?, &plaintext.0, &random.0)?)
