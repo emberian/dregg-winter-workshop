@@ -122,7 +122,7 @@ export function Markets(p: {
             <Facts of={[
               ["Base block", count(BigInt(feed.baseBlock))],
               ["USDC per WETH", market.outcome === null ? "Awaiting settlement" : market.outcome.number === null
-                ? "No price by the deadline" : decimal(BigInt(market.outcome.number), 6)],
+                ? "No price settled by the deadline" : decimal(BigInt(market.outcome.number), 6)],
               ["Opening slot", count(BigInt(market.of.opens))],
               ["Deadline slot", count(BigInt(market.of.deadline))],
               ["Pool on Base", <code>0x{feed.pool}</code>],
