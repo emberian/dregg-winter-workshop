@@ -13,6 +13,11 @@ import Dsig.Sheetpan.Claims
 import Dsig.Sheetpan.Opening
 import Dsig.Sheetpan.Successor
 import Dsig.Sheetpan.Line
+import Dsig.Sheetpan.MachineRing
+import Dsig.Sheetpan.MachineScalar
+import Dsig.Sheetpan.MachineMask
+import Dsig.Sheetpan.MachinePcs
+import Dsig.Sheetpan.MachinePaths
 import Dsig.Sheetpan.Header
 
 /-!
@@ -57,6 +62,11 @@ def outputs : List (String × ByteArray) :=
    ("line.spg", Line.template.bytes), ("line_bind.spg", Line.Bind.template.bytes),
    ("line_answers.spg", Line.Answers.template.bytes), ("line_publish.spg", Line.Publish.template.bytes),
    ("line_merge.spg", Line.Merge.template.bytes), ("line_fixed.spg", Line.Fixed.template.bytes),
+   ("machine_ring.spg", MachineRing.template.bytes),
+   ("machine_scalar.spg", MachineScalar.template.bytes),
+   ("machine_mask.spg", MachineMask.template.bytes),
+   ("machine_pcs.spg", MachinePcs.template.bytes),
+   ("machine_paths.spg", MachinePaths.template.bytes),
    ("header.spg", Header.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 

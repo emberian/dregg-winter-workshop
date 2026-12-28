@@ -10,7 +10,7 @@
 //! The child's field is cubic over GF(2^64). Its limbs embed *separately* into
 //! Cycle's quintic field. The exposed lane evaluations are those of the hiding
 //! opening on the wire. This code never takes the private witness or mask bank.
-use crate::structured::{RowBinExtLin as Lin, RowBinExtRegion, RowBinExtTerm, StructWordLin as Word, StructWordRegion};
+use crate::structured::{RowBinExtRegion, StructWordRegion};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::transition::prefix::{Coord, Cycle, Deferred, Program, Recorded, Start};
 use crate::unified::UnifiedStepSpec;
@@ -371,47 +371,6 @@ fn fold_remaining(x: &[E]) -> Result<E, String> {
     Ok(a ^ z * (b ^ z * c))
 }
 
-// The same nine equations apply at every pair. Reads of r0 use a fixed
-// lane. No field embedding of degree three into degree five is assumed.
-fn equations(seg: SegId, vars: usize, spec: &mut UnifiedStepSpec) {
-    let mut rows = RowBinExtRegion::new(seg, vars - 9 - 4, 4);
-    rows.tail_lane_end = 39;
-    for (i, js) in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]]
-        .into_iter()
-        .enumerate()
-    {
-        let a = js.iter().fold(Lin::zero(), |a, &j| a.with_same(j).with_same(j + 3));
-        let r = js
-            .iter()
-            .fold(Lin::zero(), |r, &j| r.with_term(RowBinExtTerm::fixed(j, 0, 32)));
-        rows.push_mul(0, 32, a, r, Lin::same(6 + i as u32));
-    }
-    for js in [&[0, 6, 7, 8, 11, 12][..], &[1, 6, 9, 11, 13], &[2, 6, 7, 10, 14]] {
-        rows.push_lin(0, 32, js.iter().fold(Lin::zero(), |a, &j| a.with_same(j)));
-    }
-    spec.binext_regions.push(rows);
-
-    // The transcript touches only the low word of each scalar and the low
-    // three of the packed value. Bind every other limb read by a row or carry.
-    let mut bits = StructWordRegion::new(seg, vars - 6 - 7, 7);
-    for (lane, count, slots, first) in [(0, 32, 6, 1), (32, 6, 3, 1), (38, 1, 1, 3)] {
-        for s in 0..slots {
-            for j in first..5 {
-                bits.push_and(lane, count, Word::zero(), Word::zero(), Word::same(8 * s + j));
-            }
-        }
-    }
-    let pow = draw(POW, 0);
-    bits.push_and(
-        pow / 128,
-        1,
-        Word::same((pow % 128) as u32),
-        Word::from_const((1 << POW_BITS) - 1),
-        Word::zero(),
-    );
-    spec.word_regions.push(bits);
-}
-
 /// Extend the leaf's own tape with a zero-origin Machine duplex. The work
 /// segment's state ports are precisely the ones Work.Base publishes.
 #[allow(clippy::too_many_arguments)]
@@ -491,31 +450,20 @@ pub(crate) fn install(
     }
     first_fold(words);
     let vars = layout.segment(seg).vars;
-    equations(seg, vars, spec);
+    if !matches!(vars, SMALL_VARS | VARS) {
+        return Err("Machine leaf segment width".into());
+    }
     if vars == VARS {
-        // The transcript reads the actual Work ports. The verifier also needs
-        // scalar copies, with the same port permutation and high limbs zero.
-        let mut bits = StructWordRegion::new(seg, VARS - 9, 3);
-        for j in 1..5 {
-            bits.push_xor(PUBLIC_SLOT, PUBLIC, Word::same(j));
-        }
-        spec.word_regions.push(bits);
         for i in 0..PUBLIC {
             RowBinExtRegion::write_slot(words, 0, PUBLIC_SLOT + i, 0, E::from_gf64(GF2_64(state[i])));
         }
-        for (group, chunk) in ports[..PUBLIC].chunks(32).enumerate() {
-            spec.link_ranges.push(crate::structured::LinkRangeRule {
-                src_seg: work,
-                src_word_base: 0,
-                src_stride_log: 0,
-                dst_seg: seg,
-                dst_word_base: 8 * (PUBLIC_SLOT + 32 * group),
-                dst_stride_log: 0,
-                count: 1,
-                word_pairs: chunk.iter().enumerate().map(|(i, &w)| (w, 8 * i)).collect(),
-            });
-        }
     }
+    let params: Vec<u64> = std::iter::once(vars as u64)
+        .chain(ports[..PUBLIC].iter().map(|&w| w as u64))
+        .collect();
+    crate::lean_piece::Template::decode(include_bytes!("../descriptors/machine_ring.spg"))?
+        .piece(&params)?
+        .install_constraints(layout, &[seg, work], spec)?;
     Ok(())
 }
 

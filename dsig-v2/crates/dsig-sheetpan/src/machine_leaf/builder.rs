@@ -12,6 +12,53 @@ pub(super) type T = [usize; 3];
 const START: usize = 26624;
 const END: usize = 98304;
 
+// Each call remembers its position relative to the other field operations.
+// The template takes an ordered list of pointers into typed argument tables.
+// Only the operands and allocation bases cross this interface. In particular,
+// there is one entry per cubic multiplication, including for a square.
+type Calls<const N: usize> = Vec<(usize, [u64; N])>;
+
+#[derive(Default)]
+struct Addresses {
+    copies: Vec<[u64; 2]>,
+    pins: Calls<2>,
+    sums: Calls<3>,
+    adds: Calls<7>,
+    checks: Calls<6>,
+    products: Calls<7>,
+}
+
+impl Addresses {
+    fn len(&self) -> usize {
+        self.pins.len() + self.sums.len() + self.adds.len() + self.checks.len() + self.products.len()
+    }
+
+    fn parameters(self) -> Vec<u64> {
+        const TABLES: usize = 6;
+        fn append<const N: usize>(ps: &mut Vec<u64>, table: usize, calls: Calls<N>) {
+            ps[table] = ps.len() as u64;
+            for (i, args) in calls {
+                ps[TABLES + i] = ps.len() as u64;
+                ps.extend(args);
+            }
+        }
+
+        let mut ps = vec![0; TABLES + self.len()];
+        ps[0] = ps.len() as u64;
+        ps.extend(self.copies.into_iter().flatten());
+        append(&mut ps, 1, self.pins);
+        append(&mut ps, 2, self.sums);
+        append(&mut ps, 3, self.adds);
+        append(&mut ps, 4, self.checks);
+        append(&mut ps, 5, self.products);
+        ps
+    }
+}
+
+fn binary(a: T, b: T, base: usize) -> [u64; 7] {
+    [a[0], a[1], a[2], b[0], b[1], b[2], base].map(|s| s as u64)
+}
+
 pub(super) struct Builder<'a> {
     pub(super) shape: &'a machine::Shape,
     pub(super) layout: &'a Layout,
@@ -21,8 +68,7 @@ pub(super) struct Builder<'a> {
     pub(super) next: usize,
     scalars: BTreeMap<usize, usize>,
     constants: BTreeMap<u64, usize>,
-    rows: RowBinExtRegion,
-    bits: StructWordRegion,
+    ports: Addresses,
 }
 
 impl<'a> Builder<'a> {
@@ -33,10 +79,6 @@ impl<'a> Builder<'a> {
         words: &'a mut [u64],
         spec: &'a mut UnifiedStepSpec,
     ) -> Self {
-        let mut rows = RowBinExtRegion::new(seg, 0, VARS - 9);
-        // Arithmetic reads only limbs 0..5. The three unused words are
-        // independent of the field value and may hold packed path data.
-        rows.tail_lane_end = 0;
         Self {
             shape,
             layout,
@@ -46,8 +88,7 @@ impl<'a> Builder<'a> {
             next: START,
             scalars: BTreeMap::new(),
             constants: BTreeMap::new(),
-            rows,
-            bits: StructWordRegion::new(seg, 0, VARS - 6),
+            ports: Addresses::default(),
         }
     }
 
@@ -67,17 +108,26 @@ impl<'a> Builder<'a> {
                 END - START
             ));
         }
+        // Install last, in the same two regions for the entire receiver.
+        // No assignments run here: the child computations already read the
+        // intermediate values while building their own witnesses.
+        let field = self.spec.binext_regions.len();
+        let word = self.spec.word_regions.len();
+        crate::lean_piece::Template::decode(include_bytes!("../../descriptors/machine_scalar.spg"))?
+            .piece(&self.ports.parameters())?
+            .install_constraints(self.layout, &[self.seg], self.spec)?;
+        if self.spec.binext_regions.len() != field + 1 || self.spec.word_regions.len() != word + 1 {
+            return Err("Machine scalar region count".into());
+        }
         if std::env::var_os("DSIG_SLAB_TRACE").is_some() {
             eprintln!(
                 "Machine scalar slots {}/{}, field rows {}, word rows {}",
                 self.next - START,
                 END - START,
-                self.rows.rows.len(),
-                self.bits.rows.len()
+                self.spec.binext_regions[field].rows.len(),
+                self.spec.word_regions[word].rows.len()
             );
         }
-        self.spec.binext_regions.push(self.rows);
-        self.spec.word_regions.push(self.bits);
         Ok(())
     }
 
@@ -100,11 +150,7 @@ impl<'a> Builder<'a> {
         }
         let s = self.alloc(1);
         self.write(s, E::from_gf64(GF2_64(self.words[word])));
-        self.bits
-            .push_xor(0, 1, Word::same(word as u32).xor_with(&Word::same((8 * s) as u32)));
-        for j in 1..5 {
-            self.bits.push_xor(0, 1, Word::same((8 * s + j) as u32));
-        }
+        self.ports.copies.push([word as u64, s as u64]);
         self.scalars.insert(word, s);
         s
     }
@@ -128,50 +174,45 @@ impl<'a> Builder<'a> {
             let x = E::from_gf64(GF2_64(word));
             let s = self.alloc(1);
             self.write(s, x);
-            self.rows.push_lin(0, 1, Lin::same(s as u32).with_const(x));
+            let i = self.ports.len();
+            self.ports.pins.push((i, [s as u64, word]));
             self.constants.insert(word, s);
             s
         })
     }
 
-    fn sum(&mut self, slots: &[usize]) -> usize {
-        let s = self.alloc(1);
-        self.write(s, slots.iter().fold(E::ZERO, |x, &i| x ^ self.read(i)));
-        self.rows.push_lin(
-            0,
-            1,
-            slots.iter().fold(Lin::same(s as u32), |l, &i| l.with_same(i as u32)),
-        );
-        s
-    }
-
     pub(super) fn xor(&mut self, a: usize, b: usize) -> usize {
-        self.sum(&[a, b])
+        let dst = self.alloc(1);
+        self.write(dst, self.read(a) ^ self.read(b));
+        let i = self.ports.len();
+        self.ports.sums.push((i, [a as u64, b as u64, dst as u64]));
+        dst
     }
 
     pub(super) fn add(&mut self, a: T, b: T) -> T {
-        std::array::from_fn(|i| self.xor(a[i], b[i]))
+        let base = self.alloc(3);
+        let i = self.ports.len();
+        self.ports.adds.push((i, binary(a, b, base)));
+        std::array::from_fn(|j| {
+            self.write(base + j, self.read(a[j]) ^ self.read(b[j]));
+            base + j
+        })
     }
 
     pub(super) fn eq(&mut self, a: T, b: T) {
-        for (x, y) in a.into_iter().zip(b) {
-            self.rows.push_lin(0, 1, Lin::same(x as u32).with_same(y as u32));
-        }
+        let i = self.ports.len();
+        let slots = [a[0], a[1], a[2], b[0], b[1], b[2]];
+        self.ports.checks.push((i, slots.map(|s| s as u64)));
     }
 
     pub(super) fn mul(&mut self, a: T, b: T) -> T {
+        let base = self.alloc(9);
+        let i = self.ports.len();
+        self.ports.products.push((i, binary(a, b, base)));
         let p = products(a.map(|s| self.read(s)), [E::ZERO; 3], b.map(|s| self.read(s)));
-        let start = self.alloc(6);
-        for (i, js) in [&[0][..], &[1], &[2], &[0, 1], &[0, 2], &[1, 2]]
-            .into_iter()
-            .enumerate()
-        {
-            let operand = |t: T| js.iter().fold(Lin::zero(), |l, &j| l.with_same(t[j] as u32));
-            self.write(start + i, p[i]);
-            self.rows
-                .push_mul(0, 1, operand(a), operand(b), Lin::same((start + i) as u32));
+        for (j, x) in p.into_iter().chain(result([E::ZERO; 3], p)).enumerate() {
+            self.write(base + j, x);
         }
-        let [x, y, z, xy, xz, yz] = std::array::from_fn(|i| start + i);
-        [self.sum(&[x, y, z, yz]), self.sum(&[x, xy, yz]), self.sum(&[x, y, xz])]
+        std::array::from_fn(|j| base + 6 + j)
     }
 }

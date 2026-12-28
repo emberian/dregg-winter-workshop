@@ -4,12 +4,15 @@
 //! authenticated 64-digest canopy. No sort, dedup or proof-dependent wiring.
 //! Leaf blocks and directed nodes use the same stacked TurboSHAKE12 table,
 //! link ranges and XOR triples as transition::wrap, here at width four.
+//! Dsig.Sheetpan.MachinePaths defines both the rows and the hash wiring.
+//! The witness below evaluates those rows and fills the Keccak table.
 use super::*;
-use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordTerm};
-use dsig_binfield::{BinDigest, merkle::bin_leaf_addr, pcs::Subspaces};
-use dsig_field::keccak::{DOMAIN_LEAF, DOMAIN_NODE, keccak_p12};
+use crate::lean_piece::Template;
+use crate::structured::{LaneRef, LinkRangeRule, LinkTripleRule, RowBinExtRow};
+use dsig_binfield::BinDigest;
+use dsig_field::keccak::keccak_p12;
 use dsig_slab::{word_ops::ShiftOp, zk::ZkSlabOpening};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 const N: usize = 45;
 const PATH: [usize; 2] = [8, 6];
@@ -19,6 +22,7 @@ const LOG: usize = 9;
 const STR: usize = LOG + 3;
 pub(super) const START: usize = 158;
 pub(super) const COUNT: usize = N * (4 + 1 + 8 + 6) + 2 * 63;
+#[cfg(test)]
 const INNER: usize = LANES + 64 * 3 + 6 * 12;
 
 // The first 256 slots store five GF64 values each. Only individual limbs
@@ -27,16 +31,9 @@ const INNER: usize = LANES + 64 * 3 + 6 * 12;
 const BIT: usize = 256;
 const OUT: usize = 270;
 const SIB: usize = 273; // 14 siblings
-const NODE: usize = 287; // 2 leaf digests + 14 parents
 const LR: usize = 303; // 14 ordered child pairs
 const MUX: usize = 331; // 63 selections per stage
-const INDEX: usize = 457; // 14 node addresses
-const LEAF: usize = 471; // two leaf addresses
-const RAW: usize = 473;
-const DELIM: usize = 474;
-const TOP: usize = 476;
-const ORD: usize = 477;
-const NUM: usize = 480; // 0..14
+#[cfg(test)]
 const BASE: usize = FIRST << STR;
 
 fn packed(i: usize) -> usize {
@@ -95,441 +92,285 @@ fn record_pcs(p: &dsig_binfield::BinPcsProof<BinExt192>, inputs: &mut BTreeMap<u
     Ok(())
 }
 
-fn limb(w: usize) -> Lin {
-    Lin::zero().with_term(RowBinExtTerm::same_gf64((w / 8) as u32, (w % 8) as u8))
-}
-fn fixed(w: usize) -> Lin {
-    let mut t = RowBinExtTerm::fixed(((w >> 3) & 511) as u32, 0, (w >> STR) as u32);
-    t.gf64_word = Some((w % 8) as u8);
-    Lin::zero().with_term(t)
-}
-fn slot(s: usize) -> Lin {
-    Lin::same(s as u32)
-}
-fn constant(v: GF2_64) -> Lin {
-    Lin::constant(E::from_gf64(v))
+// Each continuation region says (MAX & cross) XOR (previous XOR input) = 0.
+// Preserve its 25 equations as one LinkTripleRule in the registered key.
+// install_constraints has already validated all segment and lane bounds.
+// Reject any form for which this representation would lose a term or mask.
+fn continued_link(
+    region: &StructWordRegion,
+    leaf: SegId,
+    tree: SegId,
+    block: usize,
+) -> Result<LinkTripleRule, String> {
+    let start = START + block * N;
+    let instances = region.num_lanes() / 2;
+    if region.seg != tree
+        || region.word_vars != 5
+        || region.min_row_vars != 0
+        || region.rows.len() != 25
+        || start + N > instances
+    {
+        return Err("Machine continuation region".into());
+    }
+    let delta = i32::try_from(instances - N).map_err(|_| "Machine continuation shift")?;
+    let mut word_triples = Vec::with_capacity(25);
+    for (j, r) in region.rows.iter().enumerate() {
+        let cross = r.b_cross.ok_or("Machine continuation operand")?;
+        let [input, prev] = &r.c.terms[..] else {
+            return Err("Machine continuation arity".into());
+        };
+        if r.active_start != start
+            || r.active_count != N
+            || !r.a.terms.is_empty()
+            || r.a.constant != u64::MAX
+            || !r.b.terms.is_empty()
+            || r.b.constant != 0
+            || r.c.constant != 0
+            || cross.seg != leaf
+            || cross.lane_base != FIRST
+            || cross.word_vars != STR
+            || cross.lane_vars != VARS - 6 - STR
+            || cross.op != ShiftOp::Id
+            || input.word_idx as usize != j
+            || prev.word_idx != input.word_idx
+            || input.op != ShiftOp::Id
+            || prev.op != ShiftOp::Id
+            || input.lane_ref != LaneRef::Same
+            || prev.lane_ref != LaneRef::Shift(delta)
+        {
+            return Err("Machine continuation equation".into());
+        }
+        word_triples.push((prev.word_idx as usize, cross.word_idx as usize, input.word_idx as usize));
+    }
+    let r = &region.rows[0];
+    let cross = r.b_cross.unwrap();
+    Ok(LinkTripleRule {
+        a_seg: region.seg,
+        a_word_base: (r.active_start + delta as usize) << region.word_vars,
+        a_stride_log: region.word_vars,
+        b_seg: cross.seg,
+        b_word_base: cross.lane_base << cross.word_vars,
+        b_stride_log: cross.word_vars,
+        c_seg: region.seg,
+        c_word_base: r.active_start << region.word_vars,
+        c_stride_log: region.word_vars,
+        count: r.active_count,
+        word_triples,
+    })
 }
 
-type Triple = [Lin; 3];
+fn constraints(layout: &Layout, leaf: SegId, tree: SegId, spec: &mut UnifiedStepSpec) -> Result<(), String> {
+    static TEMPLATE: OnceLock<Result<Template, String>> = OnceLock::new();
+    let tmpl = TEMPLATE
+        .get_or_init(|| Template::decode(include_bytes!("../../descriptors/machine_paths.spg")))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let lanes = layout.segment(tree).vars.checked_sub(11).ok_or("Machine tree width")?;
+    tmpl.piece(&[lanes as u64])?
+        .install_constraints(layout, &[leaf, tree], spec)
+}
 
-struct Rows<'a> {
+// Only destination order is needed here. Each assigned destination occurs
+// once in C, so evaluating the installed row with it zero gives its value.
+// Bit bindings and the two canopy equalities are checks only.
+struct Witness<'a> {
     data: &'a mut [u64],
-    reg: RowBinExtRegion,
-    next: usize,
+    words: &'a mut [u64],
+    tree: SegId,
+    links: &'a [LinkRangeRule],
+    triples: &'a [LinkTripleRule],
+    rows: &'a [RowBinExtRow],
+    row: usize,
 }
 
-impl Rows<'_> {
-    // In each of the 45 lanes write a*b+c, and constrain the same
-    // equality. Packed outputs are GF64 by construction and by the row.
-    fn put(&mut self, dst: usize, a: Lin, b: Lin, c: Lin) -> Lin {
-        let target = if dst < BIT * 8 { limb(dst) } else { slot(dst / 8) };
-        for lane in FIRST..SHARED {
-            let val = |l| RowBinExtRegion::eval_lin_words(l, self.data, LOG, lane);
-            let x = val(&a) * val(&b) ^ val(&c);
+impl Witness<'_> {
+    fn route(&mut self, bits: &StructWordRegion) -> Result<(), String> {
+        let draw = &self.links[0];
+        for i in 0..draw.count {
+            self.data[draw.dst_word_base + (i << draw.dst_stride_log)] =
+                self.data[draw.src_word_base + (i << draw.src_stride_log)];
+        }
+        for row in &bits.rows {
+            let [dst] = &row.c.terms[..] else {
+                return Err("Machine query destination".into());
+            };
+            // Nonzero offsets check the fifth limb of a supplied or computed digest.
+            if dst.word_idx % 8 != 0 {
+                continue;
+            }
+            for lane in row.active_start..row.active_start + row.active_count {
+                let eval = |lin| StructWordRegion::eval_lin(lin, self.data, STR, lane);
+                let value = (eval(&row.a) & eval(&row.b)) ^ row.c.constant;
+                RowBinExtRegion::write_slot(
+                    self.data,
+                    LOG,
+                    lane,
+                    dst.word_idx as usize / 8,
+                    E::from_gf64(GF2_64(value)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, dst: usize) {
+        let (row, rest) = self.rows.split_first().unwrap();
+        self.rows = rest;
+        for lane in row.active_start..row.active_start + row.active_count {
+            let at = (lane << STR) + dst;
             if dst < BIT * 8 {
-                self.data[(lane << STR) + dst] = x.0[0].0;
+                self.data[at] = 0;
+            } else {
+                self.data[at..at + 8].fill(0);
+            }
+            let eval = |lin| RowBinExtRegion::eval_lin_words(lin, self.data, LOG, lane);
+            let x = eval(&row.a) * eval(&row.b) ^ eval(&row.c);
+            if dst < BIT * 8 {
+                self.data[at] = x.0[0].0;
             } else {
                 RowBinExtRegion::write_slot(self.data, LOG, lane, dst / 8, x);
             }
         }
-        self.reg.push_mul(FIRST, N, a, b, c.xor_with(&target));
-        target
     }
 
-    fn scalar(&mut self, a: Lin, b: Lin, c: Lin) -> Lin {
-        let dst = packed(self.next);
-        self.next += 1;
-        assert!(dst < BIT * 8);
-        self.put(dst, a, b, c)
-    }
-
-    // At pair u, j = (stage_index << k) + u. twiddle and point
-    // are affine in the bits of j, including the registered coset shift.
-    fn coordinate(&mut self, skip: usize, k: usize, f: impl Fn(usize) -> GF2_64) -> Lin {
-        let mut v = constant(f(0));
-        for i in skip..14 {
-            let basis = f(1 << (i - skip + k)) ^ f(0);
-            v = self.scalar(slot(BIT + i), constant(basis), v);
-        }
-        v
-    }
-
-    fn fold(&mut self, sub: &Subspaces, stage: usize, mut values: Vec<Triple>) -> Triple {
-        let first = 6 * stage;
-        let depth = [6usize, 2][stage];
-        for local in 0..depth {
-            let step = first + local;
-            let k = depth - 1 - local;
-            let x = self.coordinate(2 * stage, k, |j| sub.twiddle(step, j));
-            let y = self.coordinate(2 * stage, k, |j| sub.point(step + 1, j));
-            let coin = |j| fixed(draw(BLOCKS + 1 + step, j));
-            for u in 0..1 << k {
-                let xx = x
-                    .clone()
-                    .with_const(E::from_gf64(sub.twiddle(step, u) ^ sub.twiddle(step, 0)));
-                let yy = y
-                    .clone()
-                    .with_const(E::from_gf64(sub.point(step + 1, u) ^ sub.point(step + 1, 0)));
-                let r: Triple = std::array::from_fn(|j| {
-                    let a = if j == 0 { coin(j).xor_with(&xx) } else { coin(j) };
-                    self.scalar(coin(j + 3), yy.clone(), a)
-                });
-                // lo + (lo + hi) * (x + alpha + beta*y) in X³+X+1.
-                let lo = &values[2 * u];
-                let d: Triple = std::array::from_fn(|j| lo[j].xor_with(&values[2 * u + 1][j]));
-                values[u] = if step == 0 {
-                    std::array::from_fn(|i| self.scalar(d[0].clone(), r[i].clone(), lo[i].clone()))
-                } else {
-                    let [a, b, c, ab, ac, bc] =
-                        [(0usize, 0usize), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)].map(|(i, j)| {
-                            let sum = |t: &Triple| if i == j { t[i].clone() } else { t[i].xor_with(&t[j]) };
-                            self.scalar(sum(&d), sum(&r), Lin::zero())
-                        });
-                    [
-                        lo[0].xor_with(&a).xor_with(&b).xor_with(&c).xor_with(&bc),
-                        lo[1].xor_with(&a).xor_with(&ab).xor_with(&bc),
-                        lo[2].xor_with(&a).xor_with(&b).xor_with(&ac),
-                    ]
-                    .map(|v| self.scalar(Lin::zero(), Lin::zero(), v))
-                };
-            }
-        }
-        values.remove(0)
-    }
-
-    // Insert the first fold at q%4, preserving the order of all sent
-    // symbols. Low bit orders the selected pair, high bit selects it.
-    fn insert(&mut self, f: Triple) -> ([Triple; 4], [usize; 12]) {
-        let mut payload = [0; 12];
-        let mut ext: [Triple; 4] = std::array::from_fn(|_| std::array::from_fn(|_| Lin::zero()));
-        for j in 0..3 {
-            let [a, b, c] = [0, 1, 2].map(|i| limb(packed(64 + 3 * i + j)));
-            let pair = |this: &mut Self, other: &Lin| {
-                let l = this.scalar(slot(BIT), f[j].xor_with(other), f[j].clone());
-                let r = l.xor_with(other).xor_with(&f[j]);
-                [l, r]
-            };
-            let [l, r] = pair(self, &a);
-            let [s, t] = pair(self, &c);
-            for (i, (v, (x, y))) in ext.iter_mut().zip([(l, a), (r, b.clone()), (b, s), (c, t)]).enumerate() {
-                payload[3 * i + j] = packed(self.next);
-                v[j] = self.scalar(slot(BIT + 1), x.xor_with(&y), x);
-            }
-        }
-        (ext, payload)
-    }
-}
-
-// A permutation copied from leafrows with optional XOR of the previous
-// state. In the canopy the first eight words come from consecutive pairs
-// in the shared lane. Every input lane 0..25 is wired, including padding.
-struct Hashes<'a> {
-    leaf: SegId,
-    tree: SegId,
-    spec: &'a mut UnifiedStepSpec,
-    words: &'a mut [u64],
-    instances: usize,
-    row: usize,
-}
-
-impl Hashes<'_> {
-    fn block(
-        &mut self,
-        data: &mut [u64],
-        src: [usize; 25],
-        children: Option<usize>,
-        count: usize,
-        continued: bool,
-        dst: Option<(usize, usize)>,
-    ) {
+    // Execute the installed input links, permute, and copy the digest back.
+    // The final leafrows-to-leafrows root links check the transcript and
+    // must never overwrite it, even when recomputing a changed witness.
+    fn block(&mut self, count: usize) -> Result<(), String> {
         let input = self.row * 32;
-        let output = input + self.instances * 32;
-        let prev = output - count * 32;
-        let link = |base, stride, pairs| LinkRangeRule {
-            src_seg: self.leaf,
-            src_word_base: base,
-            src_stride_log: stride,
-            dst_seg: self.tree,
-            dst_word_base: input,
-            dst_stride_log: 5,
-            count,
-            word_pairs: pairs,
-        };
-        if continued {
-            self.spec.link_triples.push(LinkTripleRule {
-                a_seg: self.tree,
-                a_word_base: prev,
-                a_stride_log: 5,
-                b_seg: self.leaf,
-                b_word_base: BASE,
-                b_stride_log: STR,
-                c_seg: self.tree,
-                c_word_base: input,
-                c_stride_log: 5,
-                count,
-                word_triples: (0..25).map(|j| (j, src[j], j)).collect(),
-            });
-        } else {
-            let first = if let Some(c) = children {
-                self.spec
-                    .link_ranges
-                    .push(link(c, 4, (0..8).map(|j| (8 * (j / 4) + j % 4, j)).collect()));
-                8
-            } else {
-                0
-            };
-            self.spec
-                .link_ranges
-                .push(link(BASE, STR, (first..25).map(|j| (src[j], j)).collect()));
-        }
-        if let Some((base, stride)) = dst {
-            self.spec.link_ranges.push(LinkRangeRule {
-                src_seg: self.tree,
-                src_word_base: output,
-                src_stride_log: 5,
-                dst_seg: self.leaf,
-                dst_word_base: base,
-                dst_stride_log: stride,
-                count,
-                word_pairs: (0..4).map(|j| (j, j)).collect(),
-            });
-        }
-        for i in 0..count {
-            let mut state = [0; 25];
-            for (j, w) in state.iter_mut().enumerate() {
-                let at = match children {
-                    Some(c) if j < 8 => c + 16 * i + 8 * (j / 4) + j % 4,
-                    _ => BASE + (i << STR) + src[j],
-                };
-                *w = data[at];
-                if continued {
-                    *w ^= self.words[prev + 32 * i + j];
+        let output = input + self.words.len() / 2;
+        let mut filled = 0;
+        for r in self
+            .links
+            .iter()
+            .filter(|r| r.dst_seg == self.tree && r.dst_word_base == input)
+        {
+            for i in 0..r.count {
+                let base = r.src_word_base + (i << r.src_stride_log);
+                let dst = input + (i << r.dst_stride_log);
+                for &(a, b) in &r.word_pairs {
+                    self.words[dst + b] = self.data[base + a];
+                    filled += 1;
                 }
             }
-            self.words[input + 32 * i..][..25].copy_from_slice(&state);
+        }
+        for r in self.triples.iter().filter(|r| r.c_word_base == input) {
+            for i in 0..r.count {
+                let prev = r.a_word_base + (i << r.a_stride_log);
+                let base = r.b_word_base + (i << r.b_stride_log);
+                let dst = input + (i << r.c_stride_log);
+                for &(a, b, c) in &r.word_triples {
+                    self.words[dst + c] = self.words[prev + a] ^ self.data[base + b];
+                    filled += 1;
+                }
+            }
+        }
+        if filled != 25 * count {
+            return Err("Machine path hash input width".into());
+        }
+        for i in 0..count {
+            let mut state = self.words[input + 32 * i..][..25].try_into().unwrap();
             keccak_p12(&mut state);
             self.words[output + 32 * i..][..25].copy_from_slice(&state);
-            if let Some((base, stride)) = dst {
-                let at = base + (i << stride);
-                data[at..at + 4].copy_from_slice(&state[..4]);
-                data[at + 4] = 0;
+        }
+        for r in self
+            .links
+            .iter()
+            .filter(|r| r.src_seg == self.tree && r.src_word_base == output)
+        {
+            for i in 0..r.count {
+                let src = output + (i << r.src_stride_log);
+                let dst = r.dst_word_base + (i << r.dst_stride_log);
+                for &(a, b) in &r.word_pairs {
+                    self.data[dst + b] = self.words[src + a];
+                }
+                self.data[dst + 4] = 0;
             }
         }
         self.row += count;
+        Ok(())
     }
 
-    fn leaf(&mut self, data: &mut [u64], stage: usize, payload: &[usize]) {
-        let chunks = payload.chunks(17);
-        let n = chunks.len();
-        for (i, chunk) in chunks.enumerate() {
-            let mut src = [NUM * 8; 25];
-            src[..chunk.len()].copy_from_slice(chunk);
-            let last = i + 1 == n;
-            if last {
-                // The two suffixes have respectively 13 and 12 words.
-                src[chunk.len()] = (LEAF + stage) * 8;
-                src[chunk.len() + 1] = DELIM * 8;
-                src[16] = TOP * 8;
+    fn fill(&mut self, bits: &StructWordRegion) -> Result<(), String> {
+        self.route(bits)?;
+        self.rows = &self.rows[14..]; // bit bindings
+        // The first 73 limbs are sent. The two folds and insertion use
+        // 732, 18 and 84 further packed limbs in that order.
+        for i in 73..73 + 732 + 18 + 84 {
+            self.assign(packed(i));
+        }
+        for j in 0..3 {
+            self.assign(8 * (OUT + j));
+        }
+        for _ in 0..5 {
+            self.block(N)?;
+        }
+        for (stage, h) in PATH.into_iter().enumerate() {
+            for level in 0..h {
+                let left = LR + 2 * (8 * stage + level);
+                self.assign(8 * left);
+                self.assign(8 * (left + 1));
+                self.block(N)?;
             }
-            self.block(
-                data,
-                src,
-                None,
-                N,
-                i != 0,
-                last.then_some((BASE + 8 * (NODE + 9 * stage), STR)),
-            );
-        }
-    }
-
-    fn node(stage: usize, level: usize, index: usize) -> [usize; 25] {
-        let mut src = [NUM * 8; 25];
-        src[8] = (NUM + stage) * 8;
-        src[9] = (NUM + level) * 8;
-        src[10] = index * 8;
-        src[11] = (DELIM + 1) * 8;
-        src[16] = TOP * 8;
-        src
-    }
-
-    fn climb(&mut self, rows: &mut Rows<'_>, stage: usize) {
-        for level in 0..PATH[stage] {
-            let i = stage * 8 + level;
-            let at = NODE + stage * 9 + level;
-            let a = slot(at);
-            let d = a.xor_with(&slot(SIB + i));
-            let l = LR + 2 * i;
-            // Scalar bit times a packed four-word digest selects all
-            // limbs at once. The other input is the exact sent sibling.
-            let left = rows.put(l * 8, slot(BIT + 2 * stage + level), d.clone(), a);
-            rows.put((l + 1) * 8, Lin::zero(), Lin::zero(), d.xor_with(&left));
-            let mut src = Self::node(stage, level + 1, INDEX + i);
-            for j in 0..8 {
-                src[j] = (l + j / 4) * 8 + j % 4;
+            for level in 0..6 {
+                self.block(32 >> level)?;
             }
-            self.block(rows.data, src, None, N, false, Some((BASE + 8 * (at + 1), STR)));
-        }
-    }
-
-    fn canopy(&mut self, rows: &mut Rows<'_>, stage: usize) {
-        let base = SHARED << STR;
-        let mut prev = base + 64 * stage * 8;
-        let mut next = base + (128 + 63 * stage) * 8;
-        for i in 0..6 {
-            let n = 32 >> i;
-            let src = Self::node(stage, PATH[stage] + i + 1, ORD);
-            self.block(rows.data, src, Some(prev), n, false, Some((next, 3)));
-            prev = next;
-            next += n * 8;
-        }
-        // Message columns can cross a five-word packing boundary.
-        let root = [ROOT, INNER][stage];
-        self.spec.link_ranges.push(LinkRangeRule {
-            src_seg: self.leaf,
-            src_word_base: prev,
-            src_stride_log: 0,
-            dst_seg: self.leaf,
-            dst_word_base: 0,
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (0..4).map(|j| (j, message(root + j))).collect(),
-        });
-
-        // Both stages address their canopy with q[8..14]. Select from
-        // the same 64 digests that produced the absorbed root.
-        let mut v: Vec<_> = (0..64)
-            .map(|j| Lin::zero().with_term(RowBinExtTerm::fixed((64 * stage + j) as u32, 0, SHARED as u32)))
-            .collect();
-        let mut at = MUX + 63 * stage;
-        for i in 0..6 {
-            for j in 0..(32 >> i) {
-                let a = v[2 * j].clone();
-                v[j] = rows.put(8 * at, slot(BIT + 8 + i), a.xor_with(&v[2 * j + 1]), a);
-                at += 1;
+            for j in 0..63 {
+                self.assign(8 * (MUX + 63 * stage + j));
             }
+            self.rows = &self.rows[1..]; // compare selected digest to path tip
         }
-        rows.reg.push_lin(
-            FIRST,
-            N,
-            v[0].clone().with_same((NODE + 9 * stage + PATH[stage]) as u32),
-        );
-    }
-}
-
-// Route the low fourteen bits of the words immediately after grinding.
-// q indexes the base tree. q >> 2 indexes the extension tree and the
-// final codeword. Identical draws still consume independent openings.
-fn route(rows: &mut Rows<'_>, hashes: &mut Hashes<'_>) {
-    let seg = hashes.leaf;
-    let mut bits = StructWordRegion::new(seg, VARS - 6 - STR, STR);
-    hashes.spec.link_ranges.push(LinkRangeRule {
-        src_seg: seg,
-        src_word_base: draw(POW, 1),
-        src_stride_log: 0,
-        dst_seg: seg,
-        dst_word_base: BASE + RAW * 8,
-        dst_stride_log: STR,
-        count: N,
-        word_pairs: vec![(0, 0)],
-    });
-    for i in 0..N {
-        let base = BASE + (i << STR);
-        rows.data[base + RAW * 8] = rows.data[draw(POW, 1) + i];
-    }
-    let word = |s: usize| Word::same((8 * s) as u32);
-    let mut extract = |dst: usize, shift: usize, mask: u64, tag: u64| {
-        let op = if shift == 0 {
-            ShiftOp::Id
-        } else {
-            ShiftOp::Srl(shift as u8)
-        };
-        bits.push_and(
-            FIRST,
-            N,
-            Word::zero().with_term(StructWordTerm::same((RAW * 8) as u32, op)),
-            Word::from_const(mask),
-            word(dst).with_const(tag),
-        );
-        for lane in FIRST..SHARED {
-            let x = tag ^ ((rows.data[(lane << STR) + RAW * 8] >> shift) & mask);
-            RowBinExtRegion::write_slot(rows.data, LOG, lane, dst, E::from_gf64(GF2_64(x)));
+        if self.row != START + COUNT || !self.rows.is_empty() {
+            return Err("Machine path witness schedule".into());
         }
-    };
-    for i in 0..14 {
-        extract(BIT + i, i, 1, 0);
-        // The word gate sets limb zero. Bind all five limbs when
-        // using this bit as a field scalar or as a PCS coordinate.
-        rows.reg
-            .push_lin(FIRST, N, slot(BIT + i).xor_with(&limb(8 * (BIT + i))));
+        Ok(())
     }
-    for (stage, h) in PATH.into_iter().enumerate() {
-        let skip = 2 * stage;
-        extract(
-            LEAF + stage,
-            skip,
-            (1 << (14 - skip)) - 1,
-            bin_leaf_addr(stage as u64, 0),
-        );
-        for j in 0..h {
-            let shift = skip + j + 1;
-            extract(INDEX + 8 * stage + j, shift, (1 << (14 - shift)) - 1, 0);
-        }
-    }
-    for (s, x) in (0..=14).map(|j| (NUM + j, j as u64)).chain([
-        (DELIM, DOMAIN_LEAF as u64),
-        (DELIM + 1, DOMAIN_NODE as u64),
-        (TOP, 1 << 63),
-    ]) {
-        bits.push_xor(FIRST, N, word(s).with_const(x));
-        for lane in FIRST..SHARED {
-            rows.data[(lane << STR) + s * 8] = x;
-        }
-    }
-    for i in 0..32 {
-        bits.push_xor(FIRST + i, 1, word(ORD).with_const(i as u64));
-        rows.data[((FIRST + i) << STR) + ORD * 8] = i as u64;
-    }
-    // Four-word digests use the low four limbs of a quintic. Zero
-    // the fifth at every source for the packed selection equations.
-    for s in SIB..LR {
-        bits.push_xor(FIRST, N, Word::same((8 * s + 4) as u32));
-    }
-    for s in 0..128 {
-        bits.push_xor(SHARED, 1, Word::same((8 * s + 4) as u32));
-    }
-    hashes.spec.word_regions.push(bits);
 }
 
 type Queries = [([usize; 12], T); N];
 
-fn build(data: &mut [u64], sub: &Subspaces, hashes: &mut Hashes<'_>) -> Queries {
-    let mut reg = RowBinExtRegion::new(hashes.leaf, VARS - 9 - LOG, LOG);
-    reg.tail_lane_start = FIRST;
-    reg.tail_lane_end = SHARED + 1;
-    let mut rows = Rows { data, reg, next: 73 };
-    route(&mut rows, hashes);
-    let base: Vec<_> = (0..64).map(|i| [limb(packed(i)), Lin::zero(), Lin::zero()]).collect();
-    let f = rows.fold(sub, 0, base);
-    let (ext, payload) = rows.insert(f);
-    let folded = rows.fold(sub, 1, ext.into());
-    for (i, x) in folded.into_iter().enumerate() {
-        rows.put(8 * (OUT + i), Lin::zero(), Lin::zero(), x);
+fn build(
+    layout: &Layout,
+    leaf: SegId,
+    tree: SegId,
+    spec: &mut UnifiedStepSpec,
+    data: &mut [u64],
+    words: &mut [u64],
+) -> Result<Queries, String> {
+    let bits = spec.word_regions.len();
+    let ext = spec.binext_regions.len();
+    let links = spec.link_ranges.len();
+    let triples = spec.link_triples.len();
+    constraints(layout, leaf, tree, spec)?;
+    if spec.word_regions.len() != bits + 4
+        || spec.binext_regions.len() != ext + 1
+        || spec.word_regions[bits].rows.len() != 238
+        || spec.binext_regions[ext].rows.len() != 1007
+        || spec.link_ranges.len() != links + 71
+    {
+        return Err("Machine path template geometry".into());
     }
-    hashes.leaf(rows.data, 0, &(0..64).map(packed).collect::<Vec<_>>());
-    // Hash the same symbol-major triples as the second fold.
-    hashes.leaf(rows.data, 1, &payload);
-    for stage in 0..2 {
-        hashes.climb(&mut rows, stage);
-        hashes.canopy(&mut rows, stage);
+    for (i, region) in spec.word_regions[bits + 1..].iter().enumerate() {
+        spec.link_triples.push(continued_link(region, leaf, tree, i + 1)?);
     }
-    hashes.spec.binext_regions.push(rows.reg);
-    std::array::from_fn(|i| {
+    spec.word_regions.truncate(bits + 1);
+    Witness {
+        data,
+        words,
+        tree,
+        links: &spec.link_ranges[links..],
+        triples: &spec.link_triples[triples..],
+        rows: &spec.binext_regions[ext].rows,
+        row: START,
+    }
+    .fill(&spec.word_regions[bits])?;
+    Ok(std::array::from_fn(|i| {
         let base = (FIRST + i) << LOG;
         (
             std::array::from_fn(|j| base + BIT + 2 + j),
             std::array::from_fn(|j| base + OUT + j),
         )
-    })
+    }))
 }
 
 pub(super) fn install(b: &mut Builder<'_>, tree_words: &mut [u64]) -> Result<Queries, String> {
@@ -548,23 +389,12 @@ pub(super) fn install(b: &mut Builder<'_>, tree_words: &mut [u64]) -> Result<Que
         || p.digest_width().words() != 4
         || p.encoding != OpeningEncoding::CanopyPaths
         || p.fold_schedule != [6, 2]
+        || (p.word_vars, p.log_inv_rate, p.domain_offset) != (15, 5, 1 << 20)
         || !(0..N).all(|i| draw(POW + (1 + i) / DUPLEX_RATE, (i + 1) % DUPLEX_RATE) == draw(POW, 1) + i)
     {
         return Err("Machine path geometry".into());
     }
-    let mut hashes = Hashes {
-        leaf: b.seg,
-        tree,
-        spec: b.spec,
-        words: tree_words,
-        instances,
-        row: START,
-    };
-    let queries = build(b.words, &p.subspaces(16), &mut hashes);
-    if hashes.row != START + COUNT {
-        return Err("Machine path permutation count".into());
-    }
-    Ok(queries)
+    build(b.layout, b.seg, tree, b.spec, b.words, tree_words)
 }
 
 #[test]
@@ -679,16 +509,8 @@ fn d12_paths_match_native_and_bind_each_draw() {
             .get_disjoint_mut([layout.word_range(leaf), layout.word_range(tree)])
             .unwrap();
         let mut spec = test_spec();
-        let mut hashes = Hashes {
-            leaf,
-            tree,
-            spec: &mut spec,
-            instances: k.len() / 64,
-            words: k,
-            row: START,
-        };
-        let result = build(data, &sub, &mut hashes);
-        assert_eq!(hashes.row, 1139);
+        let result = build(&layout, leaf, tree, &mut spec, data, k).unwrap();
+        assert_eq!(START + COUNT, 1139);
         (spec, result)
     };
     let (spec, queries) = fill(&mut words);
@@ -705,6 +527,46 @@ fn d12_paths_match_native_and_bind_each_draw() {
     check(&words).unwrap();
     assert_eq!(spec.binext_regions[0].rows.len(), 1007);
     assert_eq!(spec.word_regions[0].rows.len(), 238);
+    assert_eq!(spec.link_ranges.len(), 71);
+    assert_eq!(spec.link_triples.len(), 3);
+    // Independently check each original word region and its lowered link.
+    // Flip the final draw's capacity word, its previous state and cross
+    // operand separately. No other constraints can cause these refusals.
+    let mut original = test_spec();
+    constraints(&layout, leaf, tree, &mut original).unwrap();
+    for (i, region) in original.word_regions[1..].iter().enumerate() {
+        let link = &spec.link_triples[i];
+        let mut only = test_spec();
+        only.link_triples.push(link.clone());
+        let compare = |w: &[u64], expected: bool| {
+            let table = Bits {
+                layout: &layout,
+                words: w,
+            };
+            assert_eq!(region.check_witness_table(&table).is_ok(), expected);
+            assert_eq!(only.check_witness(&table, &[]).is_ok(), expected);
+        };
+        compare(&words, true);
+        let (a, b, c) = link.word_triples[24];
+        for at in [
+            layout.word_range(tree).start + link.a_word_base + 32 * (N - 1) + a,
+            layout.word_range(leaf).start + link.b_word_base + ((N - 1) << STR) + b,
+            layout.word_range(tree).start + link.c_word_base + 32 * (N - 1) + c,
+        ] {
+            words[at] ^= 1;
+            compare(&words, false);
+            words[at] ^= 1;
+        }
+        let mut bad = region.clone();
+        bad.rows[24].a.constant ^= 1;
+        assert!(continued_link(&bad, leaf, tree, i + 1).is_err());
+        let mut bad = region.clone();
+        bad.rows[0].c.terms[1].lane_ref = LaneRef::Same;
+        assert!(continued_link(&bad, leaf, tree, i + 1).is_err());
+        let mut bad = region.clone();
+        bad.rows[1].b_cross.as_mut().unwrap().lane_base += 1;
+        assert!(continued_link(&bad, leaf, tree, i + 1).is_err());
+    }
     let first = layout.word_range(leaf).start;
     for ((pos, fold), (q, val)) in queries.into_iter().zip(expected) {
         for (i, slot) in pos.into_iter().enumerate() {

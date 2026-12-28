@@ -901,6 +901,21 @@ pub struct Piece {
     items: Vec<Item>,
 }
 
+enum Table<'a> {
+    Whole(&'a mut [u64]),
+    Local(&'a mut [u64]),
+    Prefilled,
+}
+
+impl Table<'_> {
+    fn whole(&mut self) -> R<&mut [u64]> {
+        match self {
+            Self::Whole(w) => Ok(w),
+            _ => Err("Lean piece requires the whole table".into()),
+        }
+    }
+}
+
 impl Template {
     /// Decode `SPG1` bytes.
     pub fn decode(bytes: &[u8]) -> R<Self> {
@@ -960,13 +975,59 @@ impl Piece {
         words: &mut [u64],
         spec: &mut UnifiedStepSpec,
     ) -> R<()> {
+        self.install_inner(layout, segs, Table::Whole(words), spec)
+    }
+
+    /// Register the checks on prefilled segments. Reject any template that
+    /// asks to assign values or change the public statement.
+    pub(crate) fn install_constraints(
+        self,
+        layout: &Layout,
+        segs: &[SegId],
+        spec: &mut UnifiedStepSpec,
+    ) -> R<()> {
+        self.install_inner(layout, segs, Table::Prefilled, spec)
+    }
+
+    /// A single segment borrowed from a split table. Only field rows can
+    /// assign cells here. Word rows and links constrain existing words.
+    pub(crate) fn install_local(
+        self,
+        layout: &Layout,
+        seg: SegId,
+        words: &mut [u64],
+        spec: &mut UnifiedStepSpec,
+    ) -> R<()> {
+        if seg.0 >= layout.segments().len() || layout.word_range(seg).len() != words.len() {
+            return Err("Lean piece segment length".into());
+        }
+        self.install_inner(layout, &[seg], Table::Local(words), spec)
+    }
+
+    fn install_inner(
+        self,
+        layout: &Layout,
+        segs: &[SegId],
+        mut table: Table<'_>,
+        spec: &mut UnifiedStepSpec,
+    ) -> R<()> {
+        if !matches!(table, Table::Whole(_)) {
+            for item in &self.items {
+                match item {
+                    Item::Word { dst, .. } if dst.iter().all(Option::is_none) => {}
+                    Item::Region { dst, .. } if matches!(table, Table::Local(_)) || dst.iter().all(Option::is_none) => {}
+                    Item::Link { copy: false, .. } => {}
+                    _ => return Err("Lean piece requires the whole table".into()),
+                }
+            }
+        }
         let seg = |local: SegId| {
             segs.get(local.0)
                 .copied()
                 .filter(|s| s.0 < layout.segments().len())
                 .ok_or("Lean piece segment")
         };
-        if words.len() != layout.words() {
+        if matches!(&table, Table::Whole(w) if w.len() != layout.words()) {
             return Err("Lean piece table".into());
         }
         let copy = |rule: &LinkRangeRule, words: &mut [u64]| -> R<()> {
@@ -989,14 +1050,14 @@ impl Piece {
                     rule.src_seg = seg(rule.src_seg)?;
                     rule.dst_seg = seg(rule.dst_seg)?;
                     if assign {
-                        copy(&rule, words)?;
+                        copy(&rule, table.whole()?)?;
                     }
                     spec.link_ranges.push(rule);
                 }
                 Item::Fill(mut rule) => {
                     rule.src_seg = seg(rule.src_seg)?;
                     rule.dst_seg = seg(rule.dst_seg)?;
-                    copy(&rule, words)?;
+                    copy(&rule, table.whole()?)?;
                 }
                 Item::Word { mut region, dst } => {
                     region.seg = seg(region.seg)?;
@@ -1008,7 +1069,9 @@ impl Piece {
                     region
                         .validate(layout)
                         .map_err(|e| format!("Lean piece word region: {e:?}"))?;
-                    assign(layout, &region, &dst, words);
+                    if let Table::Whole(w) = &mut table {
+                        assign(layout, &region, &dst, w);
+                    }
                     spec.word_regions.push(region);
                 }
                 Item::Assign { mut region, dst } => {
@@ -1021,7 +1084,7 @@ impl Piece {
                     region
                         .validate(layout)
                         .map_err(|e| format!("Lean piece word region: {e:?}"))?;
-                    assign(layout, &region, &dst, words);
+                    assign(layout, &region, &dst, table.whole()?);
                 }
                 Item::Call {
                     seg: local,
@@ -1040,7 +1103,7 @@ impl Piece {
                         _ => return Err(format!("Lean piece calls {tag:?}, which this key does not run").into()),
                     };
                     let range = layout.word_range(seg(local)?);
-                    let w = &mut words[range];
+                    let w = &mut table.whole()?[range];
                     let end = |base: usize| {
                         count
                             .checked_sub(1)
@@ -1081,7 +1144,14 @@ impl Piece {
                     region
                         .validate(layout)
                         .map_err(|e| format!("Lean piece region: {e:?}"))?;
-                    let w = &mut words[layout.word_range(region.seg)];
+                    let w: &mut [u64] = match &mut table {
+                        Table::Whole(words) => &mut words[layout.word_range(region.seg)],
+                        Table::Local(words) => words,
+                        Table::Prefilled => {
+                            spec.binext_regions.push(region);
+                            continue;
+                        }
+                    };
                     for (row, dst) in region.rows.iter().zip(dst) {
                         let Some(t) = dst else { continue };
                         for lane in row.active_start..row.active_start + row.active_count {

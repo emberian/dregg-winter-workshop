@@ -6,7 +6,7 @@
 //! Every scalar limb in it is an embedded GF64. The evaluator on a Cycle line
 //! uses the cubic quotient over E throughout, without projecting line points.
 use super::*;
-use crate::structured::StructWordTerm;
+use crate::lean_piece::Template;
 use dsig_slab::word_ops::ShiftOp;
 use std::collections::BTreeMap;
 
@@ -314,47 +314,24 @@ fn public_values(b: &mut Builder<'_>, rb: &[T]) -> Result<[T; PUBLIC], String> {
     const PROD: usize = 14;
     const OUT: usize = PROD + 3 * 64;
     const STRIDE: usize = 256;
+    const _: () = assert!(PUBLIC == 37 && VARS == 26);
+    if rb.len() != 64 {
+        return Err("Machine public bit basis".into());
+    }
     let aligned = b.next.next_multiple_of(STRIDE);
     b.alloc(aligned - b.next);
     let start = b.alloc(STRIDE * PUBLIC);
     if start == 0 {
         return Err("Machine public word lanes exceed capacity".into());
     }
-    let first = start / STRIDE;
-    let mut bits = StructWordRegion::new(b.seg, VARS - 6 - 11, 11);
-    let mut rows = RowBinExtRegion::new(b.seg, VARS - 9 - 8, 8);
-    rows.tail_lane_start = first;
-    rows.tail_lane_end = first + PUBLIC;
-    for (i, &k) in rb.iter().enumerate() {
-        let src = StructWordTerm::same((8 * INPUT) as u32, ShiftOp::Srl(i as u8));
-        let (slot, word) = (i / 5, i % 5);
-        bits.push_and(
-            first,
-            PUBLIC,
-            Word::zero().with_term(src),
-            Word::from_const(1),
-            Word::same((8 * slot + word) as u32),
-        );
-        let bit = Lin::zero().with_term(RowBinExtTerm::same_gf64(slot as u32, word as u8));
-        for (j, s) in k.into_iter().enumerate() {
-            let factor = RowBinExtTerm::fixed((s % STRIDE) as u32, 0, (s / STRIDE) as u32);
-            rows.push_mul(
-                first,
-                PUBLIC,
-                bit.clone(),
-                Lin::zero().with_term(factor),
-                Lin::same((PROD + 3 * i + j) as u32),
-            );
-        }
-    }
-    for j in 0..3 {
-        let sum = (0..64).fold(Lin::same((OUT + j) as u32), |s, i| {
-            s.with_same((PROD + 3 * i + j) as u32)
-        });
-        rows.push_lin(first, PUBLIC, sum);
-    }
-    b.spec.word_regions.push(bits);
-    b.spec.binext_regions.push(rows);
+    // MachineMask takes only the allocated lane and the basis slot addresses.
+    // Builder records the tape and public copies in the scalar piece below.
+    let mut params = Vec::with_capacity(1 + 3 * rb.len());
+    params.push((start / STRIDE) as u64);
+    params.extend(rb.iter().flatten().map(|&slot| slot as u64));
+    Template::decode(include_bytes!("../../descriptors/machine_mask.spg"))?
+        .piece(&params)?
+        .install_constraints(b.layout, &[b.seg], b.spec)?;
     Ok(std::array::from_fn(|i| {
         let at = start + i * STRIDE;
         let public = b.public(i);
@@ -683,6 +660,27 @@ mod tests {
                 && spec.word_regions.iter().all(|r| r.check_witness(w).is_ok())
         };
         assert!(accepts(&words));
+
+        // Exercise the emitted regions themselves on the last public lane.
+        // A downstream mismatch in a scalar copy must not mask a missing row.
+        let bits = &spec.word_regions[0];
+        let field = &spec.binext_regions[0];
+        assert_eq!((bits.rows.len(), field.rows.len()), (64, 195));
+        let first = bits.rows[0].active_start;
+        assert_eq!(field.tail_lane_range(), (first, first + PUBLIC));
+        let last = first + PUBLIC - 1;
+        let at = last * 256;
+        let high_bit = 8 * (at + 12) + 3;
+        words[high_bit] ^= 1;
+        assert_eq!(bits.check_witness(&words), Err((last, 63)));
+        words[high_bit] ^= 1;
+        for (slot, limb, row) in [(205, 0, 191), (208, 4, 194), (0, 5, 195)] {
+            let i = 8 * (at + slot) + limb;
+            words[i] ^= 1;
+            assert_eq!(field.check_witness(&words), Err((last, row)));
+            words[i] ^= 1;
+        }
+        mutations.extend([8 * (at + 13) + 4, message(439 + PUBLIC - 1)]);
         for i in mutations {
             words[i] ^= 1;
             assert!(!accepts(&words), "unbound mask word {i}");
