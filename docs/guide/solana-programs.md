@@ -282,6 +282,24 @@ DSIG_PIN=0 cargo test --locked -p solana-squared-node --test deploy_call_live --
   --ignored --exact deployed_program_takes_an_account_and_writes_it --nocapture
 ```
 
+**Run it with two browser wallets.** The same test can use Chromium for both paid instructions. The CLI deploys the program. One fresh wallet assigns its account to the program. A second wallet calls it with `09`. Both wallets sign in Chromium and send to the local Solana RPC.
+
+Follow [The web app](localnet.md#the-web-app) through `npm run build:wasm` at the same revision as the node. From the repository root, run
+
+```sh
+(
+  cd dreggference/web &&
+  npm install --no-save --package-lock=false playwright &&
+  npx playwright install chromium &&
+  VITE_SOLANA2_NODE=node npm run build
+) &&
+QUEUED_PROGRAM_WEB="$PWD/dreggference/web" DSIG_PIN=0 \
+  cargo test --locked -p solana-squared-node --test deploy_call_live -- \
+    --ignored --exact deployed_program_takes_an_account_and_writes_it --nocapture
+```
+
+After each settlement, the page reads the same account. Its owner stays the deployed program and its balance stays at 0.005 SOL. The first read shows zero bytes. The second shows `09000000000000000000000000000000`. The test checks each browser response against the vault root read separately from Solana. To save the review, settlement and account panels, set `WALK_SHOTS` to an existing absolute directory before running the test.
+
 **If the vault freezes, what is in its accounts stays there.** Lamports in an account that a program made on the ledger, and in the program's own account, have no way out of a frozen vault today (`FrozenVaultItems`). Do not leave in a program what you cannot lose in that case.
 
 **What is proved.** A deployment is an item of the step book, and Solana checks it with the rest of the batch. A call leaves a claim that its batch's proof has to take in, and a network whose prover has no closed witness for it refuses the call.
