@@ -1378,6 +1378,11 @@ mod tests {
             next_roster: replacement.as_ref().map(|(table, _)| table.clone()),
         };
         let mut wrong = args(0);
+        if replacement.is_some() {
+            // This dealer is leaving. Test the role and bundle separately.
+            assert!(args(0).run().unwrap_err().contains("out-dir exactly when receiving"));
+            wrong.out_dir = None;
+        }
         wrong.old_share = Some(bundle(previous, 1));
         assert!(wrong.run().unwrap_err().contains("entire old Flow bundle"));
         let mut wrong = args(0);
@@ -1433,17 +1438,12 @@ mod tests {
         (next, public)
     }
 
-    #[test]
-    fn flow_prepare_weighted_successors() {
-        assert!(prepare::successor(u64::MAX, 0, 1).is_err());
-        assert!(prepare::successor(1, u64::MAX, 1).is_err());
-        assert!(prepare::successor(1, u64::MAX - 1, 1).is_err());
-        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path();
+    impl GeneratedCluster {
+        pub(crate) fn weighted_flow_fixture(dir: &Path) -> (Self, NetworkManifest, Public, Public, PathBuf) {
             let options = KeygenOptions {
                 producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 0,
                 max_seqs: 16_384, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
+                two_gear: true, slot_len: 1,
                 ..KeygenOptions::new(dir.join("weighted"))
             };
             let made = generate_with_flow(&options, false, true).unwrap();
@@ -1454,6 +1454,25 @@ mod tests {
             let seating = seating_for(5, &manifest.stakes()).unwrap();
             assert!(deal_window(&seating, manifest.max_seqs_per_epoch, true).is_err());
             let (new_dir, new) = prepare_round(&made, &network, &first, &old, &seating, None);
+            (made, manifest, old, new, new_dir)
+        }
+    }
+
+    #[test]
+    fn flow_prepare_weighted_successors() {
+        assert!(prepare::successor(u64::MAX, 0, 1).is_err());
+        assert!(prepare::successor(1, u64::MAX, 1).is_err());
+        assert!(prepare::successor(1, u64::MAX - 1, 1).is_err());
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let (made, manifest, old, new, new_dir) = GeneratedCluster::weighted_flow_fixture(dir);
+            let first = dir.join("first");
+            let network = first.join("0/network.toml");
+            let seating = seating_for(5, &manifest.stakes()).unwrap();
+            crate::core::NodeCore::check_flow_successor_fixture(
+                &manifest, &old, &new, 0, &new_dir.join("0"), &made, &first.join("0"),
+            ).unwrap();
 
             let entrant = SigningKey::from_bytes(&[38; 32]);
             let identity = dir.join("entrant.key");

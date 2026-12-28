@@ -288,6 +288,7 @@ mod tests {
         assert!(read_flow(&path, 1, &deal).is_err());
         let advertised = m.as_named().unwrap();
         assert_eq!(advertised["flow"]["proofWindow"]["endExclusive"], "2");
+        assert_eq!(advertised["flow"]["proofWindow"]["required"], true);
         let mut shifted = pool.flow_checks.unwrap();
         shifted.first = 2;
         m.genesis_pool.as_mut().unwrap().flow_share_keys_hex = Some(hex::encode(shifted.to_bytes()));
@@ -314,3 +315,9 @@ mod tests {
         assert!(w.reached(&[0, 2, 3].into_iter().collect()) && !enough_rows(&[0, 2, 3]));
     }
 }
+
+#[cfg(test)]
+#[path = "flow_successor.rs"]
+mod successor;
+#[cfg(test)]
+pub(super) use successor::{Pending, SuccessorStatus};

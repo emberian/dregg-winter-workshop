@@ -1,0 +1,1 @@
+flow-successor	solana-squared-runtime	lib	-	core::flow::successor::	light	RUST_MIN_STACK=16777216	--test-threads=1
