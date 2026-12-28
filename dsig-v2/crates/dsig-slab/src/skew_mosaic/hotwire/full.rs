@@ -12,7 +12,7 @@ use super::*;
 use crate::cfg_slab::backend;
 use crate::hotwire_link::RowProof;
 use crate::{
-    CoProver, CoVerifier, SimdWordAndCo, SimdWordAndProof, SlabOpening, SlabProver, SlabVerifier, Wiring, WiringProof,
+    CoProver, CoVerifier, SimdWordAndCo, SimdWordAndProof, SlabOpening, SlabVerifier, Wiring, WiringProof,
 };
 use dsig_binfield::BinTarget;
 use dsig_binfield::pcs_plan::Destination;
@@ -174,18 +174,20 @@ fn read_links(r: &mut Reader<'_>, plan: &HotwirePlan) -> Option<HotwireProof> {
 }
 
 /// Prove a **public** execution of a direct word-AND book without ports.
-/// Supply one exact public count per region, including zeros. For private
+/// The witness, including intermediate states and the schedule, must be
+/// public. This proof provides no confidentiality. Supply one exact public
+/// count per region, including zeros. For private
 /// runs use [`prove_skew_mosaic_book`] with a preselected hiding cover.
-pub fn prove_hotwire_book(
+pub fn prove_public_hotwire_book(
     book: &SkewMosaicBook,
     statement: &Statement,
-    witness: &[u8],
+    public_witness: &[u8],
     active: &[usize],
     mode: SkewMode,
     rng: &mut XofRng,
 ) -> Result<Vec<u8>> {
     let (target, steps) = inputs(book, statement, active, mode)?;
-    let hot = book.prepare_hotwire(statement, witness, steps)?;
+    let hot = book.prepare_hotwire(statement, public_witness, steps)?;
     if hot.plan.active != active {
         return Err(Error::Capacity);
     }
@@ -202,16 +204,9 @@ fn prove_prepared(
     let HotwireBook {
         plan, words, logical, ..
     } = hot;
-    let mut t = BinTranscript::new(TAG);
-    let mut p = SlabProver::commit(
-        plan.layout.clone(),
-        words,
-        target,
-        DEST,
-        &plan.statement(s, target)?,
-        &mut t,
-    )
-    .map_err(backend)?;
+    let (mut p, mut t) = SkewMode::Transparent(target).commit_public_table(
+        TAG, plan.layout.clone(), words, &plan.statement(s, target)?,
+    )?;
     let mut body = Writer::new();
     let mut regional = Vec::new();
     for (i, l) in plan.live() {

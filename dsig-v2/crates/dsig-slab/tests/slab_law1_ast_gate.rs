@@ -514,8 +514,9 @@ fn the_interpreter_is_the_only_slbc_loader() {
 ///   nullifiers and tree paths), and the recursion's nodes (`transition/prefix`, `transition/wrap`,
 ///   whose witness is the children's proofs, which their receiver may read).
 /// * The caller's choice: `dsig-slab`'s own transparent ending of a circuit (`slab_circuit.rs`) and
-///   of deferred steps (`deferred.rs`), and the explicit public-witness mode shared by RV and sBPF CFG. The gate
-///   pins that match arm below. It does not see who calls these APIs with what.
+///   of deferred steps (`deferred.rs`), and the explicit public-witness mode shared by RV, sBPF CFG and public
+///   Hotwire books. The gate pins the shared commitment and its callers below.
+///   It does not see who calls these APIs with what.
 /// * The synthetic slot in canonical_markets/fixtures.rs. Both its
 ///   deterministic-testing guard and its exact commitment are pinned below.
 /// * Research drivers over public chain data or fixed inputs: `evm-quad`, `research/bank`.
@@ -594,9 +595,38 @@ fn transparent_provers_open_only_where_the_witness_is_public() {
 fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
     let pins = [
         ("dsig-v2/crates/dsig-slab/src/cfg_slab.rs", r"
+            CfgMode::Hiding(_) => Err(CfgError::Proof),
             CfgMode::Transparent(target) => {
-                let mut t = BinTranscript::new(self.tag);
-                let mut p = SlabProver::commit(
+                let mut t = BinTranscript::new(tag);
+                let p = SlabProver::commit(layout, words, target, DEST, statement, &mut t)
+        "),
+        ("dsig-v2/crates/dsig-slab/src/cfg_slab.rs", r"
+            CfgMode::Transparent(_) => {
+                let (mut p, mut t) = mode.commit_public_table(
+                    self.tag, self.layout.clone(), fill(rng)?, &self.statement,
+                )?;
+        "),
+        ("dsig-v2/crates/dsig-slab/src/skew_mosaic/hotwire/full.rs", r"
+            let SkewMode::Transparent(target) = mode else {
+                return Err(Error::Proof);
+            };
+        "),
+        ("dsig-v2/crates/dsig-slab/src/skew_mosaic/hotwire/full.rs", r"
+            pub fn prove_public_hotwire_book(
+                book: &SkewMosaicBook,
+                statement: &Statement,
+                public_witness: &[u8],
+                active: &[usize],
+                mode: SkewMode,
+                rng: &mut XofRng,
+            ) -> Result<Vec<u8>> {
+                let (target, steps) = inputs(book, statement, active, mode)?;
+                let hot = book.prepare_hotwire(statement, public_witness, steps)?;
+        "),
+        ("dsig-v2/crates/dsig-slab/src/skew_mosaic/hotwire/full.rs", r"
+            let (mut p, mut t) = SkewMode::Transparent(target).commit_public_table(
+                TAG, plan.layout.clone(), words, &plan.statement(s, target)?,
+            )?;
         "),
         ("dsig-v2/crates/dsig-slab/examples/cross_vendor_roofline.rs", r"
             let mut rng = dsig_field::rng::SplitMix64::new(0x5100_0017);
@@ -623,6 +653,13 @@ fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
             include!(concat!(env!("OUT_DIR"), "/sources.rs"));
         "#),
     ];
+    // The direct site count must not conceal a new route through the shared
+    // helper. Its sole definition and both callers are pinned here.
+    let uses = tree().iter()
+        .filter(|(_, src)| src.contains("commit_public_table"))
+        .map(|(_, src)| drop_test_items(lex(src)).iter().filter(|t| t.s == "commit_public_table").count())
+        .sum::<usize>();
+    assert_eq!(uses, 3, "unexpected route to a transparent table");
     for (path, expected) in pins {
         let (_, src) = tree().iter().find(|(p, _)| p == path).unwrap();
         let tokens = drop_test_items(lex_with_options(src, true));

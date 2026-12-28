@@ -12,7 +12,7 @@ use dsig_binfield::{BinExt, BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::SlabOpening;
 use dsig_slab::skew_mosaic::{
-    Error, Memory, SkewMode, SkewMosaicBook, SkewShape, Statement, Step, Tier, prove_hotwire_book,
+    Error, Memory, SkewMode, SkewMosaicBook, SkewShape, Statement, Step, Tier, prove_public_hotwire_book,
     prove_skew_mosaic_book, verify_hotwire_book, verify_skew_mosaic_book,
 };
 use std::time::Instant;
@@ -92,7 +92,7 @@ impl Engine {
         let mut rng = XofRng::from_seed([s.exit[book.clock] as u8; 32]);
         match self {
             Self::Ordinary => prove_skew_mosaic_book(book, s, witness, &tick.shape, MODE, &mut rng),
-            Self::Hotwire => prove_hotwire_book(book, s, witness, &tick.active, MODE, &mut rng),
+            Self::Hotwire => prove_public_hotwire_book(book, s, witness, &tick.active, MODE, &mut rng),
         }
     }
 
@@ -283,7 +283,7 @@ fn surface_tick_whole_book_controls() {
             let mut rng = XofRng::from_seed([1; 32]);
             let wide = SkewShape { lanes: vec![1, 8, 1] };
             assert!(verify_skew_mosaic_book(book, s, &wide, MODE, &proof).is_err());
-            assert!(prove_hotwire_book(book, s, tick.witness, &tick.active, hiding, &mut rng).is_err());
+            assert!(prove_public_hotwire_book(book, s, tick.witness, &tick.active, hiding, &mut rng).is_err());
             assert!(verify_hotwire_book(book, s, &tick.active, hiding, &hot).is_err());
             assert!(verify_hotwire_book(book, s, &tick.active, MODE, &proof).is_err());
             assert!(verify_skew_mosaic_book(book, s, &tick.shape, MODE, &hot).is_err());
@@ -321,7 +321,7 @@ fn surface_tick_whole_book_irregular_fallback() {
         let mut rng = XofRng::from_seed([7; 32]);
         let proof = prove_skew_mosaic_book(&irregular, s, &bytes, &shape, MODE, &mut rng).unwrap();
         verify_skew_mosaic_book(&irregular, s, &shape, MODE, &proof).unwrap();
-        let proof = prove_hotwire_book(&irregular, s, &bytes, &counts, MODE, &mut rng).unwrap();
+        let proof = prove_public_hotwire_book(&irregular, s, &bytes, &counts, MODE, &mut rng).unwrap();
         verify_hotwire_book(&irregular, s, &counts, MODE, &proof).unwrap();
 
         // Moving the last regular row to fallback preserves every capacity,
@@ -332,7 +332,7 @@ fn surface_tick_whole_book_irregular_fallback() {
         let moved = irregular.witness_bytes(&lanes).unwrap();
         assert_eq!(irregular.prepare(s, &moved).unwrap().active, other);
         assert!(verify_hotwire_book(&irregular, s, &other, MODE, &proof).is_err());
-        assert!(prove_hotwire_book(&irregular, s, &bytes, &other, MODE, &mut rng).is_err());
+        assert!(prove_public_hotwire_book(&irregular, s, &bytes, &other, MODE, &mut rng).is_err());
     });
     assert!(tested);
 }

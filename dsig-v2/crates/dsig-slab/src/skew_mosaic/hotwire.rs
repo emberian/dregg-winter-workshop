@@ -15,7 +15,7 @@ use crate::{Axis, Bits};
 use dsig_binfield::{BinExt, BinTranscript, poly::mle_eval_bits};
 
 mod full;
-pub use full::{prove_hotwire_book, verify_hotwire_book};
+pub use full::{prove_public_hotwire_book, verify_hotwire_book};
 
 const POINTERS: SegId = SegId(0);
 const STATES: SegId = SegId(1);

@@ -152,6 +152,27 @@ pub enum CfgMode {
 
 const DEST: Destination = Destination::Offchain;
 
+impl CfgMode {
+    /// Start the off-chain opening shared by CFGs and public Hotwire runs.
+    /// A hiding request must never fall back to this commitment.
+    pub(crate) fn commit_public_table(
+        self,
+        tag: &[u8],
+        layout: Layout,
+        words: Vec<u64>,
+        statement: &[u8],
+    ) -> Result<(SlabProver, BinTranscript)> {
+        match self {
+            CfgMode::Hiding(_) => Err(CfgError::Proof),
+            CfgMode::Transparent(target) => {
+                let mut t = BinTranscript::new(tag);
+                let p = SlabProver::commit(layout, words, target, DEST, statement, &mut t).map_err(backend)?;
+                Ok((p, t))
+            }
+        }
+    }
+}
+
 // One order for the mask bank, the prover, the wire and the receiver.
 // No proof-supplied loop count, segment list or verification key.
 macro_rules! sequence {
@@ -242,17 +263,10 @@ impl Book<'_> {
                 }
                 Err(CfgError::Proof)
             }
-            CfgMode::Transparent(target) => {
-                let mut t = BinTranscript::new(self.tag);
-                let mut p = SlabProver::commit(
-                    self.layout.clone(),
-                    fill(rng)?,
-                    target,
-                    DEST,
-                    &self.statement,
-                    &mut t,
-                )
-                .map_err(backend)?;
+            CfgMode::Transparent(_) => {
+                let (mut p, mut t) = mode.commit_public_table(
+                    self.tag, self.layout.clone(), fill(rng)?, &self.statement,
+                )?;
                 let mut body = Writer::new();
                 macro_rules! plain {
                     ($co:expr, $decode:path) => {
