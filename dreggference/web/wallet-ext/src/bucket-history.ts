@@ -221,6 +221,24 @@ export type BucketStore = {
   replace: (pool: string, reply: Reply) => Promise<void>;
 };
 
+/** For short-lived Node wallets without IndexedDB. Read the whole history
+ * through the same account and bucket verifier on each sync. Reuse this
+ * store across wallet restarts to reject omissions of earlier spends. */
+export function memoryBucketStore(): BucketStore {
+  const spent = new Map<string, string[]>();
+  const save = async (pool: string, reply: Reply) => {
+    if (reply.from !== reply.first_epoch) throw new Error("Expected a full nullifier history.");
+    mustExtend(spent.get(pool) ?? [], reply.buckets);
+    spent.set(pool, reply.buckets.flat());
+  };
+  return {
+    resume: async pool => ({ from: "0", memory: 0n, closed: [], hasHead: spent.has(pool) }),
+    recorded: async pool => (spent.get(pool) ?? []).slice(),
+    remember: save,
+    replace: save,
+  };
+}
+
 const defaultBucketStore: BucketStore = {
   resume: resumeBuckets,
   recorded: recordedNullifiers,

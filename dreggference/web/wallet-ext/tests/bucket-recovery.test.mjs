@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { rememberBuckets, replaceBuckets, resumeBuckets, syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
+import { memoryBucketStore, rememberBuckets, replaceBuckets, resumeBuckets, syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
 
 function reply(first_epoch, from, epoch, buckets) {
   return {
@@ -13,6 +13,30 @@ function reply(first_epoch, from, epoch, buckets) {
     account: { package_hex: "00", escape: { self: "bb" } },
   };
 }
+
+test("a reopened Node wallet checks the full history without forgetting earlier spends", async () => {
+  const store = memoryBucketStore();
+  const sync = (pool, cursor, buckets, ok = true) => syncShieldedBuckets({
+    store, pool, cursor, hasHoldings: true,
+    fetchBuckets: async from => {
+      assert.equal(from, "0");
+      return reply("7", "7", String(6 + buckets.length), buckets);
+    },
+    verify: (resume, b) => {
+      if (!ok) throw new Error("invalid account opening");
+      return verificationBuckets(resume, b);
+    },
+  });
+  await sync("a", "0", [["n1"], ["n2"]]);
+  await assert.rejects(sync("a", "8", [["n1", "n3"]]), /leaves out spends/);
+  await assert.rejects(sync("a", "0", [["n1", "n2", "n3"]], false), /invalid account opening/);
+  assert.deepEqual(await store.recorded("a"), ["n1", "n2"]);
+  await sync("b", "0", [["other"]]);
+  assert.deepEqual(await sync("a", "0", [["n1", "n2"], ["n4"]]), { from: "7", buckets: [["n1", "n2"], ["n4"]] });
+  await assert.rejects(store.replace("a", reply("7", "8", "8", [[]])), /full nullifier history/);
+  assert.deepEqual(await store.recorded("a"), ["n1", "n2", "n4"]);
+  assert.deepEqual(await store.recorded("b"), ["other"]);
+});
 
 /** Stateful atomic in-memory mirror of the IndexedDB BucketStore. */
 function makeStore(initial, opts = {}) {

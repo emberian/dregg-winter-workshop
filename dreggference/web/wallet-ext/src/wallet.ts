@@ -12,7 +12,7 @@ import type { Mine } from "./pieces.ts";
 import { type AuthorityRegistration, type SignedAssertion, checkAssertion } from "./passkey.ts";
 import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
-import { decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
+import { type BucketStore, decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
 import { type AdvertisedRelays, type L1ProofsStatus, FORCED_FOR, SIGNED_FOR, Node, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
@@ -286,6 +286,7 @@ export class Wallet {
   readonly used: () => void;
   /** Whether the pages it serves are the wallet's own, and may know why nothing is shown. Another site is not told: that somebody is too young is an answer too. */
   readonly own: boolean;
+  readonly #bucketStore: BucketStore | undefined;
   #account: Account | undefined;
   /** Ask a passkey, by its id, to sign a challenge. Where nobody can, a wallet that asks for one is not made or opened. */
   readonly #assert: ((id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>) | undefined;
@@ -295,7 +296,8 @@ export class Wallet {
   readonly #usedTickets = new Set<string>();
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: () => Promise<Desk>) {
+  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: () => Promise<Desk>, bucketStore?: BucketStore) {
+    this.#bucketStore = bucketStore;
     this.#noteReader = noteReader;
     this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used; this.own = own; this.#assert = sign;
   }
@@ -1379,7 +1381,7 @@ export class Wallet {
       const pool = anchor + "/" + address;
       const server = new Node(await privateNodeUrl(n));
       const checked = await syncShieldedBuckets<Holding[]>({
-        pool,
+        pool, ...(this.#bucketStore && { store: this.#bucketStore }),
         cursor: this.core.call<string>({ bucketCursor: { anchor, address } }),
         hasHoldings: holdings.length > 0,
         fetchBuckets: from => this.#buckets(n, server, from),
