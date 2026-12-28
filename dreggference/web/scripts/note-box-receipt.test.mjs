@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { base58, hex } from "../wallet-ext/src/wire.ts";
+import { sealedIn, storeKey } from "../wallet-ext/src/vault.ts";
+import { firstLanding, namedInvoice } from "../src/lib/named_invoice.ts";
+import { checkBox, checkCredit, checkLanding, checkRoot, owned, published, remember, reopen, track, tracked } from "../src/lib/note_box_receipt.ts";
+
+const h = (n, len = 32) => n.toString(16).padStart(2, "0").repeat(len);
+const network = { instance: h(1), vault: h(2), bridge: h(3), anchor: h(4, 156), chain: h(5, 50), proved: true,
+  rpc: "https://rpc.invalid", sequencer: "https://ledger.invalid" };
+const holder = base58(h(6)), payment = h(7, 1584), notes = h(8);
+const place = { key: h(9, 50), mode: 2, owner: h(10), sequence: "45", expiry: "700", payment,
+  slots: [{ slot: "pay", allowed: "1", address: payment, pool: notes }] };
+const person = { place, name: "orchard", owner: place.owner, changes: place.sequence, payment, receipt: { batch: "9" } };
+const receipt = { place, name: { handle: person.name }, instance: network.instance, batch: "9", header: h(11), slot: "", path: [] };
+const route = { vault: network.vault, program: network.bridge, genesis: h(12), notes, gate: h(13, 20), escrow: h(14, 20), chainId: 8453, token: h(15, 20) };
+const request = { route, name: "@orchard", owner: person.owner, principalPin: h(16), minRecordSeq: 45n, maker: h(17, 20),
+  amount: 9007199254740993n, lamports: 8000001n, fee: 5000n, expiry: 1900000000n, nullifier: h(18), back: h(19) };
+const record = { commitment: h(20), ciphertext: h(21, 1584), body: h(22, 40) };
+const bill = namedInvoice(request, payment, record, 1800000000n);
+const saved = track(network, holder, request, record, bill, person);
+const expected = firstLanding(bill, network.instance);
+const leg = { is: "leg", signed: false, asset: "0", amount: 0n, floor: null };
+const tx = { digest: expected.tx, salt: expected.salt, items: [
+  { ...leg, account: expected.box, key: expected.vk, nonce: 0n, lamports: -8005001n },
+  { ...leg, account: notes, nonce: 13n, lamports: 8000001n }, { is: "fee", lamports: 5000n },
+] };
+const box = { nonce: "1", under: expected.vk, commitment: expected.state.padEnd(100, "0"), lamports: "0" };
+const row = { ...record, leafIndex: "1", sealed: null };
+const of = { account: notes, records: [row], leaves: [h(23), record.commitment] };
+const opened = { commitment: record.commitment, ownerRoot: payment.slice(-64), amount: "8000001", asset: h(0), leafIndex: "1" };
+
+test("reopen a recipient request from a fresh encrypted store, preserving exact token units and deadline", async () => {
+  const data = new Map(), storage = { get: async k => data.get(k), set: async (k, v) => data.set(k, v) };
+  const unlock = n => sealedIn(storage, storeKey(new Uint8Array(32).fill(n)));
+  await remember(unlock(7), saved);
+  assert.ok(!JSON.stringify([...data]).includes("orchard"));
+  await assert.rejects(tracked(unlock(8)));
+  const [t] = await tracked(unlock(7));
+  await assert.rejects(remember(unlock(7), t), /Already saved/);
+  assert.deepEqual(reopen(t, network, holder, person, receipt, h(11)).plan, bill.plan);
+  assert.equal(t.request.amount, "9007199254740993");
+  const check = (s = t, n = network, who = holder, p = person, r = receipt) => reopen(s, n, who, p, r, h(11));
+  for (const patch of [{ fee: "5001" }, { lamports: "8000002" }, { amount: "9007199254740992" },
+    { route: { ...route, token: h(31, 20) } }, { expiry: "1900000001" }, { nullifier: h(32) }])
+    assert.throws(() => check({ ...t, request: { ...t.request, ...patch } }));
+  for (const patch of [{ proved: false }, { anchor: h(41) }, { instance: h(41) }, { vault: h(41) }, { rpc: "other" }])
+    assert.throws(() => check(t, { ...network, ...patch }));
+  assert.throws(() => check(t, network, "another"));
+  for (const patch of [{ name: "other" }, { payment: h(30, 1584) }, { warning: "shadow" }, { owner: h(29) }])
+    assert.throws(() => check(t, network, holder, { ...person, ...patch }));
+  for (const patch of [{ name: { handle: "other" } }, { batch: "8" }, { header: h(12) }, { path: ["other"] },
+    ...[{ owner: h(41) }, { key: h(44, 50) }, { expiry: "701" }, { sequence: "46" }, { payment: h(99, 1584) },
+      { slots: [{ ...place.slots[0], pool: h(22) }] }].map(p => ({ place: { ...place, ...p } }))])
+    assert.throws(() => check(t, network, holder, person, { ...receipt, ...patch }));
+});
+
+test("a replay, substituted leg, different fee or unrelated same-size credit cannot attest to a landing", () => {
+  checkLanding([{ digest: null, items: [] }, tx], expected, bill);
+  assert.equal(expected.box, hex(bill.plan.account));
+  assert.throws(() => checkLanding([tx, tx], expected, bill));
+  for (const field of ["digest", "salt"]) assert.throws(() => checkLanding([{ ...tx, [field]: h(32) }], expected, bill));
+  for (const [i, patch] of [[0, { nonce: 1n }], [0, { key: h(7) }], [0, { signed: true }], [0, { lamports: -8000001n }],
+    [1, { account: h(32) }], [1, { lamports: -8000001n }], [1, { asset: "1" }], [1, { amount: 1n }], [2, { lamports: 4999n }]]) {
+    const changed = structuredClone(tx);
+    Object.assign(changed.items[i], patch);
+    assert.throws(() => checkLanding([changed], expected, bill));
+  }
+  checkBox(expected, box);
+  for (const patch of [{ nonce: "0" }, { nonce: "2" }, { under: h(99) }, { lamports: "1" }, { commitment: h(33, 50) }])
+    assert.throws(() => checkBox(expected, { ...box, ...patch }));
+});
+
+test("require one unsealed record and the matching recipient opening", async () => {
+  assert.deepEqual(published(of, expected, record), row);
+  for (const patch of [{ records: [] }, { records: [row, row] }, { leaves: [...of.leaves, record.commitment] },
+    ...[{ sealed: "" }, { body: h(55, 40) }, { ciphertext: h(55, 1584) }, { leafIndex: "0" }].map(r => ({ records: [{ ...row, ...r }] }))])
+    assert.throws(() => published({ ...of, ...patch }, expected, record));
+  const verify = found => owned({ scanNotes: async () => found }, payment, saved, expected.scope, "1");
+  await verify([opened]);
+  await assert.rejects(verify([]));
+  for (const patch of [{ leafIndex: "2" }, { ownerRoot: h(1) }, { asset: h(1) }, { amount: "8000000" }, { commitment: h(1) }])
+    await assert.rejects(verify([{ ...opened, ...patch }]));
+});
+
+test("the wallet needs the finalized vault opening at the directory head, even with a matching tape and record", async t => {
+  const header = { instance: network.vault, postState: h(37, 50), inbox: 8n };
+  const tip = { seq: 10, digest: h(11), raw: { header_hex: "00" }, header, steps: [tx] };
+  const personNow = { ...person, receipt: { batch: "10" } };
+  const v = { stateRoot: h(37), consumedSeq: "8" };
+  checkRoot(header, v);
+  assert.throws(() => checkRoot(header, { ...v, consumedSeq: "9" }));
+  const core = { call(r) {
+    if (r.verifyLight) return { digest: tip.digest };
+    if (r.verifyAccount) { assert.equal(r.verifyAccount.account.address, expected.box); return box; }
+    if (r.vaultV3) return v;
+    throw new Error("unexpected call");
+  } };
+  const ledger = { wallet: { core, network: async () => network, pins: async () => ({}) } };
+  const session = { me: () => ({ address: holder }), elsewhere: () => false, ledger: () => ledger, find: async () => personNow,
+    checkReceipt: async () => ({ ...receipt, batch: "10" }), scanNotes: async () => [opened] };
+  const chain = { status: () => ({ settled_by: "proof", batches: 11 }), network: () => network, url: () => network.sequencer, batch: async () => tip,
+    node: () => ({ state: async () => ({ of, batches: "11", commitment: header.postState }),
+      account: async () => ({ escape: { self: "00" }, package_hex: "00" }) }) };
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    assert.equal(new URL(url).origin, network.rpc);
+    const { method, params } = JSON.parse(opts.body);
+    assert.equal(method, "getAccountInfo");
+    assert.deepEqual(params, [base58(network.vault), { encoding: "base64", commitment: "finalized" }]);
+    const value = { lamports: 10000000, owner: base58(network.bridge), data: [Buffer.alloc(424).toString("base64"), "base64"] };
+    return Response.json({ result: { value } });
+  });
+  assert.deepEqual(await checkCredit(session, chain, saved, 10, network.rpc), expected);
+  await assert.rejects(checkCredit(session, chain, saved, 10, "https://wrong.invalid"), /independent/);
+  await assert.rejects(checkCredit(session, { ...chain, status: () => ({ settled_by: "committee" }) }, saved, 10, network.rpc), /proof network/);
+  v.stateRoot = h(50);
+  await assert.rejects(checkCredit(session, chain, saved, 10, network.rpc), /finalized vault/);
+});

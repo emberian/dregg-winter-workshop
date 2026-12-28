@@ -54,7 +54,20 @@ function boxAddress(state: Uint8Array) {
   const commitment = digest("solana-squared.note-box/state/v1", state).slice(0, 32);
   let address = zero;
   for (const block of [vk, zero, commitment, tag]) address = turbo(address, block).slice(0, 32);
-  return address;
+  return { address, vk, commitment };
+}
+
+/** The first LandNote for this box. A second deposit to the same box creates
+ * another note with a new nonce. It cannot be this receipt. */
+export function firstLanding(bill: NoteInvoice, instance: string) {
+  const { address, vk, commitment } = boxAddress(bill.box);
+  const notes = bill.box.slice(0, 32), zero = new Uint8Array(32);
+  const salt = digest("solana-squared.shield/v1", bill.plan.note, le(0n)).slice(0, 32);
+  // step::tx_of(salt, [], [box, notes])
+  const h = (a: Uint8Array, b: Uint8Array) => turbo(a, b).slice(0, 32);
+  const tx = h(h(h(zero, h(salt, zero)), address), notes);
+  const scope = digest("solana-squared.shielded-scope/v1", fixed(instance, 32, "ledger instance"), notes).slice(0, 32);
+  return { box: hex(address), vk: hex(vk), state: hex(commitment), notes: hex(notes), salt: hex(salt), tx: hex(tx), scope: hex(scope) };
 }
 
 type NoteRequest = Omit<InvoiceRequest, "name" | "owner" | "principalPin" | "minRecordSeq">;
@@ -79,7 +92,7 @@ export function noteInvoice(r: NoteRequest, record: DiscoveryRecord, now: bigint
   if (!memo.some(Boolean)) throw new Error("Missing record digest.");
   const box = concat([fixed(route.notes, 32, "notes account"), note, le(r.lamports), le(r.fee), memo]);
   const plan: Plan = { origin, maker: fixed(r.maker, 20, "maker"), wei: r.amount, scope: target,
-    lamports: r.lamports + r.fee, account: boxAddress(box), back: fixed(r.back, 32, "refund address"),
+    lamports: r.lamports + r.fee, account: boxAddress(box).address, back: fixed(r.back, 32, "refund address"),
     expiry: r.expiry, nullifier: fixed(r.nullifier, 32, "nullifier"), note, memo };
   const order = typedDigest(plan, { chainId, address, origin });
   const packed = terms(plan), receipt = invoice(plan);

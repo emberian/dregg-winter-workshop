@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { Show, createSignal } from "solid-js";
-import { address32, hex } from "../../wallet-ext/src/wire";
+import { For, Show, createResource, createSignal, onCleanup } from "solid-js";
+import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import { base58, decimal, sol, units } from "../format";
-import { checkBillingSignature, namedInvoice, type DiscoveryRecord, type NamedCrosschainInvoice } from "../lib/named_invoice";
+import { checkBillingSignature, fillIntent, firstLanding, intentJSON, namedInvoice, type DiscoveryRecord, type InvoiceRequest, type NamedCrosschainInvoice } from "../lib/named_invoice";
+import { checkCredit, owned, remember, reopen, track, tracked, type Tracked } from "../lib/note_box_receipt";
+import type { Person } from "../lib/naming_book";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Sheet, doing } from "../ui";
@@ -21,7 +23,18 @@ export function InvoiceDrawer(p: Props) {
   </>;
 }
 
+type Preview = {
+  bill: NamedCrosschainInvoice; request: InvoiceRequest; record: DiscoveryRecord; person: Person;
+  key: string; sequence: string; owner: string; payment: string; changes: string; packet?: string;
+};
+
 function Builder(p: Props) {
+  const identity = () => !p.session.elsewhere() && p.session.me()?.address &&
+    JSON.stringify([p.session.me()?.address, p.chain.network()?.vault, p.chain.network()?.anchor, p.chain.url()]);
+  const [saved, { refetch }] = createResource(identity, async id => {
+    const rows = await tracked(p.session.ledger().wallet.lists());
+    return { id, rows };
+  });
   const [network, choose] = createSignal<"1" | "8453" | "4663">("8453");
   const [asset, setAsset] = createSignal<"ETH" | "USDC">("ETH"), [token, setToken] = createSignal("");
   const [name, setName] = createSignal(""), [pin, setPin] = createSignal(""), [owner, setOwner] = createSignal("");
@@ -32,10 +45,10 @@ function Builder(p: Props) {
   const [source, setSource] = createSignal<"fresh" | "issued">("fresh");
   const [commitment, setCommitment] = createSignal(""), [ciphertext, setCiphertext] = createSignal(""), [body, setBody] = createSignal("");
   const [nonce, setNonce] = createSignal(""), [sequence, setSequence] = createSignal("");
-  const [result, setResult] = createSignal<{ key: string; bill: NamedCrosschainInvoice; sequence: string; owner: string; payment: string; changes: string }>();
+  const [result, setResult] = createSignal<Preview>();
   const key = () => JSON.stringify([network(), asset(), token(), name(), pin(), owner(), maker(), back(), eth(), net(), fee(), gate(), escrow(),
     genesis(), until(), source(), commitment(), ciphertext(), body(), nonce(), sequence(),
-    p.chain.url(), p.chain.network()?.bridge, p.chain.network()?.vault, p.chain.state()?.of?.account, p.session.me()?.address]);
+    identity(), p.chain.network()?.bridge, p.chain.network()?.vault, p.chain.state()?.of?.account, p.session.me()?.address]);
   const scoped = () => name().trim().toLowerCase().endsWith("/pay");
   const build = doing(async () => {
     const id = key(), previous = result();
@@ -52,6 +65,7 @@ function Builder(p: Props) {
     const who = await p.session.find(name().trim());
     if (!who?.payment || who.warning || who.name !== (mode.kind === "GlobalHandle" ? mode.handle : mode.owner))
       throw new Error("No verified payment endpoint for that name.");
+    if (mode.kind === "ScopedPublic" && who.slot !== "pay") throw new Error("No verified pay slot.");
     if (mode.kind === "ScopedPublic" && owner().trim().toLowerCase() !== who.owner)
       throw new Error("The directory owner differs from the enrolled organization root.");
     if (id !== key() || p.session.elsewhere()) throw new Error("The invoice or network changed.");
@@ -64,17 +78,24 @@ function Builder(p: Props) {
     }
     const minimum = issued || scoped() ? sequence() : who.changes;
     if (mode.kind === "GlobalHandle" && BigInt(who.changes) < BigInt(minimum)) throw new Error("This directory record is older than the invoice requires.");
+    const seed = random();
     const record = issued ? { commitment: commitment().trim(), ciphertext: ciphertext().trim(), body: body().trim() }
-      : (await checker()).call<DiscoveryRecord>({ pay: { address: who.payment, note: { asset: "0", amount: String(lamports) }, random: random() } });
+      : (await checker()).call<DiscoveryRecord>({ pay: { address: who.payment, note: { asset: "0", amount: String(lamports) }, random: seed } });
     if (id !== key() || p.session.elsewhere()) throw new Error("The invoice or network changed. Review the fields again.");
-    const bill = namedInvoice({ name: name().trim(), owner: who.owner, principalPin: pin().trim(), minRecordSeq: BigInt(minimum),
+    const request: InvoiceRequest = { name: name().trim(), owner: who.owner, principalPin: pin().trim(), minRecordSeq: BigInt(minimum),
       route: { chainId: Number(network()) as 1 | 8453 | 4663, ...(asset() === "USDC" && { token: token().trim() }), gate: gate().trim(), escrow: escrow().trim(), program: route.bridge,
         vault: route.vault, notes, genesis: genesis().trim() },
-      amount, lamports, fee: landing, expiry: BigInt(until()), nullifier: issued ? nonce().trim() : random(), maker: maker().trim(), back: address32(back().trim()) },
-      who.payment, record, BigInt(Math.floor(Date.now() / 1000)));
-    setResult({ key: id, bill, sequence: minimum, owner: who.owner, payment: who.payment, changes: who.changes });
+      amount, lamports, fee: landing, expiry: BigInt(until()), nullifier: issued ? nonce().trim() : random(), maker: maker().trim(), back: address32(back().trim()) };
+    const bill = namedInvoice(request, who.payment, record, BigInt(Math.floor(Date.now() / 1000)));
+    const fresh = !issued && mode.kind === "GlobalHandle";
+    setResult({ key: id, bill, request, record, person: who, sequence: minimum, owner: who.owner, payment: who.payment, changes: who.changes,
+      ...(fresh && { packet: intentJSON(fillIntent(bill, who.payment, unhex(seed), record, lamports)) }) });
   });
   return <>
+    <Show when={saved.error}><p role="alert">Saved note requests could not be read in this wallet.</p></Show>
+    <Show when={!saved.error && saved()?.id === identity() && saved()} keyed>{history =>
+      <For each={history.rows}>{row => <Receipt {...p} row={row} />}</For>
+    }</Show>
     <p>Preview a request or check a billing signature. Confirm the recipient’s pin and deployment separately. <a href="#/markets/interchain/bridge">Open the private bridge desk</a></p>
     <div class="form" onInput={build.clear}>
       <Choice name="Origin chain" of={[["8453", "Base 8453"], ["1", "Ethereum 1"], ["4663", "Robinhood 4663"]]} value={network()} set={choose} />
@@ -112,6 +133,9 @@ function Builder(p: Props) {
       <Facts of={[["Directory owner", <Copy text={v().owner} what="owner root" />], ["Minimum record sequence", v().sequence],
         ["Name key", <Copy text={hex(v().bill.nameKey)} what="name key" />]]} />
       <InvoicePreview bill={v().bill} />
+      <Show when={!!v().packet && v()} keyed>{preview =>
+        <Keep {...p} preview={preview} refresh={() => void refetch()} />
+      }</Show>
       <button type="button" onClick={() => setResult(undefined)}>Discard preview and nullifier</button>
     </>}</Show>
   </>;
@@ -131,7 +155,7 @@ function InvoicePreview(p: { bill: NamedCrosschainInvoice }) {
       ["Record digest", <Copy text={hex(p.bill.plan.memo)} what="record digest" />],
       ["Order ID", <Copy text={hex(p.bill.id)} what="order ID" />], ["Nullifier", <Copy text={hex(p.bill.plan.nullifier)} what="order nullifier" />],
       ["Billing digest", <Copy text={hex(p.bill.message)} what="billing digest" />]]} />
-    <p class="fine">Keep the same nullifier for retries. Closing discards this preview. Never fund from a preview alone. The recipient must supply the signed note and its discovery record.</p>
+    <p class="fine">Keep the same nullifier for retries. Closing discards the preview. Saved requests remain in this wallet. Never fund from a preview alone. The recipient must supply the signed note and its discovery record.</p>
     <details><summary>Review OrderEscrow calldata</summary>
       <p class="fine">Chain {p.bill.transaction.chainId}. {p.bill.transaction.value === "0x0"
         ? `Approve exactly ${decimal(p.bill.plan.wei, 6)} USDC for this escrow and send 0 ETH.`
@@ -149,4 +173,71 @@ function InvoicePreview(p: { bill: NamedCrosschainInvoice }) {
       </div>
     </details>
   </>;
+}
+
+function Keep(p: Props & { preview: Preview; refresh: () => void }) {
+  let active = true;
+  onCleanup(() => { active = false; });
+  const save = doing(async () => {
+    const { request, bill, record, person, payment } = p.preview;
+    const ledger = p.session.ledger(), network = await ledger.wallet.network(), holder = p.session.me()?.address;
+    const check = () => {
+      if (!active || !network || !holder || p.session.ledger() !== ledger || p.session.elsewhere() ||
+          holder !== p.session.me()?.address || p.chain.network()?.vault !== network.vault ||
+          request.expiry <= BigInt(Math.floor(Date.now() / 1000))) throw new Error("The invoice expired or the wallet changed.");
+    };
+    check();
+    if (!network || !holder || !person.receipt) throw new Error("Open your wallet and resolve the handle again.");
+    const t = track(network, holder, request, record, bill, person);
+    const b = await p.chain.batch(Number(person.receipt.batch));
+    const receipt = await p.session.checkReceipt(b.raw.header_hex, person.receipt.bytes);
+    reopen(t, network, holder, person, receipt, b.digest);
+    check();
+    await owned(p.session, payment, t, firstLanding(bill, network.instance).scope, "0");
+    await navigator.locks.request("solana2/note-box-receipts", async () => {
+      check();
+      await remember(ledger.wallet.lists(), t);
+    });
+    check();
+    p.refresh();
+    return "Saved in this wallet. Return here with the landing batch to check the credit.";
+  });
+  return <div class="form">
+    <Facts of={[["Payment address digest", <Copy text={hex(p.preview.bill.addressDigest)} what="payment address digest" />],
+      ["Net note", sol(p.preview.bill.lamports)], ["Landing fee", String(p.preview.bill.fee) + " lamports"]]} />
+    <p class="fine">For your own handle, let this wallet open the note and keep the request on this device. No funds move.</p>
+    <Go of={save} name="Save my note request" quiet />
+    <Show when={save.state().is === "done" && p.preview.packet}>{packet =>
+      <details><summary>Private solver request</summary>
+        <p class="fine">Contains the note opening. Share privately with your chosen solver only after checking the billing signature and route separately. This preview sends nothing.</p>
+        <CopyButton text={packet()} name="Copy solver request" />
+      </details>
+    }</Show>
+  </div>;
+}
+
+function Receipt(p: Props & { row: Tracked }) {
+  const t = p.row, r = t.request;
+  const [batch, setBatch] = createSignal(""), [rpc, setRpc] = createSignal("");
+  const check = doing(async () => {
+    const seq = batch(), trusted = rpc().trim();
+    if (!/^(0|[1-9]\d*)$/.test(seq)) throw new Error("Enter the landing batch number.");
+    await checkCredit(p.session, p.chain, t, Number(seq), trusted);
+    if (seq !== batch() || trusted !== rpc().trim()) throw new Error("Batch or RPC changed. Check again.");
+    return "Verified one NoteBox credit of " + r.lamports + " lamports to this wallet. This check does not establish a current balance or any source-chain payment.";
+  });
+  return <details>
+    <summary>{r.name} · {sol(BigInt(r.lamports))} · Check saved note</summary>
+    <Facts of={[["Note commitment", <Copy text={t.record.commitment} what="note commitment" />],
+      ["Directory owner", <Copy text={r.owner} what="directory owner" />], ["Record sequence", r.minRecordSeq],
+      ["Landing fee", r.fee + " lamports"], ["Source request", decimal(BigInt(r.amount), r.route.token ? 6 : 18) + (r.route.token ? " USDC" : " ETH")],
+      ["Source expiry", new Date(Number(r.expiry) * 1000).toISOString()], ["Billing digest", <Copy text={t.message} what="billing digest" />],
+      ["Vault", <Copy text={base58(t.network.vault)} what="vault" />], ["Program", <Copy text={base58(t.network.bridge)} what="vault program" />]]} />
+    <p class="fine">Use an independently trusted RPC. This checks the first landing against the finalized vault. The node learns which box you check.</p>
+    <div class="form" onInput={check.clear}>
+      <Field name="Trusted Solana RPC" value={rpc()} set={setRpc} help="Enter the independently verified RPC of your pinned network." />
+      <Field name="Landing batch" value={batch()} set={setBatch} numeric help="Ask the solver for the batch number." />
+      <Go of={check} name="Check note credit" busy="Checking the wallet and vault…" />
+    </div>
+  </details>;
 }
