@@ -1853,11 +1853,17 @@ impl Sequencer {
                 // Fewer fit a batch than wait, for as long as the queue is long. Each try runs the whole batch, and this is asked at every message: so how many fit is found by halves, once a batch. Whoever
                 // makes the queue long has this node work no more for it than that.
                 Err(e) => {
-                    let (n, _) = first_bad(entries.len(), e, |n| Draft::begin(&mut c.env, &self.head, &entries[..n], &opened).map(drop))?;
+                    let (n, why) = first_bad(entries.len(), e, |n| Draft::begin(&mut c.env, &self.head, &entries[..n], &opened).map(drop))?;
                     entries.truncate(n);
                     // What waits for a proof to be checked may fit when it has been.
                     if !checked::pending() {
                         self.takes_in = Some((self.head.seq, n));
+                        // Not even alone: the queue waits behind it, and `/status` says why.
+                        if n == 0 {
+                            let entry = Some(first);
+                            let since_ms = self.held_back.as_ref().filter(|u| u.entry == entry).map_or(c.now_ms, |u| u.since_ms);
+                            self.held_back = Some(HeldBack { seq: self.head.seq, since_ms, entry, why });
+                        }
                     }
                 }
             }
