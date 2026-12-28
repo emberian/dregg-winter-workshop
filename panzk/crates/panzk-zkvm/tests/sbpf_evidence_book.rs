@@ -510,6 +510,51 @@ fn the_rules_for_accounts() {
     }
 }
 
+/// The typed getter writes 24 bytes, the generic one 17. Put them back to back so
+/// the first record's check must stop before the next call's nonzero header.
+#[test]
+fn both_rent_calls_share_one_tape() {
+    use sbpf_zk_exec::{SYSVAR_RENT_ID, syscall_number::{GET_RENT_SYSVAR, GET_SYSVAR}};
+
+    let v = SbpfVersion::V0;
+    let mut code = vec![insn::mov64_reg(1, 10), insn::add64_imm(1, -24), insn::syscall(GET_RENT_SYSVAR)];
+    // Write the sysvar id below the result buffer, then ask for the whole Rent account.
+    for (i, word) in SYSVAR_RENT_ID.chunks_exact(8).enumerate() {
+        code.extend(insn::lddw(5, u64::from_le_bytes(word.try_into().unwrap())));
+        code.push(insn::stxdw(v, 10, 5, -64 + 8 * i as i16));
+    }
+    code.extend([
+        insn::mov64_reg(1, 10), insn::add64_imm(1, -64),
+        insn::mov64_reg(2, 10), insn::add64_imm(2, -24),
+        insn::mov64_imm(3, 0), insn::mov64_imm(4, 17),
+        insn::syscall(GET_SYSVAR), insn::exit(),
+    ]);
+    let mut chain = chain();
+    chain.programs.deployed.push((MOVER, Program::new(v, code, 0, vec![])));
+    let payer = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+    let ix = Instruction { program: MOVER, accounts: vec![(payer, true, false)], data: vec![] };
+    let msg = evidence::message(&chain, 9, &payer, &[ix]);
+    let run = PostedRun::reexecute(&chain, &msg, &[image(payer, [0; 32], vec![])], &Aside::default()).unwrap();
+    let claim = run.claim(5);
+    let exec = execute(&chain, &[run], &[claim]);
+    assert!(SemTileCounts::of(&exec).fits(&room()));
+
+    // Read the actual sparse call tape from the run's advice, in two-word cells.
+    let heap = exec.arena_words;
+    let base = 2 * heap[2 * heap[1] as usize] as usize;
+    let tape = base + 2 * heap[base + 44] as usize;
+    assert_eq!(heap[base + 45], 8 + 11 + 1);
+    assert_eq!((heap[tape], heap[tape + 16]), (u64::from(GET_RENT_SYSVAR), u64::from(GET_SYSVAR)));
+    let inst = sbpf_evidence_book::opening(&chain).unwrap().instance();
+    assert!(accepted(inst, heap.clone()).is_some());
+    // Either charge, either returned rate, the typed padding, or the next call's sysvar id.
+    for offset in [2, 10, 12, 16 + 2, 16 + 10, 16 + 16] {
+        let mut other = heap.clone();
+        other[tape + offset] ^= if offset == 12 { 1 << 8 } else { 1 };
+        assert!(accepted(inst, other).is_none(), "changed rent tape word {offset}");
+    }
+}
+
 /// Instructions of the deployed token program, two of which ask for the rent, and what a run of each takes. The ledger's own rules say what they leave.
 #[test]
 fn the_token_program_instructions() {

@@ -758,8 +758,8 @@ def asks : SemM Wire := do
   let done ← p === stop
   let more ← notW done
   let c ← cellsM p 11
-  let get ← (← andW (idx c 0) (← k 0xffffffff)) === (← k 0x13c1b505)
-  let typed ← (← andW (idx c 0) (← k 0xffffffff)) === (← k 0xbf7188f6)
+  let get ← (idx c 0) === (← k 0x13c1b505)
+  let typed ← (idx c 0) === (← k 0xbf7188f6)
   impliesM done (← isZeroW (← idx c 0 ||w idx c 1))
   impliesM more (← get ||w typed)
   let rate ← k 0xa0f
@@ -768,7 +768,8 @@ def asks : SemM Wire := do
   let _ ← withGuard typed (do
     requireEqW (idx c 2) (← k 124)
     requireEqW (← andW (idx c 3) (← k 7)) z
-    sameL (c.drop 8) [idx c 3, ← constW 0x8000000000000018#64, rate, threshold, burn, z, z, z]
+    -- The typed record ends at cell 8. The remaining three cells may begin the next call.
+    sameL ((c.drop 8).take 8) [idx c 3, ← constW 0x8000000000000018#64, rate, threshold, burn, z, z, z]
     pure z)
   let _ ← withGuard get (do
     requireEqW (idx c 2) (← k 110)
