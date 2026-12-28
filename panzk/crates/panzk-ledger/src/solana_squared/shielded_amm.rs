@@ -1619,8 +1619,8 @@ impl FlowBatch {
         self.orders.iter().zip(&self.paid.notes).map(|(o, [m, g])| [o.spend.made[0], *m, *g]).collect()
     }
 
-    /// Check that every order is one of this account, every kept order is paid, and waiting escrows are distinct.
-    pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile, opening: Option<&OpenedFlow>) -> Result<(), String> {
+    // Both proof formats use the same escrow, order and authenticated clearing checks.
+    fn check_layout(&self, key: &ShieldedKey, scope: &Hash, opening: Option<&OpenedFlow>) -> Result<(), String> {
         let n = self.orders.len();
         let on_l1 = key.on_l1();
         let chunk = flow_run(key);
@@ -1643,6 +1643,14 @@ impl FlowBatch {
             let o = opening.ok_or("no authenticated opening for flow fees")?;
             o.check(key, scope, self)?;
         }
+        Ok(())
+    }
+
+    /// Check that every order is one of this account, every kept order is paid, and waiting escrows are distinct.
+    pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile, opening: Option<&OpenedFlow>) -> Result<(), String> {
+        self.check_layout(key, scope, opening)?;
+        let on_l1 = key.on_l1();
+        let chunk = flow_run(key);
         let venue = flow_venue(key);
         for ((run, spends), ([into, out], proof, due)) in self.settled().chunks(chunk).zip(self.orders.chunks(chunk)).zip(&self.paid.runs) {
             let t = Terms { venue, money: note_asset(NATIVE), goods: note_asset(key.asset), clear: self.paid.clear, into: *into, out: *out };
@@ -3077,6 +3085,38 @@ impl Shielded {
         self.made(Op::Flow(Box::new(f)), m, slot)
     }
 
+    /// The private inputs of the waiting leg. Verifies the actual machine spends, checks
+    /// the opened batch in admission order, and stages the ledger replay on a copy.
+    /// The digest is `Pool5FlowClear.spendProg` folded from zero. The opening and the
+    /// venue payment are still inputs here. This produces no custody authorization.
+    pub fn prepare_waiting(&self, f: FlowBatch, slot: u64, seq: u64, opened: &OpenedFlow) -> Result<(Made, Root), String> {
+        if self.key.on_l1() || self.key.is_masp() || opened.seq() != seq || !f.orders.is_empty()
+            || !(2..=48).contains(&f.waiting.len())
+            || opened.notes() != f.paid.waiting_escrows.as_slice()
+        {
+            return Err("not the ordered waiting spends of this batch".into());
+        }
+        let scope = self.scope();
+        f.check_layout(&self.key, &scope, Some(opened))?;
+        let venue = flow_venue(&self.key);
+        let mut digest = [0; 4];
+        for o in &f.waiting {
+            if slot > o.until || !self.view.anchors.contains(&o.spend.anchor) {
+                return Err("an expired order or stale anchor".into());
+            }
+            let binding = flow_order_binding_of(&scope, &venue, o.until, &o.ciphertext);
+            o.spend.check_machine(&scope, (&[0; 32], 0), &binding)?;
+            for field in [&o.spend.made[0], &o.ciphertext, &o.spend.made[2]] {
+                digest = super::step::h(digest, words(field));
+            }
+        }
+        let made = self.flowed(f, slot, Some(opened))?;
+        if made.after.pending().len() >= 1usize << super::shielded_note::PENDING_DEPTH {
+            return Err("no spare slot in the packed waiting frontier".into());
+        }
+        Ok((made, digest))
+    }
+
     /// Settle one pending cleared keeperless flow escrow by its owner's `FlowSelfSettle` proof, at `slot`.
     pub fn self_settled(&self, s: FlowSelfSettle, slot: u64) -> Result<Made, String> {
         self.made(Op::FlowSelfSettle(Box::new(s)), [0, 0], slot)
@@ -4057,6 +4097,45 @@ mod tests {
         set_buy0(&mut opened, u64::MAX);
         assert!(opened.fee(&s.key).is_err());
         set_buy0(&mut opened, 2);
+        // Same real inputs and fee notes, now with machine proofs, and both orders
+        // waiting. The synthetic opened sum above is a fixture, not a custody proof.
+        let mut waiting = batch.orders.clone();
+        for (o, (owned, outputs, seed)) in waiting.iter_mut().zip([(&cat, cat_made, 2u8), (&dan, dan_made, 3u8)]) {
+            let binding = flow_order_binding_of(&s.scope(), &venue, o.until, &o.ciphertext);
+            let at = s.find(&owned.note.commitment()).unwrap();
+            let proof = Spending::new(s.scope(), binding, owned, at, &s.archival.as_ref().unwrap().tree, outputs, 0)
+                .unwrap().prove_machine([seed; 32]).unwrap();
+            assert_eq!(proof.nullifiers, o.spend.nullifiers);
+            o.spend = proof;
+        }
+        let paid = FlowPaid::waiting_opened(clear, &opened, None, opened.notes().to_vec()).unwrap();
+        let deferred = FlowBatch { orders: vec![], waiting, paid };
+        let (staged, digest) = s.prepare_waiting(deferred.clone(), 3, 3, &opened).unwrap();
+        assert_eq!(digest, super::super::step::chain(&deferred.waiting.iter().flat_map(|o|
+            [words(&o.spend.made[0]), words(&o.ciphertext), words(&o.spend.made[2])]).collect::<Vec<_>>()));
+        assert_eq!(staged.moved, [-10_000, 0]);
+        assert_eq!(staged.after.notes(), s.notes() + 2);
+        assert_eq!(staged.after.pending().len(), 2);
+        assert_replay(&s, &staged, 3);
+        for o in &deferred.waiting {
+            let [escrow, change, charge] = o.spend.made;
+            assert_eq!(staged.after.view().pending_shown(&escrow).unwrap().0, clear);
+            assert!(staged.after.find(&change).is_some());
+            assert!(staged.after.find(&escrow).is_none() && staged.after.find(&charge).is_none());
+        }
+        assert!(s.prepare_waiting(deferred.clone(), 3, 4, &opened).is_err());
+        assert!(s.prepare_waiting(deferred.clone(), 21, 3, &opened).is_err());
+        let mut changed = deferred.clone();
+        changed.waiting.swap(0, 1);
+        changed.paid.waiting_escrows.swap(0, 1);
+        assert!(s.prepare_waiting(changed, 3, 3, &opened).is_err());
+        let mut changed = deferred.clone();
+        changed.waiting[0].spend = batch.orders[0].spend.clone();
+        assert!(s.prepare_waiting(changed, 3, 3, &opened).err().unwrap().contains("recursive spend"));
+        let mut changed = deferred.clone();
+        changed.waiting[0].spend.made[2][0] ^= 1;
+        assert!(s.prepare_waiting(changed, 3, 3, &opened).is_err());
+        assert!(staged.after.prepare_waiting(deferred, 3, 3, &opened).is_err());
         let made = s.flowed(batch, 3, Some(&opened)).unwrap();
         let book = Book::default();
         book.flow.replace(Some(Arc::new(opened)));
