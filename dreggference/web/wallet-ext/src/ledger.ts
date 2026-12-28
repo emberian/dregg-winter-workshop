@@ -3034,7 +3034,10 @@ export class Ledger {
         // The node's sequence label alone cannot date a directory snapshot.
         const found = await this.#names.find(name, this.wallet.core, node, n);
         const r = found?.receipt;
-        if (!found || !r || !this.#names.check || BigInt(r.batch) < BigInt(seq ?? p.from)) continue;
+        // A genuine receipt from the payment batch can predate a transfer.
+        // The directory may have advanced since state(), never gone back.
+        if (!found || !r || !this.#names.check || BigInt(r.batch) < BigInt(head.seq) ||
+            (seq && BigInt(r.batch) < BigInt(seq)) || BigInt(r.batch) + 1n < cursor) continue;
         const batch = await node.batch(BigInt(r.batch));
         const checked = await this.#names.check(batch.header_hex, r.bytes);
         const at = r.batch === head.seq ? head : this.#batchHeader(n, batch);

@@ -1853,7 +1853,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   const { wallet, store } = played(net);
   const tx = "cc".repeat(32), key = "42".repeat(50), digest = n => n.toString(16).padStart(64, "0");
   const place = { key, mode: 2, owner: ownerPin, account: HERE, solana: ME, sequence: "1", expiry: "1009" };
-  let mismatch = {}, override = {}, readFailure = false, truncated = false, checked = 0, blind = 0, atSubmit;
+  let mismatch = {}, override = {}, readFailure = false, truncated = false, checked = 0, blind = 0, atSubmit, replay;
   let wire = {}, pins = {};
   const leg = (who, amount, nonce, signed) => {
     const data = Buffer.alloc(36 * 8);
@@ -1942,7 +1942,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
       query = name;
       if (++reads === 1 || !foundResult) return null;
       if (readFailure) { readFailure = false; throw new Error("snapshot refreshing"); }
-      return { ...foundResult, name, receipt: { batch: String(net.batches - 1), bytes: Uint8Array.of(1) } };
+      return { ...foundResult, name, receipt: { batch: String(replay ?? net.batches - 1), bytes: Uint8Array.of(1) } };
     },
     async check(header) {
       const seq = parseInt(header, 16);
@@ -2037,6 +2037,24 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   assert.match(stolen.detail, /another owner/);
   assert.ok(!remembered().includes("stolen"));
   assert.equal(offered.length, 0);
+  foundResult = alice;
+  // The lease ran in the first batch. Its genuine opening is stale after a transfer.
+  replay = net.batches;
+  submitError = () => { net.batches += 2; throw new TypeError("connection closed"); };
+  const stale = await take("transfer");
+  assert.deepEqual([stale.status, stale.seq, stale.moved], ["unconfirmed", String(replay), "-1000000"]);
+  assert.ok(!remembered().includes("transfer"));
+  replay = undefined;
+  submitError = null;
+  foundResult = { ...alice, owner: "99".repeat(32) };
+  const counts = [submitted.length, blind, updateCalls.length];
+  const changed = await ledger.checkName(stale.id);
+  assert.equal(changed.status, "unconfirmed");
+  assert.match(changed.detail, /another owner/);
+  assert.equal(changed.seq, stale.seq);
+  assert.deepEqual([submitted.length, blind, updateCalls.length], counts);
+  assert.ok(!remembered().includes("transfer"));
+  await assert.rejects(ledger.nameInbox(stale.id), /Check the registration/);
   foundResult = alice;
   for (wire of [{ tx: ME }, { nonce: 3n }, { treasury: PAID }, { key: ME }, { until: 99n }]) {
     const name = "other" + net.batches, other = await take(name);

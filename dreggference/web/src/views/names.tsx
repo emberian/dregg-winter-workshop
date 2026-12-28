@@ -192,7 +192,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       if (!q) throw new Error("No verified registration terms are available.");
       const { name: handle, origin } = namedV2(raw,{mode:kind});
       const evaluation = { automatic: true as const, committee: q.committee, ...(origin ? { origin } : {}) };
-      setProgress("Checking private evaluations…");
+      setProgress(kind === "global_handle" ? "Registering and checking the lease…" : "Checking private evaluations…");
       if (kind === "web_attested") {
         if (!origin || !q.web) throw new Error("This network cannot verify that profile.");
         return await session.act(x => x.takeName(handle, {
