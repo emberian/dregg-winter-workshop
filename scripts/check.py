@@ -2337,6 +2337,7 @@ def trial():
         return p
     d, once = "dsig-v2/crates/dsig-field/src/", f"\n// {time.time()}\n".encode()      # new files each time, or the last trial's answer comes
     test = {"do": "test", "crate": ["-p", "dsig-field"], "target": ["--lib"]}
+    then = test_inputs()
     ps = [ask_it("trial-wait", do="run", cmd="echo trial-$((40+2))"),
           ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test), ask_it("trial-b", [(d + "merkle.rs", once)], filters=["merkle"], **test),
           ask_it("trial-c", [(d + "dcbor.rs", once + b"pub fn no() -> u8 { \"x\" }\n")], filters=["dcbor"], **test),
@@ -2349,8 +2350,12 @@ def trial():
     with cf.ThreadPoolExecutor(len(ps)) as ex:
         outs = [o.decode() for o in ex.map(lambda p: p.stdout.read(), ps)]
     rcs = [p.wait() for p in ps]
-    p = ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test)      # a repeat has the answer it had
-    outs.append(p.stdout.read().decode())
+    for _ in range(4):                                        # a repeat has the answer it had, unless a new snapshot came in between: then it is asked once more
+        p = ask_it("trial-a", [(d + "duplex.rs", once)], filters=["duplex"], **test)
+        out, was, then = p.stdout.read().decode(), then, test_inputs()
+        if "asked exactly this" in out or then == was:
+            break
+    outs.append(out)
     ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
         and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2 \
         and rcs[4] != 0 and "no-test-matched" in outs[4] and "asked exactly this" in outs[5] and "of your tests passed" in outs[5] and p.wait() == 0
