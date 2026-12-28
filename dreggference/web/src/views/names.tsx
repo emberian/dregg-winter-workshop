@@ -91,8 +91,26 @@ export function YourName(p: { chain: Chain; session: Session }) {
     if (name && !names().includes(name)) edit(undefined);
   });
   const [direct, setDirect] = createSignal<string>();
+  type Wait = {
+    id: string; tx: string; after: bigint; owner: string;
+    ledger: ReturnType<Session["ledger"]>; network: ReturnType<Chain["network"]>; node: string;
+  };
+  const [waiting, waitForBatch] = createSignal<Wait>();
+  function watch(e: Entry, original: boolean) {
+    const network = p.chain.network(), node = session.view()?.network.node, owner = session.me()?.address;
+    const lease = e.lease, head = p.chain.light();
+    if (!active || !network || !node || !owner || !lease || e.seq || e.status !== "unconfirmed" || lease.occupied) return;
+    // Requests made from history wait for a new head. For our just-approved
+    // lease the first eligible batch can already be here by the time the
+    // wallet's response (or loss of response) reaches this form.
+    const from = BigInt(lease.cursor ?? lease.from) - 1n;
+    const seen = head && !("error" in head) ? BigInt(head.seq) : -1n;
+    waitForBatch({ id: e.id, tx: lease.tx, ledger: session.ledger(), owner, network, node,
+      after: original || seen < from ? from : seen });
+  }
   const check = doing(async () => {
     const id = direct(), l = session.ledger();
+    waitForBatch(undefined);
     if (!id) return;
     const entry = await session.actEntry(x => x.checkName(id), true);
     if (!active || session.ledger() !== l) return;
@@ -189,6 +207,8 @@ export function YourName(p: { chain: Chain; session: Session }) {
     };
     const offerInbox = (upload: Upload) => { current(); setAlternative({ upload, vault: net.vault }); };
     setAlternative(undefined);
+    waitForBatch(undefined);
+    check.clear();
     try {
       if (kind === "scoped_public") return await session.act(x => x.takeName(raw, { mode: kind, offerInbox }));
       if (kind === "scoped_secret") {
@@ -222,9 +242,28 @@ export function YourName(p: { chain: Chain; session: Session }) {
       setLatest(entry);
       setName("");
       if (entry.status === "done") return entry.detail;
+      watch(entry, true);
     } finally { resume = undefined; setChallenge(""); setProgress(""); }
   });
   const busy = () => run.state().is === "busy" || inbox.state().is === "busy" || check.state().is === "busy";
+  // Exactly one read of the signed registration. Neither registration,
+  // approval nor inbox submission is reachable through this effect.
+  createEffect(() => {
+    const w = waiting();
+    if (!w) return;
+    const entry = pending().find(e => e.id === w.id);
+    if (!active || !entry?.lease || entry.lease.tx !== w.tx || entry.seq || entry.lease.occupied ||
+        session.me()?.address !== w.owner || session.view()?.network.node !== w.node ||
+        p.chain.network() !== w.network || session.elsewhere() || session.ledger() !== w.ledger) {
+      waitForBatch(undefined);
+      return;
+    }
+    const head = p.chain.light();
+    if (busy() || !head || "error" in head || BigInt(head.seq) <= w.after || p.chain.link().is !== "up") return;
+    waitForBatch(undefined);
+    setDirect(w.id);
+    void check.start();
+  });
   const alreadyPending = () => bare() && pending().some(e => e.name === name().trim().replace(/^@/, "").toLowerCase());
   const payment = (name: string) => session.view()?.activity.find(e => e.name === name && e.lease && e.status === "done" && e.seq && e.moved);
   return <><Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
@@ -244,9 +283,17 @@ export function YourName(p: { chain: Chain; session: Session }) {
       <button type="button" disabled={busy()} onClick={() => { setDirect(e.id); void check.start(); }}>
         {check.state().is === "busy" && direct() === e.id ? "Checking…" : "Check registration for @" + e.name}
       </button>
+      <Show when={waiting()?.id === e.id} fallback={
+        <Show when={!waiting() && !e.seq && !e.lease?.occupied}>
+          <button type="button" disabled={busy()} onClick={() => { check.clear(); watch(e, false); }}>Check @{e.name} at the next batch</button>
+        </Show>
+      }>
+        <p role="status">Waiting for a checked batch to look up @{e.name} once. You can leave this page to stop waiting.</p>
+        <button type="button" onClick={() => waitForBatch(undefined)}>Stop waiting</button>
+      </Show>
       <Show when={!e.seq && !e.lease?.occupied && !saved().some(x => x.directId === e.id)}>
         <p class="fine">You can send the original signed registration through Solana’s inbox. The lease can run only once. Solana charges separate fees and refundable rent.</p>
-        <button type="button" disabled={busy()} onClick={() => { setDirect(e.id); setResuming(undefined); void inbox.start(); }}>Use the Solana inbox for @{e.name}</button>
+        <button type="button" disabled={busy()} onClick={() => { waitForBatch(undefined); setDirect(e.id); setResuming(undefined); void inbox.start(); }}>Use the Solana inbox for @{e.name}</button>
       </Show>
     </div>}</For>
     <Outcome of={check} />
@@ -259,7 +306,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
         <Match when={bare() && ready()}>
           <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots{BigInt(quote()!.graceSlots) > 0n ? ` (plus ${count(BigInt(quote()!.graceSlots))} grace slots to renew)` : ""}. Paid directly from your Solana² account balance.</p>
           <p class="fine">Paying this global handle lease from your public Solana² account permanently links that public account to {name().trim() ? label() : "@name"} in the batch.</p>
-          <p class="fine">Registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If the reply is lost, the wallet checks the signed payment and the directory. You can check again here without paying again.</p>
+          <p class="fine">Registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If the reply is lost, the wallet checks the signed payment and the directory. If payment is still pending, this page checks once more when a new batch arrives. You can stop waiting or check again without paying again.</p>
         </Match>
         <Match when={mode() === "scoped_public"}><p>This path belongs to your wallet’s public key. Share the full owner path after registration. No global lease fee.</p></Match>
         <Match when={mode() === "scoped_secret"}><p>Your wallet saves a private link. Anyone with the link can read the record. No global lease fee.</p></Match>

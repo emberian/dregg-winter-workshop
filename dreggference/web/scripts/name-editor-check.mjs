@@ -66,7 +66,7 @@ test("name management reads only on demand, checks again before signing and refr
       return done;
     } };
     const session = {
-      me: () => me, view, ledger: () => ledger, wallets: () => [],
+      me: () => me, view, ledger: () => ledger, wallets: () => [], elsewhere: () => false,
       actEntry: run => run(ledger), act: run => run(ledger),
       async resolve(target) {
         const text = typeof target === "string" ? target : "@" + target.registered;
@@ -128,7 +128,67 @@ test("name management reads only on demand, checks again before signing and refr
     update({ ...view(), names: [] }); await tick();
     update({ ...view(), names: ["alice"] }); await tick();
     check("a removed selection stays closed when the wallet list returns", reads.length === before && button("Manage @alice") && !button("Remove"));
+    // The ordinary first check finished just before a certified batch arrived.
+    const [tip, setTip] = createSignal({ seq: "8" });
+    chain.light = tip;
+    chain.link = () => ({ is: "up" });
+    const pending = { id: "p", name: "post", status: "unconfirmed", detail: "Pending",
+      lease: { from: "9", tx: "aa".repeat(32) } };
+    const starts = [], checked = [];
+    let complete = false;
+    ledger.takeName = async name => {
+      starts.push(name);
+      update({ ...view(), activity: [pending] });
+      return pending;
+    };
+    ledger.checkName = async id => {
+      checked.push([id, tip().seq]);
+      if (!complete) return pending;
+      const done = { ...pending, seq: "15", moved: "-1000000", status: "done", detail: "Registered @post." };
+      update({ ...view(), activity: [done], names: [...view().names, "post"] });
+      return done;
+    };
+    input.value = "post"; input.dispatchEvent(new Event("input", { bubbles: true }));
+    await click("Register @post");
+    check("pending approval arms one read, without another signature", button("Stop waiting") && !checked.length && starts.join() === "post");
+    setTip({ seq: "8" }); await tick();
+    setTip({ error: "unchecked" }); await tick();
+    check("same and unverified batches cannot start a read", !checked.length && button("Stop waiting"));
+    setTip({ seq: "9" }); await tick();
+    setTip({ seq: "10" }); await tick();
+    check("first eligible checked batch triggers just one read", checked.length === 1 && checked[0].join() === "p,9" && !button("Stop waiting"));
+    const later = "Check @post at the next batch";
+    await click(later);
+    await click("Stop waiting");
+    setTip({ seq: "11" }); await tick();
+    check("cancelled watch stays stopped", checked.length === 1);
+    await click(later);
+    update({ ...view(), network: { node: "another-route" } }); await tick();
+    setTip({ seq: "12" }); await tick();
+    check("a route switch drops the queued read", checked.length === 1 && !button("Stop waiting"));
+    await click(later);
+    ledger = { ...ledger };
+    setTip({ seq: "13" }); await tick();
+    check("a wallet switch drops the queued read", checked.length === 1 && !button("Stop waiting"));
+    await click(later);
+    await click("Check registration for @post");
+    setTip({ seq: "14" }); await tick();
+    check("manual check consumes a queued read", checked.length === 2 && checked[1].join() === "p,13");
+    await click(later);
+    complete = true;
+    setTip({ seq: "15" }); await tick();
+    check("original payment recovers once and appears as a managed name", checked.length === 3 && checked[2].join() === "p,15" &&
+      root.innerText.includes("Lease payment of 0.001 SOL in batch 15.") && button("Manage @post") && starts.join() === "post");
+    update({ ...view(), activity: [{ ...pending, id: "earlier", name: "prior" }] }); await tick();
+    setTip({ seq: "16" }); await tick();
+    check("history does not arm an automatic read", checked.length === 3);
+    await click("Check @prior at the next batch");
+    update({ ...view(), activity: [{ ...pending, id: "earlier", name: "prior", lease: { ...pending.lease, tx: "bc".repeat(32) } }] }); await tick();
+    check("another payment in the same journal row cancels the read", !button("Stop waiting") && checked.length === 3);
+    await click("Check @prior at the next batch");
     dispose();
+    setTip({ seq: "17" }); await tick();
+    check("leaving the page cancels a pending read", checked.length === 3 && starts.length === 1);
     return passed;
   });
   if (errors.length) throw errors[0];

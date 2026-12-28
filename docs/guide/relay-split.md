@@ -56,6 +56,8 @@ The split must still run an episode. You can use the page or run [the keeper com
 
 On a proof network with the directory enabled, a name owner can open **Apps → Names**, manage the name, paste a simple reflex agent’s address and choose **Name the agent**. Give the sender the public path, for example `@team/help/agent`.
 
+If a paid name is still pending, leave the registration page open. It checks the original payment once more when the next eligible batch arrives. **Stop waiting** cancels that check. If you return later, choose **Check registration** for an immediate read or **Check @name at the next batch** to wait for new evidence. Neither option signs another payment.
+
 1. Open **Apps → Write to an agent by name**. Enter the path or just the handle for a top-level agent. Choose **Check agent**. Anyone can inspect the address, program, fee and rules.
 2. Check the address with the owner. The page checks the directory receipt and the agent account against certified batches. These can be different batches. Only paths granting all agent operations support mail here.
 3. Open your wallet on the same network. Enter a tag, a request in SOL and any public message. Choose **Review letter**. The request is part of the message. You pay the displayed fee even when no rule pays you.
