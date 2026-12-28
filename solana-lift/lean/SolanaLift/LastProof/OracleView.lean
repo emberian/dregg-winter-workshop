@@ -32,6 +32,8 @@ open Opening (Msg Coin Phase)
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
 
+attribute [local irreducible] runV mainSteps circuitName
+
 /-- Opening assumptions at this verifier's transcript. The oracle words and
 tree-collision event are fixed to the run (`OpeningRun.oracle` and
 `OpeningRun.collisionAt`), and `View.agrees` is proved as a theorem. -/
@@ -41,7 +43,7 @@ structure View (p : Plan) (cap : ByteArray) (I : Bytes) where
   plan : OpeningRun.ClosingFrame.Listed p
   bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k
   aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0
-  loaded : OpeningRun.Installed cap I
+  loaded : Installed cap I
   ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok
   sound : Opening.OpeningSound p alphabet roots ms (OpeningRun.collisionAt p cap I)
 
@@ -101,6 +103,15 @@ theorem View.opened (v : View p cap I) (hp : Front.Layout p)
       (Front.fits p hp (circuitName p cap) I hc) T).mpr eq.symm
   · exact .inr (.inr ⟨clear, bad⟩)
 
+/-- When the opening view did not fail (`¬ v.Broke`), soundness directly yields a close table
+satisfying `Opening.Close` and `Front.Opened`. -/
+theorem View.close_of_not_broke (v : View p cap I) (hp : Front.Layout p)
+    (hc : ∀ D R, p.cols = some (D, R) → D + 64 ≤ 2 ^ p.k ∧ R + 64 ≤ 2 ^ p.k)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (ok : ¬ v.Broke) :
+    ∃ T, Opening.Close p roots (v.ms 0) (v.words 0) T ∧ Front.Opened p (circuitName p cap) I T :=
+  (v.opened hp hc hf).resolve_right ok
+
 /-- A view whose trees collide has failed, whatever its coins. -/
 theorem View.Broke.of_collision {v : View p cap I} (h : v.collision) : v.Broke := .inl h
 
@@ -111,7 +122,7 @@ theorem View.Hit.clear {v : View p cap I} (h : v.Hit) : ¬ v.collision := h.1
 /-! ## Negative control: arbitrary oracle words cannot replace `OpeningRun.oracle` -/
 
 private theorem prefix_ok (p : Plan) (I : Bytes) (W : Words) (ps : List Phase)
-    (d : Block) (s : Opening.VSt Ext) :
+    (d : OpeningRun.Block) (s : Opening.VSt Ext) :
     (OpeningRun.play p I W ps d s).ok = true → s.ok = true := by
   induction ps generalizing d s with
   | nil => exact id
@@ -128,7 +139,7 @@ private theorem prefix_ok (p : Plan) (I : Bytes) (W : Words) (ps : List Phase)
         grind
     | _ => exact one
 
-private theorem query_row (p : Plan) (I : Bytes) (W : Words) (d : Block) (s : Opening.VSt Ext)
+private theorem query_row (p : Plan) (I : Bytes) (W : Words) (d : OpeningRun.Block) (s : Opening.VSt Ext)
     (more : 1 < p.rounds.length) (asked : 0 < p.rounds[0]!.t)
     (ok : (OpeningRun.play p I W [.query 0] d s).ok = true) :
     ∃ x, x < 2 ^ p.rounds[0]!.D ∧ (s.word x).length = 2 ^ p.rounds[0]!.k := by
@@ -191,6 +202,7 @@ end SolanaLift.LastProof
   SolanaLift.LastProof.OracleView.View.agrees
   SolanaLift.LastProof.OracleView.View.bounded
   SolanaLift.LastProof.OracleView.View.opened
+  SolanaLift.LastProof.OracleView.View.close_of_not_broke
   SolanaLift.LastProof.OracleView.View.Broke.of_collision
   SolanaLift.LastProof.OracleView.View.Hit.clear
   SolanaLift.LastProof.OracleView.first_row
