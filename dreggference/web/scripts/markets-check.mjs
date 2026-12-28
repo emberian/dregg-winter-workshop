@@ -8,6 +8,7 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
+import { marketReceipt, signedAction } from "./settled-action.mjs";
 import { nextReads } from "./market-responses.mjs";
 import { doneAgain, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
@@ -131,27 +132,31 @@ const VISITS = {
     await form.getByLabel("Claims to buy").selectOption("2");
     await form.getByLabel("Lots to bid").fill("1");
     await form.getByLabel("SOL per lot").fill("0.01");
+    const from = BigInt((await ask("/state")).batches);
     const posted = page.waitForResponse(r => r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "venue_order");
     await form.getByRole("button", { name: "Place public bid", exact: true }).click();
     const response = await posted, sent = response.request().postDataJSON(), { ok, error } = await response.json();
     assert.equal(ok?.address, h.address, JSON.stringify(error));
     assert.equal(ok.proofMode, "l1_proof");
-    assert.ok(sent.signature_hex);
+    const bid = signedAction(response);
+    assert.match(ok.tx, /^[0-9a-f]{64}$/);
     assert.equal(sent.order.address, h.address);
     assert.deepEqual(sent.order.action, { do: "bid", mask: 2, lots: 1, limit: 10_000_000 });
     const q = await until("new cash deposit in the public hall", async () => {
       const v = (await ask("/markets")).bearerPartitions.find(v => v.hall?.address === h.address);
       return v?.hall?.orders.length === h.orders.length + 1 && v.hall.orders.at(-1);
     });
+    assert.equal(q.owner, bid.owner);
     assert.deepEqual([q.mask, q.sell, q.lots, q.limit, q.cash, q.units], [2, false, "1", "10000000", "10000000", ["0", "0"]]);
     const batches = (await ask("/state")).batches;
     await waitForSettlement(NODE, batches);
     await panel("Your account").getByText(sol(initial - 10_005_000n), { exact: true }).waitFor();
+    step(JSON.stringify(await marketReceipt(ask, from, bid, h.address, 10_000_000n, ok.tx)));
     await shot("public-hall-bid");
     step("public bid for the second claim settled through batch " + (BigInt(batches) - 1n) + " in " + h.address);
  },
 
- async claims({ page, panel, step, shot }) {
+ async claims({ page, panel, step, shot, initial }) {
     const m = await ask("/markets"), claim = m.claims.find(c => c.dealer?.proofMode === "l1_proof");
     assert.ok(claim, "no dealer with a registered proof");
     const before = claim.dealer, key = before.address;
@@ -159,14 +164,21 @@ const VISITS = {
     await page.goto(SITE + "/#/markets/claims/" + base58(claim.of.address));
     await page.getByRole("button", { name: "Dealer", exact: true }).click();
     const form = panel("Scoring dealer");
+    let previous, balance = initial;
     for (const [i, buy] of [true, false].entries()) {
       await form.getByText(buy ? "Buy from dealer" : "Sell to dealer", { exact: true }).click();
       await form.getByLabel("Claim units").fill("100000");
+      const from = BigInt((await ask("/state")).batches);
       const receipt = page.waitForResponse(r => r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "dealer_fill", { timeout: 300_000 });
       await form.getByRole("button", { name: buy ? "Buy from the dealer" : "Sell to the dealer", exact: true }).click();
       const response = await receipt, sent = response.request().postDataJSON(), body = await response.json();
       assert.equal(sent.signer_pubkey_hex, "");
-      assert.ok(sent.signature_hex);
+      const payment = signedAction(response);
+      if (previous) {
+        assert.equal(payment.owner, previous.owner);
+        assert.ok(payment.nonce > previous.nonce, "the sale needs a fresh one-time key");
+      }
+      previous = payment;
       assert.equal(sent.units, buy ? 100000 : -100000);
       assert.equal(body.ok?.dealer, key, JSON.stringify(body.error));
       const after = await until("the ledger shows the dealer trade", async () => {
@@ -177,6 +189,11 @@ const VISITS = {
       else assert.deepEqual(after.inventory, before.inventory, "selling every unit restores inventory");
       const batches = (await ask("/state")).batches;
       await waitForSettlement(NODE, batches);
+      const paid = await marketReceipt(ask, from, payment, key, payment.action.cost);
+      assert.equal(body.ok.netLamportsIntoDealer, String(payment.action.cost));
+      balance += BigInt(paid.delta);
+      await panel("Your account").getByText(sol(balance), { exact: true }).waitFor();
+      step(JSON.stringify({ ...paid, balance: String(balance) }));
       await shot(buy ? "claims-dealer-buy" : "claims-dealer-sell");
       step(`one-time ${buy ? "purchase" : "sale"} of 100000 bearer units at dealer ${key}, settled through batch ${BigInt(batches) - 1n}`);
     }

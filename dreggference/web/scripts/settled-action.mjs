@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Read an order out of the published batch, independently of the posting wallet.
+// A count of settled batches alone cannot say that any one of them took the order.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { steps } from "../src/batch.ts";
+import { Core } from "../wallet-ext/src/core.ts";
+import { Solana } from "../wallet-ext/src/node.ts";
+import { evidence } from "../wallet-ext/src/tape.ts";
+import { base58, concat } from "../wallet-ext/src/wire.ts";
+
+let reader;
+async function core() {
+  return reader ??= readFile(process.env.WALLET_WASM ?? new URL("../src/wasm/wallet.wasm", import.meta.url)).then(b => Core.load(b));
+}
+
+// Playwright's postDataJSON loses the low bits of an account's u64 words.
+export function signedAction(response) {
+  const body = JSON.parse(response.request().postData(), (_, v, ctx) => typeof v === "number" ? BigInt(ctx.source) : v);
+  const action = body.then ?? body, words = action.from ?? action.owner_key ?? action.order?.owner_key;
+  assert.equal(words.length, 4);
+  const key = Buffer.alloc(32);
+  words.forEach((word, i) => key.writeBigUInt64LE(word, 8 * i));
+  const hex = action.auth_hex ?? action.signature_hex;
+  assert.match(hex, /^(?:[0-9a-f]{2})+$/);
+  // step::keys::Signature::to_bytes, with the expiry appended on a transfer.
+  const sig = Buffer.from(hex, "hex");
+  assert.equal(sig.readUInt32LE(16), 128);
+  assert.equal(sig.readUInt32LE(20 + 128 * 32), 10);
+  assert.equal(sig.length, 24 + (128 + 10) * 32 + (action.auth_hex ? 8 : 0));
+  return { action, owner: key.toString("hex"), nonce: sig.readBigUInt64LE(0) };
+}
+
+async function published(checker, anchor, ask, seq) {
+  const b = await ask("/light/batch/" + seq);
+  assert.equal(b.settled, true, "the recorded batch has not settled");
+  const { package: light, data } = evidence(b);
+  const head = checker.call({ verifyBatch: { anchor, light: light.length } }, concat([light, data]));
+  assert.equal(BigInt(head.seq), seq);
+  const tape = steps(b.data_hex, key => checker.call({ accountAt: { key } }));
+  return { head, light, tape };
+}
+
+async function vault(net) {
+  const { value } = await new Solana(net.rpc).ask("getAccountInfo", base58(net.vault), { encoding: "base64", commitment: "finalized" });
+  assert.equal(value?.owner, base58(net.bridge), "the vault must belong to the pinned Solana program");
+  return Buffer.from(value.data[0], "base64");
+}
+
+// The most recent proof-settled header must agree with Solana. Other visitors can
+// close batches in between: walk back over their verified state transitions.
+export async function marketReceipt(ask, from, payment, venue, cost, tx) {
+  const checker = await core(), net = await ask("/network"), raw = await vault(net);
+  const end = BigInt(checker.call("vault", raw).settled);
+  assert.ok(end > from, "no L1 settlement since the order");
+  let next;
+  for (let seq = end - 1n; seq >= from; seq--) {
+    const { head, light, tape } = await published(checker, net.anchor, ask, seq);
+    if (next) assert.equal(head.postState, next.prevState);
+    else checker.call({ settledVault: { anchor: net.anchor, light: light.length } }, concat([light, raw]));
+    next = head;
+    for (const t of tape) {
+      if (!t.digest || (tx && tx !== t.digest)) continue;
+      const leg = account => t.items.find(i => i.is === "leg" && i.account === account);
+      const payer = leg(payment.owner), book = leg(venue);
+      if (!book || !payer || payer.nonce !== payment.nonce) continue;
+      assert.equal(book.lamports, cost);
+      assert.equal(payer.lamports, -cost - 5000n);
+      assert.equal(t.items.find(i => i.is === "fee")?.lamports, 5000n);
+      return { seq: head.seq, digest: head.digest, tx: t.digest, nonce: String(payer.nonce), delta: String(payer.lamports), vaultNext: String(end) };
+    }
+  }
+  assert.fail("no settled transaction has the venue, holder and signed nonce");
+}
+
+export async function tokenReceipt(ask, net, receipt, payment) {
+  const checker = await core(), seq = BigInt(receipt.batch), raw = await vault(net);
+  const pins = { bridge: net.bridge, vault: net.vault };
+  const v = checker.call({ vaultV3: { pins, seq } }, raw);
+  assert.ok(BigInt(v.batchSeq) > seq);
+  assert.equal(base58(v.outbox), receipt.outbox);
+  const { head, tape } = await published(checker, net.anchor, ask, seq);
+  const { action, nonce, owner } = payment;
+  const t = tape.find(t => t.digest && t.items.some(i => i.is === "sent" && i.to === action.to_hex &&
+    i.mint === action.mint_hex && i.amount === action.amount && BigInt(i.decimals) === action.decimals));
+  const leg = t?.items.find(i => i.is === "leg" && i.account === owner);
+  assert.ok(leg?.signed, "no signed leg for the withdrawing account");
+  assert.equal(leg.nonce, nonce);
+  assert.equal(leg.lamports, -5000n);
+  assert.equal(leg.amount, -action.amount);
+  return { digest: head.digest, tx: t.digest, nonce: String(nonce), vaultNext: v.batchSeq };
+}

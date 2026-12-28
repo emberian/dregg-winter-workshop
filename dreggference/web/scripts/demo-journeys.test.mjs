@@ -23,7 +23,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -78,17 +78,12 @@ before(async () => {
     SITE = "http://localhost:" + server.httpServer.address().port;
     if (proxy) NODE = SITE + "/node";
   }
+  // An unfunded custody network can wait for its first payment before making any batch.
   if (!spl) NODE = await readyNode(SITE, NODE, T);
   net = await ask("/network");
   if (spl) {
-    const m = await ask("/manifest");
-    assert.equal((await ask("/status")).settled_by, "proof");
-    assert.equal(net.settledBy, "proof");
-    assert.equal(m.execution.mode, "l1-zk-proof");
-    assert.match(m.execution.room, /^custody:(?!0{64}$)[0-9a-f]{64}$/);
-    assert.equal(m.execution.room, "custody:" + env.SOLANA_SQUARED_BATCH_CIRCUIT);
-    assert.equal(m.vault_address_hex, net.vault);
-    assert.ok(m.custody);
+    assert.ok(env.SOLANA_SQUARED_BATCH_CIRCUIT);
+    proofNetwork(net, await ask("/manifest"), await ask("/status"), env.SOLANA_SQUARED_BATCH_CIRCUIT);
     assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
   }
   browser = await chromium.launch();
@@ -673,6 +668,7 @@ row("request: one visitor asks for SOL by a link, another pays it from a Solana 
 row("spl_crossing: Solana SPL deposit, token link between two accounts and proof vault payout", async (t, visitor) => {
   if (!spl) return t.skip("run DEMO_ONLY=spl_crossing on a fresh localnet with its V3 custody verifier");
   const { issue } = await import("./spl-issuance.mjs");
+  const { tokenReceipt, signedAction } = await import("./settled-action.mjs");
   const a = await visitor("sender"), b = await visitor("receiver");
   t.diagnostic(JSON.stringify({ time: new Date().toISOString(), site: SITE, rpc: net.rpc, vault: base58(net.vault), room: net.l1Proofs.room, mint: spl.address, chromium: browser.version() }));
   console.log("Opening the sender wallet", new Date().toISOString());
@@ -718,7 +714,13 @@ row("spl_crossing: Solana SPL deposit, token link between two accounts and proof
   assert.equal(await token.balance(), 299_999n);
   await panel(b).getByLabel("Token amount").fill("0.200001");
   await panel(b).getByLabel("Solana recipient").fill(solana);
+  const submitted = b.page.waitForResponse(r => {
+    if (!r.ok() || !r.url().endsWith("/submit") || r.request().method() !== "POST") return false;
+    const act = r.request().postDataJSON();
+    return (act.then ?? act).kind === "tokens_out";
+  }, batch);
   await press(b, "Withdraw tokens");
+  const payment = signedAction(await submitted);
   await held(b, "0.1");
   console.log("SPL exit in batch", BigInt((await ask("/state")).batches) - 1n);
   await waitForSettlement(NODE, (await ask("/state")).batches, T);
@@ -730,7 +732,8 @@ row("spl_crossing: Solana SPL deposit, token link between two accounts and proof
   assert.equal(exit.tokens, "200001");
   assert.equal(exit.lamports, "0");
   assert.equal(base58(exit.recipient_hex), solana);
-  t.diagnostic(JSON.stringify({ ...receipt, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
+  const evidence = await tokenReceipt(ask, net, receipt, payment);
+  t.diagnostic(JSON.stringify({ ...receipt, ...evidence, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
   await a.end(); await b.end();
 });
 
@@ -829,7 +832,7 @@ row("liquidity: a share of a venue's liquidity bought with the page's wallet, an
 const check = (script, ...args) => new Promise((done, failed) => {
   const out = [], p = spawn(process.execPath, [join(web, "scripts", script), ...args], { cwd: web, env, stdio: ["ignore", "pipe", "pipe"] });
   p.stdout.on("data", d => out.push(d)); p.stderr.on("data", d => out.push(d));
-  if (script === "studio-check.mjs" && env.DEMO_ONLY === "studio") p.stdout.pipe(process.stdout);
+  if (script === "markets-check.mjs" || (script === "studio-check.mjs" && env.DEMO_ONLY === "studio")) p.stdout.pipe(process.stdout);
   p.on("close", code => code === 0 ? done() : failed(new Error(`${script} ${args.join(" ")}:\n` + Buffer.concat(out).toString().split("\n").filter(l => !/^\s+at /.test(l)).slice(-30).join("\n"))));
 });
 const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--minutes", String(T / 60_000)];
@@ -912,17 +915,16 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await v.end();
 });
 
-// Run just the bearer hall with DEMO_ONLY=hall and DEMO_BEARER_FEEDS pointing to the localnet feed specifications.
-test("hall: a public bid settles at the registered partition hall", { skip: !only?.includes("hall"), timeout: 4 * T }, async t => {
-  const manifest = await ask("/manifest");
-  assert.equal(manifest.execution.mode, "l1-zk-proof");
-  assert.match(manifest.execution.room, /^venues:(?!0{64}$)[0-9a-f]{64}$/);
-  assert.ok(net.oneTime && net.settledBy === "proof");
-  t.diagnostic(JSON.stringify({ site: SITE, vault: base58(net.vault), room: manifest.execution.room, chromium: browser.version() }));
-  await check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", "hall", ...pictures("--shots"));
-  const markets = await ask("/markets");
-  t.diagnostic(JSON.stringify({ batches: (await ask("/state")).batches, settled: (await ask("/status")).l1_seq, halls: markets.bearerPartitions.map(v => v.hall) }));
-});
+// Select either public venue directly. Only an explicitly requested hall needs a bearer feed.
+for (const which of ["hall", "claims"]) {
+  test(which + ": one-time orders settle in the L1 proof", { skip: !only?.includes(which), timeout: 4 * T }, async t => {
+    const manifest = await ask("/manifest");
+    proofNetwork(net, manifest, await ask("/status"));
+    assert.ok(net.oneTime);
+    t.diagnostic(JSON.stringify({ site: SITE, vault: base58(net.vault), room: manifest.execution.room, chromium: browser.version() }));
+    await check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots"));
+  });
+}
 
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
   if (!net.markets) return t.skip("this network has no markets");

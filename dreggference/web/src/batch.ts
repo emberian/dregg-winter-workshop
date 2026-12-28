@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A certified batch as a node keeps it: its header, its certificate, and the published data, which is the tape the ledger's
 // program ran on (`solana_squared::step`, `Batch::perform` and its neighbours write it). Read here into what the batch did.
-import { LENGTH } from "../wallet-ext/src/tape";
-import { unhex } from "../wallet-ext/src/wire";
+import { LENGTH } from "../wallet-ext/src/tape.ts";
+import { Reader, unhex } from "../wallet-ext/src/wire.ts";
 import type { Directory, Thing } from "./objects";
 import type { Made } from "./chain";
-import { Reader } from "./format";
 
-export { evidence } from "../wallet-ext/src/tape";
+export { evidence } from "../wallet-ext/src/tape.ts";
 
 /** `GET /light/batch/<seq>`. */
 export type RawBatch = { seq: string; handoffs_hex: string; header_hex: string; cert_hex: string; data_hex: string; availability_hex: string; settled: boolean;
@@ -101,10 +100,13 @@ export function steps(data: string, at: (key: string) => string): Step[] {
   const root = (i: number) => { w(i + 3); return data.slice(16 * i, 16 * i + 64); };
   const signed = (i: number) => BigInt.asIntN(64, w(i)), named = (i: number) => root(i) === NONE ? null : root(i);
   const holds = (i: number): Holds => w(i) === 0n ? null : { lamports: w(i + 1), asset: String(w(i + 2)), tokens: w(i + 3) };
-  /** The nonce that an update is for: the account's, and as many after it as the word says that also says how it is authorized. */
-  const count = (i: number) => {
-    const nonce = w(i + 9) + (w(i + 31) >> 1n);
-    if (nonce >= 1n << 64n) throw new Error("The account nonce exceeds 64 bits.");
+  // In ledger_run::leg_how only the low KEY_DEPTH bits after the signature bit
+  // count skipped nonces. The upper bits give the lifetime in slots. A change
+  // of key has no expiry and uses the whole word above the signature bit.
+  const count = (i: number, leg: boolean) => {
+    const initial = w(i + 9), how = w(i + 31) >> 1n;
+    const nonce = initial + (leg ? how & 1023n : how);
+    if (nonce >> 10n !== initial >> 10n || nonce === (1n << 64n) - 1n) throw new Error("The account nonce is outside the key generation.");
     return nonce;
   };
   /** The decimals beside the kind of a token. */
@@ -125,10 +127,10 @@ export function steps(data: string, at: (key: string) => string): Step[] {
       case 5: put({ is: "deposit", to: root(i), lamports: w(i + 24), made: false }); break;
       case 6: out.push(open = { digest: root(i), salt: root(i + 4), items: [] }); break;
       case 7: put({ is: "account", account: root(i), was: w(i + 21) ? holds(i + 8) : null, now: holds(i + 16) }); break;
-      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n }); break;
+      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i, true), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n }); break;
       case 9: put({ is: "exit", to: root(i), lamports: w(i + 12) }); break;
       case 10: put({ is: "fee", lamports: w(i) }); open = undefined; break;
-      case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: count(i) }); break;
+      case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: count(i, false) }); break;
       case 12: put({ is: "deposit", to: root(i), lamports: w(i + 12), made: w(i + 14) === 0n }); break;
       case 13: put({ is: "arrival", account: root(i), lamports: w(i + 4) }); break;
       case 14: put({ is: "created", account: w(i + 14) === 0n && w(i + 15) === 0n && root(i + 8) === PLAIN ? at(root(i)) : null, key: root(i), floor: w(i + 14) ? named(i + 4) : null }); break;
