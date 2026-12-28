@@ -13,7 +13,7 @@ use panzk_zkvm::solana_squared::oblivious_directory_account as od;
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
-    BOUND_SHAPE_NAMES, Binding, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
+    BOUND_SHAPE_NAMES, Binding, bound_shape_names, clock, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
     Pins, StudioKeys, TagSet, authority_root, build_edit_child_arena,
     dir_authority_with_roster_digest, edit_child_room, execute_edit_child,
 };
@@ -47,13 +47,14 @@ impl BoundDescriptors {
             return Ok(cached.clone());
         }
         let load = installed;
+        let names = bound_shape_names();
         let shapes = [
-            load(BOUND_SHAPE_NAMES[0])?,
-            load(BOUND_SHAPE_NAMES[1])?,
-            load(BOUND_SHAPE_NAMES[2])?,
-            load(BOUND_SHAPE_NAMES[3])?,
-            load(BOUND_SHAPE_NAMES[4])?,
-            load(BOUND_SHAPE_NAMES[5])?,
+            load(names[0])?,
+            load(names[1])?,
+            load(names[2])?,
+            load(names[3])?,
+            load(names[4])?,
+            load(names[5])?,
         ];
         let edit_desc = load("directory_edit_child")?;
         let gate_desc = load("credential_gate_child")?;
@@ -86,6 +87,9 @@ impl BoundDescriptors {
 /// Network-specific bound-key configuration derived once at genesis and startup
 /// strictly from `NetworkManifest` pins and deployed verifier descriptors (`P3`).
 pub struct BoundDirectoryEnv {
+    /// Use the direct proof for drained clock edits. Either proof is valid
+    /// for the joint key. The ordinary key only takes the general edit.
+    pub(crate) direct_clock: bool,
     pub(crate) descs: Arc<BoundDescriptors>,
     pub pins: Pins,
     pub key: ProvenKey,
@@ -150,6 +154,7 @@ impl BoundDirectoryEnv {
             asset: 0,
         };
         Ok(Self {
+            direct_clock: clock::enabled(),
             descs,
             pins,
             key,
@@ -388,6 +393,7 @@ pub(crate) fn show_pending_edit(
     let work = cand
         .edit_work(shapes, &env.descs.edit_desc, child_pre, child_post, child_arena)
         .map_err(|e| format!("bound directory_edit work: {e:?}"))?;
+    let work = if env.direct_clock { work.prefer_direct_clock() } else { work };
     work.check(inst, claim)
         .map_err(|e| format!("bound directory_edit work check: {e}"))?;
     Ok(Proof::Directory(Box::new(work)))

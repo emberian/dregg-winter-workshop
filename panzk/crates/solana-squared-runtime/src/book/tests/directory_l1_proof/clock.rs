@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Compare two proofs of precisely the same paid registration, including
+//! the clock transaction preceding it and the seal after it.
+
+use super::*;
+use panzk_zkvm::solana_squared::step::closing::directory::{
+    DirectoryWork, DirectoryWorkKind as Kind, clock as profile,
+};
+
+fn legs(a: &Assembled) -> Vec<(usize, &DirectoryWork)> {
+    taken_in(&a.proofs).map(|(i, proof)| {
+        let Proof::Directory(work) = proof else { panic!("unexpected recursive claim {i}") };
+        work.check(&a.tape.inst, &a.batch.claims()[i]).unwrap();
+        (i, work.as_ref())
+    }).collect()
+}
+
+fn prove_and_check(m: &NetworkManifest, a: &Assembled, path: &str) {
+    let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &m.execution else { panic!("missing L1 key") };
+    assert_eq!(a.exits.len(), 1);
+    let key = crate::core::root_key().unwrap();
+    let takes = Takes::of(m).unwrap();
+    let claim = Claimed {
+        header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox,
+        deposits: &a.tape.deposits, exits: &a.tape.exits, shown: None,
+    };
+    let verify = |proof: &[u64], of: &Claimed<'_>| check(&takes, Words { key: &key[0], book: &key[1], proof }, of);
+    eprintln!("directory-clock begin {path}");
+    let started = std::time::Instant::now();
+    let mut proof = prove_recursive_root(m, root, a, 100);
+    eprintln!("directory-clock end {path} elapsed={:?} root_words={}", started.elapsed(), proof.len());
+    verify(&proof, &claim).unwrap();
+    assert!(verify(&proof, &Claimed { exits: &[], ..claim }).is_err());
+    let mid = proof.len() / 2;
+    proof[mid] ^= 1;
+    assert!(verify(&proof, &claim).is_err());
+}
+
+/// One fresh process per profile. The registered gate runs this test alone
+/// so no other network can have populated a descriptor cache first.
+#[test]
+#[ignore = "private directory key, two recursive paid proofs; see directory-clock.tsv"]
+fn paid_name_same_claims_and_roots() {
+    profile::select_seal_clock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
+        pool: false, tickets: 8, seats: 20, producers: vec![30, 25, 20, 15, 10],
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&opts).unwrap();
+    let m = &made.manifest;
+    let mut t = Two::proof(m, dir.path());
+    let (setup, action) = configure(&t, &made.keys_dir);
+    let lease = setup.lease.as_ref().unwrap();
+    let payer_keys = Keys::new([0x31; 32]);
+    let payer = home_of(&payer_keys.vk(), None, &PLAIN, 0);
+    let create = MempoolAction::CreateAccount {
+        vk: payer_keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None,
+    };
+    let setup_batch = t.batch(&[], vec![action], &[]);
+    assert!(setup_batch.results[0].is_ok());
+    assert_eq!(legs(&setup_batch)[0].1.kind(), Kind::Seal);
+    let fund = t.batch(&[(address_of(&payer), 10_000_000)], vec![create], &[]);
+    assert!(fund.results[0].is_ok());
+    let (key, name) = paid_registration(&t, &made.keys_dir, &setup, "alice", &payer_keys, payer);
+    let before = t.state.clone();
+    assert_eq!(before.names.v2.machine.queue_indices(), (0, 0));
+    assert!(before.names.v2.bound_meta_slot < before.names.v2.machine.slot());
+
+    // The same payer signature, tape and installed six shapes. Only the
+    // sequencer's choice of proof for the first leg can differ.
+    assert!(t.sequencer.bound_names.direct_clock);
+    let direct = t.batch(&[], vec![name.clone()], &[]);
+    t.state = before;
+    t.sequencer.bound_names.direct_clock = false;
+    let general = t.batch(&[], vec![name], &[]);
+    for a in [&general, &direct] {
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
+        assert_eq!((a.exits.len(), a.exits[0].recipient, a.exits[0].amount), (1, lease.treasury, lease.lamports));
+        assert_eq!(net(&a.after.ledger.get(&payer).unwrap().holds(), NATIVE), 10_000_000 - i128::from(lease.lamports));
+        let names = &a.after.names.v2;
+        let entry = names.machine.entry(&key).unwrap();
+        assert_eq!(entry.seq, 1);
+        assert_eq!(names.bound_meta_slot, a.after.ledger.slot);
+        assert!(!names.expires(entry.lease_expiry - 1));
+        assert!(names.expires(entry.lease_expiry));
+        let expired = names.closed(&Names::scope(&t.member.inst), entry.lease_expiry).unwrap();
+        assert!(expired.machine.entry(&key).is_none());
+        assert!(expired.machine.entry_raw(&key).is_some());
+        assert_eq!(expired.bound_meta(), names.bound_meta());
+    }
+    assert_eq!(general.header, direct.header);
+    assert_eq!(general.batch.claims(), direct.batch.claims());
+    assert_eq!(general.after.names.v2.bound_meta(), direct.after.names.v2.bound_meta());
+    assert!(general.after.to_bytes() == direct.after.to_bytes());
+    assert!(encode_proving_tape(&general.tape) == encode_proving_tape(&direct.tape));
+    let (old, new) = (legs(&general), legs(&direct));
+    assert_eq!(old.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Edit, Kind::Edit, Kind::Seal]);
+    assert_eq!(new.iter().map(|(_, w)| w.kind()).collect::<Vec<_>>(), [Kind::Clock, Kind::Edit, Kind::Seal]);
+    for ((i, a), (j, b)) in old.iter().zip(&new) {
+        assert_eq!((i, a.place(), a.shapes()), (j, b.place(), b.shapes()));
+        if b.kind() != Kind::Clock { assert!(a.to_bytes() == b.to_bytes()); }
+    }
+    let (i, tick) = new[0];
+    let bytes = tick.to_bytes();
+    let original = old[0].1.to_bytes().len();
+    eprintln!("directory-clock deferred bytes general={original} direct={}", bytes.len());
+    assert!(bytes.len() < original);
+    let claim = &direct.batch.claims()[i];
+    assert!(tick.check(&direct.tape.inst, &direct.batch.claims()[new[1].0]).is_err());
+    // Wire prefix: tag, nonce, slot, twelve digests, arena length. Change
+    // dispatch, edit op, deadline, history digest, queue, postimage, metadata,
+    // home, price, roster. Each decoded job must be refused by the worker.
+    for word in [11, 64, 77, 80, 105, 134, 236, 244, 348, 370, 384] {
+        let mut bad = bytes.clone();
+        bad[8 * (52 + word)] ^= 1;
+        let changed = DirectoryWork::from_bytes(&bad).unwrap();
+        assert!(changed.check(&direct.tape.inst, claim).is_err(), "accepted altered clock word {word}");
+    }
+    prove_and_check(m, &direct, "direct");
+    prove_and_check(m, &general, "general");
+}
+
+/// Use the same receiver and target slot on either side of a real enqueue.
+/// At the next slot the pending item is due and no clock may advance.
+#[test]
+#[ignore = "private directory key; see directory-clock.tsv"]
+fn queued_clock_keeps_the_edit_receiver() {
+    use names::bound::{prepare_edit, show_pending_edit, test_env};
+    use od::{Action, Forced, Mode, NotarylessJudge, ReceiptRoster, Registration};
+
+    profile::select_seal_clock().unwrap();
+    let inst = [7; 4];
+    let env = test_env(inst);
+    let judge = NotarylessJudge::new(env.home);
+    let mut dir = env.genesis_directory();
+    let studio = names::studio();
+    let slot = od::FORCE_WINDOW - 1;
+    let action = Action::AdvanceClock(slot);
+    let tick = |dir: &od::Directory| {
+        let replay = Replay::new(dir, &judge, &action).unwrap();
+        let mut after = dir.clone();
+        after.step(&judge, &action).unwrap();
+        let m = DirectoryMeta::of_directory(dir, 2, [3; 4], [4; 4]);
+        let edit = replay.opening().unwrap().1[16..20].try_into().unwrap();
+        let n = DirectoryMeta { meta_slot: slot, v2_chain: step::h(m.v2_chain, edit), ..m };
+        let from = env.frame_for(dir, &m, &studio);
+        let to = env.frame_for(&after, &n, &studio);
+        let claim = Claim::Leg {
+            key: names::account(), vk: env.key.bound_vk(), tx: [8; 4], before: from.commitment(),
+            commitment: to.commitment(), moves: Moves::lamports(0), nonce: 2, slot,
+        };
+        let witness = EditWitness::from_action(
+            dir, &after, &action, env.home, env.lease, ReceiptRoster::EMPTY, step::ZERO, step::ZERO,
+        ).unwrap();
+        let pending = prepare_edit(&env, &inst, 0, &claim, from, to, m, n, replay, witness, true).unwrap();
+        let Proof::Directory(work) = show_pending_edit(&env, &inst, &claim, &pending).unwrap() else { unreachable!() };
+        work.kind()
+    };
+    assert_eq!(tick(&dir), Kind::Clock);
+    let owner = owner_key(23);
+    let reg = Registration {
+        name_key: NotarylessJudge::scoped_secret_key(owner.verifying_key().encode().as_slice()),
+        mode: Mode::ScopedSecret, owner_pin: owner_pin(&owner), ciphertext_digest: [1; 32],
+        blob_digest: [2; 32], lease_expiry: 0, fee_nullifier: [3; 32],
+    };
+    let mut cert = vec![0];
+    cert.extend(mldsa_sign(&owner, &reg.statement(&env.home, &env.toprf_key_commit), od::SSEC_REGISTER_CONTEXT));
+    let forced = Forced { enqueued_slot: 0, of: reg, payload_digest: Forced::digest(&cert) };
+    dir.step(&judge, &Action::EnqueueForced(forced, cert, false)).unwrap();
+    assert_eq!(dir.last_clock(), slot);
+    assert_eq!(tick(&dir), Kind::Edit);
+    assert!(Replay::new(&dir, &judge, &Action::AdvanceClock(slot + 1)).is_err());
+}

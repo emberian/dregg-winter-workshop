@@ -1,0 +1,2 @@
+directory-clock	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::clock::paid_name_same_claims_and_roots	heavy	GATE_GB=36 RUST_MIN_STACK=16777216	--ignored --exact --nocapture
+directory-clock	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::clock::queued_clock_keeps_the_edit_receiver	light	RUST_MIN_STACK=16777216	--ignored --exact --nocapture

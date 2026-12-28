@@ -9,6 +9,8 @@
 //! the programs against an unchecked receiver.
 
 mod tags;
+pub mod clock;
+pub use clock::bound_shape_names;
 // These books can be proved independently. They are not in the installed directory key.
 pub mod gifts;
 pub mod web;
@@ -132,7 +134,7 @@ pub fn directory_bound_key(
     pins: Pins,
 ) -> Result<(ProvenKey, [Descriptor; 6]), StepError> {
     let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
-    for name in BOUND_SHAPE_NAMES {
+    for name in bound_shape_names() {
         loaded.push(super::descriptor(verifier_dir, name).map_err(|_| StepError::Shape("missing bound directory descriptor"))?);
     }
     let shapes: [Descriptor; 6] = loaded.try_into().map_err(|_| StepError::Refused)?;
@@ -165,6 +167,7 @@ impl Kind {
                 };
             }
             let bytes = match self {
+                Self::Seal if clock::enabled() => book!("directory_seal_clock"),
                 Self::Seal => book!("directory_seal"),
                 Self::Edit => book!("directory_edit"),
                 Self::Scoped => book!("credential_scoped"),
@@ -184,6 +187,9 @@ impl Kind {
 
     fn room(self) -> SemTileCounts {
         if self == Self::Seal {
+            if clock::enabled() {
+                return SemTileCounts { activations: vec![1, 1, 1], arena_words: 4096, hash_ops: 64 };
+            }
             return SemTileCounts { activations: vec![1], arena_words: 4096, hash_ops: 16 };
         }
         if self == Self::Edit {
@@ -739,6 +745,7 @@ impl Candidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectoryWorkKind {
     Seal,
+    Clock,
     Edit,
     StudioMove,
     StudioMint(u8),
@@ -747,7 +754,7 @@ pub enum DirectoryWorkKind {
 impl DirectoryWorkKind {
     fn kind(self) -> Kind {
         match self {
-            Self::Seal => Kind::Seal,
+            Self::Seal | Self::Clock => Kind::Seal,
             Self::Edit => Kind::Edit,
             Self::StudioMove => Kind::Move,
             Self::StudioMint(_) => Kind::Mint,
@@ -756,7 +763,7 @@ impl DirectoryWorkKind {
 
     pub fn shape_index(self) -> usize {
         match self {
-            Self::Seal => 0,
+            Self::Seal | Self::Clock => 0,
             Self::Edit => 1,
             Self::StudioMove => 4,
             Self::StudioMint(_) => 5,
@@ -774,6 +781,7 @@ impl DirectoryWorkKind {
     fn wire_tag(self) -> Option<u64> {
         match self {
             Self::Seal => Some(0),
+            Self::Clock => Some(6),
             Self::Edit => Some(1),
             Self::StudioMove => Some(2),
             Self::StudioMint(0) => Some(3),
@@ -791,6 +799,7 @@ impl DirectoryWorkKind {
             3 => Some(Self::StudioMint(0)),
             4 => Some(Self::StudioMint(1)),
             5 => Some(Self::StudioMint(2)),
+            6 if clock::enabled() => Some(Self::Clock),
             _ => None,
         }
     }
@@ -868,7 +877,7 @@ impl DirectoryWork {
             Some(cached) => cached,
             None => {
                 let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
-                for name in BOUND_SHAPE_NAMES {
+                for name in bound_shape_names() {
                     loaded.push(super::descriptor(&dir, name)?);
                 }
                 let loaded_shapes: [Descriptor; 6] =
@@ -917,7 +926,8 @@ impl DirectoryWork {
         let kind = self.kind.kind();
         let mut arena = self.arena.clone();
         match self.kind {
-            DirectoryWorkKind::Seal => {
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock => {
+                self.check_dispatch()?;
                 if self.streams.is_some() || self.edit_child.is_some() {
                     return Err("directory seal work must not carry child streams or edit arena".into());
                 }
@@ -1059,7 +1069,7 @@ impl DirectoryWork {
     ) -> Result<(), String> {
         match self.kind {
             DirectoryWorkKind::Edit => self.verify_edit_with(edit_child_desc).map(|_| ()),
-            DirectoryWorkKind::Seal | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
                 self.execute_outer_with(studio_guest).map(|_| ())
             }
         }
@@ -1150,7 +1160,7 @@ impl DirectoryWork {
                 LastWireProof::of(kind.program(), outer_exec, kind.opening(), &room, seed_for(2))
                     .map_err(|e| format!("prove directory_edit: {e:?}"))?
             }
-            DirectoryWorkKind::Seal | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock | DirectoryWorkKind::StudioMove | DirectoryWorkKind::StudioMint(_) => {
                 let exec = self.execute_outer_with(studio_guest)?;
                 LastWireProof::of(kind.program(), exec, kind.opening(), &kind.room(), seed_for(1))
                     .map_err(|e| format!("prove bound directory leg: {e:?}"))?
@@ -1234,7 +1244,7 @@ impl DirectoryWork {
             [cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?, cur.root()?];
         let arena = cur.part()?;
         let (streams, edit_child) = match kind {
-            DirectoryWorkKind::Seal => (None, None),
+            DirectoryWorkKind::Seal | DirectoryWorkKind::Clock => (None, None),
             DirectoryWorkKind::Edit => {
                 let pre = cur.root()?;
                 let post = cur.root()?;
