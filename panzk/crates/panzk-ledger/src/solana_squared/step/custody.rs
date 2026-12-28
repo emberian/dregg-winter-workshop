@@ -24,6 +24,11 @@ pub use crate::solana_squared::step::approval::Approval;
 use crate::solana_squared::step::approval::settlement_word;
 use crate::solana_squared::step::last_wire::{LastOpening, LastWireProof};
 
+#[path = "custody_answered.rs"]
+pub mod answered;
+#[path = "custody_decision.rs"]
+pub mod decision;
+
 const CUSTODY_SEMSTATE: &[u8] = include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_custody.semstate");
 
 /// The program, as Lean emits it (`custodyBook`).
@@ -231,7 +236,11 @@ impl Custody {
 
     /// The same of an arena that somebody else made ([`Self::arena`]), for the statement that its run has to say.
     pub fn run_input(statement: &SettleStatementV3, arena: Vec<u64>) -> Result<SemExecution, StepError> {
-        let exec = custody_book().execute_with_args(0, 0, 0, &key(&statement.instance_id), FUEL, key(&statement.pre_root), arena)?;
+        Self::check_statement(custody_book(), statement, arena)
+    }
+
+    fn check_statement(book: &SemVmProgram, statement: &SettleStatementV3, arena: Vec<u64>) -> Result<SemExecution, StepError> {
+        let exec = book.execute_with_args(0, 0, 0, &key(&statement.instance_id), FUEL, key(&statement.pre_root), arena)?;
         let s = &exec.statement;
         if s.outcome != SemOutcome::Ok {
             return Err(StepError::Refused);

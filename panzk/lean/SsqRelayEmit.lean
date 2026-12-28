@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3RelayTrace
+import PanZk.Zkvm.SolanaSquaredBook.SettleV3AnswerBook
 import PanZk.Zkvm.LastProofBudget
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3RelayRegistry
 import PanZk.Zkvm.TransparentMachineEmit
@@ -48,8 +49,9 @@ private def measureRelay (dir : String) (compileRows : Bool) : IO Unit := do
 def main (args : List String) : IO Unit :=
   match args with
   | "--register" :: dir :: room :: span :: keys => emitRegistered dir room span keys
+  | "--answered-book" :: rest => PanZk.Zkvm.SolanaSquared.Book.answeredEmit rest
   | "--span-book" :: rest => PanZk.Zkvm.SolanaSquared.Book.spanEmitMain rest
   | ["--budget", dir] => measureRelay dir false
   | ["--rows", dir] => measureRelay dir true
   | dir :: words => PanZk.Zkvm.SolanaSquared.Book.Relay.emit dir words
-  | _ => throw (IO.userError "usage: ssq-relay-emit --register DIR ROOM SPAN KEYS[4] | DIR ROOM_NAME[4] SPAN_NAME[4] | --budget DIR | --rows DIR")
+  | _ => throw (IO.userError "usage: ssq-relay-emit --answered-book DIR [KEYS[4]] | --register DIR ROOM SPAN KEYS[4] | DIR ROOM_NAME[4] SPAN_NAME[4] | --budget DIR | --rows DIR")

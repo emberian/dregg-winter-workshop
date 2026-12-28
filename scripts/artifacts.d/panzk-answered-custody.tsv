@@ -1,0 +1,1 @@
+panzk/answered-custody	lean	panzk/lean	ssq-relay-emit	--answered-book @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_answered.semstate panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_answered.digest	12	-

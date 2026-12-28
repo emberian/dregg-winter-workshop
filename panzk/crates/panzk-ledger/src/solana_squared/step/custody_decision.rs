@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Candidate Answer for an already decoded registration. This creates
+//! witness data, never permission to mutate a live account. The caller still
+//! has to prove the upload opening and the transaction under the bound key.
+
+use super::*;
+use super::answered::{DirectoryOpening, advance};
+use crate::mldsa44_book::{Refusal44, refusal44};
+use crate::solana_squared::oblivious_directory_account::{
+    Action, Directory, Judge, Mode, No, NotarylessJudge, ReceiptRoster, Refusal, Registration,
+    GLOBAL_REGISTER_CONTEXT, RECEIPT_SIGN_CONTEXT, SPUB_REGISTER_CONTEXT, SSEC_REGISTER_CONTEXT,
+};
+use crate::solana_squared::step::closing::directory::{
+    DirectoryMeta, Frame, Pins, authority_root, dir_authority,
+};
+use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
+
+#[derive(Debug)]
+pub enum BadCertificate {
+    Encoding,
+    Locator,
+    Primary(Refusal44),
+    Seat { index: usize, failure: Refusal44 },
+}
+
+#[derive(Debug)]
+pub enum Reason {
+    WrongAsset,
+    WrongAmount,
+    LeaseTerm,
+    SequenceFull,
+    Registration(Refusal),
+    Certificate(BadCertificate),
+}
+
+/// An invalid locator or receipt must be exhibited. Unsupported proof shapes
+/// and missing pinned keys are errors of the prover, never answers.
+fn bad_certificate(
+    judge: &NotarylessJudge, d: &Directory, r: &Registration, bytes: &[u8],
+) -> Option<BadCertificate> {
+    use BadCertificate::*;
+    let top = d.toprf_key();
+    if judge.certifies(top, r, bytes) || r.mode == Mode::WebAttested {
+        return None;
+    }
+    let Some((&mode, rest)) = bytes.split_first() else { return Some(Encoding) };
+    let Some((pk, rest)) = rest.split_at_checked(MLDSA44_PK_LEN) else { return Some(Encoding) };
+    let Some((sig, extra)) = rest.split_at_checked(MLDSA44_SIG_LEN) else { return Some(Encoding) };
+    if mode != r.mode as u8 {
+        return Some(Encoding);
+    }
+    let stmt = r.statement(&judge.home(), top);
+    let ctx = match r.mode {
+        Mode::ScopedSecret => {
+            if !extra.is_empty() { return Some(Encoding); }
+            if NotarylessJudge::scoped_secret_key(pk) != r.name_key { return Some(Locator); }
+            SSEC_REGISTER_CONTEXT
+        }
+        Mode::ScopedPublic => {
+            let Ok(path) = extra.try_into() else { return Some(Encoding) };
+            let pin = oblivious_naming::principal_pin(pk);
+            if NotarylessJudge::scoped_public_key(&pin, path) != r.name_key { return Some(Locator); }
+            SPUB_REGISTER_CONTEXT
+        }
+        Mode::GlobalHandle => GLOBAL_REGISTER_CONTEXT,
+        Mode::WebAttested => return None,
+    };
+    if let Some(failure) = refusal44(pk, &stmt, ctx, sig) {
+        return Some(Primary(failure));
+    }
+    if r.mode != Mode::GlobalHandle || !judge.roster().is_valid() {
+        return None;
+    }
+    let roster = judge.roster();
+    let Some((mask, digest, replies)) = ReceiptRoster::parse_cert(extra) else { return Some(Encoding) };
+    if mask >> roster.keys.len() != 0 || mask.count_ones() < u32::from(roster.threshold)
+        || replies.len() != mask.count_ones() as usize * MLDSA44_SIG_LEN
+    {
+        return Some(Encoding);
+    }
+    let msg = ReceiptRoster::receipt_message(top, mask, &r.name_key, pk, &digest);
+    let named = roster.keys.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0);
+    for ((index, key), reply) in named.zip(replies.chunks_exact(MLDSA44_SIG_LEN)) {
+        if let Some(failure) = refusal44(key, &msg, RECEIPT_SIGN_CONTEXT, reply) {
+            return Some(Seat { index, failure });
+        }
+    }
+    None
+}
+
+pub struct Answer {
+    pub directory: Directory,
+    pub meta: DirectoryMeta,
+    pub frame: Frame,
+    pub refusal: Option<Reason>,
+    pub exit: Option<ExitV3>,
+}
+
+impl Answer {
+    pub fn opening(&self) -> DirectoryOpening<'_> {
+        DirectoryOpening { directory: &self.directory, meta: self.meta, frame: self.frame }
+    }
+
+    /// The price, completion slot and receipt keys come from the verified
+    /// frame and directory. The item and certificate are the decoded input,
+    /// never an asserted verdict. See Lean `DirectoryAnswer.answer`.
+    pub fn decoded(
+        before: DirectoryOpening<'_>, pins: Pins, credential: Root, judge: &NotarylessJudge,
+        record: &InboxRecordV3, item: &Registration, certificate: &[u8],
+    ) -> Result<Self, StepError> {
+        let d = before.directory;
+        let lease = judge.lease_policy();
+        let authority = dir_authority(d.toprf_key(), &judge.home(), lease, judge.roster());
+        if pins.authority != authority_root(authority, credential) || before.frame.config != pins.config()
+            || before.frame.directory != Frame::directory_leaf(d, before.meta.commitment())
+            || record.l2_recipient != oblivious_naming::ledger::ACCOUNT
+        {
+            return Err(StepError::Refused);
+        }
+        if item.mode == Mode::WebAttested {
+            return Err(StepError::Shape("web registration requires the web receiver"));
+        }
+        let global = item.mode == Mode::GlobalHandle;
+        let price = if global { lease.price } else { 0 };
+        let mut directory = d.clone();
+        let refusal = if record.mint != [0; 32] {
+            Some(Reason::WrongAsset)
+        } else if record.amount != price {
+            Some(Reason::WrongAmount)
+        } else {
+            let action = Action::Register(item.clone(), certificate.to_vec(), global);
+            match directory.step(judge, &action) {
+                Ok(None) => None,
+                Err(No::LeaseTermOrPay) => Some(Reason::LeaseTerm),
+                Err(No::Seq { .. }) => Some(Reason::SequenceFull),
+                Err(No::Refused(Refusal::Proof)) => {
+                    let witness = bad_certificate(judge, d, item, certificate)
+                        .ok_or(StepError::Shape("no witness for a bad certificate"))?;
+                    Some(Reason::Certificate(witness))
+                }
+                Err(No::Refused(why)) => Some(Reason::Registration(why)),
+                _ => return Err(StepError::Refused),
+            }
+        };
+        let exit = (record.amount != 0).then(|| ExitV3 {
+            mint: record.mint, amount: record.amount,
+            decimals: if record.mint == [0; 32] { 0 } else { u64::from(record.decimals) },
+            recipient: if refusal.is_some() { record.refund_to } else { bytes(&lease.treasury) },
+            call_hash: [0; 32],
+        });
+        let count = before.meta.mail_count.checked_add(1).ok_or(StepError::Refused)?;
+        let root = advance(before.meta.mail_root, std::slice::from_ref(record));
+        let meta = DirectoryMeta::of_directory(&directory, count, root, before.meta.v2_chain);
+        let frame = Frame { directory: Frame::directory_leaf(&directory, meta.commitment()), ..before.frame };
+        Ok(Self { directory, meta, frame, refusal, exit })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solana_squared::oblivious_directory_account::{LeasePolicy, FORCE_WINDOW, RECEIPT_CERT_MAGIC};
+    use dsig_mldsa::fips204::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+
+    #[test]
+    fn a_paid_name_and_a_bad_named_seat_have_different_exits() {
+        let make = |byte| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[byte; 32]);
+        let [(p0, s0), (p1, _), (p2, s2), (pk, owner)] = [10, 11, 12, 13].map(make);
+        let (home, top, credential) = ([8; 50], [9; 50], [10; 4]);
+        let lease = LeasePolicy { treasury: [11; 4], price: 1_000_000, max_term: 99, grace_slots: 3 };
+        let roster = ReceiptRoster::new(2, vec![p0, p1, p2]).unwrap();
+        let authority = authority_root(dir_authority(&top, &home, lease, &roster), credential);
+        let pins = Pins { authority, edit: [12; 4], gate: [13; 4], studio: [14; 4] };
+        let judge = NotarylessJudge::with_lease_and_roster(home, lease, roster);
+        let d = Directory::genesis(top, FORCE_WINDOW);
+        let meta = DirectoryMeta::of_directory(&d, 0, ZERO, ZERO);
+        let frame = Frame { directory: Frame::directory_leaf(&d, meta.commitment()), studio: ZERO, doors: ZERO, config: pins.config() };
+        let before = DirectoryOpening { directory: &d, meta, frame };
+        let reg = Registration {
+            name_key: [26; 50], mode: Mode::GlobalHandle, owner_pin: oblivious_naming::principal_pin(&pk),
+            ciphertext_digest: [15; 32], blob_digest: [16; 32], lease_expiry: 88, fee_nullifier: [18; 32],
+        };
+        let primary = ml_dsa_sign_deterministic(&owner, &reg.statement(&home, &top), GLOBAL_REGISTER_CONTEXT).unwrap();
+        let (mask, digest) = (5u16, [0x37; 32]);
+        let msg = ReceiptRoster::receipt_message(&top, mask, &reg.name_key, &pk, &digest);
+        let mut receipt = RECEIPT_CERT_MAGIC.to_vec();
+        receipt.extend(mask.to_le_bytes());
+        receipt.extend(digest);
+        for seat in [&s0, &s2] {
+            receipt.extend(ml_dsa_sign_deterministic(seat, &msg, RECEIPT_SIGN_CONTEXT).unwrap());
+        }
+        let certificate = NotarylessJudge::encode_global_handle_parts(&pk, &primary, &receipt);
+        let r = InboxRecordV3 {
+            seq: 30, posted_slot: 9, mint: [0; 32], amount: lease.price, refund_to: [27; 32],
+            l2_recipient: oblivious_naming::ledger::ACCOUNT, kind: vault::INBOX_KIND_DEPOSIT,
+            decimals: 0, payload_hash: [28; 32], chain: [0; 32],
+        };
+        let answer = |opening, rec: &InboxRecordV3, cert: &[u8]|
+            Answer::decoded(opening, pins, credential, &judge, rec, &reg, cert).unwrap();
+        let bought = answer(before, &r, &certificate);
+        assert!(bought.refusal.is_none());
+        assert_eq!(bought.directory.entry(&reg.name_key).unwrap().owner_pin, reg.owner_pin);
+        assert_eq!(bought.exit.as_ref().unwrap().recipient, bytes(&lease.treasury));
+        assert_eq!(bought.exit.as_ref().unwrap().amount, lease.price);
+        assert!(bad_certificate(&judge, &d, &reg, &certificate).is_none());
+        let replay = answer(bought.opening(), &InboxRecordV3 { seq: 31, ..r.clone() }, &certificate);
+        assert!(matches!(replay.refusal, Some(Reason::Registration(Refusal::KeyTaken))));
+        assert_eq!(replay.exit.as_ref().unwrap().recipient, r.refund_to);
+        assert_eq!(replay.directory.len(), 1);
+
+        let mut wrong = certificate.clone();
+        let last = wrong.len() - MLDSA44_SIG_LEN;
+        wrong[last] ^= 1;
+        let bad = answer(before, &r, &wrong);
+        assert!(matches!(bad.refusal, Some(Reason::Certificate(BadCertificate::Seat {
+            index: 2, failure: Refusal44::Challenge { .. },
+        }))));
+        assert_eq!(bad.directory.commitment(), d.commitment());
+        let refund = bad.exit.unwrap();
+        assert_eq!((refund.amount, refund.recipient), (r.amount, r.refund_to));
+        let short = answer(before, &InboxRecordV3 { amount: r.amount - 1, ..r.clone() }, &certificate);
+        assert!(matches!(short.refusal, Some(Reason::WrongAmount)));
+        assert_eq!(short.exit.unwrap().amount, r.amount - 1);
+        assert!(Answer::decoded(before, pins, ZERO, &judge, &r, &reg, &certificate).is_err());
+    }
+}
