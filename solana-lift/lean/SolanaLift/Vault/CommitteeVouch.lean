@@ -859,27 +859,85 @@ private theorem pop_loop {seen0 : UInt64} : ∀ (n d : Nat) {m m' : GuestMem} {a
       rw [hinv'] at wk2
       exact ⟨K12, wk2⟩
 
+private def packTagByte (x : UInt64) (p : UInt8 × Nat) : UInt64 :=
+  x ||| p.1.toUInt64 <<< UInt64.ofNat (8 * p.2)
+
+private theorem packTagBit (xs : List UInt8) (i : Nat) (v : UInt64) (fits : i + xs.length ≤ 8)
+    (j k : Nat) (hj : j < 8) (hk : k < 8) :
+    ((xs.zipIdx i).foldl packTagByte v).toNat.testBit (8*j+k) =
+    (v.toNat.testBit (8*j+k) || (decide (i ≤ j) && (xs.getD (j-i) 0).toNat.testBit k)) := by
+  induction xs generalizing i v with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.length_cons] at fits
+    rw [List.zipIdx_cons, List.foldl_cons, ih _ _ (by omega)]
+    simp only [packTagByte, UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt8.toNat_toUInt64,
+      lit_toNat (by omega : 8 * i < 2^64), Nat.mod_eq_of_lt (by omega : 8 * i < 64),
+      Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft]
+    have small : 8*j+k < 64 := by omega
+    by_cases eq : i = j
+    · subst i
+      simp [small, Nat.not_succ_le_self]
+    by_cases lt : i < j
+    · have high : x.toNat.testBit (8*j+k - 8*i) = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.toNat_lt
+          (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 8 ≤ 8*j+k - 8*i)))
+      rw [show j-i = j-(i+1)+1 by omega, List.getD_cons_succ]
+      simp [high, Nat.le_of_lt lt, Nat.succ_le_of_lt lt]
+    · simp [show ¬ i ≤ j by omega, show ¬ i+1 ≤ j by omega, show ¬ 8*j+k ≥ 8*i by omega]
+
+/-- The eight bytes in the domain field are the untruncated UTF-8 bytes
+followed by zeros. The bound prevents the machine shift count wrapping. -/
+theorem roster_tag_bytes {tag : String} (h : tag.toUTF8.size ≤ 8) :
+    tagB tag = (List.range 8).map (fun j => tag.toUTF8.data.toList.getD j 0) := by
+  apply List.map_congr_left
+  intro j hj
+  have j8 := List.mem_range.mp hj
+  have fit : 0 + tag.toUTF8.data.toList.length ≤ 8 := by rw [Nat.zero_add, Array.length_toList]; exact h
+  apply UInt8.toNat_inj.mp
+  apply Nat.eq_of_testBit_eq
+  intro k
+  rw [UInt64.toNat_toUInt8, UInt64.toNat_shiftRight, lit_toNat (by omega : 8*j < 2^64),
+    Nat.mod_eq_of_lt (by omega : 8*j < 64), Nat.testBit_mod_two_pow, Nat.testBit_shiftRight]
+  by_cases low : k < 8
+  · have bits := packTagBit tag.toUTF8.data.toList 0 0 fit j k j8 low
+    simp only [Nat.zero_le, decide_true, Bool.true_and, Nat.sub_zero,
+      show (0 : UInt64).toNat = 0 from rfl, Nat.zero_testBit, Bool.false_or] at bits
+    rw [decide_eq_true low, Bool.true_and]
+    exact bits
+  · have high := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le
+      (tag.toUTF8.data.toList.getD j 0).toNat_lt
+      (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 8 ≤ k)))
+    simp only [decide_eq_false low, Bool.false_and, high]
+
 set_option maxHeartbeats 1200000 in
 /-- **Soundness of `SealedQueue.vouchedBy` for 40-byte signed messages (`len = 40`)**:
 extracts the exact `Vouched` witness (roster hash + `Ed25519At` + `≥ t` distinct roster indices
-matching `bytesAt m wWord 40`) and preserves `Keeps later`. -/
+matching `bytesAt m wWord 40`), preserves `Keeps laterNoVault` and identifies the raw domain bytes. -/
 theorem vouchedBy_ok (T : Tidy S) (H : Hashes S K) {tag : String} {sigIxOff root vault sys holders D nv tv : Nat}
     {en et : E} {msg : List UInt8}
     (F : Flat m) (htag : tag.toUTF8.size ≤ 8) (hroot : root + 32 < 32768) (hsig : sigIxOff < 600)
     (hv : wd m wVault = some (.ofNat vault)) (rv : input ≤ vault ∧ vault < 2 ^ 40)
     (hsys : wd m wSys = some (.ofNat sys)) (rsys : input ≤ sys ∧ sys < 2 ^ 40)
     (hhol : wd m wHolders = some (.ofNat holders)) (rhol : input ≤ holders ∧ holders + 32 * nv < 2 ^ 41)
-    (hwN : wd m wN = some (.ofNat nv)) (hnv : nv ≤ 64)
+    (hnv : nv ≤ 64)
     (hD : wd m dataAt = some (.ofNat D)) (rD : input ≤ D ∧ D + sigIxOff < 2 ^ 40)
     (hen : en.val m = some (.ofNat nv))
     (het : ∀ u, Keeps laterNoVault m u → et.val u = some (.ofNat tv)) (htv : tv < 2 ^ 32)
     (hmsg : bytesAt m (.ofNat wWord) 40 = msg) (hmlen : msg.length = 40)
     (h : (vouchedBy tag sigIxOff en et root 40).eval S statements (n + 1) d m = .ok m') :
-    Keeps laterNoVault m m' ∧ Vouched K m vault sys holders D tag sigIxOff nv tv root msg := by
+    Keeps laterNoVault m m' ∧ Vouched K m vault sys holders D tag sigIxOff nv tv root msg ∧
+      K4 K ((List.range 8).map (fun j => tag.toUTF8.data.toList.getD j 0) ++
+        bytesAt m (.ofNat holders) (32 * nv)) = dgOf m (.ofNat (vault + root)) := by
   have i0 : input = 17179869184 := rfl
   have haD : aData = 88 := rfl
   -- Step 1: `must 120 (eq (at_ wN) en)`
-  obtain ⟨u, h1, h⟩ := Res.bind_ok h; obtain ⟨_, eu⟩ := must_ok h1; rw [eu] at h; clear h1 eu
+  obtain ⟨u, h1, h⟩ := Res.bind_ok h
+  obtain ⟨sameN, eu⟩ := must_ok h1
+  rw [eu] at h
+  obtain ⟨_,loadN,readN⟩ := eq_held sameN
+  have hwN : wd m wN = some (.ofNat nv) :=
+    (at_val m wN).symm.trans (loadN.trans (readN.symm.trans hen))
   -- Step 2: `putName 0 tag`
   obtain ⟨m1, h1, h⟩ := Res.bind_ok h
   obtain ⟨_, hv1, wn1, K1⟩ := put_word (by decide) F h1; cases hv1
@@ -1125,7 +1183,8 @@ theorem vouchedBy_ok (T : Tidy S) (H : Hashes S K) {tag : String} {sigIxOff root
     have hpc := popcountAux_le 64 sFin.toNat
     have hle' : (UInt64.ofNat tv).toNat ≤ (UInt64.ofNat (popcountAux 64 sFin.toNat)).toNat := hle
     rwa [lit_toNat (by omega), lit_toNat (by omega)] at hle'
-  refine ⟨L13nv, hsame, sigIx.toNat, wBase, sigLen.toNat, nSigs.toNat, by rwa [UInt64.ofNat_toNat], hEd,
+  refine ⟨L13nv, ?_, by rw [← roster_tag_bytes htag]; exact hsame⟩
+  refine ⟨hsame, sigIx.toNat, wBase, sigLen.toNat, nSigs.toNat, by rwa [UInt64.ofNat_toNat], hEd,
     (List.range 64).filter fun j => decide (sFin.toNat / 2 ^ j % 2 = 1),
     List.nodup_range.filter _, by rw [← popcountAux_eq_filter]; exact ht_le, fun k hk => ?_⟩
   obtain ⟨hkr, hbit⟩ := List.mem_filter.mp hk
@@ -1150,6 +1209,21 @@ theorem vouchedBy_ok (T : Tidy S) (H : Hashes S K) {tag : String} {sigIxOff root
   · have := hcs.said
     rw [hew 4 (by decide), later_input_bytes L10 (by omega)] at this
     exact this
+
+/-- Changing the count passed to the handler without changing the roster count
+fails the first guard, before any hash or instruction lookup. -/
+#tooth tooth_wrong_roster_size : ∀ {tag : String} {sigIxOff root : Nat} {en et : E},
+    wd m wN ≠ en.val m →
+    (vouchedBy tag sigIxOff en et root 40).eval S statements (n + 1) d m ≠ .ok m' := by
+  intro tag sigIxOff root en et bad run
+  obtain ⟨_,guard,_⟩ := Res.bind_ok run
+  obtain ⟨_,left,right⟩ := eq_held (must_ok guard).1
+  exact bad ((at_val m wN).symm.trans (left.trans right.symm))
+
+/-- The ninth byte can alias a short tag because machine shifts wrap. -/
+#tooth tooth_long_domain_alias :
+    "SSQMEMB1S".toUTF8.size > 8 ∧ word "SSQMEMB1S" = word "SSQMEMB1" := by
+  decide +kernel
 
 end VouchedByProof
 
@@ -1189,6 +1263,7 @@ seats (`off = fun j => decide (j < 3)`), defeating honest-seat extraction. -/
   decide
 
 #assert_std_axioms popcountAux_eq_filter committee_quorum_has_honest SoundCommittee.f_lt_q
-  soundNumbers_ok vouchedBy_ok tooth_vouched_insufficient_quorum tooth_committee_over_f_faulty
+  soundNumbers_ok roster_tag_bytes vouchedBy_ok tooth_wrong_roster_size tooth_long_domain_alias
+  tooth_vouched_insufficient_quorum tooth_committee_over_f_faulty
 
 end SolanaLift.Vault.Settle

@@ -501,7 +501,6 @@ theorem certified_ok (T : Tidy S) (H : Hashes S K) (B : Began g0 g 8 A L D l) (W
         ((Ku5.wd Ku4.flat (by decide) (by decide)).trans ((Ku4.wd Ku3.flat (by decide) (by decide)).trans ws3)))
     have hwh7 : wd u7 wHolders = some (.ofNat (D + (2 + headerLen))) :=
       (Ku7.wd Ku6.flat (by decide) (by decide)).trans whol6
-    have hwN7 : wd u7 wN = some (.ofNat vn.toNat) := by rw [UInt64.ofNat_toNat, ← hvn_eq]; exact wN7
     have hmsg7 : bytesAt u7 (.ofNat wWord) 40 = tagB "SSQCERT1" ++ dgB (headerDigest K g D) := by
       rw [← hword5]
       exact ((Ku6.mono (W' := [(wHolders, 8), (wN, 8)]) (by simp)).trans (Ku7.mono (by simp))).bytes
@@ -516,11 +515,12 @@ theorem certified_ok (T : Tidy S) (H : Hashes S K) (B : Began g0 g 8 A L D l) (W
         ld_at hv_u, ofNat_off _ (by decide),
         later_input_load F (L7.trans (laterNoVault_to_later ku)) (by have : aData + vCommittee + 112 = 370 := rfl; omega),
         hreadQ, UInt64.ofNat_toNat]
-    have ⟨_, hVouch⟩ := vouchedBy_ok T H Ku7.flat (by decide) (by decide) (by decide)
-      hwv7 r1 hws7 r5 hwh7 (by omega) hwN7 hle64 (later_wk F L7 (by decide) W.data) (by omega)
+    have ⟨_, hVouch, hrh⟩ := vouchedBy_ok T H Ku7.flat (by decide) (by decide) (by decide)
+      hwv7 r1 hws7 r5 hwh7 (by omega) hle64 (later_wk F L7 (by decide) W.data) (by omega)
       hen7 het7 (b4_small F hreadQ) hmsg7 (by simp [tagB, dgB_length, leB_length]) h3
     -- Transport `Vouched` from `u7` back to `g` via `L7 : Keeps later g u7`!
-    obtain ⟨hrh, sigIx, w, wLen, N, hsig7, hEd7, signed, hnd, hqle, hall⟩ := hVouch
+    rw [← roster_tag_bytes (tag := "SSQMEMB1") (by decide)] at hrh
+    obtain ⟨_, sigIx, w, wLen, N, hsig7, hEd7, signed, hnd, hqle, hall⟩ := hVouch
     rw [later_input_bytes L7 (by omega), later_input_dg L7 (by have : aData + vCommittee + 72 = 330 := rfl; omega)] at hrh
     rw [later_input_load F L7 (by omega)] at hsig7
     have ix_lt : sigIx < 256 := by
