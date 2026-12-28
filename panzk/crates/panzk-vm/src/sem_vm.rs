@@ -307,6 +307,7 @@ pub struct StateAbi {
     pub nouts: usize,
 }
 
+mod mul_wiring;
 mod sponge_fill;
 
 /// 1-block 64-byte sponge hash primitive used for lazy Merkle DAG operations.
@@ -5308,17 +5309,8 @@ impl SemVmProgram {
                 }
                 let rco = SimdWordAndCo::bound(layout, &format!("r{k}"), &r.system, lv)
                     .map_err(|e| SemVmError::Layout(format!("r{k}: {e:?}")))?;
-                for l in 0..(1usize << lv) {
-                    for m in &r.muls {
-                        wire_intmul_slot(
-                            &mut w,
-                            |word_idx| rco.bit_position(layout, l, word_idx, 0),
-                            |k| layout.position(mul_seg, (4 * slot + k) << 6),
-                            m,
-                        );
-                        slot += 1;
-                    }
-                }
+                mul_wiring::wire_region(&mut w, layout, &rco, mul_seg, slot, &r.muls);
+                slot += rco.num_lanes() * r.muls.len();
             }
         }
 
