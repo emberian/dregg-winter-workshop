@@ -1,13 +1,15 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.AgentFulfilPost
 import PanZk.Zkvm.AgentFulfilSigned
+import PanZk.Zkvm.AgentFulfilHttp
 
 /-! # The paid call and its signers
 
 The payout, deleted obligation and verified message all belong to one
 execution. The statement below hides its heap. The pins, server and
-template are those in the unique opened request. It does not infer an
-answer from the HTTPS body. The final implication identifies the post-state
+template are those in the unique opened request. The session ID and both
+commitments are in the very message that the majority signed. The records
+open to an HTTP 200 response. Selecting a JSON answer is separate. The final implication identifies the post-state
 when an answer and its word commitment are supplied.
 -/
 
@@ -18,6 +20,10 @@ open PanZk.Zkvm.SolanaSquared.Sovereign.Book
 open PanZk.Zkvm.MlDsaBook (arrBytes arrBytes_length)
 open PanZk.Zkvm.FpPcsLink (shifted)
 open PanZk.WitnessedCall.Quorum (pkLen87 sha3_256 mldsa87Decoded keccak256 asciiBytes)
+
+open PanZk.WitnessedCall (Bytes toU8 ByteRange appStream realPrimitives readResponse HttpResponse)
+open PanZk.WitnessedCall.RecordBook (Secret32)
+open PqTlsn.Spec.Records (commitment responseDomain)
 
 set_option autoImplicit false
 set_option maxRecDepth 4096
@@ -37,7 +43,15 @@ def attestedFields (n t : Nat) (pins server template : Dg) : Prop :=
       blockBytes pins ∧
     (msg.drop 275).take 32 = blockBytes pins ∧
     (msg.drop 115).take 32 = blockBytes server ∧
-    (msg.drop 147).take 32 = blockBytes template
+    (msg.drop 147).take 32 = blockBytes template ∧
+    ∃ (secret : Bytes) (records : List Bytes) (plain : Bytes) (resp : HttpResponse),
+      Secret32 secret ∧ 1 ≤ records.length ∧ records.length < 2^16 ∧
+      (∀ r ∈ records, ByteRange r) ∧
+      (msg.drop 211).take 32 = PqTlsn.Spec.Wire.satsCommitment (toU8 secret) ∧
+      commitment responseDomain ((msg.drop 39).take 32) (records.map toU8) =
+        some ((msg.drop 376).take 32) ∧
+      appStream realPrimitives true secret 0 records = some plain ∧
+      readResponse plain = some resp ∧ resp.status = 200
 
 /-- The public receipt of the fulfilment leg. The selected answer is
 represented by its commitment. Recovering an actual step needs an answer
@@ -94,9 +108,15 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
     gainEq, zero, diff, ?_, knownOld, oldEq.trans before, knownPost, postEq.symm,
     removed, ?_, ?_⟩
   · let arena := shifted mem (cellD mem cFulfil).a
+    obtain ⟨secret, records, _, _, resp, h32, _, sats, release, _, len, ranged, opened,
+      _, _, _, _, parsed, status, _⟩ := entry_http hp hs hd he ok
+    obtain ⟨_, bounds, _⟩ := responseCalls_of_run hp hd he ok
     refine ⟨lo, le, hi, maj, arrBytes arena 128#64 408,
       fun i => arrBytes arena (154#64 + w64 (2 * i)) 32, signers, arrBytes_length ..,
-      fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, field, server, template⟩
+      fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, field, server, template,
+      secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status⟩
+    · rw [len]; exact bounds.1
+    · rw [len]; exact bounds.2
   · rw [me, txEq, req.transaction]
   · have reqEq : nar d.to = cellD mem (cX 1) := request.trans req.digest
     rw [reqEq]
