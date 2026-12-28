@@ -1859,7 +1859,7 @@ impl Seat {
             return Err("the header is not of the batch that was locked".into());
         }
         c.env.prepare(settled.batch.claims.iter().zip(&settled.claims.proofs))?;
-        c.env.with_tables(&public, |env| settled.verify(&env.world, &env.of, &made.place, made.inbox, &pre.ledger.commitment()))?;
+        c.env.with_tables(&public, |env| settled.verify_with_trailer(&env.world, &env.of, &made.place, made.inbox, &pre.ledger.commitment(), made.tape.published().len()))?;
         // No word is given while a proof waits, and nothing is kept.
         checked::none_waits()?;
         let (after, whole) = After::of(&made.after, c.manifest.whole_every);

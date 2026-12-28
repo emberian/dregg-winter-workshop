@@ -86,6 +86,12 @@ impl Settled {
     /// What a member of the committee checks before it signs the header: the batch's proof and every claim it leaves, that the
     /// header is this batch's from the state the vault at `at` is in, and that the data under the header is the batch's.
     pub fn verify(&self, world: &World, of: &StepChain, at: &Place, inbox: u64, pre: &Digest) -> Result<(), String> {
+        self.verify_with_trailer(world, of, at, inbox, pre, self.data.len())
+    }
+
+    /// [`Self::verify`] of a batch that publishes more than its proof is of: `proved` bytes of the data are the run's, by the caller's own making of the batch. The header commits to all of it. A run
+    /// that was given what comes after them ends at another place than the one that was proved.
+    pub fn verify_with_trailer(&self, world: &World, of: &StepChain, at: &Place, inbox: u64, pre: &Digest, proved: usize) -> Result<(), String> {
         of.verify(world, pre, &wide(&self.batch.post), &self.deposits, &self.exits, &self.batch, &self.claims)?;
         let made = header_of(at, inbox, pre, &wide(&self.batch.post), &crossings(&self.deposits).map_err(|e| format!("{e:?}"))?, &self.exits, self.header.zoda);
         if made.map_err(|e| format!("{e:?}"))? != self.header {
@@ -95,7 +101,7 @@ impl Settled {
         let deposits = self.deposits.iter().map(|d| d.crossing().ok_or("a digest of more than 32 bytes")).collect::<Result<Vec<_>, &str>>()?;
         let exits: Vec<_> = self.exits.iter().map(|e| e.crossing()).collect();
         let (pre, inst) = (root(pre)?, of.instance());
-        let words = self.data.chunks(8).map(|c| c.try_into().map(u64::from_le_bytes)).collect::<Result<Vec<_>, _>>();
+        let words = self.data.get(..proved).ok_or("less data than the batch's run is of")?.chunks(8).map(|c| c.try_into().map(u64::from_le_bytes)).collect::<Result<Vec<_>, _>>();
         let run = step_book().execute_with_args(0, 0, 0, &inst, FUEL, pre, words.map_err(|_| "the data is not words")?);
         if run.map_err(|e| format!("the data does not run: {e:?}"))?.statement != self.batch.statement(&inst, &pre, &deposits, &exits).ok_or("a claim")? {
             return Err("the data is another batch's".into());

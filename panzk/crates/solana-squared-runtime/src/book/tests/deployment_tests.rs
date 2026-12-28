@@ -165,6 +165,32 @@ fn a_stranger_deploys_and_another_calls() {
     assert!(DeskState::from_bytes(&t.member, &other.to_bytes()).is_err());
 }
 
+/// A prover proves the batch of a deployment without the program's file, which is published after what it proved. The members check that proof against their own making of the batch.
+#[test]
+fn the_proof_of_a_deployment_is_taken_with_the_file_beside_it() {
+    use panzk_zkvm::solana_squared::step::{claims::ClaimBundle, settle::Settled};
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = network(dir.path());
+    let (elf, p) = (counter(), Payer::new(0x2a));
+    assert_eq!(why_not(&t.batch(&[(address_of(&p.at), SOL)], vec![p.opens()], &[])), [""]);
+    let pre = t.state.ledger.commitment();
+    let a = t.batch(&[], vec![p.deploys(&t, &elf, 0, deployed::price(elf.len()), None)], &[]);
+    assert_eq!(why_not(&a), [""]);
+    let proved = a.tape.published().len();
+    assert!(a.data.len() - proved > elf.len());
+    let batch = crate::core::prove_batch(&a.tape, t.member.profile(), false).unwrap();
+    let s = Settled::new(&a.place, a.inbox, &pre, batch, ClaimBundle { proofs: vec![], pq: None }, a.deposits.clone(), a.exits.clone(), a.data.clone()).unwrap();
+    assert!(s.header == a.header);
+    let check = |s: &Settled, proved| s.verify_with_trailer(&t.member.world, &t.member.of, &a.place, a.inbox, &pre, proved);
+    check(&s, proved).unwrap();
+    // The file is under the header all the same, and what is no whole run is none.
+    let mut other = s.clone();
+    *other.data.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&other, proved).unwrap_err(), "the header commits to other data");
+    assert!(check(&s, proved - 32).is_err());
+    println!("with the file in the run: {:?}", check(&s, a.data.len()));
+}
+
 #[test]
 fn an_address_is_taken_once_and_what_was_paid_there_stays() {
     let dir = tempfile::tempdir().unwrap();

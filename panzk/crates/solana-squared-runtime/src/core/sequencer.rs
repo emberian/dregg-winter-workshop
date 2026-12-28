@@ -4751,7 +4751,8 @@ impl Sequencer {
                     c.env.prepare(s.batch.claims.iter().zip(&s.claims.proofs))?;
                     let public = PublicPart::from_bytes(q.how.public_hex.as_slice())?;
                     // As the members checked it, though the next batches are made here already.
-                    q.a.as_made(&mut c.env, &public, |env| s.verify(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state))?;
+                    let proved = q.a.tape.published().len();
+                    q.a.as_made(&mut c.env, &public, |env| s.verify_with_trailer(&env.world, &env.of, &q.a.place, q.a.inbox, &q.pre_state, proved))?;
                     checked::none_waits()?;
                     c.env.keep_admissions(&s.claims.proofs)
                 });
