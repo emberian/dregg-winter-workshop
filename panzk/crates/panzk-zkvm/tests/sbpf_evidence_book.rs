@@ -445,22 +445,27 @@ fn a_third_program_matches_solana() {
     }
 }
 
-/// A version 0 program of this code with the payer, `FIRST` (its own) and `SECOND` (of `owner`, read-only if `fixed`), and what the book says of a prover who claims
-/// whatever it left.
-fn left_by(body: &[u64], owner: [u8; 32], fixed: bool) -> (Result<(), String>, bool) {
+/// Run a v0 program with its own first account and a second one, then compare
+/// the runtime's verdict with the book's verdict on the bytes it left.
+fn left_by(body: &[u64], second: Image, fixed: bool, mark: Option<u64>) -> (Result<(), String>, bool) {
     let mut code = body.to_vec();
     code.extend([insn::mov64_imm(0, 0), insn::exit()]);
     let h = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
     let mut chain = chain();
     chain.programs.deployed.push((MOVER, elf::load_elf_bytes(&v0_elf(&code))));
     let chain = chain.with_sparse_programs();
-    let accounts = vec![(FIRST, false, true), (SECOND, false, !fixed), (h, true, false)];
+    let key = second.pubkey;
+    let accounts = vec![(FIRST, false, true), (key, false, !fixed), (h, true, false)];
     let message = evidence::message(&chain, 7, &h, &[Instruction { program: MOVER, accounts, data: vec![] }]);
-    let of = |k, owner, n| Image { lamports: 50_000_000, ..image(k, owner, vec![1; n]) };
-    let mut before = vec![image(h, [0; 32], vec![]), of(FIRST, MOVER, 40), of(SECOND, owner, 37)];
+    let first = Image { lamports: 50_000_000, ..image(FIRST, MOVER, vec![1; 40]) };
+    let mut before = vec![image(h, [0; 32], vec![]), first, second];
     let place = evidence::ledger_accounts(&chain, &message, &[]).unwrap();
     before.sort_by_key(|a| place.iter().position(|k| *k == a.pubkey));
-    let aside = Aside::from([(FIRST, 3), (SECOND, 4)].into_iter().collect::<evidence::Marks>());
+    let mut marks = evidence::Marks::from([(FIRST, 3)]);
+    if let Some(n) = mark {
+        marks.insert(key, n);
+    }
+    let aside = Aside::from(marks);
     let lawful = PostedRun::reexecute(&chain, &message, &before, &aside).map(drop);
     let run = PostedRun::lawless(&chain, &message, &before, &aside).unwrap();
     let claim = run.claim(5);
@@ -504,9 +509,22 @@ fn the_rules_for_accounts() {
         ("words that nobody reads back", with(&[&add(2, 0, 1 << 24), &add(2, 8, 1), &add(1, DATA + 48, 7)]), own(other), true),
     ];
     for (what, code, (owner, fixed), fine) in cases {
-        let (lawful, taken) = left_by(&code, owner, fixed);
+        let account = Image { lamports: 50_000_000, ..image(SECOND, owner, vec![1; 37]) };
+        let (lawful, taken) = left_by(&code, account, fixed, Some(4));
         println!("{what}: {lawful:?}, the book takes it: {taken}");
         assert_eq!((lawful.is_ok(), taken), (fine, fine), "{what}");
+    }
+
+    // The claim carries these values separately from the data digest. A writable
+    // account still belongs to the token program. Reading it must remain possible.
+    let [_, token, _, mint] = token_images(&[7; 32]);
+    for (account, offset) in [(token, 64), (mint, 36)] {
+        let read = with(&[&[insn::ldxb(v, 3, 2, DATA + offset)]]);
+        let (lawful, taken) = left_by(&read, account.clone(), false, None);
+        assert_eq!((lawful, taken), (Ok(()), true), "read at {offset}");
+        let write = with(&[&[insn::mov64_imm(3, 1), insn::stxb(v, 2, 3, DATA + offset)]]);
+        let (lawful, taken) = left_by(&write, account, false, None);
+        assert_eq!((lawful.is_ok(), taken), (false, false), "foreign write at {offset}");
     }
 }
 

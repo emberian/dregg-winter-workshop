@@ -646,6 +646,8 @@ def account : SemM Wire := do
   let digest' ← muxD changed digest' digest
   -- Bytes behind the end of the data may change in any account: nobody reads them back.
   impliesM (← notW own) (← (← (← len === len') &&w sameOwner) &&w (← sameDW digest digest'))
+  -- The normalized digest omits a token balance or mint supply. Only its writable owner may change it.
+  impliesM (← notW own) (← h.amount === h'.amount)
   let counted ← differ +w (← muxW (← len <w len') c' c)
   let before ← lam +w (← muxW payer (← constW feeW) z)
   let pair ← chainM zero [← leafOf zero key digest h before, ← leafOf zero key digest' h' lam']
