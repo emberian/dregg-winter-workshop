@@ -3,16 +3,18 @@ import PanZk.Zkvm.ClockWindowEnvelope
 import PanZk.Zkvm.SlotEncryption
 
 /-!
-# The life of a sealed forced entry, from L1's queue to its end
+# Sealed forced entries in the serial queue model
 
 Anybody posts an entry into L1's queue. The queue is taken in order, so an entry that waited for good would hold up
 all behind it. A sealed entry is sealed to a window of L1's clock (`ClockWindowEnvelope`). It is taken in once its window
 is over on a finalized clock, in a batch that is locked. Then each member whose key it needs gives its key of the window:
 first into its own log, then to the others, and again whenever it is asked. As many keys as the threshold open it.
 
-`Act` has all that happens, also what helps nobody: posts of strangers, members that stop at any place and start again
-with their logs, members that never give. The Rust is `core::committee` (`log`, `send`), `core::sequencer` (`lock`,
-`finish`) and `forced_windows`.
+`Act` includes posts of strangers, members that stop at any place and start again with their logs, and members that
+never give. This model locks one entry at a time. Its liveness result depends on service fairness, permanent uptime
+of a quorum and timely columns. It establishes no such guarantees for a network or a batched implementation.
+`Course.Fair` also requires crashes, making permanent uptime impossible for any nonempty quorum.
+`steady_four_runs` witnesses the service assumptions together with a live post at threshold three.
 
 **Which entries are opened at all** (`live`). An entry names the seats that it is sealed to, and whoever opens it needs
 their columns, of those too that give no key. So those who vote for a batch look at the columns that they have of a
@@ -21,7 +23,7 @@ time (`early`), and to none whose column is not here (`here`). Any other is void
 silent seat in the place of one that answers (`tooth_a_seat_left_out_stops_the_queue`). Without the second a seat gives
 its column to a friend alone, and nobody can tell what the friend's entry holds.
 
-* `every_posted_entry_ends`: in every fair run in which as many members as the threshold are up from some time on, and
+* `every_posted_entry_ends_of_service`: in every service-fair run in which as many members as the threshold are up from some time on, and
   their columns came in good time, each posted entry ends: a live one runs, another is void.
 * `no_key_before_the_window_is_over`: a member's key of a window is in no log, and with nobody, before the finalized clock
   is past the window and a locked batch holds a live entry of it.
@@ -501,9 +503,44 @@ structure Course (N : Net) where
   start : state 0 = init
   goes : ∀ m, can N (state m) (act m) = true ∧ state (m + 1) = run N (state m) (act m)
 
-/-- What can happen from some time on without a break happens some time: a clock goes on, and who is up does what it has to. -/
+/-- Fairness for every action, including crashes. See `Course.ServiceFair` for liveness with a stable quorum. -/
 def Course.Fair {N : Net} (C : Course N) : Prop :=
   ∀ m a, (∀ m', m ≤ m' → can N (C.state m') a = true) → ∃ m', m ≤ m' ∧ C.act m' = a
+
+/-- Service obligations cover the clock, lock, completion and rostered seats. In particular,
+an enabled crash is never a reason to require a healthy member to fail. -/
+def Act.service (n : Nat) : Act → Bool
+  | .tick | .lock | .finish => true
+  | .log i | .send i => decide (i < n)
+  | .post | .crash _ | .restart _ => false
+
+def Course.ServiceFair {N : Net} (C : Course N) : Prop :=
+  ∀ m (a : Act), a.service N.n = true → (∀ m', m ≤ m' → can N (C.state m') a = true) →
+    ∃ m', m ≤ m' ∧ C.act m' = a
+
+theorem helps_service {N : Net} {L : Nat → Bool} {s : State} {a : Act} (h : Helps N L s a) :
+    a.service N.n = true := by
+  cases a <;> first | rfl | exact False.elim h | exact decide_eq_true h.2.2.1
+
+/-- The original all-action fairness forces the permanent quorum to have
+size zero. A crash is enabled even if the member never wants to stop. -/
+theorem Course.Fair.no_permanent_quorum {N : Net} {C : Course N} (fair : C.Fair)
+    {L : Nat → Bool} {from_ : Nat}
+    (up : ∀ m i, from_ ≤ m → L i = true → (C.state m).up i = true) :
+    cnt N.n L = 0 := by
+  have absent (i : Nat) : L i = false := by
+    cases h : L i with
+    | false => rfl
+    | true =>
+      obtain ⟨m, late, crash⟩ := fair from_ (.crash i) fun _ _ => rfl
+      have live := up (m + 1) i (Nat.le_succ_of_le late) h
+      rw [(C.goes m).2, crash] at live
+      simp [run] at live
+  suffices empty : ∀ n, cnt n L = 0 from empty _
+  intro n
+  induction n with
+  | zero => rfl
+  | succ n ih => simp [cnt, ih, absent]
 
 theorem Course.reached {N : Net} (C : Course N) : ∀ m, Reached N (C.state m)
   | 0 => C.start ▸ .init
@@ -517,11 +554,11 @@ theorem Course.posted_mono {N : Net} (C : Course N) {m m' : Nat} (h : m ≤ m') 
     rw [(C.goes _).2]
     cases C.act _ <;> simp [run]
 
-/-- **Every posted entry ends, whoever posted it and whatever is in it.** The course is fair, and the members `L` are up from
+/-- **Every posted entry ends, whoever posted it and whatever is in it.** Service is fair, and the members `L` are up from
 time `from_` on; before that they may have stopped at any place and started again. They are as many as open an entry, and
 their columns came in good time for the windows of live entries. Nothing is asked of any other member. A live entry runs, and
 another is void. -/
-theorem every_posted_entry_ends {N : Net} (C : Course N) (fair : C.Fair) {L : Nat → Bool} {from_ : Nat}
+theorem every_posted_entry_ends_of_service {N : Net} (C : Course N) (fair : C.ServiceFair) {L : Nat → Bool} {from_ : Nat}
     (up : ∀ m i, from_ ≤ m → L i = true → (C.state m).up i = true) (quorum : N.t ≤ cnt N.n L)
     (known : ∀ j i, N.live j = true → L i = true → N.early (N.win j) i = true) {m k : Nat} (posted : k < (C.state m).posted) :
     ∃ m', m ≤ m' ∧ (C.state m').ended k = some (if N.live k then .ran else .void) := by
@@ -577,7 +614,7 @@ theorem every_posted_entry_ends {N : Net} (C : Course N) (fair : C.Fair) {L : Na
           rw [c.2] at same ⊢
           exact helps_on (i.2.2 a ha) c.1 i.2.1 same
       obtain ⟨a, ha⟩ := something_helps quorum known (Nat.lt_of_le_of_lt x there)
-      obtain ⟨m', h, e⟩ := fair m a fun m' h => helps_can ((never m' h).2.2 a ha) fun i => up m' i (Nat.le_trans late h)
+      obtain ⟨m', h, e⟩ := fair m a (helps_service ha) fun m' h => helps_can ((never m' h).2.2 a ha) fun i => up m' i (Nat.le_trans late h)
       have c := C.goes m'
       have := helps_less ((never m' h).2.2 a ha) (e ▸ c.1) (never m' h).2.1
       refine none ⟨m', h, ?_, Nat.le_of_eq (never m' h).1⟩
@@ -585,6 +622,118 @@ theorem every_posted_entry_ends {N : Net} (C : Course N) (fair : C.Fair) {L : Na
     obtain ⟨m', h, lt, le⟩ := less
     obtain ⟨m'', h', e⟩ := ih (m' + 1) (by omega) (Nat.lt_of_lt_of_le there (C.posted_mono (by omega))) (by omega)
     exact ⟨m'', by omega, e⟩
+
+/-- Original all-action statement, retained for callers. With a positive
+threshold its premises clash by `Course.Fair.no_permanent_quorum`. -/
+theorem every_posted_entry_ends {N : Net} (C : Course N) (fair : C.Fair) {L : Nat → Bool} {from_ : Nat}
+    (up : ∀ m i, from_ ≤ m → L i = true → (C.state m).up i = true) (quorum : N.t ≤ cnt N.n L)
+    (known : ∀ j i, N.live j = true → L i = true → N.early (N.win j) i = true) {m k : Nat} (posted : k < (C.state m).posted) :
+    ∃ m', m ≤ m' ∧ (C.state m').ended k = some (if N.live k then .ran else .void) :=
+  every_posted_entry_ends_of_service C (fun m a _ => fair m a) up quorum known posted
+
+/-! ## Schedulers in the model
+
+Try a request each step, ticking if blocked. The request stream visits every
+action infinitely often, including actions with arbitrary natural indices.
+Suppress failures and restarts for a second schedule with permanent uptime.
+These are witnesses in the model. A deployed scheduler still owes service. -/
+
+namespace Schedule
+
+/-- The number of trailing ones in binary. -/
+def visit (n : Nat) : Nat :=
+  if n % 2 = 0 then 0 else visit (n / 2) + 1
+termination_by n
+decreasing_by omega
+
+theorem visits (m k : Nat) : ∃ n, m ≤ n ∧ visit n = k := by
+  induction k with
+  | zero => exact ⟨2*m, by omega, by rw [visit, if_pos (by omega)]⟩
+  | succ k ih =>
+    obtain ⟨n, h, e⟩ := ih
+    exact ⟨2*n+1, by omega, by rw [visit, if_neg (by omega), show (2*n+1)/2 = n by omega, e]⟩
+
+def request : Nat → Act
+  | 0 => .post
+  | 1 => .tick
+  | 2 => .lock
+  | 3 => .finish
+  | n + 4 =>
+    if n % 4 = 0 then .log (n / 4)
+    else if n % 4 = 1 then .send (n / 4)
+    else if n % 4 = 2 then .crash (n / 4)
+    else .restart (n / 4)
+
+theorem requested (m : Nat) (a : Act) : ∃ n, m ≤ n ∧ request (visit n) = a := by
+  have index : ∃ k, request k = a := by
+    cases a with
+    | post => exact ⟨0, rfl⟩
+    | tick => exact ⟨1, rfl⟩
+    | lock => exact ⟨2, rfl⟩
+    | finish => exact ⟨3, rfl⟩
+    | log i => exact ⟨4*i+4, by rw [request, if_pos (by omega), show 4*i/4 = i by omega]⟩
+    | send i => exact ⟨4*i+1+4, by rw [request, if_neg (by omega), if_pos (by omega),
+        show (4*i+1)/4 = i by omega]⟩
+    | crash i => exact ⟨4*i+2+4, by rw [request, if_neg (by omega), if_neg (by omega),
+        if_pos (by omega), show (4*i+2)/4 = i by omega]⟩
+    | restart i => exact ⟨4*i+3+4, by rw [request, if_neg (by omega), if_neg (by omega),
+        if_neg (by omega), show (4*i+3)/4 = i by omega]⟩
+  obtain ⟨k, hk⟩ := index
+  obtain ⟨n, hn, eq⟩ := visits m k
+  exact ⟨n, hn, by rw [eq, hk]⟩
+
+def choose (N : Net) (s : State) (a : Act) := if can N s a then a else Act.tick
+
+def states (N : Net) (f : Act → Act) : Nat → State
+  | 0 => init
+  | n + 1 => let s := states N f n
+             run N s (choose N s (f (request (visit n))))
+
+def course (N : Net) (f : Act → Act) : Course N where
+  state := states N f
+  act n := choose N (states N f n) (f (request (visit n)))
+  start := rfl
+  goes := by
+    intro n
+    refine ⟨?_, rfl⟩
+    unfold choose
+    split
+    · assumption
+    · rfl
+
+theorem serves (N : Net) (f : Act → Act) (m : Nat) (a : Act) (keep : f a = a)
+    (enabled : ∀ n, m ≤ n → can N ((course N f).state n) a = true) :
+    ∃ n, m ≤ n ∧ (course N f).act n = a := by
+  obtain ⟨n, h, hit⟩ := requested m a
+  refine ⟨n, h, ?_⟩
+  change choose N ((course N f).state n) (f (request (visit n))) = a
+  rw [hit, keep, choose, if_pos (enabled n h)]
+
+theorem all_fair (N : Net) : (course N id).Fair :=
+  fun m a => serves N id m a rfl
+
+def steady : Act → Act
+  | .crash _ | .restart _ => .tick
+  | a => a
+
+theorem steady_fair (N : Net) : (course N steady).ServiceFair := by
+  intro m a ha
+  apply serves
+  cases a <;> first | rfl | contradiction
+
+theorem steady_up (N : Net) (m i : Nat) : ((course N steady).state m).up i = true := by
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [((course N steady).goes m).2]
+    change (run N ((course N steady).state m)
+      (choose N _ (steady (request (visit m))))).up i = true
+    unfold choose
+    split
+    · cases request (visit m) <;> exact ih
+    · exact ih
+
+end Schedule
 
 /-! ## Four members of whom three open -/
 
@@ -597,6 +746,26 @@ def four : Net where
   entry := fun | 0 => ⟨1, 0, fun _ => true⟩ | 1 => ⟨2, 5, fun _ => true⟩ | j => ⟨100 + j, 0, fun _ => true⟩
   early := fun _ _ => true
   here := fun _ _ => true
+
+/-- A positive threshold with an actual post and a permanent quorum. The
+scheduler visits seat indices beyond the roster too. Only three are needed. -/
+theorem steady_four_runs :
+    let C := Schedule.course four Schedule.steady
+    0 < (C.state 1).posted ∧ ∃ n, 1 ≤ n ∧ (C.state n).ended 0 = some .ran := by
+  intro C
+  have posted : 0 < (C.state 1).posted := by
+    rw [(C.goes 0).2, C.start]
+    have first : C.act 0 = .post := by
+      change Schedule.choose four init (Schedule.steady (Schedule.request (Schedule.visit 0))) = .post
+      rw [Schedule.visit, if_pos rfl]
+      rfl
+    rw [first]
+    exact Nat.zero_lt_one
+  have ends := every_posted_entry_ends_of_service C (Schedule.steady_fair four)
+    (L := fun i => decide (i < 3)) (from_ := 0)
+    (fun m i _ _ => Schedule.steady_up four m i) (by decide) (fun _ _ _ _ => rfl) posted
+  rw [if_pos (show four.live 0 = true by decide)] at ends
+  exact ⟨posted, ends⟩
 
 /-- Do these one after another, if each can be done. -/
 def does (N : Net) : State → List Act → Option State
@@ -628,3 +797,15 @@ theorem tooth_a_seat_left_out_stops_the_queue :
   decide
 
 end PanZk.Zkvm.ForcedWindowLife
+
+#assert_std_axioms
+  PanZk.Zkvm.ForcedWindowLife.Course.Fair.no_permanent_quorum
+  PanZk.Zkvm.ForcedWindowLife.every_posted_entry_ends_of_service
+  PanZk.Zkvm.ForcedWindowLife.every_posted_entry_ends
+  PanZk.Zkvm.ForcedWindowLife.Schedule.all_fair
+  PanZk.Zkvm.ForcedWindowLife.Schedule.steady_fair
+  PanZk.Zkvm.ForcedWindowLife.Schedule.steady_up
+  PanZk.Zkvm.ForcedWindowLife.steady_four_runs
+  PanZk.Zkvm.ForcedWindowLife.a_restart_between_the_log_and_the_word
+  PanZk.Zkvm.ForcedWindowLife.two_keys_do_not_open
+  PanZk.Zkvm.ForcedWindowLife.tooth_a_seat_left_out_stops_the_queue
