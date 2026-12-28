@@ -50,12 +50,9 @@ claim true of a table the word is close to, or drew a bad coin, or the trees had
   weight `weightH`, `AcceptsH`'s `opened` holds of a close table, or a bad coin was drawn.
   This oracle result uses the actual field and plan, independently of Merkle binding.
 
-**What is assumed, and why.** The fold and separation bounds are Reed–Solomon list and correlated-agreement statements on
-these codes over `E` in the Johnson regime (list of at most `m/ρ` words within agreement `√ρ (1 + 1/(2m))`, ePrint
-2026/2056 Thm 5.12 for a line), which no file of the tree proves for a prime field: `Dsig.Crypto.WhirRbr` assumes the same
-two statements as `ListBound` and `LineMcaBound` for the fiber-folding WHIR, and the binary chain assumes
-`CWYZ26_AffineBaseFoldSound`. The interleaved fold here (rows combined by `eq(α, ·)`, `k` variables at a time) is the
-same per-variable line combination, so those are the statements it rests on.
+**The remaining premise.** `OpeningRbr` supplies the list bound and reduces
+`OpeningSound` for the supported plans to mutual correlated agreement on a line of interleaved
+words. See its statement and citation for the exact threshold and exceptional set.
 -/
 
 namespace SolanaLift.LastProof.Opening
@@ -201,8 +198,9 @@ def roundE (p : Plan) (i : Nat) : Nat := (p.rounds[i]!).D - (p.n - p.bound (i + 
 
 open SolanaLift.LastProof in
 /-- **What each phase's bad coins may be**, by the plan's terms at the list parameters `ms`. A fold coin: at most
-`(2^D (2m+1)^3 2^e + 9 m 2^e) / 3` of `|E|` (`foldOk`). An out-of-domain point: `l^2 2^(dim + k)`; a batching coin:
-`l (t + 2)` (together `separateOk`). A query: within the proof of work and an agreement set of at most the Johnson fraction
+`(2^D (2m+1)^3 2^e + 9 m 2^e) / 3` of `|E|` (`foldOk`). An out-of-domain point for round `i`'s next word (round `i + 1`):
+`l_{i+1}^2 2^(dim_i)`; a batching coin for round `i + 1`: `l_{i+1} (t_i + 2)` (together checked by `plans_next_sep`).
+A query: within the proof of work and an agreement set of at most the Johnson fraction
 (`queriesOk`). A last fold: at most `2`, the degree of its round polynomial. -/
 def PhaseBound (p : Plan) (S : List E) (ms : Nat → Nat) (ph : Phase) (bad : Coin E → Bool) : Prop :=
   match ph with
@@ -210,11 +208,10 @@ def PhaseBound (p : Plan) (S : List E) (ms : Nat → Nat) (ph : Phase) (bad : Co
     let r := p.rounds[i]!
     (coinsOf p S ph).countP bad * 3 ≤ 2 ^ r.D * (2 * ms i + 1) ^ 3 * 2 ^ roundE p i + 9 * ms i * 2 ^ roundE p i
   | .ood i =>
-    let r := p.rounds[i]!
-    (coinsOf p S ph).countP bad ≤ (ms i * 2 ^ roundE p i) ^ 2 * 2 ^ (p.n - p.bound (i + 1) + r.k)
+    (coinsOf p S ph).countP bad ≤ (ms (i + 1) * 2 ^ roundE p (i + 1)) ^ 2 * 2 ^ (p.n - p.bound (i + 1))
   | .gam i =>
     let r := p.rounds[i]!
-    (coinsOf p S ph).countP bad ≤ ms i * 2 ^ roundE p i * (r.t + 2)
+    (coinsOf p S ph).countP bad ≤ ms (i + 1) * 2 ^ roundE p (i + 1) * (r.t + 2)
   | .query i =>
     let r := p.rounds[i]!
     ∃ (good : Nat → Bool) (a : Nat), (List.range (2 ^ r.D)).countP good ≤ a ∧
@@ -339,27 +336,38 @@ theorem plans_terms (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.l
   obtain ⟨hm, _, h⟩ := msOf_spec p hp i hi
   exact ⟨msOf p i, hm, h⟩
 
+/-- For every round transition `i → i + 1` in a supported plan, the next round's list size
+`msOf p (i + 1) * 2^(roundE p (i + 1))` meets the `2^-128` OOD and batching separation bound
+against round `i`'s `t_i` queries and `p.n - p.bound (i + 1)` remaining variables. -/
+theorem plans_next_sep (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i + 1 < p.rounds.length) :
+    separateOk (p.n - p.bound (i + 1)) (roundE p (i + 1)) (msOf p (i + 1)) (p.rounds[i]!).t = true := by
+  have hall : plans.all (fun q => (List.range (q.rounds.length - 1)).all fun j =>
+      separateOk (q.n - q.bound (j + 1)) (roundE q (j + 1)) (msOf q (j + 1)) (q.rounds[j]!).t) = true := by
+    decide +kernel
+  exact List.all_eq_true.mp (List.all_eq_true.mp hall p hp) i (List.mem_range.mpr (by omega))
+
 /-- A single list parameter for the query test, the number of bad fold coins
-and the *sum* of the bad out-of-domain and batching coin counts. The two
-predicates may depend on different transcript prefixes. -/
+and the *sum* of the bad out-of-domain and batching coin counts (using round `i + 1`'s list size).
+The two predicates may depend on different transcript prefixes. -/
 theorem plans_phase_counts {E : Type} (p : Plan) (hp : p ∈ plans) (i : Nat)
     (hi : i < p.rounds.length) (S : List E) :
     ∃ m, 3 ≤ m ∧ queriesOk (roundE p i) m (p.rounds[i]!).t p.grind = true ∧
-      ∀ ms : Nat → Nat, ms i = m →
+      ∀ ms : Nat → Nat, ms i = m → (i + 1 < p.rounds.length → ms (i + 1) = msOf p (i + 1)) →
         (∀ j bad, PhaseBound p S ms (.fold i j) bad →
           2 ^ 128 * ((coinsOf p S (.fold i j)).countP bad) ≤ prime ^ 6) ∧
-        (∀ ood gam, PhaseBound p S ms (.ood i) ood → PhaseBound p S ms (.gam i) gam →
-          2 ^ 128 * ((coinsOf p S (.ood i)).countP ood + (coinsOf p S (.gam i)).countP gam) ≤ prime ^ 6) := by
-  obtain ⟨m, hm, hq, hf, hs⟩ := plans_terms p hp i hi
-  refine ⟨m, hm, hq, fun ms he => ⟨?_, ?_⟩⟩
+        (i + 1 < p.rounds.length →
+          ∀ ood gam, PhaseBound p S ms (.ood i) ood → PhaseBound p S ms (.gam i) gam →
+            2 ^ 128 * ((coinsOf p S (.ood i)).countP ood + (coinsOf p S (.gam i)).countP gam) ≤ prime ^ 6) := by
+  obtain ⟨m, hm, hq, hf, _⟩ := plans_terms p hp i hi
+  refine ⟨m, hm, hq, fun ms he he1 => ⟨?_, ?_⟩⟩
   · intro j bad hb
     have h := fold_bound_of_foldOk _ (roundE p i) _ hf
     simp only [PhaseBound, he] at hb
     have := Nat.le_trans (Nat.mul_le_mul_left (2 ^ 128) hb) h
     omega
-  · intro ood gam ho hg
-    have h := separation_bound_of_separateOk _ (roundE p i) _ _ hs
-    simp only [PhaseBound, he] at ho hg
+  · intro hi1 ood gam ho hg
+    have h := separation_bound_of_separateOk _ _ _ _ (plans_next_sep p hp i hi1)
+    simp only [PhaseBound, he1 hi1] at ho hg
     exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.add_le_add ho hg)) h
 
 /-! ## The actual challenge space -/
@@ -419,18 +427,19 @@ private theorem grind_bound (p : Plan) (hp : p ∈ plans) : p.grind ≤ 128 :=
     (show plans.all (fun q => decide (q.grind ≤ 128)) = true by decide +kernel) p hp)
 
 private theorem round_phase_count (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : i < p.rounds.length)
-    (ph : Phase) (hph : (∃ j, ph = .fold i j) ∨ ph = .ood i ∨ ph = .query i ∨ ph = .gam i)
+    (ph : Phase) (hph : (∃ j, ph = .fold i j) ∨ (i + 1 < p.rounds.length ∧ ph = .ood i) ∨
+      ph = .query i ∨ (i + 1 < p.rounds.length ∧ ph = .gam i))
     (bad : Coin Ext → Bool) (hb : PhaseBound p alphabet (msOf p) ph bad) :
     2 ^ 128 * (coinsOf p alphabet ph).countP bad ≤ (coinsOf p alphabet ph).length := by
-  obtain ⟨hm, _, hq, hf, hs⟩ := msOf_spec p hp i hi
-  have sep := separation_bound_of_separateOk _ _ _ _ hs
-  rcases hph with ⟨j, rfl⟩ | rfl | rfl | rfl
+  obtain ⟨hm, _, hq, hf, _⟩ := msOf_spec p hp i hi
+  rcases hph with ⟨j, rfl⟩ | ⟨hi1, rfl⟩ | rfl | ⟨hi1, rfl⟩
   · have fold := fold_bound_of_foldOk _ _ _ hf
     simp only [PhaseBound, coinsOf] at hb
     simp only [coinsOf, List.length_map, alphabet_length]
     have := Nat.le_trans (Nat.mul_le_mul_left (2 ^ 128) hb) fold
     omega
-  · simp only [PhaseBound, coinsOf] at hb
+  · have sep := separation_bound_of_separateOk _ _ _ _ (plans_next_sep p hp i hi1)
+    simp only [PhaseBound, coinsOf] at hb
     simp only [coinsOf, List.length_map, alphabet_length]
     exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_trans hb (Nat.le_add_right _ _))) sep
   · obtain ⟨good, a, ha, hj, hbad⟩ := hb
@@ -441,7 +450,8 @@ private theorem round_phase_count (p : Plan) (hp : p ∈ plans) (i : Nat) (hi : 
     intro c _ hc
     obtain ⟨hw, hgood⟩ := hbad c.1 c.2 hc
     simp [hw, hgood]
-  · simp only [PhaseBound, coinsOf] at hb
+  · have sep := separation_bound_of_separateOk _ _ _ _ (plans_next_sep p hp i hi1)
+    simp only [PhaseBound, coinsOf] at hb
     simp only [coinsOf, List.length_map, alphabet_length]
     exact Nat.le_trans (Nat.mul_le_mul_left _ (Nat.le_trans hb (Nat.le_add_left _ _))) sep
 
@@ -458,8 +468,11 @@ theorem phase_count (p : Plan) (hp : p ∈ plans) (ph : Phase) (hph : ph ∈ pha
     · obtain ⟨j, _, rfl⟩ := List.mem_map.mp h
       exact .inl ⟨j, rfl⟩
     · right
-      split at h <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at h
-      · exact h
+      split at h <;> rename_i hlt <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      · rcases h with rfl | rfl | rfl
+        · exact .inl ⟨hlt, rfl⟩
+        · exact .inr (.inl rfl)
+        · exact .inr (.inr ⟨hlt, rfl⟩)
       · exact .inr (.inl h)
   · obtain ⟨j, _, rfl⟩ := List.mem_map.mp h
     simp only [PhaseBound, coinsOf] at hb
@@ -564,7 +577,8 @@ end SolanaLift.LastProof.Opening
 #assert_std_axioms SolanaLift.LastProof.Opening.query_term SolanaLift.LastProof.Opening.fold_bound_of_foldOk
   SolanaLift.LastProof.Opening.separation_bound_of_separateOk SolanaLift.LastProof.Opening.plans_terms SolanaLift.LastProof.Opening.opened_of_opening
   SolanaLift.LastProof.Opening.plans_phase_counts SolanaLift.LastProof.Opening.tooth_extra_phase
-#assert_std_axioms SolanaLift.LastProof.Opening.msOf_spec SolanaLift.LastProof.Opening.alphabet_length
+#assert_std_axioms SolanaLift.LastProof.Opening.msOf_spec SolanaLift.LastProof.Opening.plans_next_sep
+  SolanaLift.LastProof.Opening.alphabet_length
   SolanaLift.LastProof.Opening.alphabet_nodup SolanaLift.LastProof.Opening.mem_alphabet
   SolanaLift.LastProof.Opening.phase_count SolanaLift.LastProof.Opening.tooth_all_bad
   SolanaLift.LastProof.Opening.opening_reduction
