@@ -484,3 +484,7 @@ root = "PanZk.Zkvm.AgileWrapEmit"
 [[lean_exe]]
 name = "agile-wrap-check"
 root = "AgileWrapCheck"
+
+[[lean_exe]]
+name = "ssq-joint-caller-emit"
+root = "JointCallerEmit"
