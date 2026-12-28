@@ -1814,25 +1814,20 @@ fn every_network_has_a_directory_with_certifying_seats_a_gateway_and_a_priced_le
     bad_comm.toprf_key_commit = hex::encode(other_comm.public.key_commit());
     bad_comm.params = hex::encode(other_comm.public.to_bytes());
     assert!(try_configure(&mut env, bad_comm).unwrap_err().contains("TOPRF commitment differs from manifest pin"));
-    // Wrong epoch refused (when only epoch/roster pins are checked).
+    // A committee of another epoch refused.
     let epoch2 = oblivious_naming::toprf::ToprfCommitteeSetup::deal_deterministic(DIRECTORY_EPOCH + 1, 3, 4, &[0xbb; 32]).unwrap();
-    let mut m_epoch_only = m.clone();
-    m_epoch_only.directory_toprf_key_commit_hex = None;
-    m_epoch_only.directory_receipt_roster_hex = None;
-    let mut env_epoch = crate::book::Env::new(&m_epoch_only, None, &tmp.path().join("env-ep")).unwrap();
     let mut bad_epoch = setup.clone();
     bad_epoch.toprf_key_commit = hex::encode(epoch2.public.key_commit());
     bad_epoch.params = hex::encode(epoch2.public.to_bytes());
-    assert!(try_configure(&mut env_epoch, bad_epoch).unwrap_err().contains("epoch differs from manifest pin"));
-    // Wrong receipt roster refused (when only receipt roster pin is checked).
-    let mut m_roster_only = m.clone();
-    m_roster_only.directory_toprf_key_commit_hex = None;
-    m_roster_only.directory_epoch = 0;
-    let mut env_roster = crate::book::Env::new(&m_roster_only, None, &tmp.path().join("env-ro")).unwrap();
-    let mut bad_roster = setup.clone();
-    bad_roster.toprf_key_commit = hex::encode(other_comm.public.key_commit());
-    bad_roster.params = hex::encode(other_comm.public.to_bytes());
-    assert!(try_configure(&mut env_roster, bad_roster).unwrap_err().contains("receipt roster differs from manifest pin"));
+    assert!(try_configure(&mut env, bad_epoch).unwrap_err().contains("differs from manifest pin"));
+    // The genesis ledger has the account that all the pins make. A manifest that has lost or changed one of them starts no node.
+    let lost: [fn(&mut NetworkManifest); 3] = [|m| m.directory_toprf_key_commit_hex = None, |m| m.directory_receipt_roster_hex = None, |m| m.directory_epoch += 1];
+    for (i, lose) in lost.into_iter().enumerate() {
+        let mut other = m.clone();
+        lose(&mut other);
+        let why = crate::book::Env::new(&other, None, &tmp.path().join(format!("env-lost-{i}"))).err().unwrap_or_else(|| panic!("pin {i} is not checked"));
+        assert!(why.contains("genesis directory key or frame disagrees"), "pin {i}: {why}");
+    }
     // Matching setup accepted.
     try_configure(&mut env, setup.clone()).unwrap();
 
