@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Posted V3 messages over the legacy contiguous input ABI: one instruction of any
 //! program in the chain's name, on any accounts of the ledger. One state child takes a
-//! nonempty contiguous range (`1..=64`) of the batch's typed evidence claims under one
+//! nonempty contiguous range (`1..=64`) of successful execution claims or one failed call under one
 //! universal verifier key.
 //!
 //! A program that somebody deployed on the ledger ([`super::super::deployed`]) is not in the chain's name. The child finds its record in the state that the batch begins with, and says in its outputs
 //! which root that state has. The closing compares it with the first root of the batch it closes (Lean `Closing.firstRootM`), and nothing in a batch changes such a record (`DeployedPrograms.a_program_stays`).
 
+mod failed;
+use failed::Failure;
 use std::sync::OnceLock;
 
 use super::super::{
@@ -431,6 +433,7 @@ struct Ran {
     /// The program's address, if it was deployed on the ledger.
     later: Option<Root>,
     sparse: Vec<u64>,
+    failure: Option<Box<Failure>>,
 }
 
 impl PostedRun {
@@ -460,17 +463,17 @@ impl PostedRun {
         before: &[Image],
         aside: &Aside,
     ) -> Result<Self, String> {
-        Self::run(chain, msg, before, aside, true)
+        Self::run(chain, msg, before, aside, true, None)
     }
 
     /// What a prover would claim who takes whatever the program left in its input for the accounts after, whether or not the program may change them.
     /// The book refuses it where [`Self::reexecute`] does.
     #[doc(hidden)]
     pub fn lawless(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside) -> Result<Self, String> {
-        Self::run(chain, msg, before, aside, false)
+        Self::run(chain, msg, before, aside, false, None)
     }
 
-    fn run(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside, lawful: bool) -> Result<Self, String> {
+    fn run(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside, lawful: bool, failure: Option<Box<Failure>>) -> Result<Self, String> {
         let instance = opening(chain).map_err(|e| format!("{e:?}"))?.instance();
         let m = Message::read(chain, msg)?;
         if !evidence::ledger_accounts(chain, msg, &[])?.into_iter().eq(before.iter().map(|a| a.pubkey)) {
@@ -486,6 +489,9 @@ impl PostedRun {
         let places = directory(chain);
         let entry_of = |k: &Address| places.partition_point(|e| e.0 <= dg(k)) as u64;
         if m.keys[m.program] == [0; 32] {
+            if failure.is_some() {
+                return Err("no sBPF exit from a System instruction".into());
+            }
             let walked = evidence::walk(chain, msg, before, aside, &Default::default(), &mut |_, _, _| Err("a message of the System program".into()))?;
             let to: Address = m.data.strip_prefix(&[1, 0, 0, 0]).and_then(|d| d.try_into().ok()).ok_or("another instruction of the System program than Assign")?;
             if m.keys.len() != 2 || m.read_only != 1 || m.accounts != [0] || !chain.is_deployed_here(&to) {
@@ -516,13 +522,23 @@ impl PostedRun {
             input.layout.gaps = program.version() == SbpfVersion::V0;
             input.layout.stack_len = legacy_stack_len(program);
             let (trace, io, exec) = sbpf::execute_sparse_run(&input, program.sparse_image()).map_err(|e| format!("{e:?}"))?;
-            if io.exit_code != 0 {
+            if failure.is_some() {
+                if io.exit_code == 0 {
+                    return Err("successful exit cannot be refunded".into());
+                }
+                if !sbpf::recorded_calls(&trace).is_empty() {
+                    return Err("a failed run with calls".into());
+                }
+            } else if io.exit_code != 0 {
                 return Err("a run that fails".into());
             }
             if sbpf::recorded_calls(&trace).iter().any(|r| !asks_rent(r)) {
                 return Err("a run that invokes a program, or asks for more than the rent".into());
             }
             let after = cpi::input_after(&sr, &trace.post_ram);
+            if failure.is_some() && after != sr.buffer {
+                return Err("a failed run that changed its input".into());
+            }
             let mut next = t.clone();
             if lawful {
                 cpi::deserialize(&mut next, ix, &sr, &after).map_err(|e| format!("{e:?}"))?;
@@ -578,7 +594,15 @@ impl PostedRun {
         };
         let mut order: Vec<u64> = (0..m.keys.len() as u64).collect();
         order.sort_unstable_by_key(|&i| dg(&m.keys[i as usize]));
-        let ran = Ran { io, indices: m.accounts.to_vec(), last_words, accounts, order, program_entry, later, sparse };
+        let ran = Ran { io, indices: m.accounts.to_vec(), last_words, accounts, order, program_entry, later, sparse, failure };
+        if ran.failure.is_some() {
+            // Keep the actual replay for the proof. A failed call has no writes,
+            // no successful transaction that Batch::call could accept, and no fee.
+            return Ok(Self {
+                instance, transaction: Transaction::default(), after: vec![], items: vec![],
+                message: msg.to_vec(), act: Act::Run(Box::new(ran)),
+            });
+        }
         Self::claimed(instance, msg, before, aside, walked, Act::Run(Box::new(ran)))
     }
 
@@ -623,7 +647,7 @@ impl PostedRun {
     fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root]) -> (usize, usize, Option<(usize, SbpfVersion)>) {
         let number = |k: &Root| later.iter().position(|x| x == k).map_or(0, |i| i as u64 + 1);
         let message = put(arena, words(&[&b"SSQPLD01"[..], &self.message].concat()));
-        let tx = self.transaction.digest();
+        let tx = self.failure().map_or_else(|| self.transaction.digest(), |f| f.lay(arena));
         let run = match &self.act {
             Act::Run(r) => r,
             Act::Assign { to, entry } => {
@@ -658,7 +682,7 @@ impl PostedRun {
             [base, 0, slot, run.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, run.program_entry, run.later.as_ref().map_or(0, number)]
                 .into_iter()
                 .chain(tx)
-                .chain([0, 0]),
+                .chain([0, run.io.exit_code]),
         ) as usize;
         (at, 2 * at + 16, Some((base as usize, run.io.version)))
     }
@@ -683,6 +707,9 @@ impl PostedRun {
     }
 
     pub fn claim(&self, slot: u64) -> Claim {
+        if let Some(f) = self.failure() {
+            return f.claim();
+        }
         Claim::Evidence {
             tx: self.transaction.digest(),
             slot,
@@ -799,10 +826,12 @@ impl Stretch {
         let mut link = 1;
         let mut bases: Vec<(usize, SbpfVersion)> = Vec::with_capacity(runs.len());
         for (i, (run, c)) in runs.iter().zip(claims).enumerate() {
-            let Claim::Evidence { slot, .. } = c else {
-                return Err(StepError::Shape("expected execution claim"));
+            let slot = match (c, run.failure()) {
+                (Claim::Evidence { slot, .. }, None) => *slot,
+                (Claim::Stuck { .. }, Some(f)) if count == 1 => f.slot,
+                _ => return Err(StepError::Shape("expected successful executions or a single failed call")),
             };
-            if run.instance != instance || *c != run.claim(*slot) {
+            if run.instance != instance || *c != run.claim(slot) {
                 return Err(StepError::Shape(
                     "other instance, transaction or account changes",
                 ));
@@ -812,7 +841,7 @@ impl Stretch {
                 c.digest(&instance)
                     .ok_or(StepError::Shape("invalid evidence"))?,
             );
-            let (at, next, base) = run.lay(&mut arena, *slot, &later);
+            let (at, next, base) = run.lay(&mut arena, slot, &later);
             arena[link] = at as u64;
             link = 2 * at + 1;
             arena[next] = runs.get(i + 1).map_or(0, PostedRun::region);

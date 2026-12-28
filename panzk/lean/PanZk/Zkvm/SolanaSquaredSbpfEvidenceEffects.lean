@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceCalls
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceTextDigest
+import PanZk.Zkvm.SolanaSquaredSbpfStuckRefusal
+import PanZk.Zkvm.SolanaSquaredSbpfEvidenceDeployedSound
 
-/-! The account-call suffix of a successful message. The exact inputs
+/-! The account-call suffix of a completed message. The exact inputs
 and outputs connect the advice and the machine change count to region 31. -/
 
 namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
@@ -34,9 +36,56 @@ structure AccountCall (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
   endAsked : Q (recAt mem (mem (mem ret).1).2) (evEnd feeW slot)
   claimEq : claim = H (recAt mem (mem (mem ret).1).2) (evEnd feeW slot)
 
+/-- The account verdict and both hash seeds are retained even when
+the program exits with a nonzero code. There is no successful tx equality. -/
+structure FailedCall (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
+    (p msg bytes n order slot later changes ro programAt nacc at_ cells keys exit : Word)
+    (key detail claim : Dg) where
+  distinct : ∃ ret, Called mem sponge 33 0#64 order ([msg,n] ++ Dg.zero.words) ret
+  salt : Dg
+  digest : ∃ b, DigestOk mem sponge (maskOf true) msg (bytes + 8#64) salt b
+  saltAsked : Q salt Dg.zero
+  txAsked : ChainIn H Q Dg.zero [H salt Dg.zero]
+  claimAsked : ChainIn H Q Dg.zero [detail, ⟨10#64,0#64,0#64,0#64⟩]
+  invoked : Word
+  keyEq : recAt mem invoked = key
+  ret : Word
+  accounts : Called mem sponge 31 0#64 p
+    ((txSeed H salt).words ++ (claimSeed H detail).words ++ [0#64, 0#64, invoked, later]) ret
+  balanced : mem (mem ret).2 = (0#64, changes)
+  refusal : Refusal H Q mem msg n ro programAt nacc at_ later cells changes slot keys exit salt detail claim
+
 namespace Run
 
-def effectsM (p msg bytes n order slot later changes z : Wire) (key tx : DW) : SemM DW := do
+private theorem successful_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
+    {C : SRec → Prop} {V : Nat → Word} {g : W .mask} {live : Bool} {j : Nat} {es : ESt}
+    {tx : DW} {result claim slot : Wire} (hs : IsComp H Q sponge) (bt : tx.Lt j)
+    (br : result.id < j) (bc : claim.id < j) (bs : slot.id < j) :
+    SemBWP mem sponge C V g live j es (successfulClaim tx result claim slot)
+      (fun o j' _ => j ≤ j' ∧ o.Lt j' ∧ (live = true →
+        recAt mem (V result.id) = tx.v V ∧ Q (recAt mem (V claim.id)) (evEnd feeW (V slot.id)) ∧
+        o.v V = H (recAt mem (V claim.id)) (evEnd feeW (V slot.id)))) := by
+  unfold successfulClaim k
+  refine (readD_bwp br).step ?_
+  intro got _ _ _ ⟨_, bgot, vgot⟩
+  refine (sameD_bwp bgot (bt.mono (by omega))).step ?_
+  intro _ _ _ _ ⟨_, same⟩
+  refine (readD_bwp (by wlt)).step ?_
+  intro before _ _ _ ⟨_, bbefore, beforeEq⟩
+  bstep nine vnine
+  bstep fee vfee
+  bstep zero vz
+  refine (hashD_bwp hs (bbefore.mono (by omega))
+    (dwLt (by wlt) (by wlt) (by wlt) (by wlt))).weaken ?_
+  intro out _ _ _ ⟨_, bfinal, final⟩
+  refine ⟨by omega, bfinal, fun yes => ?_⟩
+  obtain ⟨v, q⟩ := final yes
+  have last : DW.v V ⟨nine,fee,slot,zero⟩ = evEnd feeW (V slot.id) := by
+    simp only [DW.v, vnine, vfee, vz, evEnd]
+  rw [beforeEq yes, last] at v q
+  exact ⟨(vgot yes).symm.trans (same yes), q, v⟩
+
+def effectsM (p msg bytes n order slot later changes ro programAt nacc at_ cells keys exit z one : Wire) (key tx : DW) : SemM DW := do
   let zero := zeroD z
   let _ ← callW (← k 33) z order ([msg, n] ++ zero.wires)
   let (salt, _) ← digestOf (← isZeroW z) msg (← atCell bytes 8)
@@ -46,25 +95,35 @@ def effectsM (p msg bytes n order slot later changes z : Wire) (key tx : DW) : S
     (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr, later])).toConsPtr
   let (tx', claim') ← consReadW did.toConsPtr
   let (lost, differ) ← consReadW sums.toConsPtr
-  sameD (← readD tx') tx
   requireEqW lost z
   requireEqW differ changes
-  let claim ← hashD (← readD claim') ⟨← k 9, ← constW feeW, slot, z⟩
+  let failed ← neZeroW exit
+  let ok ← withGuard (← notW failed) (successfulClaim tx tx' claim' slot)
+  let refused ← withGuard failed
+    (refusalM msg n ro programAt nacc at_ later cells changes slot keys exit z one salt tx)
+  let claim ← muxD failed refused ok
   pure claim
 
-set_option maxHeartbeats 900000 in
+set_option maxHeartbeats 1600000 in
 theorem effects_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
     {V : Nat → Word} {g : W .mask} {j : Nat} {es : ESt}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
     (sub : ∀ r, C r → BoundedCall mem sponge r) (texts : Provides C 30 28 (TextOk mem sponge))
-    {p msg bytes n order slot later changes z : Wire} {key tx : DW}
+    {p msg bytes n order slot later changes ro programAt nacc at_ cells keys exit z one : Wire} {key tx : DW}
     (bp : p.id < j) (bm : msg.id < j) (bb : bytes.id < j) (bn : n.id < j) (bo : order.id < j)
-    (bs : slot.id < j) (bl : later.id < j) (bc : changes.id < j) (bz : z.id < j)
+    (bs : slot.id < j) (bl : later.id < j) (bc : changes.id < j)
+    (br : ro.id < j) (bpr : programAt.id < j) (bnacc : nacc.id < j) (bat : at_.id < j)
+    (bcells : cells.id < j) (bkeys : keys.id < j) (bexit : exit.id < j)
+    (bz : z.id < j) (bone : one.id < j) (vo : V one.id = 1#64)
     (bk : key.Lt j) (bt : tx.Lt j) (vz : V z.id = 0#64) :
-    SemBWP mem sponge C V g true j es (effectsM p msg bytes n order slot later changes z key tx)
-      (fun o j' _ => j ≤ j' ∧ o.Lt j' ∧ Nonempty (AccountCall H Q mem sponge (V p.id) (V msg.id)
+    SemBWP mem sponge C V g true j es (effectsM p msg bytes n order slot later changes
+      ro programAt nacc at_ cells keys exit z one key tx)
+      (fun o j' _ => j ≤ j' ∧ o.Lt j' ∧ ((V exit.id = 0#64 ∧ Nonempty (AccountCall H Q mem sponge (V p.id) (V msg.id)
         (V bytes.id) (V n.id) (V order.id) (V slot.id) (V later.id) (V changes.id)
-        (key.v V) (tx.v V) (o.v V))) := by
+        (key.v V) (tx.v V) (o.v V))) ∨
+        Nonempty (FailedCall H Q mem sponge (V p.id) (V msg.id) (V bytes.id) (V n.id) (V order.id)
+          (V slot.id) (V later.id) (V changes.id) (V ro.id) (V programAt.id) (V nacc.id) (V at_.id)
+          (V cells.id) (V keys.id) (V exit.id) (key.v V) (tx.v V) (o.v V)))) := by
   unfold effectsM k atCell
   dsimp only
   have zero : (zeroD z).v V = Dg.zero := by simp [zeroD, DW.v, vz, Dg.zero]
@@ -126,29 +185,42 @@ theorem effects_bwp {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {C 
   intro ⟨lost, differ⟩ _ _ _ ⟨_, bloss, bdiff, sum, _⟩
   dsimp only [W.toConsPtr] at bloss bdiff sum ⊢
   obtain ⟨vloss, vdiff⟩ := sum rfl
-  refine (readD_bwp (by wlt)).step ?_
-  intro got _ _ _ ⟨_, bgot, vgot⟩
-  refine (sameD_bwp bgot (bt.mono (by omega))).step ?_
-  intro _ _ _ _ ⟨_, same⟩
-  have same := same rfl
-  rw [vgot rfl, vtxp, vdid] at same
   bstep lostTest loss
   bstep diffTest diff
   rw [vloss, vsums, vz] at loss
   rw [vdiff, vsums] at diff
-  refine (readD_bwp (by wlt)).step ?_
-  intro before _ _ _ ⟨_, bbefore, beforeEq⟩
-  bstep nine vnine
-  bstep fee vfee
-  refine (hashD_bwp hs (bbefore.mono (by omega)) (dwLt (by wlt) (by wlt) (by wlt) (by wlt))).step ?_
-  intro claim _ _ _ ⟨_, bfinal, final⟩
-  obtain ⟨v, q⟩ := final rfl
-  have last : DW.v V ⟨nine,fee,slot,z⟩ = evEnd feeW (V slot.id) := by
-    simp only [DW.v, vnine, vfee, vz, evEnd]
-  rw [beforeEq rfl, vcp, vdid, last] at v q
-  exact .pure fun _ _ _ => ⟨by omega, bfinal,
-    ⟨⟨⟨V distinctRet.id, d⟩, salt.v V, ⟨aux.v V, digest⟩, qh, qtx, qcl, V inv.id, vi rfl,
-      V r.id, accounts, same, Prod.ext loss diff, q, v⟩⟩⟩
+  bstep failed vf
+  have bit : (V failed.id).getLsbD 0 = decide (V exit.id ≠ 0#64) := by
+    rw [vf, maskOf_getLsbD_zero]
+  bstep active va
+  have neg : (V active.id).getLsbD 0 = !((V failed.id).getLsbD 0) := by
+    rw [va, BitVec.getLsbD_not]; simp
+  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
+  refine (successful_bwp hs (bt.mono (by omega)) (by wlt) (by wlt) (by wlt)).weaken ?_
+  intro ok _ _ _ ⟨_, bok, ordinary⟩
+  refine bwp_withGuard_bind (by wlt) fun _ _ _ _ _ => ?_
+  have under : Provides C 42 8 (Rooted H Q mem) :=
+    Provides.restrict (provides_under hs hp) (fun c hc => (sub c hc).1)
+  refine (bwp_refusalM hs under (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt)
+    (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt)
+    (saltLt.mono (by omega)) (bt.mono (by omega)) vz vo).weaken ?_
+  intro refused _ _ _ ⟨_, bref, rejected⟩
+  refine (muxD_bwp (c := failed) (by omega) bref (bok.mono (by omega))).weaken ?_
+  intro claim _ _ _ ⟨_, bclaim, select⟩
+  refine ⟨by omega, bclaim, ?_⟩
+  by_cases success : V exit.id = 0#64
+  · have off : (V failed.id).getLsbD 0 = false :=
+      bit.trans (decide_eq_false (fun h => h success))
+    obtain ⟨same, q, v⟩ := ordinary (by simp [neg, off])
+    rw [vtxp, vdid] at same
+    rw [vcp, vdid] at v q
+    rw [select, off]
+    exact .inl ⟨success, ⟨⟨⟨V distinctRet.id, d⟩, salt.v V, ⟨aux.v V, digest⟩, qh, qtx, qcl,
+      V inv.id, vi rfl, V r.id, accounts, same, Prod.ext loss diff, q, v⟩⟩⟩
+  · have on_ : (V failed.id).getLsbD 0 = true := bit.trans (decide_eq_true success)
+    rw [select, on_]
+    exact .inr ⟨⟨⟨V distinctRet.id, d⟩, salt.v V, ⟨aux.v V, digest⟩, qh, qtx, qcl,
+      V inv.id, vi rfl, V r.id, accounts, Prod.ext loss diff, rejected (by rw [Bool.true_and, on_])⟩⟩
 
 end Run
 

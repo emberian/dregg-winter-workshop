@@ -21,18 +21,11 @@ variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
 
 def Projected (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     (root : Dg) : MessageStep := fun p claim next =>
-  (∃ (r : JoinedRun H Q mem sponge p claim next) (rows : List AccountRow),
+  ((∃ (r : JoinedRun H Q mem sponge p claim next) (rows : List AccountRow),
     Selected H Q mem sponge root r.key (r.advice.getD 11 0#64) r.layout.ptr ∧
     SparseLifted mem sponge (r.advice.getD 0 0#64) r.machine.ret ∧
-    r.Projection (CurveOk mem) rows) ∨ AssignStep H Q mem sponge (Called mem sponge 34) p claim next
-
-theorem Messages.strengthen {step stronger : MessageStep} {first : Word} {claims : List Dg}
-    (m : Messages step first claims)
-    (f : ∀ p y next, step p y next → stronger p y next) :
-    Messages stronger first claims := by
-  induction m with
-  | done => exact .done
-  | cons h _ ih => exact .cons (f _ _ _ h) ih
+    r.Projection (CurveOk mem) rows) ∨ AssignStep H Q mem sponge (Called mem sponge 34) p claim next) ∨
+  FailedStep H Q mem sponge p claim next
 
 /-- From a successful run alone, before accepting any evidence. The list
 runs from the actual first pointer to zero, has exactly the published count,
@@ -52,59 +45,48 @@ theorem sbpfEvidenceBook_projects (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPer
   obtain ⟨claims, walk, len, asked, endAt⟩ := messages pos
   rw [count]
   refine ⟨deployment, manifest, pos, lim, claims, walk.strengthen ?_, len, asked, endAt⟩
-  rintro p y next (invocation | assignment)
-  case inr => exact .inr assignment
+  rintro p y next (success | failure)
+  case inr => exact .inr failure
+  rcases success with invocation | assignment
+  case inr => exact .inl (.inr assignment)
   obtain ⟨r⟩ := invocation
   obtain ⟨rows, account⟩ := r.project (Curve := CurveOk)
     (account_provides hs hp program_provides curve_provides)
-  exact .inl ⟨r, rows, r.selected manifest deployment, r.sparse manifest.tabs, account⟩
+  exact .inl (.inl ⟨r, rows, r.selected manifest deployment, r.sparse manifest.tabs, account⟩)
 
 /-- Close a single public statement with the discharges computed from
 its account rows. The verifier obligation is for the exact ordered items. -/
 theorem Public.batch {S : Nat → Word} (statement : Public sponge S)
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (refuse : ReadsRefusal H Q sponge ev)
     (assignRead : ReadsAssignment H Q sponge ev)
     (read : AcceptsRows H Q sponge CurveOk ev) :
     let inst := Fold.dgS S (Fold.nameWords + Fold.instAt)
     let root := Fold.dgS S (Fold.nameWords + (Fold.outsAt + 1))
-    ∃ ds, Closing.EvidenceBatch H Q (ev inst root) inst
+    ∃ ds, Closing.ExecutionBatch H Q (ev inst root) inst
       (Fold.dgS S (Fold.nameWords + Fold.preAt)) (Fold.dgS S (Fold.nameWords + Fold.settledAt))
-      (S (Fold.nameWords + Fold.outsAt)) ds := by
-  obtain ⟨mem, a, b, ret, ⟨fi, fo, der, fuel⟩, post, count, root⟩ := statement
-  obtain ⟨deployed, manifest, pos, lim, claims, walk, len, asks, endAt⟩ :=
-    sbpfEvidenceBook_projects hs hp fuel der
-  dsimp only
-  rw [← root, ← post, ← count]
-  obtain ⟨ds, size, kinds, ok, hashed, eq⟩ := walk.discharges
-    (H := H) (Q := Q) (inst := Fold.dgS S (Fold.nameWords + Fold.instAt))
-    (be := ev (Fold.dgS S (Fold.nameWords + Fold.instAt)) (initialRoot mem ret)) (by
-      rintro p y next (invocation | assignment)
-      case inr =>
-        obtain ⟨a⟩ := assignment
-        obtain ⟨proof, accepted⟩ := assignRead mem _ _ p y next a deployed manifest
-        exact a.effects.discharge accepted
-      obtain ⟨r, rows, selected, sparse, projected⟩ := invocation
-      obtain ⟨proof, accepted⟩ := read mem _ _ p y next r rows deployed manifest selected sparse projected
-      exact projected.effects.held accepted)
-  exact ⟨ds, pos, lim, size.trans len, kinds, ok, hashed, by rw [eq]; exact asks, by rw [eq]; exact endAt⟩
+      (S (Fold.nameWords + Fold.outsAt)) ds :=
+  statement.execution hs hp
+    (read.reads (fun _ => account_provides hs hp program_provides curve_provides))
+    assignRead refuse
 
 theorem joinedAt_of_rows {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (refuse : ReadsRefusal H Q sponge ev)
     (assignRead : ReadsAssignment H Q sponge ev)
     (read : AcceptsRows H Q sponge CurveOk ev)
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.JoinedAt H Q ev Says ns :=
-  fun j name S lo hi atSlot said => by
-    obtain ⟨ds, b⟩ := (slots j name S lo hi atSlot said).batch hs hp assignRead read
-    exact ⟨ds, .inl b⟩
+  fun j name S lo hi atSlot said => (slots j name S lo hi atSlot said).batch hs hp refuse assignRead read
 
 theorem joined_of_rows {be : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (refuse : ReadsRefusal H Q sponge (fun i _ => be i))
     (assignRead : ReadsAssignment H Q sponge (fun i _ => be i))
     (read : AcceptsRows H Q sponge CurveOk (fun i _ => be i))
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.Joined H Q be Says ns :=
-  joinedAt_of_rows (ev := fun i _ => be i) hs hp assignRead read slots
+  joinedAt_of_rows (ev := fun i _ => be i) hs hp refuse assignRead read slots
 
 #assert_std_axioms sbpfEvidenceBook_projects Public.batch joinedAt_of_rows joined_of_rows
 

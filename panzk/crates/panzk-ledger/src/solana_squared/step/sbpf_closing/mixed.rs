@@ -51,7 +51,10 @@ fn chained(inst: &Root, claims: &[Claim], of: &[usize]) -> Result<Root, StepErro
 
 /// How many of the executions from `runs[0]` on follow one another among the claims `left`, from the place `at` on.
 fn together(left: &[usize], at: usize, runs: &[(usize, PostedRun)]) -> usize {
-    left[at..].iter().zip(runs).take(MAX_TRANSACTIONS).take_while(|(claim, run)| **claim == run.0).count()
+    if runs[0].1.failed_call() {
+        return 1;
+    }
+    left[at..].iter().zip(runs).take(MAX_TRANSACTIONS).take_while(|(claim, run)| **claim == run.0 && !run.1.failed_call()).count()
 }
 
 /// Close `runs`, each with the place of its claim among `claims`, over the proof `child` of the batch.

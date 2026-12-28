@@ -28,8 +28,8 @@ structure TapeRead (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     Q (recAt mem (base + r)) ⟨cells, SbpfChiplets.domSbpfCalls, 0#64, 0#64⟩ ∧
     calls = H (recAt mem (base + r)) ⟨cells, SbpfChiplets.domSbpfCalls, 0#64, 0#64⟩
 
-structure MachineRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
-    (base segs len cu : Word) (image : List Word) (changes : Word) where
+structure MachineRunAt (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
+    (base segs len cu : Word) (image : List Word) (changes exit : Word) where
   hdr : List Word
   dict : Word
   program : Dg
@@ -40,8 +40,12 @@ structure MachineRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
   touched : RowsRead mem sponge (hdr.getD 18 0#64) dict segs rows changes
   calls : Dg
   tape : TapeRead H Q mem sponge base (hdr.getD 44 0#64) (hdr.getD 45 0#64) calls
-  root : recAt mem (base + ret) = executionRootSpec H program rows calls
-    (hdr.getD 39 0#64) len cu (hdr.getD 18 0#64)
+  root : recAt mem (base + ret) = executionRootWithExitSpec H program rows calls
+    (hdr.getD 39 0#64) len cu (hdr.getD 18 0#64) exit
+
+abbrev MachineRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
+    (base segs len cu : Word) (image : List Word) (changes : Word) :=
+  MachineRunAt H Q mem sponge base segs len cu image changes 0#64
 
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
   {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
@@ -53,7 +57,7 @@ theorem MachineRun.lift {base segs len cu changes : Word} {image : List Word}
 
 namespace Run
 
-def executeM (base one z segs inputLen cu : Wire) (image : Words) : SemM Wire := do
+def executeM (base one z segs inputLen cu exit : Wire) (image : Words) : SemM (Wire × Wire) := do
   let zero := zeroD z
   let (hdr, dict, ran) ← headerM base one z inputLen image
   let words := idx hdr 18
@@ -75,18 +79,19 @@ def executeM (base one z segs inputLen cu : Wire) (image : Words) : SemM Wire :=
   let asked ← callW (← k SbpfChiplets.rCodeHash) z cells [idx hdr 44, dom, z, z, z, base]
   let asked ← readD (← base +w asked)
   let calls ← hashD asked ⟨cells, dom, z, z⟩
-  sameD sparse (← executionRoot ran (← muxD touched rows zero) calls stk inputLen cu words z)
-  pure changes
+  sameD sparse (← executionRootWithExit ran (← muxD touched rows zero) calls stk inputLen cu words exit z)
+  pure (changes, cells)
 
 set_option maxHeartbeats 1200000 in
 theorem execute_bwp (hs : IsComp H Q sponge) (sub : ∀ r, C r → BoundedCall mem sponge r)
-    {base one z segs inputLen cu : Wire} {image : Words}
+    {base one z segs inputLen cu exit : Wire} {image : Words}
     (hb : base.id < n) (ho : one.id < n) (hz : z.id < n) (hseg : segs.id < n)
-    (hl : inputLen.id < n) (hcu : cu.id < n) (bi : Below image n) (li : image.length = 18)
+    (hl : inputLen.id < n) (hcu : cu.id < n) (hexit : exit.id < n) (bi : Below image n) (li : image.length = 18)
     (vo : V one.id = 1#64) (vz : V z.id = 0#64) :
-    SemBWP mem sponge C V g true n es (executeM base one z segs inputLen cu image)
-      (fun o n' _ => n ≤ n' ∧ o.id < n' ∧ Nonempty (MachineRun H Q mem sponge
-        (V base.id) (V segs.id) (V inputLen.id) (V cu.id) (vs V image) (V o.id))) := by
+    SemBWP mem sponge C V g true n es (executeM base one z segs inputLen cu exit image)
+      (fun o n' _ => n ≤ n' ∧ o.1.id < n' ∧ o.2.id < n' ∧
+        ∃ m : MachineRunAt H Q mem sponge (V base.id) (V segs.id) (V inputLen.id) (V cu.id)
+          (vs V image) (V o.1.id) (V exit.id), V o.2.id = m.hdr.getD 45 0#64) := by
   unfold executeM k
   have zero : (zeroD z).v V = Dg.zero := by simp [DW.v, zeroD, vz, Dg.zero]
   have bz : (zeroD z).Lt n := ⟨hz, hz, hz, hz⟩
@@ -179,15 +184,15 @@ theorem execute_bwp (hs : IsComp H Q sponge) (sub : ∀ r, C r → BoundedCall m
       · simpa only [h, ne_eq, not_false_eq_true, decide_true, ↓reduceIte, (pair active).1]
           using vrow active
       · simpa only [decide_eq_true h, ↓reduceIte] using (pair active).2
-  refine (bwp_executionRoot hs rfl (hprog.mono (by omega)) hsel (hcalls.mono (by omega))
-    (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) vz).step ?_
+  refine (bwp_executionRootWithExit hs rfl (hprog.mono (by omega)) hsel (hcalls.mono (by omega))
+    (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) vz).step ?_
   intro expected _ _ _ ⟨_, he, ve⟩
   refine (sameD_bwp (by dlt) he).step ?_
   intro _ _ _ _ ⟨_, same⟩
   have eq := same rfl
   rw [vroot, ve, word 39 (by decide), word 18 (by decide)] at eq
-  refine .pure fun _ _ _ => ⟨by omega, by omega, ⟨vs V hdr, V dict.id, prog.v V, header, V ret.id,
-    ran, selected.v V, touch, calls.v V, ⟨pos, ⟨_, asking⟩, ⟨_, hashing, q, vcalls⟩⟩, eq⟩⟩
+  refine .pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; wlt, ⟨vs V hdr, V dict.id, prog.v V, header, V ret.id,
+    ran, selected.v V, touch, calls.v V, ⟨pos, ⟨_, asking⟩, ⟨_, hashing, q, vcalls⟩⟩, eq⟩, word 45 (by decide)⟩
 
 end Run
 

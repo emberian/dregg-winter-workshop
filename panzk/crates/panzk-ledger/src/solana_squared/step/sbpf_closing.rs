@@ -51,7 +51,9 @@ impl Stretch {
         }
         let mut after = before;
         for c in claims {
-            if !matches!(c, Claim::Evidence { .. }) {
+            if !(matches!(c, Claim::Evidence { .. })
+                || count == 1 && matches!(c, Claim::Stuck { kind: dsig_solana_wire::ledger_run::CALL, .. }))
+            {
                 return Err(StepError::Shape("non-execution in an execution stretch"));
             }
             after = h(after, c.digest(&instance).ok_or(StepError::Shape("invalid evidence"))?);
@@ -89,6 +91,9 @@ impl Executed {
     /// Match the statement to the typed claims before preparing verifier
     /// advice. The child proof itself is verified by the closing program.
     pub fn new(engine: Engine, instance: Root, before: Root, claims: &[Claim], proof: LastWireProof) -> Result<Self, StepError> {
+        if engine != Engine::Sparse && matches!(claims, [Claim::Stuck { .. }]) {
+            return Err(StepError::Shape("only a joined sparse execution can discharge a failed call"));
+        }
         let stretch = Stretch::for_claims(instance, before, claims)?;
         let s = &proof.statement;
         let first = s.outs.get(1..5).and_then(<[u64]>::first_chunk::<4>).copied();
@@ -193,11 +198,16 @@ mod tests {
     }
 
     #[test]
-    fn one_to_sixty_four_evidence_claims_only() {
+    fn one_to_sixty_four_evidence_claims_or_one_failed_call() {
         let evidence = vec![claim(1); MAX_TRANSACTIONS + 1];
         for n in [0, 1, MAX_TRANSACTIONS, MAX_TRANSACTIONS + 1] {
             assert_eq!(Stretch::for_claims(ZERO, ZERO, &evidence[..n]).is_ok(), (1..=64).contains(&n));
         }
+        let stuck = Claim::Stuck { root: ZERO, to: ZERO, what: ZERO, lamports: 7, kind: dsig_solana_wire::ledger_run::CALL };
+        assert!(Stretch::for_claims(ZERO, ZERO, std::slice::from_ref(&stuck)).is_ok());
+        assert!(Stretch::for_claims(ZERO, ZERO, &[claim(1), stuck]).is_err());
+        let account = Claim::Stuck { root: ZERO, to: ZERO, what: ZERO, lamports: 7, kind: dsig_solana_wire::ledger_run::ACCOUNT };
+        assert!(Stretch::for_claims(ZERO, ZERO, &[account]).is_err());
         let floor = Claim::Floor { floor: ZERO, vk: ZERO };
         assert!(Stretch::for_claims(ZERO, ZERO, &[claim(1), floor]).is_err());
     }

@@ -45,7 +45,7 @@ structure Posted (mem : Heap) (msg bytes n programAt nacc len dataAt : Word) : P
 
 namespace Run
 
-def parseM (msg bytes one : Wire) : SemM (Wire × Wire × Wire × Wire × Wire) := do
+def parseM (msg bytes one : Wire) : SemM (Wire × Wire × Wire × Wire × Wire × Wire × Wire) := do
   requireLtW bytes (← k (2^16))
   let (domain, head) ← consReadW msg.toConsPtr
   requireEqW domain (idx (← literal "SSQPLD01").2 0)
@@ -73,7 +73,7 @@ def parseM (msg bytes one : Wire) : SemM (Wire × Wire × Wire × Wire × Wire) 
   let len ← muxW long (← (← andW len0 (← k 127)) ^w (← shlW len1 7)) len0
   let dataAt ← muxW long (← atCell lenAt 2) (← atCell lenAt 1)
   requireEqW (← dataAt +w len) (← atCell bytes 8)
-  return (n, programAt, nacc, len, dataAt)
+  return (ro, at_, n, programAt, nacc, len, dataAt)
 
 variable {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
   {V : Nat → Word} {g : W .mask} {j : Nat} {es : ESt}
@@ -82,10 +82,12 @@ set_option maxHeartbeats 1300000 in
 theorem parse_bwp {msg bytes one : Wire} (hm : msg.id < j) (hb : bytes.id < j)
     (ho : one.id < j) (vo : V one.id = 1#64) :
     SemBWP mem sponge C V g true j es (parseM msg bytes one)
-      (fun r k _ => j ≤ k ∧ r.1.id < k ∧ r.2.1.id < k ∧ r.2.2.1.id < k ∧
-        r.2.2.2.1.id < k ∧ r.2.2.2.2.id < k ∧
-        Posted mem (V msg.id) (V bytes.id) (V r.1.id) (V r.2.1.id) (V r.2.2.1.id)
-          (V r.2.2.2.1.id) (V r.2.2.2.2.id)) := by
+      (fun r k _ => j ≤ k ∧ r.1.id < k ∧ r.2.1.id < k ∧
+        V r.1.id = (((mem (V msg.id)).2 >>> 16) &&& 255#64) ∧
+        V r.2.1.id = indicesAtSpec (V r.2.2.1.id) ∧ r.2.2.1.id < k ∧ r.2.2.2.1.id < k ∧ r.2.2.2.2.1.id < k ∧
+        r.2.2.2.2.2.1.id < k ∧ r.2.2.2.2.2.2.id < k ∧
+        Posted mem (V msg.id) (V bytes.id) (V r.2.2.1.id) (V r.2.2.2.1.id) (V r.2.2.2.2.1.id)
+          (V r.2.2.2.2.2.1.id) (V r.2.2.2.2.2.2.id)) := by
   unfold parseM indicesAt atCell k
   bstep limit vl
   bstep sizeTest size
@@ -197,7 +199,8 @@ theorem parse_bwp {msg bytes one : Wire} (hm : msg.id < j) (hb : bytes.id < j)
   simp only [vlong, vmin, vfull, vlow, vhigh, v7, lowEq, highEq, maskOf_getLsbD_zero,
     decide_eq_true_eq] at vlen
   simp only [vlong, vmin, lowEq, v2, v1, vlenAt, vat, maskOf_getLsbD_zero, decide_eq_true_eq] at vdata
-  refine .pure fun _ _ _ => ⟨by omega, by wlt, by wlt, by wlt, by wlt, by wlt,
+  refine .pure fun _ _ _ => ⟨by omega, by wlt, by wlt,
+    by rw [vro, v16, vh, v8]; rfl, vat, by wlt, by wlt, by wlt, by wlt, by wlt,
     size, tag, signer, vn, lower, upper, readonly, lifeOk, single, vprog, vacc,
     indexLt, placesLt, ⟨valid, vlen, vdata⟩, exactEnd⟩
 

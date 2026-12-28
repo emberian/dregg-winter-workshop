@@ -58,12 +58,15 @@ def programRootSpec (H : Comp) (codeTag ver slots entryPc roLen textVaddr roVadd
   H seed top
 
 
-def executionRootSpec (H : Comp) (program words calls : Dg) (stk len cu n : Word) : Dg :=
+def executionRootWithExitSpec (H : Comp) (program words calls : Dg) (stk len cu n exit : Word) : Dg :=
   let h0 := H ⟨SbpfZkExec.domSbpfRegs, 0x400000000#64, 0#64, 0#64⟩ Dg.zero
   let h1 := H h0 ⟨0#64, 0#64, 0x200001000#64, 0#64⟩
   let regs := H h1 ⟨stk, 32768#64, len, 1#64⟩
   let both := H (H program regs) (H words calls)
-  H (H both ⟨SbpfSparse.domSparse, 0#64, cu, n⟩) Dg.zero
+  H (H both ⟨SbpfSparse.domSparse, exit, cu, n⟩) Dg.zero
+
+def executionRootSpec (H : Comp) (program words calls : Dg) (stk len cu n : Word) : Dg :=
+  executionRootWithExitSpec H program words calls stk len cu n 0#64
 
 section Helpers
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
@@ -154,14 +157,14 @@ theorem bwp_programRoot (hs : IsComp H Q sponge) (gT : gVal = true)
     idx_v (V := V) hdr (i := 36) (by omega)]
   rfl
 
-theorem bwp_executionRoot (hs : IsComp H Q sponge) (gT : gVal = true)
-    {program words calls : DW} {stk len cu nW z : Wire}
+theorem bwp_executionRootWithExit (hs : IsComp H Q sponge) (gT : gVal = true)
+    {program words calls : DW} {stk len cu nW exit z : Wire}
     (hpr : program.Lt n) (hw : words.Lt n) (hcalls : calls.Lt n) (hstk : stk.id < n) (hlen : len.id < n) (hcu : cu.id < n)
-    (hnW : nW.id < n) (hz : z.id < n) (vz : V z.id = 0#64) :
-    SemBWP mem sponge CallOk V g gVal n es (executionRoot program words calls stk len cu nW z)
+    (hnW : nW.id < n) (he : exit.id < n) (hz : z.id < n) (vz : V z.id = 0#64) :
+    SemBWP mem sponge CallOk V g gVal n es (executionRootWithExit program words calls stk len cu nW exit z)
       (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
-        o.v V = executionRootSpec H (program.v V) (words.v V) (calls.v V) (V stk.id) (V len.id) (V cu.id) (V nW.id)) := by
-  unfold executionRoot executionRootSpec k
+        o.v V = executionRootWithExitSpec H (program.v V) (words.v V) (calls.v V) (V stk.id) (V len.id) (V cu.id) (V nW.id) (V exit.id)) := by
+  unfold executionRootWithExit executionRootWithExitSpec k
   have hzD : (zeroD z).Lt n := ⟨hz, hz, hz, hz⟩
   have vzD : (zeroD z).v V = Dg.zero := by simp [zeroD, DW.v, vz, Dg.zero]
   refine (SemBWP.of_semWP (wp_constW 1#64)).step fun one _ _ _ ⟨_, hone, _, vone⟩ => ?_
@@ -190,8 +193,20 @@ theorem bwp_executionRoot (hs : IsComp H Q sponge) (gT : gVal = true)
   rw [vo, vop, vboth, vprR, vwt, vregs, vh1, vh0, vzD]
   simp only [DW.v, vdRegs, vr1, vr10, vcHp, vone, vdSp, vz]
 
+theorem bwp_executionRoot (hs : IsComp H Q sponge) (gT : gVal = true)
+    {program words calls : DW} {stk len cu nW z : Wire}
+    (hpr : program.Lt n) (hw : words.Lt n) (hcalls : calls.Lt n) (hstk : stk.id < n) (hlen : len.id < n) (hcu : cu.id < n)
+    (hnW : nW.id < n) (hz : z.id < n) (vz : V z.id = 0#64) :
+    SemBWP mem sponge CallOk V g gVal n es (executionRoot program words calls stk len cu nW z)
+      (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+        o.v V = executionRootSpec H (program.v V) (words.v V) (calls.v V) (V stk.id) (V len.id) (V cu.id) (V nW.id)) := by
+  refine (bwp_executionRootWithExit (exit := z) hs gT hpr hw hcalls hstk hlen hcu hnW hz hz vz).weaken ?_
+  intro o _ _ _ ⟨le, lt, eq⟩
+  rw [vz] at eq
+  exact ⟨le, lt, eq⟩
+
 end Helpers
 
-#assert_std_axioms SparseRan SparseLifted rec4_shifted_eq bwp_programRoot bwp_executionRoot
+#assert_std_axioms SparseRan SparseLifted rec4_shifted_eq bwp_programRoot bwp_executionRootWithExit bwp_executionRoot
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence

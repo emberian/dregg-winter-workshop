@@ -5,7 +5,7 @@ import PanZk.Zkvm.SolanaSquaredSbpfEvidenceJoined
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceText
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceAssignEffects
 
-/-! The successful execution path from the emitted book to the closing.
+/-! The execution path from the emitted book to the closing.
 A runtime reader must still produce effects for the exact ordered
 statement of the checked message and supply accepted backend evidence. -/
 
@@ -54,7 +54,7 @@ theorem messages_provide (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
       · exact RegionBWP.at_node (rid := 44) (name := "assign")
           (bwp_assign hs hp texts (called_of_sub small 34 4) h25 h44
             (fun p claim next left acc ret assigned q tail =>
-              MessagePost.cons (step := Message H Q mem sponge) (next := next) (.inr assigned) q tail))
+              MessagePost.cons (step := Message H Q mem sponge) (next := next) (.inl (.inr assigned)) q tail))
           (by change assignSrc ∈ outerSrcs; simp [outerSrcs]) run (fun _ h => h) ok id arity
   exact ⟨fun r d ok id => go r d ok (.inl id), fun r d ok id => go r d ok (.inr id)⟩
 
@@ -87,24 +87,6 @@ def ReadsAssignment {E : Type} (H : Comp) (Q : Asked) (sponge : SpongeRel)
     ∃ proof, (ev inst root).ordered
       (stOf r.tx r.slot feeW (Assignment.items r.payer r.owner r.lam)) proof = true
 
-theorem sbpfEvidenceBook_joinedAt {E : Type} {ev : Dg → Dg → Backend E}
-    {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
-    (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
-    (read : ReadsInvocation H Q sponge ev)
-    (assignRead : ReadsAssignment H Q sponge ev)
-    (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
-    Closing.JoinedAt H Q ev Says ns := by
-  refine joinedAt_of_messages hs hp (fun _ => text_provides hp) (fun m => Message H Q m sponge)
-    (fun _ => (messages_provide hs hp).1) (fun _ => (messages_provide hs hp).2) ?_ slots
-  rintro m inst root deployed manifest p claim next (invoked | assigned)
-  · obtain ⟨run⟩ := invoked
-    obtain ⟨items, proof, effects, ordered⟩ :=
-      read m inst root p claim next run deployed manifest (run.selected manifest deployed) (run.sparse manifest.tabs)
-    exact effects.held ordered
-  · obtain ⟨assignment⟩ := assigned
-    obtain ⟨proof, ok⟩ := assignRead m inst root p claim next assignment deployed manifest
-    exact assignment.effects.discharge ok
-
 /-- The raw, bounded book derivation determines the deployment, chain,
 positive output count and ordered claims before any choice of backend. -/
 theorem sbpfEvidenceBook_sound (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
@@ -119,6 +101,95 @@ theorem sbpfEvidenceBook_sound (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm s
   have both := messages_provide (mem := mem) hs hp
   exact first.elim (fun run => run.use both.1 rfl) (fun run => run.use both.2 rfl)
 
+theorem Messages.strengthen {step stronger : MessageStep} {first : Word} {claims : List Dg}
+    (m : Messages step first claims)
+    (f : ∀ p y next, step p y next → stronger p y next) :
+    Messages stronger first claims := by
+  induction m with
+  | done => exact .done
+  | cons h _ ih => exact .cons (f _ _ _ h) ih
+
+def Successful (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
+  fun p y q => RunStep H Q mem sponge p y q ∨ AssignStep H Q mem sponge (Called mem sponge 34) p y q
+
+/-- Failure is checked at the global entry count, not the local number
+remaining. Thus it must be the only message and must point to zero. -/
+theorem Messages.classify {claims : List Dg}
+    (walk : Messages (Message H Q mem sponge) (mem 0#64).2 claims)
+    (len : claims.length = (mem 0#64).1.toNat) :
+    Messages (Successful H Q mem sponge) (mem 0#64).2 claims ∨
+    ∃ y, claims = [y] ∧ FailedStep H Q mem sponge (mem 0#64).2 y 0#64 := by
+  by_cases one : (mem 0#64).1 = 1#64
+  · rw [one] at len
+    change claims.length = 1 at len
+    obtain ⟨y, rfl⟩ := List.length_eq_one_iff.mp len
+    generalize (mem 0#64).2 = first at walk ⊢
+    cases walk with
+    | cons check tail =>
+      cases tail
+      exact check.elim (fun ok => .inl (.cons ok .done)) (fun failed => .inr ⟨y, rfl, failed⟩)
+  · refine .inl (walk.strengthen ?_)
+    rintro p y q step
+    exact Or.resolve_right step (fun ⟨r⟩ => one r.effects.refusal.count)
+
+open PanZk.Zkvm.SolanaSquared.Fold (dgS nameWords preAt instAt settledAt outsAt)
+
+/-- A successful book proof yields ordinary evidence or a single
+refund. Both branches use the same deployment, manifest and accumulator.
+The refund reader receives the open lookup and the actual sparse run. -/
+theorem Public.execution {E : Type} {ev : Dg → Dg → Backend E}
+    {S : Nat → Word} (statement : Public sponge S)
+    (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (read : ReadsInvocation H Q sponge ev)
+    (assignRead : ReadsAssignment H Q sponge ev)
+    (refuse : ReadsRefusal H Q sponge ev) :
+    let inst := dgS S (nameWords + instAt)
+    let root := dgS S (nameWords + (outsAt + 1))
+    ∃ ds, Closing.ExecutionBatch H Q (ev inst root) inst
+      (dgS S (nameWords + preAt)) (dgS S (nameWords + settledAt))
+      (S (nameWords + outsAt)) ds := by
+  obtain ⟨mem, a, b, ret, ⟨fi, fo, der, fuel⟩, post, count, root⟩ := statement
+  obtain ⟨deployment, manifest, pos, lim, total, messages⟩ :=
+    sbpfEvidenceBook_sound hs hp rfl fuel der
+  obtain ⟨claims, walk, len, asked, endAt⟩ := messages pos
+  let inst := dgS S (nameWords + instAt)
+  let pre := dgS S (nameWords + preAt)
+  change ChainIn H Q pre claims at asked
+  change chainFrom H pre claims = recAt mem (mem ret).1 at endAt
+  dsimp only
+  rw [← root, ← post, ← count, total]
+  rcases walk.classify len with successes | ⟨claim, rfl, bad⟩
+  · obtain ⟨ds, size, kinds, ok, hashed, eq⟩ := successes.discharges
+      (H := H) (Q := Q) (inst := inst) (be := ev inst (initialRoot mem ret)) (by
+        rintro p y next (invoked | assigned)
+        · obtain ⟨run⟩ := invoked
+          obtain ⟨items, proof, effects, ordered⟩ :=
+            read mem _ _ p y next run deployment manifest
+              (run.selected manifest deployment) (run.sparse manifest.tabs)
+          exact effects.held ordered
+        · obtain ⟨assignment⟩ := assigned
+          obtain ⟨proof, ok⟩ := assignRead mem _ _ p y next assignment deployment manifest
+          exact assignment.effects.discharge ok)
+    exact ⟨ds, .inl ⟨pos, lim, size.trans len, kinds, ok, hashed, by rw [eq]; exact asked,
+      by rw [eq]; exact endAt⟩⟩
+  · obtain ⟨failed⟩ := bad
+    have selected := deployment.resolve manifest failed.layout.lookup failed.layout.present
+    have sparse := failed.machine.checked.lift manifest.tabs failed.machine.ran
+    obtain ⟨ds, refund⟩ := refuse mem inst _ pre _ claim failed rfl deployment manifest selected sparse asked.1
+    rw [failed.effects.refusal.count, ← endAt]
+    exact ⟨ds, .inr refund⟩
+
+theorem sbpfEvidenceBook_joinedAt {E : Type} {ev : Dg → Dg → Backend E}
+    {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
+    (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (read : ReadsInvocation H Q sponge ev)
+    (assignRead : ReadsAssignment H Q sponge ev)
+    (refuse : ReadsRefusal H Q sponge ev)
+    (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
+    Closing.JoinedAt H Q ev Says ns :=
+  fun j name S lo hi atSlot said =>
+    (slots j name S lo hi atSlot said).execution hs hp read assignRead refuse
+
 /-- An instance-only backend needs the same per-message acceptance for
 every initial root it might encounter. -/
 theorem sbpfEvidenceBook_joined {E : Type} {ev : Dg → Backend E}
@@ -126,11 +197,12 @@ theorem sbpfEvidenceBook_joined {E : Type} {ev : Dg → Backend E}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
     (read : ReadsInvocation H Q sponge (fun i _ => ev i))
     (assignRead : ReadsAssignment H Q sponge (fun i _ => ev i))
+    (refuse : ReadsRefusal H Q sponge (fun i _ => ev i))
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.Joined H Q ev Says ns :=
-  sbpfEvidenceBook_joinedAt (ev := fun i _ => ev i) hs hp read assignRead slots
+  sbpfEvidenceBook_joinedAt (ev := fun i _ => ev i) hs hp read assignRead refuse slots
 
-#assert_std_axioms messages_provide JoinedRun.selected sbpfEvidenceBook_sound
+#assert_std_axioms Messages.classify Public.execution messages_provide JoinedRun.selected sbpfEvidenceBook_sound
   sbpfEvidenceBook_joinedAt sbpfEvidenceBook_joined
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence

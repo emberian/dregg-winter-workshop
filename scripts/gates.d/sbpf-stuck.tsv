@@ -1,0 +1,2 @@
+sbpf-stuck	panzk-ledger	lib	-	solana_squared::step::sbpf_evidence_book::failed::tests::	light	-	--nocapture
+sbpf-stuck	panzk-ledger	lib	-	solana_squared::step::sbpf_evidence_book::failed::tests::closed_nonzero_exit_refunds_the_posted_amount	heavy	GATE_GB=32	--ignored --exact --nocapture

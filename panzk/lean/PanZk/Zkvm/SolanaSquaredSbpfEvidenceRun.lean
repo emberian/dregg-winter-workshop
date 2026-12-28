@@ -6,8 +6,9 @@ import PanZk.Zkvm.SolanaSquaredSbpfEvidenceExecution
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceEffects
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceChain
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceAssign
+import PanZk.Zkvm.SolanaSquaredSbpfEvidenceLookup
 
-/-! One successful instruction in the emitted evidence book. The program
+/-! One completed instruction in the emitted evidence book. The program
 image, input length and difference count in the machine root are those
 returned by the surrounding checks. The same invocation key goes to
 the lookup, the instruction tail and the account walk. -/
@@ -45,12 +46,50 @@ structure JoinedRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     n (advice.getD 9 0#64) (advice.getD 2 0#64) (advice.getD 11 0#64) changes key
     (headDgOf (advice.drop 12)) claim
 
+structure RefusedRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
+    (p : Word) (claim : Dg) (next : Word) where
+  advice : List Word
+  read : advice = heapWords mem p 9
+  successor : next = advice.getD 1 0#64
+  cu : (advice.getD 3 0#64).toNat < 200001
+  n : Word
+  programAt : Word
+  nacc : Word
+  len : Word
+  dataAt : Word
+  parsed : Posted mem (advice.getD 4 0#64) (advice.getD 5 0#64) n programAt nacc len dataAt
+  key : Dg
+  image : List Word
+  inputLen : Word
+  layout : Layout mem sponge p (advice.getD 4 0#64) (advice.getD 7 0#64) (advice.getD 8 0#64)
+    (advice.getD 10 0#64) (advice.getD 11 0#64) programAt nacc len dataAt key image inputLen
+  changes : Word
+  machine : MachineRunAt H Q mem sponge (advice.getD 0 0#64) (advice.getD 7 0#64)
+    inputLen (advice.getD 3 0#64) image changes (advice.getD 17 0#64)
+  effects : FailedCall H Q mem sponge p (advice.getD 4 0#64) (advice.getD 5 0#64)
+    n (advice.getD 9 0#64) (advice.getD 2 0#64) (advice.getD 11 0#64) changes
+    (((mem (advice.getD 4 0#64)).2 >>> 16) &&& 255#64) programAt nacc (indicesAtSpec n)
+    (machine.hdr.getD 45 0#64) (advice.getD 6 0#64) (advice.getD 17 0#64) key
+    (headDgOf (advice.drop 12)) claim
+
+def ReadsRefusal {E : Type} (H : Comp) (Q : Asked) (sponge : SpongeRel)
+    (ev : Dg → Dg → Backend E) : Prop :=
+  ∀ (mem : Heap) (inst root acc : Dg) (p : Word) (claim : Dg)
+    (r : RefusedRun H Q mem sponge p claim 0#64),
+    p = (mem 0#64).2 → Deployment H Q mem root → Manifest mem sponge inst →
+    Selected H Q mem sponge root r.key (r.advice.getD 11 0#64) r.layout.ptr →
+    SparseLifted mem sponge (r.advice.getD 0 0#64) r.machine.ret → Q acc claim →
+    ∃ ds, Closing.StuckBatch H Q (ev inst root) inst acc (H acc claim) 1#64 ds
+
+def FailedStep (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
+  fun p claim next => Nonempty (RefusedRun H Q mem sponge p claim next)
+
 def RunStep (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
   fun p claim next => Nonempty (JoinedRun H Q mem sponge p claim next)
 
 def Message (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
-  fun p claim next => RunStep H Q mem sponge p claim next ∨
-    AssignStep H Q mem sponge (Called mem sponge 34) p claim next
+  fun p claim next => (RunStep H Q mem sponge p claim next ∨
+    AssignStep H Q mem sponge (Called mem sponge 34) p claim next) ∨ FailedStep H Q mem sponge p claim next
 
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
 
@@ -83,10 +122,11 @@ def factored : SemM Wire := do
   requireLtW cu (← k 200001)
   let z ← k 0
   let one ← k 1
-  let (n, programAt, nacc, len, dataAt) ← parseM msg bytes one
+  let (ro, at_, n, programAt, nacc, len, dataAt) ← parseM msg bytes one
   let (key, image, inputLen) ← layoutM p msg segs lastWords (idx advice 10) (idx advice 11) programAt nacc len dataAt z one
-  let changes ← executeM base one z segs inputLen cu image
-  let claim ← effectsM p msg bytes n (idx advice 9) slot (idx advice 11) changes z key tx
+  let (changes, cells) ← executeM base one z segs inputLen cu (idx advice 17) image
+  let claim ← effectsM p msg bytes n (idx advice 9) slot (idx advice 11) changes
+    ro programAt nacc at_ cells (idx advice 6) (idx advice 17) z one key tx
   let after ← hashD (dwAt 2) claim
   let left ← remaining -w one
   sem_if (← neZeroW left) then do
@@ -95,10 +135,10 @@ def factored : SemM Wire := do
     requireEqW next z
     return (← allocD after).fromHashPtr
 
-set_option maxHeartbeats 900000 in
+set_option maxHeartbeats 1600000 in
 set_option maxRecDepth 12000 in
 theorem factor : runOne = factored := by
-  unfold runOne factored parseM layoutM executeM headerM effectsM
+  unfold runOne factored parseM layoutM executeM headerM effectsM refusalM
   evidence_bind
 
 end Run
@@ -106,7 +146,7 @@ end Run
 private theorem carry_eq {cs : List Word} (h : cs.length = 4) : (dgAt cs 0).words = cs := by
   rcases cs with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | _⟩⟩⟩⟩ <;> simp [dgAt, Dg.words] at h ⊢
 
-set_option maxHeartbeats 1300000 in
+set_option maxHeartbeats 2200000 in
 theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
     (sub : ∀ c, C c → BoundedCall mem sponge c) (texts : Provides C 30 28 (TextOk mem sponge))
     (h25 : Provides C 25 4 (MessagePost H Q mem (Message H Q mem sponge)))
@@ -134,6 +174,8 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   have i3 := atIx 3
   have i4 := atIx 4
   have i5 := atIx 5
+  have i6 := atIx 6
+  have i17 := atIx 17
   have i7 := atIx 7
   have i8 := atIx 8
   have i9 := atIx 9
@@ -148,8 +190,9 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   bstep z vz
   bstep one vo
   refine (Run.parse_bwp (by wlt) (by wlt) (by wlt) vo).step ?_
-  intro ⟨n, prog, nacc, len, dataAt⟩ _ _ _ ⟨_, bn, bg, bc, bl, bd, parsed⟩
-  dsimp only at bn bg bc bl bd parsed ⊢
+  intro ⟨ro, at_, n, prog, nacc, len, dataAt⟩ _ _ _ ⟨_, bro, bat, vro, vat, bn, bg, bc, bl, bd, parsed⟩
+  dsimp only at bro bat vro vat bn bg bc bl bd parsed ⊢
+  rw [val 4 (by decide)] at vro
   rw [val 4 (by decide), val 5 (by decide)] at parsed
   refine (Run.layout_bwp sub (by wlt) (by wlt) (by wlt) (by wlt) (by wlt)
     (by wlt) bg bc bl bd (by wlt) (by wlt) vz vo).step ?_
@@ -157,17 +200,28 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   dsimp only at bk bi li bil layout ⊢
   rw [vp, val 4 (by decide), val 7 (by decide), val 8 (by decide), val 10 (by decide), val 11 (by decide)] at layout
   refine (Run.execute_bwp hs sub (by wlt) (by wlt) (by wlt) (by wlt) bil
-    (by wlt) bi li vo vz).step ?_
-  intro changes _ _ _ ⟨_, bch, ⟨machine⟩⟩
-  rw [val 0 (by decide), val 7 (by decide), val 3 (by decide)] at machine
+    (by wlt) (by wlt) bi li vo vz).step ?_
+  intro ⟨changes, cells⟩ _ _ _ ⟨_, bch, bcell, exec⟩
+  dsimp only at bch bcell exec ⊢
+  rw [val 0 (by decide), val 7 (by decide), val 3 (by decide), val 17 (by decide)] at exec
+  obtain ⟨machine, vcell⟩ := exec
   refine (Run.effects_bwp hs hp sub texts (by wlt) (by wlt) (by wlt) (by wlt) (by wlt)
-    (by wlt) (by wlt) bch (by wlt) (bk.mono (by omega)) (txLt.mono (by omega)) vz).step ?_
-  intro claim _ _ _ ⟨_, bclaim, ⟨effects⟩⟩
-  rw [vp, val 4 (by decide), val 5 (by decide), val 9 (by decide), val 2 (by decide), val 11 (by decide),
+    (by wlt) (by wlt) bch (by wlt) (by wlt) (by wlt) (by wlt) bcell (by wlt) (by wlt)
+    (by wlt) (by wlt) vo (bk.mono (by omega)) (txLt.mono (by omega)) vz).step ?_
+  intro claim _ _ _ ⟨_, bclaim, effects⟩
+  rw [vp, val 4 (by decide), val 5 (by decide), val 9 (by decide), val 2 (by decide),
+    val 11 (by decide), val 6 (by decide), val 17 (by decide), vro, vat, vcell,
     headD_v' (by simp [la]), show vs V (advice.drop 12) = (vs V advice).drop 12 by simp [vs]] at effects
-  have step : RunStep H Q mem sponge a0 (claim.v V) (V (idx advice 1).id) :=
-    ⟨⟨vs V advice, va, val 1 (by decide), cu, V n.id, V prog.id, V nacc.id, V len.id, V dataAt.id,
-      parsed, key.v V, vs V image, V inputLen.id, layout, V changes.id, machine, effects⟩⟩
+  have node : Message H Q mem sponge a0 (claim.v V) (V (idx advice 1).id) := by
+    rcases effects with ⟨success, effect⟩ | failure
+    · obtain ⟨e⟩ := effect
+      clear vcell
+      rw [success] at machine
+      exact .inl (.inl ⟨⟨vs V advice, va, val 1 (by decide), cu, V n.id, V prog.id, V nacc.id, V len.id,
+        V dataAt.id, parsed, key.v V, vs V image, V inputLen.id, layout, V changes.id, machine, e⟩⟩)
+    · obtain ⟨e⟩ := failure
+      exact .inr ⟨⟨vs V advice, va, val 1 (by decide), cu, V n.id, V prog.id, V nacc.id, V len.id,
+        V dataAt.id, parsed, key.v V, vs V image, V inputLen.id, layout, V changes.id, machine, e⟩⟩
   refine (hashD_bwp hs (dwAt_lt (by omega)) bclaim).step ?_
   intro after _ _ _ ⟨_, baft, answer⟩
   obtain ⟨vafter, asked⟩ := answer rfl
@@ -175,7 +229,6 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   refine (bwp_messageTail h25 h44 baft (by wlt) (by wlt) vo (by wlt) (by wlt) (by wlt) vz).weaken ?_
   intro ret _ _ _ ⟨_, _, tail⟩
   rw [vr, vafter] at tail
-  have node : Message H Q mem sponge a0 (claim.v V) (V (idx advice 1).id) := .inl step
   have h := MessagePost.cons (left := a1) (ret := V ret.id) node asked tail
   rwa [carry_eq arity] at h
 

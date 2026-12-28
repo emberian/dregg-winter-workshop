@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SbpfSparse
+import PanZk.Zkvm.SolanaSquaredSbpfStuck
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.SolanaSquaredBook.Closed
 import PanZk.Zkvm.MlDsaBook.Program
@@ -958,25 +959,34 @@ def programRoot (base : Wire) (hdr image : Words) (roBase gaps : Wire) : SemM DW
   let seed ← hashD ⟨codeTag,ver,slots,entryPc⟩ ⟨roLen,idx hdr 36,roBase,rtag2⟩
   hashD seed top
 
-/-- The root of a run that succeeded, from the digests of its program, the words it touched and its calls. -/
-def executionRoot (program words calls : DW) (stk len cu n z : Wire) : SemM DW := do
+/-- The root of a completed run, including its exact exit code, from the digests of its program, the words it touched and its calls. -/
+def executionRootWithExit (program words calls : DW) (stk len cu n exit z : Wire) : SemM DW := do
   let zero := zeroD z
   let one ← k 1
   let h0 ← hashD ⟨← constW SbpfZkExec.domSbpfRegs,← k 0x400000000,z,z⟩ zero
   let h1 ← hashD h0 ⟨z,z,← k 0x200001000,z⟩
   let regs ← hashD h1 ⟨stk,← k 32768,len,one⟩
   let both ← hashD (← hashD program regs) (← hashD words calls)
-  hashD (← hashD both ⟨← constW SbpfSparse.domSparse,z,cu,n⟩) zero
+  hashD (← hashD both ⟨← constW SbpfSparse.domSparse,exit,cu,n⟩) zero
+
+/-- Specialization to a successful execution. -/
+def executionRoot (program words calls : DW) (stk len cu n z : Wire) : SemM DW :=
+  executionRootWithExit program words calls stk len cu n z z
 
 /-- The lane of the next message: a run's or an assignment's, as the word `region` says. -/
 def messageM (region p left : Wire) (after : DW) : SemM Wire := do
   requireW (← (← region === (← k 25)) ||w (← region === (← k 44)))
   callW region p left after.wires
 
+/-- The ordinary execution claim. The transaction is the one reconstructed by account. -/
+def successfulClaim (tx : DW) (result claim slot : Wire) : SemM DW := do
+  sameD (← readD result) tx
+  hashD (← readD claim) ⟨← k 9, ← constW feeW, slot, ← k 0⟩
+
 /-- One posted message of one instruction. The cells of its advice, at `arg0`: `(the sparse run's cells, the next message)`,
 `(slot, units)`, `(message, its bytes)`, `(accounts, segments)`, `(the last words of the input, the order of the addresses)`,
-`(the program's entry in the directory, which deployed one it is)`, the digest of the transaction, and
-`(the region of the next message, _)`. -/
+`(the program's entry in the directory, which deployed one it is)`, the digest of the transaction or the four opening words of `stuckClaim`, and
+`(the region of the next message, exit code)`. Only a singleton may fail. -/
 def runOne : SemM Wire := do
   let p ← arg0W
   let remaining ← arg1W
@@ -991,6 +1001,7 @@ def runOne : SemM Wire := do
   let lastWords := idx advice 8
   let tx := headD (advice.drop 12)
   let region := idx advice 16
+  let exit := idx advice 17
   requireLtW cu (← k 200001)
   let z ← k 0
   let one ← k 1
@@ -1082,7 +1093,7 @@ def runOne : SemM Wire := do
   let asked ← callW (← k SbpfChiplets.rCodeHash) z cells [idx hdr 44, dom, z, z, z, base]
   let asked ← readD (← base +w asked)
   let calls ← hashD asked ⟨cells, dom, z, z⟩
-  sameD sparse (← executionRoot ran (← muxD touched rows zero) calls stk inputLen cu words z)
+  sameD sparse (← executionRootWithExit ran (← muxD touched rows zero) calls stk inputLen cu words exit z)
   -- What it did to the accounts.
   let _ ← callW (← k 33) z (idx advice 9) ([msg, n] ++ zero.wires)
   let (salt, _) ← digestOf (← isZeroW z) msg (← atCell bytes 8)
@@ -1092,10 +1103,18 @@ def runOne : SemM Wire := do
     (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr, idx advice 11])).toConsPtr
   let (tx', claim') ← consReadW did.toConsPtr
   let (lost, differ) ← consReadW sums.toConsPtr
-  sameD (← readD tx') tx
   requireEqW lost z
   requireEqW differ changes
-  let claim ← hashD (← readD claim') ⟨← k 9, ← constW feeW, slot, z⟩
+  let failed ← neZeroW exit
+  let ok ← withGuard (← notW failed) (successfulClaim tx tx' claim' slot)
+  let refused ← withGuard failed (do
+    -- A present wallet and one program of the chain. The instruction
+    -- takes the wallet alone. No CPI, sysvar record or changed account cell.
+    let (count, _) ← consReadW z.toConsPtr
+    sameL [count, n, ro, programAt, nacc, ← byteAt msg at_, idx advice 11, cells, changes]
+      [one, ← k 2, one, one, one, z, z, one, z]
+    stuckClaim (← keyAt msg z) salt tx slot (idx advice 6) exit)
+  let claim ← muxD failed refused ok
   let after ← hashD (dwAt 2) claim
   let left ← remaining -w one
   sem_if (← neZeroW left) then do
