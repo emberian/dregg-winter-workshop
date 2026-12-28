@@ -555,10 +555,12 @@ fn both_rent_calls_share_one_tape() {
     let run = PostedRun::reexecute(&chain, &msg, &[image(payer, [0; 32], vec![])], &Aside::default()).unwrap();
     let claim = run.claim(5);
     let exec = execute(&chain, &[run], &[claim]);
-    assert!(SemTileCounts::of(&exec).fits(&room()));
+    let used = SemTileCounts::of(&exec);
+    assert_eq!(used.activations[7], 20, "both digest passes over the typed and generic rent records");
+    assert!(used.fits(&room()), "both rent calls must fit the registered evidence room: {used:?}");
 
     // Read the actual sparse call tape from the run's advice, in two-word cells.
-    let heap = exec.arena_words;
+    let heap = &exec.arena_words;
     let base = 2 * heap[2 * heap[1] as usize] as usize;
     let tape = base + 2 * heap[base + 44] as usize;
     assert_eq!(heap[base + 45], 8 + 11 + 1);
@@ -571,6 +573,9 @@ fn both_rent_calls_share_one_tape() {
         other[tape + offset] ^= if offset == 12 { 1 << 8 } else { 1 };
         assert!(accepted(inst, other).is_none(), "changed rent tape word {offset}");
     }
+
+    let proof = LastWireProof::of(sbpf_evidence_book(), exec, LastOpening::ROOM, &room(), [31; 32]).unwrap();
+    proof.verify().unwrap();
 }
 
 /// Instructions of the deployed token program, two of which ask for the rent, and what a run of each takes. The ledger's own rules say what they leave.

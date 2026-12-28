@@ -69,7 +69,9 @@ pub fn room() -> SemTileCounts {
             4,   // 4: rMul
             112, // 5: rMem
             96,  // 6: rDict
-            16,  // 7: tapeHash
+            // Two rent calls can occupy 2 × 11 cells plus the terminator. Both the sparse entry
+            // and the evidence region hash two cells per row, hence 2 × ceil(23 / 2).
+            24,  // 7: tapeHash
             112, // 8: rBranch
             320, // 9: rDecode
             0,   // 10: rOpTab (checked once, by region 29)
