@@ -3762,23 +3762,14 @@ impl Sequencer {
             self.flow_limit.locked(public.flow_items.len());
             return Ok(w);
         }
-        let items = &public.items;
-        // What pays an order is in no batch.
-        let of = |a: &MempoolAction| {
-            let mut a = a.clone();
-            if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut a {
-                *keeper_cap_hex = None;
-            }
-            serde_json::to_vec(&a).unwrap_or_default()
-        };
-        let taken: BTreeMap<Vec<u8>, usize> = items.iter().enumerate().map(|(i, x)| (of(&x.action), i)).collect();
+        let taken = flow_recovery::locked_items(&public.items);
         let mut waiting = vec![];
         let mut all = self.unmade(out);
         all.extend(std::mem::take(&mut self.queue));
         // Also one whose proofs are still being checked here: the batch has it, so they are good, and tried after this batch it would be refused for having run.
-        all.extend(self.checking.extract_if(.., |_, w| taken.contains_key(&of(&w.action))).map(|(_, w)| w));
+        all.extend(self.checking.extract_if(.., |_, w| taken(&w.action).is_some()).map(|(_, w)| w));
         for Waits { req_id, mut action, signed, .. } in all {
-            let found = taken.get(&of(&action));
+            let found = taken(&action);
             if found.is_some() {
                 // The order may wait after this batch, and this node pay it in one of its own, also after it started again: whoever made the batch may be away by then.
                 let order = matches!(action, MempoolAction::FlowCurveOrder { .. }).then(|| action.clone());
@@ -3791,7 +3782,7 @@ impl Sequencer {
             let desk = desks(&action);
             let w = |item| Waiting { req_id, action: action.clone(), item, own: None, at_risk: 0, promised: false, desk, signed: signed.clone() };
             match (found, order_of(&action)) {
-                (Some(i), _) => waiting.push(w(Some(*i))),
+                (Some(i), _) => waiting.push(w(Some(i))),
                 (None, Some(o)) if blind.orders.contains(&o) => waiting.push(w(None)),
                 (None, Some(_)) => out.extend(tell(req_id, Err("the batch of its round is locked without it: seal it for the next".into()))),
                 (None, None) => self.queue.push_back(Waits { signed, ..Waits::new((req_id, action)) }),

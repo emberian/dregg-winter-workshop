@@ -24,28 +24,48 @@ pub(super) struct Replies {
     answers: Vec<Answer>,
 }
 
-fn request(vault: &Hash, action: &MempoolAction) -> Option<Hash> {
-    // The keeper cap is local to the producer. Match every public field,
-    // including the spend, expiry, crowd rule, ciphertext and payout.
-    let mut public;
-    let action = if matches!(
-        action,
-        MempoolAction::FlowCurveOrder {
-            keeper_cap_hex: Some(_),
-            ..
-        }
-    ) {
-        public = action.clone();
+/// The keeper capability is local to a producer. Match all public fields.
+fn public_request(action: &MempoolAction) -> std::borrow::Cow<'_, MempoolAction> {
+    use std::borrow::Cow;
+    if let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. } = action {
+        let mut public = action.clone();
         if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut public {
             *keeper_cap_hex = None;
         }
-        &public
+        Cow::Owned(public)
     } else {
-        action
-    };
+        Cow::Borrowed(action)
+    }
+}
+
+/// Another producer locked a batch. Most waiting orders are absent.
+/// Reject those by the escrow commitment before copying or encoding
+/// any proofs. A possible match still needs the entire public request.
+/// Keep the last matching position, including for non-order actions.
+pub(super) fn locked_items(items: &[PublicItem]) -> impl Fn(&MempoolAction) -> Option<usize> {
+    let bytes = |a: &MempoolAction| serde_json::to_vec(public_request(a).as_ref()).ok();
+    let mut escrows = BTreeSet::new();
+    let mut positions = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(escrow) = intent_of(&item.action) {
+            escrows.insert(escrow);
+        }
+        if let Some(key) = bytes(&item.action) {
+            positions.insert(key, i);
+        }
+    }
+    move |a| {
+        if intent_of(a).is_some_and(|escrow| !escrows.contains(&escrow)) {
+            return None;
+        }
+        positions.get(&bytes(a)?).copied()
+    }
+}
+
+fn request(vault: &Hash, action: &MempoolAction) -> Option<Hash> {
     let mut h = blake3::Hasher::new_derive_key("solana-squared.flow-rpc/v1");
     h.update(vault);
-    serde_json::to_writer(&mut h, action).ok()?;
+    serde_json::to_writer(&mut h, public_request(action).as_ref()).ok()?;
     Some(*h.finalize().as_bytes())
 }
 
@@ -171,11 +191,8 @@ mod tests {
     use super::*;
     use crate::wire::ShieldedRecordWire;
 
-    #[test]
-    fn flow_recovery_only_repeats_the_original_public_request() {
-        let vault = [5; 32];
-        let escrow = [0x43; 32];
-        let mut a = MempoolAction::FlowCurveOrder {
+    fn order(escrow: Hash) -> MempoolAction {
+        MempoolAction::FlowCurveOrder {
             venue_id_hex: String::new(),
             until: 12,
             spend_wire_hex: "00".repeat(96) + &hex::encode(escrow),
@@ -191,7 +208,53 @@ mod tests {
             change: None,
             keeper_cap_hex: None,
             crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow,
+        }
+    }
+
+    #[test]
+    fn locked_items_match_only_complete_public_requests() {
+        let a = order([0x43; 32]);
+        let other = MempoolAction::ReserveBlindTicket {
+            payer_hex: "00".into(), signature_hex: "aa".into(),
         };
+        let mut same_escrow = a.clone();
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut same_escrow {
+            *until += 1;
+        }
+        let items: Vec<PublicItem> = [a.clone(), other.clone(), a.clone(), same_escrow.clone()]
+            .into_iter().map(Into::into).collect();
+        let taken = locked_items(&items);
+        assert_eq!(taken(&a), Some(2));
+        assert_eq!(taken(&same_escrow), Some(3));
+        assert_eq!(taken(&other), Some(1));
+        assert_eq!(taken(&order([0x44; 32])), None);
+        for change in 0..10 {
+            let mut candidate = a.clone();
+            let MempoolAction::FlowCurveOrder {
+                venue_id_hex, until, spend_wire_hex, flow_ciphertext_wire_hex,
+                flow_admit_hex, payout, change: back, keeper_cap_hex, crowd,
+            } = &mut candidate else { unreachable!() };
+            match change {
+                0 => *keeper_cap_hex = Some("local".into()),
+                1 => *until += 2,
+                2 => *crowd = panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
+                3 => payout.body_hex.push('a'),
+                4 => *back = Some(payout.clone()),
+                5 => *flow_admit_hex = None,
+                6 => flow_ciphertext_wire_hex.push('a'),
+                7 => venue_id_hex.push('a'),
+                8 => spend_wire_hex.push('a'),
+                _ => spend_wire_hex.truncate(10),
+            }
+            assert_eq!(taken(&candidate), (change == 0).then_some(2));
+        }
+    }
+
+    #[test]
+    fn flow_recovery_only_repeats_the_original_public_request() {
+        let vault = [5; 32];
+        let escrow = [0x43; 32];
+        let mut a = order(escrow);
         let p = PublicPart {
             items: vec![a.clone().into()],
             flow_items: vec![0],
