@@ -411,6 +411,7 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
             }
             let seq = num(&c["seq"]);
             assert!(seq >= num(&s["batches"]), "the clearing predates the orders");
+            flow_operators::check_clearing(c, &[&bought.spec, &sold_cap.spec]);
             println!("  two fills in batch {seq}, sequencer sees L1 next at {}", n.status()["l1_seq"]);
             clearing = Some(seq);
         }

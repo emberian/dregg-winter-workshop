@@ -113,3 +113,32 @@ fn independent_flow_operators_clear_with_one_member_away() {
     n.of.start("committee-3").unwrap();
     assert_eq!(n.served(3, seq).header, header);
 }
+
+/// Check the observable conclusions of Aurora's walrasianClearingTick_optimal
+/// and clear48Orders_matches_walrasian against the gateway. The two wallets
+/// know the submitted limits. Do not use the node's aggregate or tick search
+/// to compute the expected demand, supply or matched volume.
+pub(super) fn check_clearing(cleared: &Value, orders: &[&FlowOrderSpec]) {
+    use panzk_zkvm::solana_squared::flow_curve::FLOW_TICKS;
+    assert!((1..=48).contains(&orders.len()));
+    assert!(orders.iter().all(|o| usize::from(o.limit_tick) < FLOW_TICKS && o.lot_qty <= (1 << 30)));
+    let flow = &cleared["flow"];
+    assert_eq!(num(&flow["seq"]), num(&cleared["seq"]));
+    assert_eq!(num(&flow["orders"]), orders.len() as u64);
+    let tick = usize::try_from(num(&flow["tick"])).unwrap();
+    let matched = num(&flow["lots"]);
+    assert!(tick < FLOW_TICKS);
+    let demand = |t: usize| orders.iter()
+        .filter(|o| o.side == FlowSide::Buy && t <= usize::from(o.limit_tick))
+        .map(|o| o.lot_qty).sum::<u64>();
+    let supply = |t: usize| orders.iter()
+        .filter(|o| o.side == FlowSide::Sell && usize::from(o.limit_tick) <= t)
+        .map(|o| o.lot_qty).sum::<u64>();
+    assert_eq!(matched, demand(tick).min(supply(tick)));
+    for t in 0..FLOW_TICKS {
+        // A plateau can have many volume maximizers. Only the first
+        // nonpositive inter-tick gap is the clearing tick.
+        assert_eq!(demand(t + 1) > supply(t), t < tick, "gap at {t}, gateway tick {tick}");
+        assert!(demand(t).min(supply(t)) <= matched, "more lots could trade at {t}");
+    }
+}
