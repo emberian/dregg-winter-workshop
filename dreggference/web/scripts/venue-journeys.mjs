@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Read the exact payment from the batch named by the restored wallet.
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { Node } from "../wallet-ext/src/node.ts";
 import { address32, base58 } from "../wallet-ext/src/wire.ts";
 import { money, sol } from "../src/format.ts";
@@ -33,14 +34,14 @@ async function funded({ v, ask, net }) {
 }
 
 async function restored({ t, v, ask, net, node, timeout, until }, user, title, detail, delta, venue) {
-  t.diagnostic(title + " · on page · " + detail);
+  if (detail) t.diagnostic(title + " · on page · " + detail);
   await v.go("you");
   await v.page.reload();
   user.balance += delta;
   await until(title + " balance after reload", () => v.holds(user.balance));
   assert.equal(await account(v.page), user.owner);
   const row = v.page.locator(".activity > li[data-is=done]").filter({ has: v.page.getByText(title, { exact: true }) });
-  await row.getByText(detail, { exact: true }).waitFor();
+  if (detail) await row.getByText(detail, { exact: true }).waitFor();
   await row.getByText((delta > 0n ? "+" : "") + sol(delta), { exact: true }).waitFor();
   const link = row.getByRole("link", { name: /^batch [0-9]+$/ });
   const seq = BigInt((await link.innerText()).split(" ")[1]);
@@ -59,7 +60,7 @@ async function restored({ t, v, ask, net, node, timeout, until }, user, title, d
     }
   }
   assert.equal(hits.length, 1, "one settled payment by this holder at this venue");
-  t.diagnostic(title + " · " + detail + " · " + delta + " lamports · proof batch " + seq + " · tx " + hits[0].tx.digest);
+  t.diagnostic(title + " · " + (detail || "Gauge advanced") + " · " + delta + " lamports · proof batch " + seq + " · tx " + hits[0].tx.digest);
   return hits[0];
 }
 
@@ -96,59 +97,143 @@ export async function walkLadder(ctx, before) {
   }
 }
 
-export async function walkLiquidity(ctx, before) {
-  const { v, ask, node, until } = ctx, { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
-  const user = await funded(ctx), path = "markets/autopoietic-venue/" + base58(before.address);
-  const gauge = readGauge(await new Node(node).marketQuote({ venue: "autopoietic_venue", address: before.address, opening: true }), before.address);
-  const opening = liveOpening(gauge);
-  // The demo faucet pays SOL only. Start an empty venue with all bins filled:
-  // its quote reserve is then the sum of the prices and it needs no base tokens.
-  const cursor = opening.vault.depth ? null : opening.key.prices.length;
-  const { order } = lpOrder(gauge, opening, 1n, false, cursor ?? 0);
-  ctx.t.diagnostic("LP deposit · opening cursor " + cursor + " · " + sol(-order.cash) + " before fee");
-  assert.ok(!order.token && user.balance >= -order.cash + actionFee, "the grant must cover the LP reserves and fee");
-  await v.go(path);
-  await desk.getByLabel(/Shares to mint/).fill("1");
-  if (cursor !== null) await desk.getByLabel(/Opening cursor/).fill(String(cursor));
-  await desk.locator(".desk-line").filter({ hasText: "You deposit" }).getByText(sol(-order.cash), { exact: true }).waitFor();
+// Collect before the click, then identify the quote by the whole signed order.
+// A later lookup can finish first. Account words and the random order number
+// would lose precision through Playwright's postDataJSON.
+const posted = req => JSON.parse(req.postData(), (_, v, ctx) => typeof v === "number" ? BigInt(ctx.source) : v);
+
+async function lpAction(ctx, user, desk, address, name, action, delta) {
+  const { v, until, ask } = ctx, { page } = v;
+  const first = BigInt((await ask("/state")).batches);
   const quotes = [], writes = [];
   const observe = res => {
     const req = res.request();
     if (!res.ok() || req.method() !== "POST") return;
-    if (req.url().endsWith("/markets/quote") && req.postDataJSON().venue === "venue_order") quotes.push(res);
-    if (req.url().endsWith("/market") && req.postDataJSON().act === "venue_order") writes.push(res);
+    if (req.url().endsWith("/markets/quote") && posted(req).venue === "venue_order") quotes.push(res);
+    if (req.url().endsWith("/market") && posted(req).act === "venue_order") writes.push(res);
   };
+  const tick = action.do === "tick";
   page.on("response", observe);
-  const receipt = await press(v, desk, "Buy these shares", until);
-  page.off("response", observe);
+  let receipt;
+  try {
+    // The gauge owns one outcome outside the quote form. Read its status and
+    // text together. A tick has only an Activity entry and returns to idle.
+    const out = desk.locator(":scope > .outcome");
+    await button(desk, name).click();
+    receipt = await until(name + " outcome", async () => {
+      const result = await out.evaluate(el => ({ state: el.dataset.is, text: el.innerText.trim() }));
+      if (["failed", "unconfirmed"].includes(result.state)) assert.fail(result.text);
+      if (writes.length && result.state === (tick ? "idle" : "done")) return result;
+    });
+  } finally {
+    page.off("response", observe);
+  }
   assert.equal(writes.length, 1, "one accepted LP order");
-  const signed = signedAction(writes[0]), { ok: q } = await quotes.at(-1).json();
-  assert.deepEqual([signed.owner, signed.action.order.address, signed.action.order.action, signed.action.order.fee],
-    [user.owner, before.address, { do: "lock", shares: 1n, open_at: cursor === null ? null : BigInt(cursor) }, actionFee]);
-  assert.deepEqual([q.proofMode, q.holder, q.home, q.amount, q.lamports], ["l1_proof", user.owner, before.address, "0", String(order.cash - actionFee)]);
-  assert.equal(q.rights.length, 1);
-  const [right] = q.rights, epoch = BigInt(q.slot) / BigInt(gauge.epochSlots);
-  assert.deepEqual([right.balance, right.change, BigInt(right.kind)], ["0", "1", (1n << 62n) + epoch]);
-  const detail = "Bought 1 LP share in epoch " + epoch + ".";
-  assert.equal(receipt, "Done. " + detail);
-  const { tx, holder, seq } = await restored(ctx, user, "Buy these shares", detail, order.cash - actionFee, before.address);
+  const signed = signedAction(writes[0]), order = signed.action.order;
+  assert.deepEqual([signed.owner, order.address, order.action, order.fee], [user.owner, address, action, actionFee]);
+  const quote = quotes.find(r => isDeepStrictEqual(posted(r.request()).order, order));
+  assert.ok(quote, "the signed LP order had a matching quote");
+  const { ok: q } = await quote.json();
+  assert.deepEqual([q.proofMode, q.holder, q.home, q.amount, q.lamports, BigInt(q.nonce), BigInt(q.until)],
+    ["l1_proof", user.owner, address, "0", String(delta), signed.nonce, order.until]);
+  const epoch = action.epoch ?? BigInt(q.slot) / user.epochSlots;
+  let detail = "";
+  if (tick) {
+    assert.deepEqual(q.rights, []);
+  } else {
+    const lock = action.do === "lock";
+    assert.equal(q.rights.length, 1);
+    const [right] = q.rights;
+    assert.deepEqual([BigInt(right.balance), BigInt(right.change), BigInt(right.kind)],
+      [user.shares, lock ? action.shares : -action.shares, (1n << 62n) + epoch]);
+    detail = lock ? `Bought ${action.shares} LP shares in epoch ${epoch}.`
+      : `Redeemed 1 LP share from epoch ${epoch}. Net change of ${sol(delta)} after a ${actionFee}-lamport fee.`;
+    assert.equal(receipt.text, lock ? "Done. " + detail : detail);
+  }
+  const title = tick ? "Ticked autopoietic gauge" : name;
+  const { tx, holder, seq } = await restored(ctx, user, title, detail, delta, address);
+  assert.ok(seq >= first, "the terminal Activity entry must be for a new batch");
   assert.deepEqual([tx.digest, holder.nonce, holder.amount], [q.tx, signed.nonce, 0n]);
   assert.deepEqual(tx.items.slice(0, -1).map(i => i.account), q.keys);
-  // The exit form quotes any cohort, even for a non-holder. The third leg
-  // of the signed rights issue is this wallet's OwingPort. Its committed
-  // state has the balance followed by the last three words of the owner.
-  const cell = tx.items[2].account, openingAt = await ask("/light/account/" + cell);
-  assert.ok(BigInt(openingAt.seq) >= seq);
-  await waitForSettlement(node, BigInt(openingAt.seq) + 1n, ctx.timeout);
-  const held = await settledKey(ctx.net, cell, openingAt);
-  assert.equal(held.commitment.slice(0, 64), "0100000000000000" + user.owner.slice(16));
-  ctx.t.diagnostic("One settled LP share in holder cell " + cell + " at batch " + held.seq);
-  const venue = (await ask("/markets")).autopoieticVenues.find(r => r.address === before.address);
-  assert.ok(BigInt(venue.totalShares) > BigInt(before.totalShares));
+  return { tx, seq, epoch };
+}
+
+// A public exit quote is available to non-holders. Check the same holder cell
+// under the finalized vault after both payments, and the wallet's SOL too.
+async function checkPosition(ctx, user, fill, shares) {
+  const cell = fill.tx.items[2].account;
+  if (user.cell) assert.equal(cell, user.cell);
+  user.cell = cell;
+  const read = async key => {
+    const a = await ctx.ask("/light/account/" + key);
+    assert.ok(BigInt(a.seq) >= fill.seq);
+    await waitForSettlement(ctx.node, BigInt(a.seq) + 1n, ctx.timeout);
+    return settledKey(ctx.net, key, a);
+  };
+  const held = await read(cell), owner = await read(user.owner);
+  const state = Buffer.from(held.commitment, "hex");
+  assert.equal(state.readBigUInt64LE(), shares);
+  assert.equal(held.commitment.slice(16, 64), user.owner.slice(16));
+  assert.equal(BigInt(owner.lamports), user.balance);
+  user.shares = shares;
+  ctx.t.diagnostic(`${shares} settled shares in ${cell} at batch ${held.seq}, wallet ${sol(user.balance)}`);
+}
+
+export async function walkLiquidity(ctx, before) {
+  const { v, ask, node } = ctx, { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
+  const user = await funded(ctx), address = before.address, path = "markets/autopoietic-venue/" + base58(address);
+  const gauge = readGauge(await new Node(node).marketQuote({ venue: "autopoietic_venue", address, opening: true }), address);
+  const opening = liveOpening(gauge);
+  user.epochSlots = opening.key.epochSlots;
+  user.shares = 0n;
+  // Leave two shares for the following gauge journey's one- and two-share quotes.
+  // With every bin filled the opening deposit needs only the faucet's SOL.
+  const cursor = opening.vault.depth ? null : opening.key.prices.length;
+  const { order } = lpOrder(gauge, opening, 3n, false, cursor ?? 0);
+  const price = opening.key.prices.reduce((a, b) => a + b, 0n);
+  assert.equal(order.cash, -3n * price);
+  assert.ok(!order.token && user.balance >= -order.cash + actionFee, "the grant must cover the LP reserves and fee");
   await v.go(path);
-  await desk.locator('.cohort-table td[data-name="Epoch"]').filter({ hasText: new RegExp("^" + epoch + "$") }).waitFor();
-  await button(desk, "Exit shares").click();
-  await desk.getByLabel(/Issue epoch/).selectOption(String(epoch));
-  await desk.getByLabel(/Shares to redeem/).fill("1");
-  await desk.getByText(/^(Redeemable|Locked until epoch [\d,]+)$/).waitFor();
+  await desk.getByLabel(/Shares to mint/).fill("3");
+  if (cursor !== null) await desk.getByLabel(/Opening cursor/).fill(String(cursor));
+  await desk.locator(".desk-line").filter({ hasText: "You deposit" }).getByText(sol(-order.cash), { exact: true }).waitFor();
+  const lock = await lpAction(ctx, user, desk, address, "Buy these shares",
+    { do: "lock", shares: 3n, open_at: cursor === null ? null : BigInt(cursor) }, order.cash - actionFee);
+  await checkPosition(ctx, user, lock, 3n);
+  const shares = async () => BigInt((await ask("/markets")).autopoieticVenues.find(r => r.address === address).totalShares);
+  assert.ok(await shares() >= BigInt(before.totalShares) + 3n);
+
+  const { epoch } = lock, exit = "Exit these shares";
+  const quote = async n => {
+    await v.go(path);
+    await desk.locator('.cohort-table td[data-name="Epoch"]').filter({ hasText: new RegExp("^" + epoch + "$") }).waitFor();
+    await button(desk, "Exit shares").click();
+    await desk.getByLabel(/Issue epoch/).selectOption(String(epoch));
+    const input = desk.getByLabel(/Shares to redeem/);
+    await input.fill("0");
+    await desk.getByRole("alert").filter({ hasText: /positive share count/ }).waitFor();
+    assert.equal(await button(desk, exit).count(), 0, "zero shares cannot be redeemed");
+    await input.fill(String(n));
+    const status = await desk.locator(".lp-unlock").innerText();
+    if (status !== "Redeemable") {
+      assert.equal(status, "Locked until epoch " + (epoch + 1n).toLocaleString("en-US"));
+      assert.equal(await button(desk, exit).count(), 0, "the issuing epoch cannot be redeemed");
+      return false;
+    }
+    await desk.locator(".desk-line").filter({ hasText: "You receive" }).getByText(sol(n * price), { exact: true }).waitFor();
+    assert.equal(await fact(desk, "Base lots / quote units").innerText(), "0 / " + (n * price).toLocaleString("en-US"));
+    await button(desk, exit).waitFor();
+    return true;
+  };
+  if (!await quote(1n)) {
+    // On an idle localnet time alone does not make another batch. A tick
+    // advances the two-slot demo epoch and charges just the published fee.
+    await lpAction(ctx, user, desk, address, "Tick gauge & flush LP stream", { do: "tick" }, -actionFee);
+    assert.ok(await quote(1n), "next epoch should be redeemable");
+  }
+  const burn = await lpAction(ctx, user, desk, address, exit, { do: "burn", epoch, shares: 1n }, price - actionFee);
+  assert.ok(burn.seq > lock.seq && burn.tx.digest !== lock.tx.digest);
+  await checkPosition(ctx, user, burn, 2n);
+  assert.ok(await shares() >= BigInt(before.totalShares) + 2n);
+  assert.ok(await quote(2n), "the remaining two shares can still be redeemed");
 }
