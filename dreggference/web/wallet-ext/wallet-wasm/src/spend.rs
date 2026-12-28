@@ -1479,7 +1479,7 @@ impl Consolidate {
         let (out_note, out_record) = pay_to(&addr, asset, total, &enc_seed)?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;
         let owned_refs: Vec<(&Owned, u32)> = picked.iter().map(|m| (&m.owned, m.at)).collect();
-        let consolidating = Consolidating::new(at, binding, &owned_refs, &tree, out_guard, out_note.salt)
+        let consolidating = Consolidating::new(at, binding, &owned_refs, tree.as_ref(), out_guard, out_note.salt)
             .ok_or("one of the notes to consolidate is not in the tree")?;
         let count = picked.len();
         let mut effects = vec![

@@ -369,7 +369,7 @@ impl Leaving<'_> {
         let records: Vec<NoteRecord> = made.iter().flat_map(|m| m.1.clone()).collect();
         let salt = spend_salt(&records);
         let binding = bound(&salt);
-        let spend = |((owned, place), (made, _)): (&(Owned, u32), &([_; 3], _))| Spending::new(at, binding, owned, *place, &tree, *made, self.amount);
+        let spend = |((owned, place), (made, _)): (&(Owned, u32), &([_; 3], _))| Spending::new(at, binding, owned, *place, tree.as_ref(), *made, self.amount);
         let spends = picked.iter().zip(&made).map(spend).collect::<Option<Vec<_>>>().ok_or("a note that is not in the tree")?;
         Ok((spends, records, salt))
     }

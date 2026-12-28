@@ -220,7 +220,7 @@ impl Request {
             let (n, at) = (&m.owned.note, m.at);
             let has = if n.asset_id == note_asset(0) { of_asset(0, n.amount) } else { format!("{} of asset {}", n.amount, hex(&n.asset_id[..8])) };
             let nothing = [DrgPool5Note::standard(n.asset_id, 0, [0; 32], [0; 24]); 3];
-            let s = Spending::new(scope, [0; 32], &m.owned, at, &tree, nothing, 0).ok_or("The note is not in the account's tree.")?;
+            let s = Spending::new(scope, [0; 32], &m.owned, at, tree.as_ref(), nothing, 0).ok_or("The note is not in the account's tree.")?;
             if c.opening {
                 let o = Opening { commitment: c.commitment, leaf_index: Num(at.into()), asset: Hex(n.asset_id), amount: Num(n.amount), owner_root: Hex(n.owner_root), salt: Hex(n.salt), name: Hex(s.nullifier()) };
                 if !o.holds() {
