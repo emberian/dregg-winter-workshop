@@ -9,7 +9,7 @@ page has Solana's own program say what an account here holds. On a network with 
 in place of the wallet's page.
 
 **Keys.** The [Solana² Cipherclerk](wallet-ext/README.md) signs and proves: the extension, or the same wallet in the page. The one in the page keeps its
-seed under a key that the browser made and does not give out. It asks nothing that the page has just asked, and signs nothing it cannot read. Its seed is
+seed under a key that the browser made and does not give out. It asks you to review private payments before proving them and signs only what it can read. Its seed is
 random, or is made of the user's Solana wallet's signature of a fixed text, so the same wallet opens the same account in any browser; whoever gets that
 signature has the account, which is why the text says so. That is for test networks. Or a passkey is the account: the authenticator makes the keys' secret again at each touch,
 and the browser keeps none of it ([how](wallet-ext/README.md#a-passkey-in-place-of-a-seed)). A passkey that can only sign makes no keys: the browser then stores the wallet and asks for that
@@ -82,6 +82,43 @@ pays claims, and reads the body of every request the page makes.
 
 A real Phantom (26.49.0) was walked through by hand of a script on 2026-12-23: one signature opens the account, a withdrawal arrives at its address, and it signs a deposit. Phantom looks at
 mainnet until its Testnet Mode is on, and calls a Devnet transaction unsafe; the page says how to turn it on.
+
+### Spend a note from a named invoice
+
+After [checking a saved invoice](../../docs/guide/ethereum-orders.md#check-a-private-note-in-the-receiving-wallet),
+choose **Open in Your notes**. Find **From this invoice**, compare the full **Commitment** and
+check whether the wallet lists the note as unspent. The receipt records the original credit, even if the note has since been spent.
+
+1. In a second wallet on the same network, choose **Notes → Receive → New address** and copy the shielded address.
+2. In the first wallet, choose **Pay privately**, select SOL, enter the amount in lamports and paste the address.
+   Choose **Review payment**. Check the amount, recipient address digest, input value, change and fee before choosing **Approve**.
+   The wallet chooses the inputs automatically. Highlighting an invoice does not reserve that note.
+3. After settlement, reopen both wallets. The first should show the spent input and any change.
+   The second should show the payment.
+
+To try this in Chromium, [build the node and both programs](../../docs/guide/localnet.md#build-it)
+and the production page above from the same clean revision. Run from `dreggference/web` with Playwright installed.
+This starts and stops a fresh local proof network. It registers one name and funds one NoteBox with local test
+lamports. It uses no external chain.
+
+```sh
+(
+  set -e
+  unset SOLANA_SQUARED_L1_RPC_URL SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT
+  unset SSQ_L1_DIR SSQ_FLOOR_DIR SOLANA_SQUARED_TRAMPOLINE_SO
+  root=$(git rev-parse --show-toplevel)
+  export SOURCE_COMMIT="$(git rev-parse HEAD)"
+  export SOLANA_SQUARED_BIN="$root/target/release/solana-squared"
+  export SOLANA_SQUARED_SBF_SO="$root/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"
+  export DSIG_SOLANA_SBF_SO="$root/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
+  test "$(cat src/wasm/COMMIT)" = "$SOURCE_COMMIT"
+  node ../../scripts/browser-network.mjs --two-provers --no-maker node scripts/note-box-e2e.mjs --use-note
+)
+```
+
+The 2,000,001-lamport invoice note is the only input available. The script declines once, checks that
+nothing was sent, then approves the same payment. It checks the finalized batch, 750,000 lamports
+in the second wallet and 1,250,001 back in the first. Omit `--use-note` to stop at the verified credit.
 
 ## What is where
 
