@@ -1259,13 +1259,22 @@ impl DerivedKeys {
 /// A room key depends on its profile and programs, independently of the new vault.
 /// Pin the complete set once, before naming the ledger or choosing its genesis accounts.
 fn pin_execution(request: &KeygenRoom) -> Result<(L1ExecutionKind, Option<DerivedKeys>), String> {
-    let room = match request {
-        KeygenRoom::Pinned(pins) => {
-            pins.validate_pins()?;
-            return Ok((pins.clone(), None));
+    let (pins, keys) = match request {
+        KeygenRoom::Pinned(pins) => (pins.clone(), None),
+        KeygenRoom::Derive(room) => {
+            let (pins, keys) = derive_execution(room)?;
+            (pins, Some(keys))
         }
-        KeygenRoom::Derive(room) => room,
     };
+    pins.validate_pins()?;
+    Ok((pins, keys))
+}
+
+fn derive_execution(room: &str) -> Result<(L1ExecutionKind, DerivedKeys), String> {
+    // Receipt circuits have no room verifier from which to derive a sealed key.
+    if matches!(room, "custody" | "custody-span") {
+        return Err(format!("{room} needs a pinned batch circuit"));
+    }
     let profile = crate::config::profile_named(PROFILE)?;
     let batch = crate::core::room_key(profile, room)?;
     let room = format!("{room}:{}", hex::encode(sealed_key_digest(&batch[0])));
@@ -1279,7 +1288,7 @@ fn pin_execution(request: &KeygenRoom) -> Result<(L1ExecutionKind, Option<Derive
     };
     let (words, pins) = roots.unzip();
     let (root, tree) = pins.unzip();
-    Ok((L1ExecutionKind::L1ZkProof { room, root, tree }, Some(DerivedKeys { batch, root: words })))
+    Ok((L1ExecutionKind::L1ZkProof { room, root, tree }, DerivedKeys { batch, root: words }))
 }
 
 /// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.

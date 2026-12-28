@@ -1866,6 +1866,11 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
     let tmp = tempfile::tempdir().unwrap();
     assert!(matches!(pin_execution(&exec), Ok((p, None)) if p == pins));
     assert!(pin_execution(&L1ExecutionKind::in_room("custody:01")).is_err());
+    for room in ["custody", "custody-span"] {
+        let o = KeygenOptions { custody: true, execution: L1ExecutionKind::in_room(room), ..small(tmp.path().join(room)) };
+        assert_eq!(generate_cluster_configs(&o).unwrap_err(), format!("{room} needs a pinned batch circuit"));
+        assert!(!o.out_dir.join("network.toml").exists() && !o.out_dir.join("keys").exists());
+    }
 
     let batch_circuit = [0x19; 32];
     let made = generate_cluster_configs(&KeygenOptions {
