@@ -499,9 +499,9 @@ class Crowded(unittest.TestCase):
 
     def test_desk(self):
         with patch.dict(check.HERE, {"cpus": 16}):
-            self.assertTrue(check.crowded(1, load=42, cpus=48))
-            self.assertFalse(check.crowded(1, load=40, cpus=48))
-            self.assertFalse(check.crowded(0, load=200, cpus=48))
+            self.assertTrue(check.crowded(4, load=42, cpus=48))
+            self.assertFalse(check.crowded(4, load=40, cpus=48))
+            self.assertFalse(check.crowded(3, load=200, cpus=48))
         with patch.dict(check.HERE, clear=True):
             self.assertFalse(check.crowded(5, load=200, cpus=48))
 

@@ -262,8 +262,9 @@ MOST = HERE.get("most") or {"short": 16, "medium": 13, "long": 12, "critical": 1
 
 def crowded(running, load=None, cpus=None):
     """On a server that the desk shares with the pool: nothing begins beside what runs while the load is over 0.85 of the threads (30 to 45 on 48 is
-    what these machines are to stand at). One question runs at any load."""
-    return bool("cpus" in HERE and running and (os.getloadavg()[0] if load is None else load) > 0.85 * (cpus or os.cpu_count()))
+    what these machines are to stand at). Four questions run at any load: the desk's slice is bounded by itself ("cpus"), and on 2026-12-27 the pool alone
+    held the load at 54, so that 25 stood in line for half an hour behind one."""
+    return bool("cpus" in HERE and running >= 4 and (os.getloadavg()[0] if load is None else load) > 0.85 * (cpus or os.cpu_count()))
 
 
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
