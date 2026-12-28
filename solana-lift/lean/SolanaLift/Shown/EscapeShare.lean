@@ -14,14 +14,15 @@ def dSelector := dMore
 def dProof := dSelector + 32
 
 /-- Accounts in order are payer, receipt, System program, source, signer (where needed), share and count.
-The count is by ledger address, never by the key or by the particular item. -/
-def publicShare (check : Stm) (accounts : E := 7) (allowZero : Bool := false) : Stm := .all [
+The count is by ledger address, never by the key or by the particular item. The transaction names what is paid; `named` is what it
+names where the check itself finds how much that is (`PortOut`). -/
+def publicShare (check : Stm) (accounts : E := 7) (allowZero : Bool := false) (named : E := at_ xAmount) : Stm := .all [
   must 1410 (lt (lit dProof) ixl), must 1410 (eq (at_ countAt) accounts), must 1410 (eq (w1 (dat dBy)) 0),
   isSystem 1411 (acct 2), nonzero 1411 32 (dat dTo),
   put xFrom (acct 3), put xAt (dat dProof), put xLeft (ixl - lit dProof), Crossing.brought,
   put xAt (at_ xBytes), put xLeft (at_ xLen), copy 32 (lit zState) (dat dRoot), put zInbox (w8 (dat dInbox)),
   .call Crossing.fAccount, put Out.oKind 0, Out.account, same 1412 32 (lit Out.oKey) (dat dItem),
-  check, (if allowZero then .skip else must 1413 (ne (at_ xAmount) 0)), must 1413 (eq (at_ xAmount) (w8 (dat dAmount))),
+  check, (if allowZero then .skip else must 1413 (ne (at_ xAmount) 0)), must 1413 (eq named (w8 (dat dAmount))),
   copy 32 (nameAt_ 0) (lit Out.oKey), put (mostAt 0) (at_ Out.oLam),
   shared_ (acct 5), .unless (eq (at_ bSeen) 1) (counted 0 (acct 6)), begun, become .skip]
 

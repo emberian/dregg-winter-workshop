@@ -213,11 +213,16 @@ fn the_browser_wallets_port_turns_are_the_programs() {
     };
     let descriptor = closing::descriptor(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/verifier")), SHAPE).unwrap();
     assert_eq!(root(v["shape"][0]), descriptor.digest(), "SHAPE in wallet-wasm/src/port.rs is not the name of the emitted descriptor");
+    use dsig_solana_wire::escape_item::port;
+    assert_eq!(port::SHAPE, descriptor.digest(), "the frozen port must recognize the existing live descriptor");
     let devices: [Root; 3] = std::array::from_fn(|i| root(v["devices"][i]));
     let of = |b: u8| short(&solana_key(&[b; 32]));
     let policy = Policy { charter: of(1), devices, payee: of(5), window: 10, per_tx: 5_000_000, hot: 8_000_000, standard: 12_000_000, freeze_for: 3, drawdown: 20_000_000 };
     let first = State::default();
     let vk = policy.key(&descriptor).bound_vk();
+    let [a, b, c] = devices;
+    let blocks = [policy.charter, a, b, c, policy.payee, [policy.window, policy.per_tx, policy.hot, policy.standard], [policy.freeze_for, policy.drawdown, 0, 0]];
+    assert_eq!(port::key(&blocks), vk, "the frozen port must open the unchanged live key");
     let account = home_of(&vk, None, &first.commitment(), 0);
     assert_eq!(v["account"].iter().map(|s| root(s)).collect::<Vec<_>>(), [policy.terms(), vk, account, first.commitment()]);
     let mut before = first;

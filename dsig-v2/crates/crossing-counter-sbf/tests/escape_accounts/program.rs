@@ -33,6 +33,8 @@ use dsig_solana_wire::ssqbdec2::{
 
 #[path = "../../../dsig-solana-wire/tests/ssqbdec2/fixture.rs"]
 mod fixture;
+#[path = "port_routes.rs"]
+mod port_routes;
 
 const WIRED_DECIDER: Address = Address::new_from_array([0xD5; 32]);
 const SETTLE_DECIDER: Address = Address::new_from_array([0xD0; 32]);
@@ -127,6 +129,8 @@ struct ProgHarness {
     reserve_ata: Address,
     bound_key_id: [u8; 32],
     vk_path: Option<(u64, [[u8; 32]; 3])>,
+    /// How much of the queue the state took in.
+    inbox: u64,
     salt: u64,
     rcpt_seq: u8,
 }
@@ -137,6 +141,10 @@ impl ProgHarness {
     }
 
     fn new_with_mode(records: &[[Dg; 6]], bound_key_id: [u8; 32], freeze_immediately: bool, direct_vk: bool) -> Self {
+        Self::at_inbox(records, bound_key_id, freeze_immediately, direct_vk, INBOX)
+    }
+
+    fn at_inbox(records: &[[Dg; 6]], bound_key_id: [u8; 32], freeze_immediately: bool, direct_vk: bool, inbox: u64) -> Self {
         let asset = mint_asset(MINT_ADDR.as_array(), MINT_DECIMALS);
         let reg_key = l1_key(asset);
         let reg_val = bridge_of(MINT_ADDR.as_array(), MINT_DECIMALS);
@@ -144,7 +152,7 @@ impl ProgHarness {
         let at = digit(&place(&reg_key), 0);
         let (reg_path, reg_root) = among(&[(at, reg_leaf)], at);
         let reg_opening = [le(&[1]), le(reg_path.as_flattened())].concat();
-        let (root, opened) = registered_state(records, reg_root);
+        let (root, opened) = registered_state_at(records, reg_root, inbox);
 
         let mut svm = LiteSVM::new()
             .with_feature_set(LiteSVM::mainnet_feature_set())
@@ -194,6 +202,7 @@ impl ProgHarness {
             reserve_ata,
             bound_key_id,
             vk_path,
+            inbox,
             salt: 100,
             rcpt_seq: 0,
         };
@@ -292,7 +301,7 @@ impl ProgHarness {
             if bridged { Some((MINT_ADDR.as_array(), MINT_DECIMALS, &self.reg_opening)) } else { None },
         );
         let brought = [&[0u8][..], &stream].concat();
-        let data = prog::init_data(INBOX, p, &brought);
+        let data = prog::init_data(self.inbox, p, &brought);
         let me = self.payer.pubkey();
         let cu = self.send_as(
             &self.payer.insecure_clone(),

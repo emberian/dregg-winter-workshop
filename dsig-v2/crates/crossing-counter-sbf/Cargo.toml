@@ -29,6 +29,7 @@ solana-keypair = "3.1.2"
 solana-message = "4.6"
 solana-signer = "3.0.1"
 solana-transaction = "4.3"
+wincode = "0.6.3"
 
 [profile.release]
 codegen-units = 1

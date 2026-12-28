@@ -10,6 +10,10 @@ mod rights;
 mod public_shares;
 #[path = "escape_accounts/program.rs"]
 mod program;
+#[path = "escape_accounts/browser_port.rs"]
+mod browser_port;
+#[path = "escape_accounts/port.rs"]
+mod port;
 #[path = "escape_accounts/bridged.rs"]
 mod bridged;
 
@@ -75,9 +79,13 @@ fn state_of(records: &[[Dg; 6]]) -> ([u8; 32], Vec<Vec<u8>>) {
 }
 
 fn registered_state(records: &[[Dg; 6]], registry: Dg) -> ([u8; 32], Vec<Vec<u8>>) {
+    registered_state_at(records, registry, INBOX)
+}
+
+fn registered_state_at(records: &[[Dg; 6]], registry: Dg, inbox: u64) -> ([u8; 32], Vec<Vec<u8>>) {
     let leaves: Vec<_> = records.iter().map(|r| (digit(&place(&r[0]), 0), chain_from(ZERO, r))).collect();
     let up = |r: &[Dg; 6]| among(&leaves, digit(&place(&r[0]), 0));
-    let a = chain_from(ZERO, &[up(&records[0]).1, [1; 4], [7, INBOX, 0, 0]]);
+    let a = chain_from(ZERO, &[up(&records[0]).1, [1; 4], [7, inbox, 0, 0]]);
     let root = *bytes(&chain_from(ZERO, &[a, registry, [RESERVE, SLOT, 9, 0]]));
     let opening = |r: &[Dg; 6]| [le(&[1; 4]), le(&registry), le(&[RESERVE, 7, SLOT, 9]), le(r.as_flattened()), le(&[1]), le(up(r).0.as_flattened())].concat();
     (root, records.iter().map(opening).collect())
@@ -98,7 +106,11 @@ impl Net {
         Self::at_state(state_of(records))
     }
 
-    fn at_state((root, opened): ([u8; 32], Vec<Vec<u8>>)) -> Self {
+    fn at_state(state: ([u8; 32], Vec<Vec<u8>>)) -> Self {
+        Self::at_state_with_circuit(state, pinned_name(&H, &pins()))
+    }
+
+    fn at_state_with_circuit((root, opened): ([u8; 32], Vec<Vec<u8>>), circuit: [u8; 32]) -> Self {
         let mut svm = LiteSVM::new().with_feature_set(LiteSVM::mainnet_feature_set()).with_builtins().with_precompiles().with_sigverify(true);
         for (id, so) in [(VAULT_PROGRAM, "vault_node.so"), (PROGRAM, "escape_item.so")] {
             let path = format!("{}/artifacts/{so}", env!("CARGO_MANIFEST_DIR"));
@@ -112,7 +124,7 @@ impl Net {
         n.svm.warp_to_slot(100);
         let ix = v::encode_init_vault_v3(
             &[0x77; 32], &[0xD0; 32], &[0xD1; 32], &v::settle_vk_hash_v3(&H, &[0xD0; 32], &[1; 32], vault.as_array()),
-            &v::escape_vk_hash_v3(&H, PROGRAM.as_array(), &pinned_name(&H, &pins()), vault.as_array()), &[0x55; 32], &[0xEE; 32], &root, 50, 100, WIND, 0, 0,
+            &v::escape_vk_hash_v3(&H, PROGRAM.as_array(), &circuit, vault.as_array()), &[0x55; 32], &[0xEE; 32], &root, 50, 100, WIND, 0, 0,
         );
         n.send(vec![], VAULT_PROGRAM, metas(&v::init_vault_v3_accounts(*me.as_array(), *vault.as_array(), [0; 32])), ix.to_vec(), &[]).unwrap();
         let entry = Address::find_program_address(&[v::INBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()], &VAULT_PROGRAM).0;

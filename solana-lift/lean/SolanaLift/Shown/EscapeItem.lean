@@ -10,7 +10,7 @@ import SolanaLift.Shown.EscapePartition
 import SolanaLift.Shown.EscapeBelow
 import SolanaLift.Shown.EscapeToken
 import SolanaLift.Shown.EscapeBridged
-import SolanaLift.Shown.EscapeProgram
+import SolanaLift.Shown.EscapePort
 
 /-!
 # What leaves a frozen vault beside its verifier
@@ -32,6 +32,8 @@ Any other account is one item, all of it, and the account of notes is none of th
 * A live classic SPL account created in the ledger pays all its lamports to its signing owner. The token balance stays in the ledger.
 * **An account of a key** leaves by what the ledger asks of a leg of it (`SolanaLift.Vault.Out`): the last of its one-time keys, the Ed25519 key, the owner of its program. **What waits at the address of such an account that nobody
   made** leaves as the account would have, under the same id.
+* **A native three-device port** pays what is left of it to the payee in its bound key, on the last Step signature of each device over the frozen record (`PortOut.take`). One or two
+  devices go on within their limits by the steps of its program (`ProgramOut`), and both ways are on one count.
 * **A treasury, and an account under a book's key,** leave by steps (`step`). Each is an update of the circuit that the owner signs, or a finished last proof under the account's own key, and goes on from the one before. The vault has one id for
   the account and keeps no count, so the run is the count, and the holder says which step is the last: without that whoever copies the first step could use the id up for a part.
 * **The account of a Solana program that came down** goes to its own address, whoever asks. Its id is the digest that the ledger has of it, which is the one that `crossing.so` asks for (`SolanaLift.Vault.CleanCrossing.escape`).
@@ -78,7 +80,8 @@ def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems,
   (ProgramOut.opInit, ProgramOut.init_),
   (ProgramOut.opLeg, ProgramOut.leg_),
   (ProgramOut.opLock, ProgramOut.lock_),
-  (ProgramOut.opReceipt, ProgramOut.receipt_)]
+  (ProgramOut.opReceipt, ProgramOut.receipt_),
+  (PortOut.op, PortOut.take)]
 
 /-- Those that are not the vault's: the entry and these. They call functions of the vault's by the numbers these have there. -/
 def dispatch : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++

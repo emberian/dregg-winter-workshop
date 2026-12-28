@@ -5,6 +5,7 @@ import PanZk.Zkvm.FrozenBasket
 import PanZk.Zkvm.FrozenOwners
 import PanZk.Zkvm.FrozenAgent
 import PanZk.Zkvm.FrozenProgram
+import PanZk.Zkvm.FrozenPort
 import PanZk.Zkvm.ShieldedFlowFrozenExit
 import PanZk.Zkvm.FrozenPartition
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
@@ -20,6 +21,7 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 
 * the lamports at an address without data leave whole when the address signs (`Shows.itself`), or, where the address is of an account that nobody made, as that account would (`Shows.unmade`); under one id, for it is one account;
 * an account of a key leaves whole by its holder's signature (`Shows.whole`), or by a chain of updates of its circuit or of proofs under its key, of which the holder says which is the last (`Updates`, `Legs`);
+* the native wallet port pays what is left of its SOL balance once to its fixed payee. Each device signs the frozen record with its last Step key (`Pays.port`). Its one share uses the account id.
 * a payment that a sovereign agent's episode decided to send on Solana leaves once under its index in `dues`, only to its recorded address (`Pays.agent`, `FrozenAgent.covered`). What the agent did not owe on Solana stays.
 * a house pays its free native balance, a bounty its remaining lamports and a channel its final signed ticks and then the remainder (`Pays.house`, `Pays.bounty`, `Pays.channel`).
 * a basket deposit pays its recorded owner the native part after resolution or being passed over (`Pays.basket`, `FrozenBasket.covered`). Incomplete and waiting entries stay.
@@ -313,6 +315,9 @@ inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg �
       (inst : Opens H Q root (slotOf i) [i, p.vk, m, fl, p.commitment, pt]) (keyed : Keyed m) (holder : holds p.vk)
       (proof : p.Proved i vault root to nf n) :
       Pays H Q N vault signed onTime holds Says Q' d pots root (.share Dg.zero nf) place to n
+  | port (i : Dg) (t : FrozenPort.Policy) (s : FrozenPort.State) (nonce slot : Word) (pt : Dg) (n : Nat)
+      (holder : holds (t.key H)) (checked : FrozenPort.Checked H Q vault root i t s nonce slot pt) (some_ : 0 < n) (fits : n ≤ pt.b.toNat) :
+      Pays H Q N vault signed onTime holds Says Q' d pots root (.share i ⟨0#64, 6#64, 0#64, 0#64⟩) (slotOf i) t.payee n
   | programLeg (i m fl cm₀ pt terms mint cm' : Dg) (dec : Word) (l : List Dg) (asset nonce' : Word)
       (ps pt' : Nat) (legs : List FrozenProgram.ProgramLeg)
       (step : FrozenProgram.ProgramLeg) (place : Nat) (here : place = slotOf i)
@@ -620,6 +625,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | partition i m fl pt nf _ p _ _ here inst keyed holder proof =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | port i t s nonce slot pt n holder checked =>
+      exact .inl (f.share nb good within asked r hp rfl checked.opens (.inl rfl) holder (fun _ => rfl) (room trivial))
     | programLeg _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | pot P mP i _ here _ _ pays some_ =>
@@ -977,6 +984,79 @@ theorem every_leg_keeps_the_floor {allows : Floors} {f : Digest} {x : Dg} (holds
   simp only [l1Backend, decide_eq_true_eq]
   exact ⟨_, _, _, _, _, _, _, _, _, _, rfl, rfl, h⟩
 
+/-! ### A native port: three devices, and one or two within their limits
+
+Its account pays by `Pays.port` once, and by `Pays.programLeg` for as many turns as its program shows. Both are shares of one account,
+so the statement is of their sum. -/
+
+section Port
+variable {i pt : Dg} {t : FrozenPort.Policy} {s : FrozenPort.State} {nonce slot : Word}
+
+/-- Whatever is paid at the place of a port is counted: nobody opens its key as one that an account leaves by whole, its record is of no
+program's account, and it is no pot. -/
+theorem counted_at_port (nb : ¬ Broken H Q) (c : FrozenPort.Checked H Q vault root i t s nonce slot pt)
+    (unread : Unread H Q N (t.key H)) (apart : ∀ P ∈ pots, slotOf P.key ≠ slotOf i)
+    {item : Item} {place n : Nat} {to : Dg} (pays : Pays H Q N vault signed onTime holds Says Q' d pots root item place to n)
+    (here : place = slotOf i) : item.shared := by
+  cases pays with
+  | account k x m a b c' to n opens shows_ _ _ =>
+    rw [here] at opens
+    have e := opened_unique nb opens c.opens
+    simp only [FrozenPort.record, List.cons.injEq, and_true] at e
+    obtain ⟨-, rfl, rfl, -⟩ := e
+    exact absurd shows_ (unread.shows (.inl rfl))
+  | guest k x to l _ opens _ _ =>
+    rw [here] at opens
+    have e := opened_unique nb opens c.opens
+    simp only [FrozenPort.record, List.cons.injEq, Dg.mk.injEq, and_true] at e
+    exact absurd e.2.2.1.1 (by decide)
+  | pot P mem _ _ at_ _ _ _ _ => exact absurd (at_.symm.trans here) (apart P mem)
+  | _ => trivial
+
+/-- **All that leaves a port, by the three devices and by the turns of one or two, in any order, is never more than it held.** -/
+theorem port_routes_never_exceed (nb : ¬ Broken H Q) (c : FrozenPort.Checked H Q vault root i t s nonce slot pt)
+    (unread : Unread H Q N (t.key H)) (apart : ∀ P ∈ pots, slotOf P.key ≠ slotOf i) {l : List Paid}
+    (h : Left H Q N vault signed onTime holds Says Q' d pots ident root l) : out (places l) (slotOf i) ≤ pt.b.toNat := by
+  induction h with
+  | nil => exact Nat.zero_le _
+  | cons p l _ _ pays room ih =>
+    by_cases here : p.place = slotOf i
+    · have r := room (counted_at_port nb c unread apart pays here) _ (here ▸ c.opens)
+      rw [c.whole, here] at r
+      simp only [places, List.map_cons, out, here, ite_true] at r ⊢
+      omega
+    · simpa only [places, List.map_cons, out, here, ite_false, Nat.zero_add] using ih
+
+/-- **The three approvals pay what is left, whatever was paid before**: they are of the record, so the same three hold for every list
+`v.paid`, and the payments of one or two devices in between take nothing from them but the lamports. After it the account has paid
+exactly its balance. -/
+theorem a_port_leaves (nb : ¬ Broken H Q) {v : Vault7} (frozen : v.frozen = true) (holder : holds (t.key H))
+    (c : FrozenPort.Checked H Q vault v.root i t s nonce slot pt) (some_ : out (places v.paid) (slotOf i) < pt.b.toNat)
+    (rich : pt.b.toNat - out (places v.paid) (slotOf i) ≤ v.reserve)
+    (new : ident (.share i ⟨0#64, 6#64, 0#64, 0#64⟩) ∉ v.paid.map fun q => ident q.item) :
+    let n := pt.b.toNat - out (places v.paid) (slotOf i)
+    let p : Paid := ⟨.share i ⟨0#64, 6#64, 0#64, 0#64⟩, slotOf i, t.payee, n⟩
+    let next := { v with paid := p :: v.paid, reserve := v.reserve - n }
+    Moves7 H Q N vault signed onTime holds Says Q' d pots ident v [(t.payee, n)] next ∧
+      next.reserve + n = v.reserve ∧ out (places next.paid) (slotOf i) = pt.b.toNat ∧ ident p.item ∈ next.paid.map (fun q => ident q.item) := by
+  intro n p next
+  have whole : n + out (places v.paid) (slotOf i) = pt.b.toNat := Nat.sub_add_cancel (Nat.le_of_lt some_)
+  refine ⟨.escape v p frozen new (.port i t s nonce slot pt n holder c (Nat.sub_pos_of_lt some_) (Nat.sub_le _ _)) (fun _ => ?_) rich,
+    Nat.sub_add_cancel rich, ?_, List.mem_cons_self⟩
+  · apply room_of_count nb c.opens
+    change out (places v.paid) (slotOf i) + n ≤ _
+    rw [c.whole]; omega
+  · simp only [next, p, places, List.map_cons, out, ite_true]
+    exact whole
+
+/-- After that no turn of the port has anything to pay. -/
+theorem nothing_after_a_port (c : FrozenPort.Checked H Q vault root i t s nonce slot pt) {l : List Paid} (all : out (places l) (slotOf i) = pt.b.toNat)
+    {q : Paid} (here : q.place = slotOf i) (room : Room H Q root l q) : q.n = 0 := by
+  have r := room _ (here ▸ c.opens)
+  rw [c.whole, here, all] at r
+  omega
+end Port
+
 /-- **A `boundKey` program leg leaves**: when prior payments on `i` fit within the `ProgramChain`'s
 prefix sum `ps`, the next verified step `step` fits automatically in `lamportsOf R` and leaves. -/
 theorem a_program_leg_leaves (nb : ¬ Broken H Q) {l : List Paid} {p : Paid} {R : List Dg}
@@ -1014,7 +1094,7 @@ theorem boundKey_unread (nb : ¬ Broken H Q) {names terms : Dg} {asset : Word}
   · exact h2 e
   · exact h3 j e
 
-#assert_std_axioms a_token_owner_leaves a_program_leg_leaves boundKey_unread room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_solana_key_with_token_leaves a_key_leaves an_account_leaves_by_its_proofs
+#assert_std_axioms counted_at_port port_routes_never_exceed a_port_leaves nothing_after_a_port a_token_owner_leaves a_program_leg_leaves boundKey_unread room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_solana_key_with_token_leaves a_key_leaves an_account_leaves_by_its_proofs
   what_waits_leaves all_that_waits_leaves all_that_waits_with_token_leaves a_step_is_not_the_last every_leg_keeps_the_floor
 
 end PanZk.Zkvm.FrozenVaultItems

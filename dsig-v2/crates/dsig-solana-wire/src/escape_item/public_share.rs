@@ -25,7 +25,7 @@ pub struct Share {
 impl Share {
     pub fn id(&self, h: &impl Keccak256Oracle) -> Option<Digest> {
         match self.op {
-            HOUSE | BOUNTY => Some(super::account_id(h, &self.holding)),
+            HOUSE | BOUNTY | super::port::PORT => Some(super::account_id(h, &self.holding)),
             AGENT => Some(h.keccak256_slices(&[b"SSQEAGNT", bytes(&self.holding), &self.selector[..8]])),
             CHANNEL => Some(h.keccak256_slices(&[b"SSQECHAN", bytes(&self.holding), &self.selector[..8]])),
             BASKET => Some(h.keccak256_slices(&[b"SSQEBASK", bytes(&self.holding), &self.selector])),
