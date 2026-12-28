@@ -104,6 +104,13 @@ fn joint_funding_release_and_pickup_close_under_the_registered_proofs() {
     assert_eq!(q["lamports"], "-150005000");
     assert!(quote(&s, &order(&s, issuers.clone(), 44, 149_999_999)).is_err());
     assert!(quote(&s, &order(&s, [issuers[0].clone(), issuers[0].clone()], 44, 0)).is_err());
+    let mut overflow = preview.clone();
+    let Action::Fund { fee, .. } = &mut overflow.action else { unreachable!() };
+    *fee = u64::MAX;
+    assert_eq!(quote(&s, &overflow).unwrap_err(), "margin debit overflow");
+    let mut expired = preview.clone();
+    expired.until = s.t.state.ledger.slot;
+    assert_eq!(quote(&s, &expired).unwrap_err(), "expired margin order");
     s.t.member.venues = false;
     assert!(quote(&s, &preview).is_err());
     s.t.member.venues = true;
@@ -118,6 +125,13 @@ fn joint_funding_release_and_pickup_close_under_the_registered_proofs() {
         let Action::Fund { salt, .. } = &mut order.action else { unreachable!() };
         salt[0] ^= 1;
         refuse(&mut s, altered);
+        // Fee is not a separate field of the signed leg. Increasing it
+        // changes the signed native debit even with the same escrow key.
+        let mut dearer = act.clone();
+        let MempoolAction::Market { act: MarketAct::Margin { order, .. } } = &mut dearer else { unreachable!() };
+        let Action::Fund { fee, .. } = &mut order.action else { unreachable!() };
+        *fee += 1;
+        refuse(&mut s, dearer);
         let b = accepted(&mut s, act.clone(), 1);
         assert_eq!(b.results[0].as_ref().unwrap()["home"], home);
         refuse(&mut s, act);
@@ -132,6 +146,19 @@ fn joint_funding_release_and_pickup_close_under_the_registered_proofs() {
         assert!(DeskState::from_bytes(&s.t.member, &bad.to_bytes()).is_err());
         homes.push(home);
     }
+    // Exercise just the quote's capacity guard on a private copy. Use
+    // the stage of an actual funded position for all occupied slots.
+    let next = order(&s, issuers.clone(), 46, 150_000_000);
+    let mut full = s.t.state.markets.clone().unwrap();
+    let rows = &mut full.margin_positions;
+    let funded = rows.values().next().unwrap().clone();
+    for n in 0..(crate::claims::MOST_COVERS - rows.len()) {
+        assert!(rows.insert([n as u64; 4], funded.clone()).is_none());
+    }
+    let preview = |m: &markets::Markets| markets::margin::quote(&s.t.member, m, &s.t.state.ledger, &next);
+    assert_eq!(preview(&full).unwrap_err(), "all margin positions are live");
+    full.margin_positions.remove(&[0; 4]).unwrap();
+    assert_eq!(preview(&full).unwrap()["posted"], "150000000");
     assert_eq!(start[0] - s.has(0)[0], 300_010_000);
     assert_eq!(s.has(1)[0], start[1]);
     while s.t.state.ledger.slot < 12 { s.t.batch(&[], vec![], &[]); }
@@ -158,6 +185,8 @@ fn joint_funding_release_and_pickup_close_under_the_registered_proofs() {
         if i == 1 { sides.reverse(); }
         for (j, side) in sides.into_iter().enumerate() {
             let req = release(&s, home, side);
+            let other = Order { owner_key: s.at[usize::from(side == Side::Refund)], ..req.clone() };
+            assert_eq!(quote(&s, &other).unwrap_err(), "not the named beneficiary");
             let q = quote(&s, &req).unwrap();
             let amount = if side == Side::Claim { 100_000_000 } else { 50_000_000 };
             assert_eq!(q["lamports"], amount.to_string());
