@@ -116,6 +116,44 @@ private theorem empty_run (H : Comp) (Q : Asked) (mem : Heap) (p flags i : Word)
   refine ⟨[], rfl, trivial, rfl, ?_, .nil r⟩
   split <;> trivial
 
+/-- Recover the exact step from a single checked tree change, including
+the placement of its key and the canonical flag word. -/
+theorem FlagPuts.single_step {e : Entry} (puts : FlagPuts H Q root [e] post) :
+    Step H Q root post (H Dg.zero (e.record.headD Dg.zero)) (w64 (flagByte e.new).toNat) e.record := by
+  have bit : (w64 (flagByte e.new).toNat).toNat < 2 ∧
+      (w64 (flagByte e.new).toNat).getLsbD 0 = e.new := by
+    cases e.new <;> decide
+  refine ⟨bit.1, rfl, ?_⟩
+  rw [bit.2]
+  exact puts
+
+/-- A single-record run reads one full record and one exact byte. The
+reverse direction starts the loop from the checked tree change and
+uses the resulting root for the terminal carry. -/
+theorem Run.single_iff :
+    Run H Q mem p flags 0#64 1 root previous post ↔
+      ∃ bit, byteW mem flags 0#64 = flagByte bit ∧
+        FlagPuts H Q root [⟨bit, vkRecordAt mem p⟩] post := by
+  constructor
+  · rintro ⟨es, size, rows, bytes, _, puts⟩
+    obtain ⟨e, rfl⟩ := List.length_eq_one_iff.mp size
+    have hd : e.record = vkRecordAt mem p := rows.1
+    refine ⟨e.new, (List.cons.inj (show [byteW mem flags 0#64] = [flagByte e.new] from bytes)).1, ?_⟩
+    rw [← hd]
+    exact puts
+  · rintro ⟨bit, byte, puts⟩
+    refine prepend puts.single_step ?_ (.inl rfl) (by decide) (empty_run ..)
+    rw [byte]
+    cases bit <;> rfl
+
+/-- Even a byte with a legal low bit cannot stand for a different flag. -/
+#tooth rejects_nonbit : ∀ (H : Comp) (Q : Asked) (mem : Heap) (p flags : Word) (root previous post : Dg),
+    2 ≤ (byteW mem flags 0#64).toNat → ¬ Run H Q mem p flags 0#64 1 root previous post := by
+  intro H Q mem p flags root previous post high run
+  obtain ⟨bit, byte, _⟩ := Run.single_iff.mp run
+  rw [byte] at high
+  cases bit <;> contradiction
+
 set_option maxHeartbeats 1500000 in
 theorem run_region {book : SemBook} {sp : SpongeRel} {K : BookContracts book}
     (hs : IsComp H Q sp) (ids : PlaceContracts H Q placeIds K) (selfC : K 22 = runC H Q) :
@@ -200,6 +238,7 @@ theorem Run.stream {base : Word} (even : base.toNat % 2 = 0) (fits : n < 2^64)
   intro j hj
   simp only [byteW, BitVec.zero_add, w64_toNat (Nat.lt_trans (List.mem_range.mp hj) fits)]
 
+#assert_std_axioms FlagPuts.single_step Run.single_iff rejects_nonbit
 #assert_std_axioms run_region Run.stream
 
 end PanZk.Zkvm.SolanaSquared.Book.Keep
