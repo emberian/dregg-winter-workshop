@@ -29,7 +29,7 @@ export function privateOrders(chain: Chain) {
   return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && actionMethod(chain) === "proof" && flowProof(chain.state());
 }
 
-export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string }) {
+export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string; stop?: string | undefined }) {
   const { chain, session, kind } = p;
   const ways: readonly (readonly [Way, string])[] = kind === "notes" ? PRIVATE : BALANCE;
   const [requested, setWay] = createSignal<Way>(ways.find(([id]) => id === p.at)?.[0] ?? ways[0]![0]);
@@ -72,7 +72,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
       else location.hash = "#/you/notes";
     },
   };
-  const trade = () => privateOrders(chain);
+  const trade = () => privateOrders(chain) && !p.stop;
   const notesURL = () => "#/markets/notes/" + base58(chain.state()!.of!.account);
   return <div class="stage">
     <div class="stage-head">
@@ -97,6 +97,10 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
             <Show when={shown()} fallback={<Go of={show} name="Show my notes" />}>
               <PrivatePayment assets={assets()} session={session} pool={asset()} />
             </Show>
+          </Match>
+          <Match when={kind === "notes" && p.stop}>
+            <p class="empty" role="status">{p.stop}</p>
+            <a href="#/you/notes">Manage your notes</a>
           </Match>
           <Match when={kind === "notes" && !trade()}>
             <p class="empty">Private orders are unavailable on {chain.network()?.name}. <Show when={chain.network()?.flow}>This account needs an L1 proof for private swaps.</Show></p>

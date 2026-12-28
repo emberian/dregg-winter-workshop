@@ -1406,7 +1406,15 @@ impl Server {
         };
         let number = |k: &str| status.as_ref()?.get(k)?.as_u64().map(|n| n.to_string());
         match (number("next_seq"), number("next_slot")) {
-            (Some(seq), Some(slot)) => answer(RpcResponse::Ok(json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) }))),
+            (Some(seq), Some(slot)) => {
+                // Forward the same producer's decision for this proposal. A
+                // light client's certified head may be several batches behind.
+                let mut next = json!({ "seq": seq, "slot": slot, "sealed_round": status.as_ref().map(|s| &s["sealed_round"]) });
+                if let Some(window) = status.as_ref().and_then(|s| s.get("flow_window")) {
+                    next["flow_window"] = window.clone();
+                }
+                answer(RpcResponse::Ok(next))
+            }
             _ => refuse(StatusCode::SERVICE_UNAVAILABLE, "the sequencer does not say which batch is next"),
         }
     }

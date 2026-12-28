@@ -985,8 +985,12 @@ impl NetworkManifest {
         let flow = self.genesis_pool.as_ref()
             .and_then(|g| g.flow_epoch_key_hex.as_ref().map(|key| (g, key)))
             .map(|(g, key)| -> Result<_, String> {
-                let GenesisFlow { checks, .. } = self.genesis_flow(g)?.ok_or("missing Flow key")?;
+                let GenesisFlow { checks, seating, key: epoch } = self.genesis_flow(g)?.ok_or("missing Flow key")?;
+                // Match inputs::opens_sums_at. A small equal-seat deal can
+                // still open orders outside the share proof interval.
+                let required = !epoch.opens_any_batch() || seating.seats.iter().any(|&n| n != 1);
                 let proof_window = checks.map(|k| serde_json::json!({
+                    "required": required,
                     "first": k.first.to_string(), "endExclusive": (k.first + u64::from(k.slots)).to_string(),
                 }));
                 let l = panzk_zkvm::solana_squared::flow_keeper::FlowLadder::around(g.pool_lamports, g.pool_tokens);

@@ -324,6 +324,7 @@ export type SlotKeys = {
   prices: { byte: number; bit: number; margin: number };
 };
 export type NextBatch = {
+  flow_window?: import("./flow-window.ts").FlowDecision | null;
   seq: string;
   slot: string;
   sealed_round?: Record<string, unknown> | null;

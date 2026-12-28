@@ -8,6 +8,7 @@ import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tab
 import { actionReadiness, canOpenBook, publicHallReady, registrationReadiness, sameDeployment, snapshotMethod, venueMode } from "./readiness.ts";
 import { compareOrders, type Review } from "./order-floor.ts";
 import { quoteKind } from "../../src/lib/public_quotes.ts";
+import { orderStop } from "./flow-window.ts";
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, FORCED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, type VenueStatus, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
@@ -916,6 +917,15 @@ export class Ledger {
       const replaced = replaceId ? entries.find(a => a.id === replaceId)?.offer : undefined;
       const avoid = entries.flatMap(a => a.offer && !a.offer.gone && a.id !== replaceId ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
       const giveAsset = sell ? String(s0.of.asset) : "0";
+      // Previously submitted orders can still recover after the window
+      // closes. Only a fresh approval needs the producer's next proposal.
+      const checkWindow = async () => {
+        if (retry || !n.flow?.proofWindow) return;
+        const stop = orderStop(n.flow.proofWindow, await node.next(), s0.batches);
+        if (stop) throw new Error(stop);
+      };
+      await checkWindow();
+      const starting = s0.batches;
       if (!retry) s0 = await this.#ensureCoverable(id, node, n, s0, giveAsset, amount, avoid);
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
@@ -926,6 +936,7 @@ export class Ledger {
       let p!: Record<string, unknown>;
       for (let merges = 0; ; merges++) {
         const { of } = s0;
+        if (merges || s0.batches !== starting) await checkWindow();
         const baseUntil = BigInt(s0.slot) + WAITS;
         const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
         try {

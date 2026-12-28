@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Actions for one resolved object. A changed identity always starts a new draft.
-import { For, type JSX, Show, batch, createMemo, createSignal } from "solid-js";
+import { For, type JSX, Show, batch, createMemo, createResource, createSignal } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
@@ -31,6 +31,7 @@ import {
   TheoremChip,
   doing,
 } from "../ui";
+import { orderStop, unavailable as cannotCheck } from "../../wallet-ext/src/flow-window";
 import { Cash, privateOrders } from "./cash";
 import { Markets } from "./markets";
 
@@ -69,6 +70,26 @@ function Actions(p: ObjectActions) {
       const of = chain.state()?.of;
       return of && (kind === "balance" || address === of.account);
     };
+    // Observe the producer only while the order form is open. No order
+    // terms are sent. The wallet asks again before spending a note.
+    const scope = () => {
+      const net = chain.network(), s = chain.state(), w = net?.flow?.proofWindow;
+      return kind === "notes" && current() && privateOrders(chain) && w && s
+        ? [chain.url(), net.vault, s.batches, w.first, w.endExclusive, w.required].join("/") : undefined;
+    };
+    const [decision] = createResource(scope, async () => {
+      const w = chain.network()!.flow!.proofWindow!, batches = chain.state()!.batches;
+      try { return { stop: orderStop(w, await chain.node().next(), batches) }; }
+      catch { return { stop: cannotCheck }; }
+    });
+    const stop = () => {
+      const key = scope();
+      if (!key) return;
+      const d = decision.latest;
+      // Keep a user's draft mounted while the next batch is being read.
+      // The wallet always checks the live proposal again on submission.
+      return d ? d.stop : "Checking the next private order batch…";
+    };
     const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>
       <Show when={kind === "balance"}><h1>Private notes</h1></Show>
@@ -78,13 +99,13 @@ function Actions(p: ObjectActions) {
       <Show when={kind === "balance" || reserves()} fallback={<p class="empty" role="status">
         {chain.link().is === "up" ? "No active pool on this network" : "Pool offline"}. <a href="#/network/node">Check node</a>
       </p>}>
-        <Cash chain={chain} session={session} kind={kind} at={at ?? ""} />
+        <Cash chain={chain} session={session} kind={kind} at={at ?? ""} stop={stop()} />
       </Show>
       <Show when={kind === "notes"}><nav class="actions">
         <a href="#/network/sealed">Private order window</a>
         <Show when={chain.runs().credentials}><a href="#/apps/credentials">Credential requirements</a></Show>
       </nav></Show>
-      <Show when={kind === "notes" && privateOrders(chain) && reserves()}>{pool =>
+      <Show when={kind === "notes" && privateOrders(chain) && !stop() && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
           <FlowCurveInstrument chain={chain} session={session} pool={pool()} />
         </Tool>

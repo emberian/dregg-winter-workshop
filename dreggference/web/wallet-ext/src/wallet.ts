@@ -2,6 +2,7 @@
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
 import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
+import { readFlowWindow, type FlowWindow } from "./flow-window.ts";
 import { settlementMethod } from "./readiness.ts";
 import type { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
@@ -61,7 +62,7 @@ export type Network = {
   /** L1 proof room metadata, when reported by the node (`/network` or `/status`). */
   l1Proofs?: L1ProofsStatus;
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
-  flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
+  flow?: { proofWindow?: FlowWindow; epochKey: string; base: string; step: string; size: string; keeper: string };
   /** Bridged SPL / Token-2022 mints registered on this network. */
   /** Pinned frozen-vault escape programs and note-escape metadata. */
   escape?: { direct?: boolean; named?: string; authority?: string; verifier: string; circuit?: string; exitVerifier?: string; exitTier?: number; notesAccount?: string; poolAsset?: string; notesKeyShown?: string; sealer?: string };
@@ -162,7 +163,7 @@ export function readNetwork(v: unknown): Network {
     };
     if (typeof f.epochKey !== "string" || f.epochKey.length > 2 * (1 << 20) || !/^464c4f574b455931(?:[0-9a-f]{2})+$/.test(f.epochKey)) throw new Error("Invalid flow epoch key.");
     if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
-    flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
+    flow = { ...(f.proofWindow != null && { proofWindow: readFlowWindow(f.proofWindow) }), epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
   }
   const rawTibe = n.tibeMasterPk ?? n.tibe_master_pk
     ?? (n.tibe && typeof n.tibe === "object" && !Array.isArray(n.tibe)
@@ -1475,7 +1476,7 @@ export class Wallet {
 
   async pins(): Promise<Record<string, unknown>> {
     const n = await this.network();
-    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, anchor: n.anchor, ...(n.flow ? { flow: n.flow } : {}), ...(n.escape ? { ...(n.escape.direct ? { direct: true } : { escape: n.escape.verifier }), ...(n.escape.exitVerifier ? { exitVerifier: n.escape.exitVerifier } : {}) } : {}) } : { programs: [] };
+    return n ? { bridge: n.bridge, vault: n.vault, chain: n.chain, instance: n.instance, solana: n.solana, programs: n.programs, sealers: n.sealers, tickets: n.tickets ?? null, anchor: n.anchor, ...(n.flow ? { flow: { epochKey: n.flow.epochKey, base: n.flow.base, step: n.flow.step, size: n.flow.size, keeper: n.flow.keeper } } : {}), ...(n.escape ? { ...(n.escape.direct ? { direct: true } : { escape: n.escape.verifier }), ...(n.escape.exitVerifier ? { exitVerifier: n.escape.exitVerifier } : {}) } : {}) } : { programs: [] };
   }
 
   async #disclose(origin: string, about: DisclosureRequest): Promise<Disclosure> {

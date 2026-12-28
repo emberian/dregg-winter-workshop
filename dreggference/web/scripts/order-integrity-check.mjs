@@ -708,6 +708,19 @@ try {
     check("split gives the same current cost per lot", priceLimits().includes("0.00472576 SOL"));
     connect({ ...market, venueProofs: [row], flowBuyLotFee: "5000" });
     check("both lot prices update with the fee", priceLimits().includes("0.00473076 SOL") && swapCard().textContent.includes("0.00473076 SOL"));
+    net2.flow.proofWindow = { first: "0", endExclusive: "64", required: true };
+    node.next = async () => ({ seq: "79", slot: "88", flow_window: {
+      next_seq: "79", first: "0", end_exclusive: "64", covered: false, refused: "expired" } });
+    connect({ ...market, venueProofs: [row] });
+    await wait(() => swapCard().innerText.includes("ended at batch 63"), "producer is past the order window");
+    check("an expired producer pauses simple and split trades without hiding the wallet", !el('[aria-label="Order type"]') &&
+      !splitOrder() && swapCard().querySelector('a[href="#/you/notes"]'));
+    net2.flow.proofWindow = { first: "64", endExclusive: "128", required: true };
+    node.next = async () => ({ seq: "80", slot: "1000", flow_window: {
+      next_seq: "80", first: "64", end_exclusive: "128", covered: true, refused: null } });
+    connect({ ...market, venueProofs: [row], batches: "3" });
+    await wait(() => el('[aria-label="Order type"]') && splitOrder(), "current private order window");
+    delete net2.flow.proofWindow;
     connect({ ...market, of: { ...market.of, proofMode: "circuit_checked" } });
     await wait(() => root.innerText.includes("Private orders are unavailable"), "proof withdrawn");
     check("both private order forms close when only a circuit is checked", !el('[aria-label="Order type"]') && !splitOrder());
