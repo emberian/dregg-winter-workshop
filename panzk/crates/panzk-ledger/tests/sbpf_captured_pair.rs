@@ -8,6 +8,9 @@
 //! Zero runs are implicit. ELF denotes the tracked 20,624-byte deployment.
 //! Check the file digest before parsing, including loader and block records.
 
+#[path = "sbpf_captured_pair/physical.rs"]
+mod physical;
+
 use dsig_binfield::BinZkProfile;
 use dsig_slab::sbpf_cfg::execwit::{AccountState, ExecwitBlock};
 use dsig_solana_wire::claim_run::TOKEN;
@@ -136,6 +139,10 @@ fn captured_legacy_pair_matches_endpoints() {
     assert_eq!(checked.units(), tx.units);
     assert_eq!(checked.transaction().fee, tx.fee);
     assert_eq!(checked.after(), after);
+
+    // Compare the actual openings above, including writes that disappear
+    // before either ledger image is committed.
+    physical::check(&tx, &signed, &proofs);
 
     // The add depends on the initial zero counter as well as the holder.
     let mut changed = before.clone();
