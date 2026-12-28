@@ -7,12 +7,11 @@
 //! Dsig.Sheetpan.MachinePaths defines both the rows and the hash wiring.
 //! The witness below evaluates those rows and fills the Keccak table.
 use super::*;
-use crate::lean_piece::Template;
 use crate::structured::{LaneRef, LinkRangeRule, LinkTripleRule, RowBinExtRow};
 use dsig_binfield::BinDigest;
 use dsig_field::keccak::keccak_p12;
 use dsig_slab::{word_ops::ShiftOp, zk::ZkSlabOpening};
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::collections::BTreeMap;
 
 const N: usize = 45;
 const PATH: [usize; 2] = [8, 6];
@@ -160,14 +159,8 @@ fn continued_link(
 }
 
 fn constraints(layout: &Layout, leaf: SegId, tree: SegId, spec: &mut UnifiedStepSpec) -> Result<(), String> {
-    static TEMPLATE: OnceLock<Result<Template, String>> = OnceLock::new();
-    let tmpl = TEMPLATE
-        .get_or_init(|| Template::decode(include_bytes!("../../descriptors/machine_paths.spg")))
-        .as_ref()
-        .map_err(Clone::clone)?;
     let lanes = layout.segment(tree).vars.checked_sub(11).ok_or("Machine tree width")?;
-    tmpl.piece(&[lanes as u64])?
-        .install_constraints(layout, &[leaf, tree], spec)
+    crate::lean_piece::MachinePiece::Paths.install(&[lanes as u64], layout, &[leaf, tree], None, spec)
 }
 
 // Only destination order is needed here. Each assigned destination occurs

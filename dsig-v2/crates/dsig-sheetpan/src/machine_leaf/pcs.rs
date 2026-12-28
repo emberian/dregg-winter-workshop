@@ -6,7 +6,7 @@
 //! A field element is three GF64 scalars. Only scalar multiplication in
 //! the last codeword evaluation uses a packed vector in the quintic basis.
 use super::*;
-use crate::lean_piece::Template;
+use crate::lean_piece::MachinePiece;
 
 const ROUNDS: usize = LANES + 64 * 3;
 const FINAL: usize = ROUNDS + 8 * 12 + 4; // four-word inner root after round six
@@ -147,7 +147,6 @@ fn low_mle(b: &mut Builder<'_>, coeff: &[T; 129], coins: [T; 15]) -> T {
 // wires, including repeated positions. The strides and coset are fixed in Lean.
 fn columns(
     b: &mut Builder<'_>,
-    template: &Template,
     alpha: T,
     dual: [T; 3],
     z: [T; 15],
@@ -172,10 +171,10 @@ fn columns(
     params.extend(value.map(|s| s as u64));
     transpose(b.words);
     scan_inputs(b, alpha);
-    template.piece(&params)?.install_local(b.layout, b.seg, b.words, b.spec)
+    MachinePiece::Pcs.install(&params, b.layout, &[b.seg], Some(b.words), b.spec)
 }
 
-fn query_evaluations(b: &mut Builder<'_>, template: &Template, coeff: &[T; 129]) -> Result<(), String> {
+fn query_evaluations(b: &mut Builder<'_>, coeff: &[T; 129]) -> Result<(), String> {
     let pack = b.alloc(129 * 2);
     let base = b.alloc(45 * 128 + 127);
     if base == 0 {
@@ -183,7 +182,7 @@ fn query_evaluations(b: &mut Builder<'_>, template: &Template, coeff: &[T; 129])
     }
     let mut params = vec![1, pack as u64, base.div_ceil(128) as u64];
     params.extend(coeff.iter().flatten().map(|&s| s as u64));
-    template.piece(&params)?.install_local(b.layout, b.seg, b.words, b.spec)
+    MachinePiece::Pcs.install(&params, b.layout, &[b.seg], Some(b.words), b.spec)
 }
 
 pub(super) fn install(
@@ -200,8 +199,7 @@ pub(super) fn install(
     let z = std::array::from_fn(|i| reduced.point[6 + (i + 9) % 15]);
     let a64 = (0..6).fold(alpha, |x, _| b.mul(x, x));
     let dual = dual_y(b, a64);
-    let template = Template::decode(include_bytes!("../../descriptors/machine_pcs.spg"))?;
-    columns(b, &template, alpha, dual, z, coins, queries)?;
+    columns(b, alpha, dual, z, coins, queries)?;
     let limbs = [22, 34, 46].map(|s| slots(FIRST, s));
     let w = slots(FIRST + 63, 402);
 
@@ -219,7 +217,7 @@ pub(super) fn install(
     let combined = b.add(w, extra);
     let expected = b.mul(low, combined);
     b.eq(last, expected);
-    query_evaluations(b, &template, &coeff)
+    query_evaluations(b, &coeff)
 }
 
 #[cfg(test)]

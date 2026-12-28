@@ -461,9 +461,7 @@ pub(crate) fn install(
     let params: Vec<u64> = std::iter::once(vars as u64)
         .chain(ports[..PUBLIC].iter().map(|&w| w as u64))
         .collect();
-    crate::lean_piece::Template::decode(include_bytes!("../descriptors/machine_ring.spg"))?
-        .piece(&params)?
-        .install_constraints(layout, &[seg, work], spec)?;
+    crate::lean_piece::MachinePiece::Ring.install(&params, layout, &[seg, work], None, spec)?;
     Ok(())
 }
 

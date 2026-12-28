@@ -113,9 +113,7 @@ impl<'a> Builder<'a> {
         // intermediate values while building their own witnesses.
         let field = self.spec.binext_regions.len();
         let word = self.spec.word_regions.len();
-        crate::lean_piece::Template::decode(include_bytes!("../../descriptors/machine_scalar.spg"))?
-            .piece(&self.ports.parameters())?
-            .install_constraints(self.layout, &[self.seg], self.spec)?;
+        crate::lean_piece::MachinePiece::Scalar.install(&self.ports.parameters(), self.layout, &[self.seg], None, self.spec)?;
         if self.spec.binext_regions.len() != field + 1 || self.spec.word_regions.len() != word + 1 {
             return Err("Machine scalar region count".into());
         }

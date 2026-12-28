@@ -104,23 +104,77 @@ pub const LINE_FIXED: &[u8] = include_bytes!("../descriptors/line_fixed.spg");
 /// `Dsig.Sheetpan.Header.template`: a child's statement header tied to the digest its gate selects and its pins.
 pub const HEADER: &[u8] = include_bytes!("../descriptors/header.spg");
 
+/// The table available when installing emitted rows. Ordinary callers
+/// provide the complete table. The Machine verifier builds its witness
+/// segment by segment, so it supplies either one segment or no writes.
+pub trait PieceTarget {
+    fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> Result<(), String>;
+}
+
+impl PieceTarget for [u64] {
+    fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> R<()> {
+        piece.install(layout, segs, self, spec)
+    }
+}
+
+impl PieceTarget for Vec<u64> {
+    fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> R<()> {
+        self.as_mut_slice().install_piece(piece, layout, segs, spec)
+    }
+}
+
+impl PieceTarget for Table<'_> {
+    fn install_piece(&mut self, piece: Piece, layout: &Layout, segs: &[SegId], spec: &mut UnifiedStepSpec) -> R<()> {
+        match self {
+            Table::Whole(words) => piece.install(layout, segs, words, spec),
+            Table::Prefilled => piece.install_constraints(layout, segs, spec),
+            Table::Local(words) => {
+                let [seg] = segs else { return Err("expected one local Machine segment".into()) };
+                piece.install_local(layout, *seg, words, spec)
+            }
+        }
+    }
+}
+
 /// Install template `bytes` at parameter words `ps` with piece-local
 /// segment `i` at `segs[i]`, decoding it once per `cache`.
-pub fn install_with(
+pub fn install_with<W: PieceTarget + ?Sized>(
     cache: &'static std::sync::OnceLock<Result<Template, String>>,
     bytes: &[u8],
     ps: &[u64],
     layout: &Layout,
     segs: &[SegId],
-    words: &mut [u64],
+    words: &mut W,
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
-    cache
+    let piece = cache
         .get_or_init(|| Template::decode(bytes))
         .as_ref()
         .map_err(Clone::clone)?
-        .piece(ps)?
-        .install(layout, segs, words, spec)
+        .piece(ps)?;
+    words.install_piece(piece, layout, segs, spec)
+}
+
+/// One decoder cache for each emitted program, shared by all its uses.
+/// A caller chooses a piece and supplies its lane parameters, never rows.
+pub(crate) enum MachinePiece { Ring, Scalar, Mask, Paths, Pcs }
+
+impl MachinePiece {
+    pub(crate) fn install(
+        self, ps: &[u64], layout: &Layout, segs: &[SegId], local: Option<&mut [u64]>, spec: &mut UnifiedStepSpec,
+    ) -> R<()> {
+        use std::sync::OnceLock;
+        static CACHE: [OnceLock<R<Template>>; 5] = [const { OnceLock::new() }; 5];
+        let (index, bytes): (usize, &[u8]) = match self {
+            Self::Ring => (0, include_bytes!("../descriptors/machine_ring.spg")),
+            Self::Scalar => (1, include_bytes!("../descriptors/machine_scalar.spg")),
+            Self::Mask => (2, include_bytes!("../descriptors/machine_mask.spg")),
+            Self::Paths => (3, include_bytes!("../descriptors/machine_paths.spg")),
+            Self::Pcs => (4, include_bytes!("../descriptors/machine_pcs.spg")),
+        };
+        let mut table = local.map_or(Table::Prefilled, Table::Local);
+        install_with(&CACHE[index], bytes, ps, layout, segs, &mut table, spec)
+    }
 }
 
 const MAGIC: u64 = 0x3147_5053;

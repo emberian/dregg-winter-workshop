@@ -6,7 +6,6 @@
 //! Every scalar limb in it is an embedded GF64. The evaluator on a Cycle line
 //! uses the cubic quotient over E throughout, without projecting line points.
 use super::*;
-use crate::lean_piece::Template;
 use dsig_slab::word_ops::ShiftOp;
 use std::collections::BTreeMap;
 
@@ -329,9 +328,7 @@ fn public_values(b: &mut Builder<'_>, rb: &[T]) -> Result<[T; PUBLIC], String> {
     let mut params = Vec::with_capacity(1 + 3 * rb.len());
     params.push((start / STRIDE) as u64);
     params.extend(rb.iter().flatten().map(|&slot| slot as u64));
-    Template::decode(include_bytes!("../../descriptors/machine_mask.spg"))?
-        .piece(&params)?
-        .install_constraints(b.layout, &[b.seg], b.spec)?;
+    crate::lean_piece::MachinePiece::Mask.install(&params, b.layout, &[b.seg], None, b.spec)?;
     Ok(std::array::from_fn(|i| {
         let at = start + i * STRIDE;
         let public = b.public(i);
