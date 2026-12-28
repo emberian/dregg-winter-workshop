@@ -15,7 +15,7 @@ says that they are the same field of characteristic two. -/
 namespace Dsig.Sheetpan.KeccakRowsLayer
 
 open Dsig.Piop (CommRingOps LawfulIntegralDomain)
-open Dsig.Piop.Twist (sumTo sumTo_congr sumTo_eq_zero sumTo_extend)
+open Dsig.Piop.Twist (sumTo sumTo_congr sumTo_eq_zero sumTo_extend foldLow foldAll mle)
 open Dsig.Crypto.BinaryGkrDovetail (eqTab sideLin sideT wnextK srcs sideIdx sumTo_mul_split sumTo_split rcTab rcBit)
 open Dsig.Crypto.DovetailBitLift (sumR)
 open Dsig.Emit.MlDsa (kn rhoSrc keccakRho)
@@ -373,7 +373,71 @@ theorem proj_eq (U mu : Nat → F) :
   refine S_congr fun i _ => S_congr fun c _ => ?_
   split <;> grind
 
+/-! ## The top claim and the input reduction, in the verifier's terms -/
+
+omit h [LawfulIntegralDomain F] in
+/-- `eqT` as a product over the bits of its index, low bit first. -/
+theorem eqT_bits : ∀ (rs : List F) (z : Nat),
+    eqT rs z = ((List.range rs.length).map fun i => if z.testBit i then rs.getD i 0 else 1 + rs.getD i 0).foldr (· * ·) 1
+  | [], _ => rfl
+  | r :: rs, z => by
+    rw [List.length_cons, List.range_succ_eq_map, List.map_cons, List.foldr_cons, List.map_map]
+    show (if z % 2 = 1 then r else 1 + r) * eqT rs (z / 2) = _
+    rw [eqT_bits rs (z / 2)]
+    congr 1
+    · by_cases e : z % 2 = 1 <;> simp [Nat.testBit_zero, e]
+    · congr 1
+      refine List.map_congr_left fun i _ => ?_
+      simp only [Function.comp_apply, List.getD_cons_succ, Nat.testBit_succ]
+
+/-- **The top claim's round constant**: the top row against `rcTab rc` is the sum of `eq(r)` over `rc`'s bits. -/
+theorem top_rc (r : Nat → F) (rc : UInt64) :
+    (Row.top (eqA [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9, r 10])).dot (rcTab rc) =
+      S 64 fun z => if rc.toNat.testBit z then eqT [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8, r 9, r 10] z else 0 := by
+  have past : ∀ i, i < 1984 → (if 64 + i < 1600 then CommRingOps.mul (look (eqA [r 0, r 1, r 2, r 3, r 4, r 5, r 6, r 7, r 8,
+      r 9, r 10]) (64 + i)) (rcTab rc (64 + i)) else CommRingOps.zero) = CommRingOps.zero := by
+    intro i _
+    split
+    · unfold rcTab rcBit
+      rw [if_pos (by assumption), decide_eq_false (show ¬ (64 + i) / 64 = 0 by omega), Bool.false_and]
+      exact Dsig.Piop.LawfulCommRing.mul_zero _
+    · rfl
+  simp only [Row.dot]
+  rw [show (2 ^ 11 : Nat) = 64 + 1984 from rfl, sumTo_split, sumTo_eq_zero 1984 past, h.add, h.zero, sumTo_S h,
+    show ∀ x : F, x + 0 = x from fun x => by grind]
+  refine S_congr fun z hz => ?_
+  rw [if_pos (by omega), look_eqA, h.mul, eqTab_eqT h _ _ (by simp; omega)]
+  unfold rcTab rcBit Dsig.Piop.Twist.bitVal
+  rw [if_pos (by omega), decide_eq_true (show z / 64 = 0 by omega), Bool.true_and, Nat.mod_eq_of_lt hz]
+  split
+  · rw [h.one]; grind
+  · rw [h.zero]; grind
+
+omit [Lean.Grind.CommRing F] h in
+theorem mle_congr (v v' : Nat → F) (ts : List F) (hv : ∀ k, k < 2 ^ ts.length → v k = v' k) : mle v ts = mle v' ts := by
+  rw [Dsig.Crypto.BinaryGkrDovetail.mle_eq_sum, Dsig.Crypto.BinaryGkrDovetail.mle_eq_sum]
+  exact sumTo_congr _ fun k hk => by rw [hv k hk]
+
+/-- **The input reduction's fold**: halving the table of `mu` by each point in turn is its multilinear extension. -/
+theorem halve_mle : ∀ (ts mu : List F), mu.length = 2 ^ ts.length →
+    (ts.foldl (fun f t => KeccakRowsSound.halveV t f) mu).getD 0 0 = mle (fun k => mu.getD k 0) ts
+  | [], mu, _ => rfl
+  | t :: ts, mu, hl => by
+    rw [List.foldl_cons]
+    have hl' : (KeccakRowsSound.halveV t mu).length = 2 ^ ts.length := by
+      simp [KeccakRowsSound.halveV, hl, Nat.pow_succ]
+    rw [halve_mle ts _ hl']
+    show _ = foldAll (foldLow _ t) ts 0
+    refine mle_congr _ _ ts fun k hk => ?_
+    have hk' : k < mu.length / 2 := by rw [hl, List.length_cons, Nat.pow_succ]; omega
+    simp only [KeccakRowsSound.halveV, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk',
+      Option.map_some, Option.getD_some, foldLow, h.add, h.mul, h.sub]
+    have := h.char2 (mu[2 * k + 1]?.getD 0)
+    have := h.char2 (mu[2 * k]?.getD 0)
+    grind
+
 #assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_gen side_sum reindex dot_eq piInv bit_single delta_sum lane_delta moved_reads wnext_eq rc_dot pw_eq placeW_eq
-  evalCoeffs_eq S_swap proj_eq
+  evalCoeffs_eq S_swap proj_eq eqT_bits top_rc
+  mle_congr halve_mle
 
 end Dsig.Sheetpan.KeccakRowsLayer
