@@ -1,0 +1,1 @@
+shield-funding	solana-squared-runtime	lib	-	book::private_notes::funding::tests::two_private_notes_from_the_signed_faucet_item	heavy	GATE_GB=24 DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture

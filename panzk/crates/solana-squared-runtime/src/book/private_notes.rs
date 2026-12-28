@@ -23,6 +23,9 @@ use panzk_zkvm::solana_squared::{
 };
 use std::sync::Mutex;
 
+#[path = "shield_funding.rs"]
+pub mod funding;
+
 fn load(
     book: &'static Mutex<Option<&'static SemVmProgram>>,
     name: &str,
