@@ -115,13 +115,13 @@ impl Settled {
 pub struct Opening {
     /// Of each tree that the key is in, the last first ([`dsig_solana_wire::places::found`]).
     pub(super) siblings: Vec<Vec<Root>>,
-    done: Root,
-    registry: Root,
-    fees: u64,
-    inbox: u64,
-    vault: u64,
-    slot: u64,
-    bond_pool: u64,
+    pub(super) done: Root,
+    pub(super) registry: Root,
+    pub(super) fees: u64,
+    pub(super) inbox: u64,
+    pub(super) vault: u64,
+    pub(super) slot: u64,
+    pub(super) bond_pool: u64,
 }
 
 impl Ledger {
