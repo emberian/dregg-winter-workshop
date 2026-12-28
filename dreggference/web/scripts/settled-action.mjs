@@ -48,8 +48,15 @@ async function vault(net) {
   return Buffer.from(value.data[0], "base64");
 }
 
-// The most recent proof-settled header must agree with Solana. Other visitors can
-// close batches in between: walk back over their verified state transitions.
+// Check the digest at the header's own position in the direct vault.
+// A header outside the retained history has no receipt here.
+export function checkDirectDigest(checker, raw, head) {
+  const digest = checker.call({ settledDigest: { seq: head.seq } }, raw);
+  assert.ok(digest, "no retained settlement for batch " + head.seq);
+  assert.equal(digest, head.digest, "Solana settled another header at batch " + head.seq);
+}
+
+// Walk back from the latest settled header over verified state transitions.
 export async function* settledBatches(ask, net, from) {
   const checker = await core(), raw = await vault(net);
   const end = BigInt(checker.call("vault", raw).settled);
@@ -57,6 +64,7 @@ export async function* settledBatches(ask, net, from) {
   let next;
   for (let seq = end - 1n; seq >= from; seq--) {
     const { head, light, tape } = await published(checker, net.anchor, ask, seq);
+    checkDirectDigest(checker, raw, head);
     if (next) assert.equal(head.postState, next.prevState);
     else checker.call({ settledVault: { anchor: net.anchor, light: light.length } }, concat([light, raw]));
     next = head;

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { steps } from "../src/batch.ts";
-import { signedAction, treasuryTransfers } from "./settled-action.mjs";
+import { checkDirectDigest, signedAction, treasuryTransfers } from "./settled-action.mjs";
 
 function update(tag, nonce, skip, far) {
   // Twenty header words, four tag words and 36 words of leg or upgrade.
@@ -55,4 +55,15 @@ test("treasury receipts require the signed counterparty in the same zero-fee tra
   assert.throws(() => read({ ...treasury, signed: true }, finder, fee));
   assert.throws(() => read(treasury, finder, { ...fee, lamports: 1n }));
   assert.throws(() => read(treasury, finder, finder, fee));
+});
+
+test("each direct receipt must match Solana's retained digest at its own sequence", () => {
+  const raw = Buffer.from("vault"), seq = "9007199254740993", digest = "ab".repeat(32);
+  const checker = { call({ settledDigest }, vault) {
+    assert.equal(vault, raw);
+    return settledDigest.seq === seq ? digest : null;
+  } };
+  checkDirectDigest(checker, raw, { seq, digest });
+  assert.throws(() => checkDirectDigest(checker, raw, { seq, digest: "cd".repeat(32) }), /another header/);
+  assert.throws(() => checkDirectDigest(checker, raw, { seq: "9007199254740992", digest }), /no retained settlement/);
 });
