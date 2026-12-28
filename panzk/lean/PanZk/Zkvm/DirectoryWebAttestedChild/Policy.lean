@@ -66,13 +66,15 @@ theorem policy_of_quorum {H : Comp} {Q : Asked} {arena : Heap} {n t lo hi r : Wo
     rw [bytes_roundtrip, bytes_roundtrip] at e
     exact unique j (List.mem_range.mp hj) i lt e.symm
   refine ⟨?_, by simp [arenaStatement, arrBytes_length], ⟨signers, nd, count, ?_⟩, msg, ?_⟩
-  · simp only [WebPolicy.Ok, WebPolicy.check, arenaPolicy, Bool.and_eq_true, decide_eq_true_eq,
+  · simp only [WebPolicy.Ok, WebPolicy.check, arenaPolicy, Bool.and_eq_true,
       List.length_map, List.length_range]
-    refine ⟨⟨⟨⟨⟨⟨ht, le⟩, maj⟩, hi4⟩, distinct_ok dis⟩, ?_⟩, time⟩
+    refine ⟨⟨⟨⟨⟨⟨decide_eq_true ht, decide_eq_true le⟩, decide_eq_true maj⟩,
+      decide_eq_true hi4⟩, distinct_ok dis⟩, ?_⟩, decide_eq_true time⟩
     apply List.all_eq_true.mpr
     intro k hk
     obtain ⟨i, _, rfl⟩ := List.mem_map.mp hk
-    refine Bool.and_eq_true.mpr ⟨by simp [ofU8, seat, arrBytes_length], ?_⟩
+    rw [Bool.and_eq_true]
+    refine ⟨by simp [ofU8, seat, arrBytes_length], ?_⟩
     apply List.all_eq_true.mpr
     intro b hb
     obtain ⟨u, _, rfl⟩ := List.mem_map.mp hb
@@ -80,7 +82,7 @@ theorem policy_of_quorum {H : Comp} {Q : Asked} {arena : Heap} {n t lo hi r : Wo
   · intro i h
     obtain ⟨lt, pk, σ, hp, pin, sig⟩ := checked i h
     refine ⟨ofU8 (seat arena i), pk, σ, ?_, hp, ?_, ?_⟩
-    · simp [arenaPolicy, List.getElem?_eq_getElem, lt]
+    · simp [arenaPolicy, lt]
     · rw [bytes_roundtrip]
       exact pin
     · rw [msg]
