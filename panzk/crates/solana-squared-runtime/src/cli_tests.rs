@@ -45,9 +45,26 @@ fn keygen_makes_a_committee_its_nodes_can_be() {
         }
     }
     use std::os::unix::fs::PermissionsExt as _;
+    // Those of the directory of names are in a directory of their own.
+    let (mut dirs, mut files) = (vec![made.keys_dir.join("directory")], 0);
+    assert_eq!(dirs[0].metadata().unwrap().permissions().mode() & 0o777, 0o700);
     for f in fs::read_dir(&made.keys_dir).unwrap() {
-        assert_eq!(f.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let f = f.unwrap();
+        if f.file_type().unwrap().is_file() {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", f.path());
+        } else {
+            assert_eq!(f.path(), dirs[0]);
+        }
     }
+    while let Some(d) = dirs.pop() {
+        for f in fs::read_dir(&d).unwrap() {
+            let f = f.unwrap();
+            if f.file_type().unwrap().is_dir() { dirs.push(f.path()); continue }
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", f.path());
+            files += 1;
+        }
+    }
+    assert!(files > 0);
 
     // Keys are never written over.
     let before = fs::read(made.keys_dir.join("operator.key")).unwrap();

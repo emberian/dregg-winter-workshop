@@ -178,7 +178,6 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `bounty_improve` | at `/improve` | See [Paid improvement](replaceable-verifiers.md#paid-improvement) |
 | `name` | yes | `tx_hex`: an operation of the directory, as `POST /names/v2/submit` makes of its JSON |
 | `port_turn` | at `/custody/port` | `account`, `commitment`, `salt` (roots), `nonce`, `debit`, `fee`, `payee` (a root, or null), `proof_hex`: a turn of [a wallet of three devices](#a-wallet-of-three-devices) |
-| `name_v2` | yes | `tx_hex`: an operation of the certified directory with its part in the ledger, as onboarding makes it |
 | `piece` | yes | `given_hex`: a generative piece minted, or handed on, with its proof (`collection::Given::to_bytes`) |
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
 | `kernel_bounty_create`, `kernel_bounty_fund`, `kernel_bounty_pay`, `kernel_bounty_refund`, `kernel_bounty_improve` | no | [Kernel bounties](#kernel-bounties) |

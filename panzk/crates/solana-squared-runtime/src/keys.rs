@@ -110,7 +110,14 @@ pub const KINDS: &[Kind] = &[
     kind("relay-first.key", Tier::Hot, false, None, "takes wallets' streams: with the second relay's key, who asks what"),
     kind("relay-second.key", Tier::Hot, false, None, "passes streams on to the node: with the first relay's key, who asks what"),
     kind("onion.key", Tier::Hot, false, None, "opens at the light client what came through the relays"),
+    kind("directory-treasury.key", Tier::Cold, true, None, "what the leases of global names are paid to"),
+    kind("directory-setup.json", Tier::Cold, false, None, "no secret: the setup of the directory of names with the authority's signature, which the first producer puts on the ledger"),
+    kind("directory/*/names-v2/seat.bin", Tier::Hot, false, Some("the spent.bin of the same seat"), "a member's share of the key that global names are looked up under"),
+    kind("directory/rate.key", Tier::Hot, false, None, "signs the tickets that a lookup of a global name costs"),
+    kind("directory/gateway/names-v2/rate.key", Tier::Hot, false, None, "the same key, for the light client, which passes lookups on"),
 ];
+/// What is beside the shares and is no secret.
+const DIRECTORY_PUBLIC: &[&str] = &["setup.json", "params.bin", "committee.pin", "rate.json", "seats.json"];
 
 impl Kind {
     /// Whether its public key may have lamports on Solana.
@@ -184,6 +191,14 @@ fn file(path: &Path, kind: Option<&'static Kind>) -> Row {
         Ok(_) => {}
         // A member's share of the flow key, zero-leak stock, and round grants are longer, and its node reads them when it starts.
         Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.flow-zl.key", "committee-*.master.key.rounds", "committee-*.master.key.beacon"].contains(&k.name)) => {}
+        Err(_) if kind.is_some_and(|k| k.name == "directory-setup.json") => {}
+        Err(_) if kind.is_some_and(|k| k.name == "directory/*/names-v2/seat.bin") => {
+            let beside = |f: &str| std::fs::read(path.with_file_name(f)).ok();
+            let params = beside("params.bin").zip(beside("committee.pin")).and_then(|(b, pin)| oblivious_naming::toprf::ToprfPublicParams::from_pinned_bytes(&b, &pin.try_into().ok()?));
+            if params.zip(std::fs::read(path).ok()).and_then(|(p, b)| oblivious_naming::toprf::ToprfSeat::from_private(&p, &b)).is_none() {
+                found.push((Found::Bad, format!("{}: no share under the params.bin beside it", path.display())));
+            }
+        }
         Err(_) if kind.is_some_and(|k| k.name == "tibe-seat-*.key") => {
             if std::fs::read(path).ok().and_then(|b| crate::tibe::TibeMemberSecret::from_bytes(&b)).is_none() {
                 found.push((Found::Bad, format!("{}: malformed TIBE seat secret", path.display())));
@@ -287,8 +302,30 @@ pub fn of_dir(dir: &Path) -> Result<Vec<Row>, String> {
         Ok(l)
     };
     let mut rows = vec![];
+    // The directory's shares have directories of their own.
+    let mut within = vec![keys.join("directory")];
+    while let Some(d) = within.pop().filter(|d| d.is_dir()) {
+        for path in list(&d)? {
+            let at = path.strip_prefix(&keys).map_or(String::new(), |p| p.to_string_lossy().into_owned());
+            if path.is_dir() {
+                within.push(path);
+            } else if name(&path) == "spent.bin" {
+                let found = vec![(Found::Good, "the tickets that the seat beside it took: it goes with the share, never an older copy".into())];
+                rows.push(Row { path, kind: None, public: None, found });
+            } else if !DIRECTORY_PUBLIC.contains(&name(&path).as_str()) {
+                let mut r = file(&path, Kind::of(&at));
+                if r.kind.is_none() {
+                    r.found.push((Found::Odd, "no file that `keygen` makes".into()));
+                }
+                rows.push(r);
+            }
+        }
+    }
     for path in list(&keys)? {
         let kind = Kind::of(&name(&path));
+        if path == keys.join("directory") {
+            continue;
+        }
         if path.is_dir() {
             rows.push(Row { path, kind: None, public: None, found: vec![(Found::Odd, "a directory: what is in it was not looked at".into())] });
         } else if name(&path).ends_with(".signed") {
@@ -377,9 +414,13 @@ mod tests {
             generate_cluster_configs(&o).unwrap();
             let rows = of_dir(&o.out_dir).unwrap();
             assert_eq!(bad(&rows), [""; 0]);
-            let unknown: Vec<_> = rows.iter().filter(|r| r.kind.is_none() && !r.path.to_string_lossy().ends_with(".signed")).map(|r| &r.path).collect();
+            let unknown: Vec<_> = rows.iter().filter(|r| r.kind.is_none() && ![".signed", "/spent.bin"].iter().any(|s| r.path.to_string_lossy().ends_with(s))).map(|r| &r.path).collect();
             assert!(unknown.is_empty(), "{unknown:?}");
             assert!(rows.iter().any(|r| r.kind.is_some_and(|k| k.name == "tibe-seat-*.key")), "{rows:?}");
+            let seats = std::fs::read_dir(o.out_dir.join("keys/directory")).unwrap().filter(|e| e.as_ref().unwrap().path().join("names-v2/seat.bin").exists()).count();
+            assert!(seats > 1);
+            let of = |rows: &[Row], n: &str| rows.iter().filter(|r| r.kind.is_some_and(|k| k.name == n)).count();
+            assert_eq!([of(&rows, "directory/*/names-v2/seat.bin"), of(&rows, "directory/rate.key"), of(&rows, "directory/gateway/names-v2/rate.key")], [seats, 1, 1]);
             // Nothing of a secret is in what is printed.
             let said = serde_json::to_string(&rows.iter().map(Row::to_json).collect::<Vec<_>>()).unwrap();
             for f in std::fs::read_dir(o.out_dir.join("keys")).unwrap().map(|e| e.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "key")) {

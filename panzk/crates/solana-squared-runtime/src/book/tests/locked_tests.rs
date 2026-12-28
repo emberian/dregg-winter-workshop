@@ -217,9 +217,8 @@ fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
 #[test]
 fn a_blind_name_pays_for_its_trace() {
     let mut s = Sealed::new(None, 1);
-    // The setup that the network's authority signs is the shortest operation there is, and this network takes it once.
-    let setup = names::v2::Setup { lease: None, authority: [0; 32], web: None, toprf_key_commit: String::new(), params: String::new(), threshold: 0, schedules: vec![] };
-    let op = names::v2::Op::Configure { setup, signature: hex::encode([0; 64]) };
+    // The setup that the network's authority signed in `keygen`: this network takes it once, and no other.
+    let op: names::v2::Op = serde_json::from_slice(&std::fs::read(s._dir.path().join("net/keys").join(crate::cli::DIRECTORY_SETUP)).unwrap()).unwrap();
     let claim = SealedPayload::ObliviousHandleClaim { handle_commitment: [0; 32], owner_root: [0; 32], lease_epochs: 1, claim_witness: op.encode() };
     let public = s.public(vec![]);
     for (bits, runs) in [(0, false), (transfer_bits(1, 0) - 1, false), (transfer_bits(1, 0), true)] {

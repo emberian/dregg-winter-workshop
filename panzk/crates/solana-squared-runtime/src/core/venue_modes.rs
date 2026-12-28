@@ -215,13 +215,15 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
             rows.push(json!({ "venue": venue, "address": hex::encode(address), "proofMode": mode, "l1Proved": env.proved }));
         }
     };
+    // What the batch's proof takes in with its programs: the members check it where L1 checks no proof.
+    let programs = if env.proved { L1Proof } else { CircuitChecked };
     if state.names.v2.setup.is_some() {
-        add("directoryV2", address_of(&crate::names::account()), L1Proof);
+        add("directoryV2", address_of(&crate::names::account()), programs);
     }
     if is_bound_credentials_account(env, &state.ledger)
         && let Some(b) = env.doors.as_ref().map(|d| &d.bound)
     {
-        add("credentials", address_of(&b.account), L1Proof);
+        add("credentials", address_of(&b.account), programs);
     }
     let b = &env.bound_names;
     if {
@@ -233,8 +235,8 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
             && d.drawings.iter().enumerate().all(|(i, desc)| d.studio_keys.0[i] == desc.digest())
             && d.studio_keys.0.iter().all(|p| *p != [0; 4])
     } {
-        add("studio", address_of(&crate::names::account()), L1Proof);
-        add("studioMove", address_of(&crate::names::account()), L1Proof);
+        add("studio", address_of(&crate::names::account()), programs);
+        add("studioMove", address_of(&crate::names::account()), programs);
     }
     if let Some(pool) = &env.pool {
         let mode = ProofMode::pool(env);
