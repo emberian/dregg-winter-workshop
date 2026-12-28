@@ -46,15 +46,21 @@ def Request.blocks (t : Request) : List Dg :=
 
 def Request.settled (t : Request) (H : Comp) : Dg := H t.post (chain H t.blocks)
 
+/-- Start just past the policy circuit's packed observation words. -/
+def trailer (mem : Heap) : Nat → Dg :=
+  headerBlock mem (w64 (26 + (PanZk.Zkvm.ObliviousDirectoryAccount.Edit.policyCircuit.numWords + 1) / 2))
+
 structure Checked (H : Comp) (Q : Asked) (mem : Heap) (sp : SpongeRel) (cfg : Dg) (t : Request) : Prop where
   cfgVal : cfg = chain H [t.authority, t.editPin, t.gatePin, t.studioPin]
   cfgAsk : ChainIn H Q Dg.zero [t.authority, t.editPin, t.gatePin, t.studioPin]
   factAsk : ChainIn H Q Dg.zero t.blocks
   setAsk : Q t.post (chain H t.blocks)
   pin : t.editPin ≠ Dg.zero
+  baseAt : t.base = (mem 5#64).1
+  dueAt : t.due = trailer mem 0
   pos : 0 < t.base.toNat
   edit : Answers (BookSem webEditBook mem sp) mem t.base t.editPin cfg t.bound (t.settled H)
-  web : t.due ≠ Dg.zero → WebAnswer H Q (BookSem webEditBook mem sp) mem t.authority cfg t.due
+  web : t.due ≠ Dg.zero → WebAnswer H Q (BookSem webEditBook mem sp) mem t.authority cfg t.due (trailer mem)
 
 variable {H : Comp} {Q : Asked} {mem : Heap} {sp : SpongeRel} {cfg : Dg} {t : Request}
 
@@ -65,33 +71,61 @@ theorem checked (hs : IsComp H Q sp) {r : SRec} (run : BookSem webEditBook mem s
         [inst, tx, key, ⟨nonce, t.w 2, Kind.edit.code, 0#64⟩] := by
   obtain ⟨tx, key, inst, authority, editPin, gatePin, studioPin, nonce, slot, preF, postF,
     w, a, b, m0, m1, fact, base, extra, ec, qc, _, _, _, _, _, _, _, out, _, _, _, _, _, slotEq,
-    _, _, _, _, tr, ef, qf, qs, _, pin, pos, ans⟩ := webEdit_run hs mem r run entry ok
-  simp only [CheckedTrailer, ↓reduceIte] at tr
-  obtain ⟨due, rfl, debt⟩ := tr
+    _, _, _, _, tr, ef, qf, qs, _, pin, baseAt, pos, ans⟩ := webEdit_run hs mem r run entry ok
+  change extra = [trailer mem 0] ∧ (trailer mem 0 ≠ Dg.zero →
+    WebAnswer H Q (BookSem webEditBook mem sp) mem authority (dgAt r.carry 4)
+      (trailer mem 0) (trailer mem)) at tr
+  obtain ⟨rfl, debt⟩ := tr
   subst fact
   subst slot
   let bound := chainFrom H (dgAt r.carry 0) [inst, tx, key, ⟨nonce, w 2, Kind.edit.code, 0#64⟩]
-  exact ⟨⟨authority, editPin, gatePin, studioPin, base, bound, postF.commit H, a, b, m0, m1, w, due⟩,
-    ⟨ec, qc, qf, qs, pin, pos, ans, debt⟩, out.symm, inst, tx, key, nonce, rfl⟩
+  exact ⟨⟨authority, editPin, gatePin, studioPin, base, bound, postF.commit H, a, b, m0, m1, w, trailer mem 0⟩,
+    ⟨ec, qc, qf, qs, pin, baseAt, rfl, pos, ans, debt⟩, out.symm, inst, tx, key, nonce, rfl⟩
 
-theorem Checked.edit_proof {dom : UInt8} (h : Checked H Q mem (realSponge 12 dom) cfg t)
-    {d : Descriptor} (pin : t.editPin = d.name) (ok : d.forBook webEditChildBook = true) :
-    Collision d mem t.base ∨ Accepted d webEditChildBook cfg t.bound (t.settled H) := by
+theorem Checked.edit_proof {dom : UInt8} (h : Checked H Q mem sp cfg t)
+    (real : ∀ io, sp io → realSponge 12 dom io) {d : Descriptor} (pin : t.editPin = d.name) (ok : d.forBook webEditChildBook = true) :
+    Collision d mem (mem 5#64).1 ∨ Accepted d webEditChildBook cfg t.bound (t.settled H) := by
   have ans := h.edit
-  rw [pin] at ans
-  exact accepted webEdit_is_machine ans ok
+  rw [pin, h.baseAt] at ans
+  exact accepted webEdit_is_machine (ans.on_machine real) ok
 
-theorem Checked.web_proof {dom : UInt8} (h : Checked H Q mem (realSponge 12 dom) cfg t)
-    (nb : ¬ Book.Broken H Q) (due : t.due ≠ Dg.zero) {b : Nat → Dg}
+theorem Checked.web_proof {dom : UInt8} (h : Checked H Q mem sp cfg t)
+    (real : ∀ io, sp io → realSponge 12 dom io) (nb : ¬ Book.Broken H Q) (due : t.due ≠ Dg.zero) {b : Nat → Dg}
     (opening : WebOpening H Q t.authority b) {d : Descriptor}
     (pin : b 12 = d.name) (ok : d.forBook directoryWebChildBook = true) :
-    ∃ base : Word, 0 < base.toNat ∧
-      (Collision d mem base ∨ Accepted d directoryWebChildBook cfg Dg.zero t.due) := by
-  obtain ⟨actual, base, opn, pos, ans⟩ := h.web due
+    0 < (mem 5#64).2.toNat ∧
+      (Collision d mem (mem 5#64).2 ∨ Accepted d directoryWebChildBook cfg Dg.zero t.due) := by
+  obtain ⟨opn, pos, ans⟩ := h.web due
   have eq := WebOpening.pinned nb opn opening
   simp only [List.cons.injEq, and_true] at eq
   rw [eq.2.2.2.2.2, pin] at ans
-  exact ⟨base, pos, accepted webEdit_is_machine ans ok⟩
+  exact ⟨pos, accepted webEdit_is_machine (ans.on_machine real) ok⟩
+
+/-- A nonzero debt in the original input activates the second call. The
+descriptor and policy against which the call is checked can be specified
+independently of the run. Both addresses are reads from the original heap. -/
+theorem checked_receiver {dom : UInt8} (real : ∀ io, sp io → realSponge 12 dom io)
+    {r : SRec} (run : BookSem webEditBook mem sp r)
+    (entry : r.region = 9#64) (ok : r.status = 0#64) (active : trailer mem 0 ≠ Dg.zero) :
+    let H := rowComp dom
+    let Q := rowQueries sp
+    ∃ t, Checked H Q mem sp (dgAt r.carry 4) t ∧
+      t.post = recAt mem (mem r.ret).1 ∧
+      WebOpening H Q t.authority (trailer mem) ∧
+      WebAnswer H Q (BookSem webEditBook mem sp) mem t.authority
+        (dgAt r.carry 4) (trailer mem 0) (trailer mem) ∧
+      ∀ (d : Descriptor) (b : Nat → Dg), ¬ Book.Broken H Q →
+        WebOpening H Q t.authority b → b 12 = d.name → d.forBook directoryWebChildBook = true →
+        Collision d mem (mem 5#64).2 ∨
+          Accepted d directoryWebChildBook (dgAt r.carry 4) Dg.zero (trailer mem 0) := by
+  obtain ⟨t, h, out, _⟩ := checked (compression_of_rows real) run entry ok
+  have ne : t.due ≠ Dg.zero := fun z => active (h.dueAt.symm.trans z)
+  have answer := h.web ne
+  rw [h.dueAt] at answer
+  refine ⟨t, h, out, answer.1, answer, ?_⟩
+  intro d b nb opening pin valid
+  rw [← h.dueAt]
+  exact (h.web_proof real nb ne opening pin valid).2
 
 /-- An opening of the exact edit statement checked by the account. -/
 structure OpenEdit (H : Comp) (Q : Asked) (cfg : Dg) (t : Request) (arena : Heap)
@@ -167,10 +201,25 @@ theorem OpenEdit.ordinary (e : OpenEdit H Q cfg t arena ret x)
   rw [← e.op] at off
   exact ⟨e.debt.symm.trans (e.proof.webDebt.ordinary off), auth⟩
 
+/-- In the reverse direction, the only way for the matching edit child
+to return a nonzero debt is a registration operation in mode three. -/
+theorem OpenEdit.isWeb_of_due (e : OpenEdit H Q cfg t arena ret x)
+    (due : t.due ≠ Dg.zero) : IsWeb t x := by
+  have active : webRegistration true (t.w 0) x.act.mode = true := by
+    cases h : webRegistration true (t.w 0) x.act.mode with
+    | true => rfl
+    | false => exact absurd (e.ordinary h).1 due
+  simp only [webRegistration, Bool.and_eq_true, decide_eq_true_eq, true_and] at active
+  refine ⟨?_, active.2⟩
+  have lt := active.1
+  have cases3 : (t.w 0).toNat = 0 ∨ (t.w 0).toNat = 1 ∨ (t.w 0).toNat = 2 := by omega
+  exact cases3.imp (fun h => BitVec.eq_of_toNat_eq h)
+    (fun h => h.imp (fun h => BitVec.eq_of_toNat_eq h) (fun h => BitVec.eq_of_toNat_eq h))
+
 theorem Checked.registration (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cfg t arena ret x)
     (web : IsWeb t x) :
     WebAnswer H Q (BookSem webEditBook mem sp) mem t.authority cfg
-      (chain H (webBlocks H x.act.nameKey (registration x) x.webIdentity)) := by
+      (chain H (webBlocks H x.act.nameKey (registration x) x.webIdentity)) (trailer mem) := by
   obtain ⟨ne, stmt, due, _⟩ := e.claim web
   rw [← stmt, ← due]
   exact h.web ne
@@ -189,15 +238,26 @@ theorem Checked.registration (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cf
       ¬ Answers (BookSem webEditBook mem sp) mem base (b 12) cfg Dg.zero t.due) →
     ¬ IsWeb t x := by
   intro H Q mem sp cfg t arena ret x h e missing web
-  obtain ⟨b, base, policy, pos, answer⟩ := h.web (e.claim web).1
-  exact missing b base policy pos answer
+  obtain ⟨policy, pos, answer⟩ := h.web (e.claim web).1
+  exact missing (trailer mem) (mem 5#64).2 policy pos answer
 
 #tooth zero_debt_refused : ∀ {H Q cfg t arena ret x}, OpenEdit H Q cfg t arena ret x →
     IsWeb t x → t.due ≠ Dg.zero := by
   intro H Q cfg t arena ret x e web
   exact (e.claim web).1
 
-#assert_std_axioms checked Checked.edit_proof Checked.web_proof Checked.open_edit OpenEdit.claim
+/-- An answer at some other address cannot satisfy a debt here. -/
+#tooth wrong_web_address_refused : ∀ {H Q sp mem r}, IsComp H Q sp →
+    BookSem webEditBook mem sp r → r.region = 9#64 → trailer mem 0 ≠ Dg.zero →
+    (¬ Answers (BookSem webEditBook mem sp) mem (mem 5#64).2 (trailer mem 12)
+      (dgAt r.carry 4) Dg.zero (trailer mem 0)) → r.status ≠ 0#64 := by
+  intro H Q sp mem r hs run entry active absent ok
+  obtain ⟨t, h, _⟩ := checked hs run entry ok
+  have answer := h.web (fun z => active (h.dueAt.symm.trans z))
+  rw [h.dueAt] at answer
+  exact absent answer.2.2
+
+#assert_std_axioms wrong_web_address_refused checked checked_receiver OpenEdit.isWeb_of_due Checked.edit_proof Checked.web_proof Checked.open_edit OpenEdit.claim
   OpenEdit.policy OpenEdit.ordinary Checked.registration missing_web_receiver_refused zero_debt_refused
 
 end PanZk.Zkvm.SolanaSquared.DirectoryWebEdit

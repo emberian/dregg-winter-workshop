@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredDirectoryFrameSound
+import PanZk.Zkvm.SolanaSquaredDirectoryHeader
 import PanZk.Zkvm.SolanaSquaredDirectoryWebLeg
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramWords
 import PanZk.Zkvm.ProofFission.Lane
@@ -1131,14 +1131,18 @@ def WebOpening (H : Comp) (Q : Asked) (authority : Dg) (b : Nat → Dg) : Prop :
   authority = chain H auth ∧ ChainIn H Q Dg.zero auth ∧
     ChainIn H Q Dg.zero dir ∧ ChainIn H Q Dg.zero web ∧ b 12 ≠ Dg.zero
 
+/-- The original header supplies both the pointer and the policy opening.
+The second word of cell five is the web child, the first is the edit child. -/
 def WebAnswer (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
-    (authority config due : Dg) : Prop :=
-  ∃ (b : Nat → Dg) (base : Word), WebOpening H Q authority b ∧ 0 < base.toNat ∧
-    Answers C mem base (b 12) config Dg.zero due
+    (authority config due : Dg) (b : Nat → Dg) : Prop :=
+  WebOpening H Q authority b ∧ 0 < (mem 5#64).2.toNat ∧
+    Answers C mem (mem 5#64).2 (b 12) config Dg.zero due
 
 def CheckedTrailer (web : Bool) (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
-    (authority config : Dg) (trailer : List Dg) : Prop :=
-  if web then ∃ due, trailer = [due] ∧ (due ≠ Dg.zero → WebAnswer H Q C mem authority config due)
+    (start : Nat) (authority config : Dg) (trailer : List Dg) : Prop :=
+  if web then
+    let b := headerBlock mem (w64 start)
+    trailer = [b 0] ∧ (b 0 ≠ Dg.zero → WebAnswer H Q C mem authority config (b 0) b)
   else trailer = []
 
 private theorem whenActive_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
@@ -1159,26 +1163,29 @@ private theorem editTrailerM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec →
     (web : Bool) (start : Nat) (hs : IsComp H Q sponge)
     {authority config : DW} {base zero : Wire}
     (ha : authority.Lt n) (hc : config.Lt n) (hb : base.id < n) (hz : zero.id < n)
-    (ez : V zero.id = 0#64) :
+    (ez : V zero.id = 0#64) (baseAt : V base.id = (mem 5#64).2) :
     SemBWP mem sponge C V g true n es (editTrailerM web start authority config base zero)
       (fun tail m _ => n ≤ m ∧ (∀ d ∈ tail, d.Lt m) ∧
-        CheckedTrailer web H Q C mem (authority.v V) (config.v V) (tail.map (DW.v V))) := by
+        CheckedTrailer web H Q C mem start (authority.v V) (config.v V) (tail.map (DW.v V))) := by
   cases web
   · exact .pure fun _ _ _ => ⟨Nat.le_refl _, fun _ h => absurd h List.not_mem_nil, rfl⟩
   · simp only [editTrailerM, ↓reduceIte]
     have zV : (⟨zero,zero,zero,zero⟩ : DW).v V = Dg.zero := Dg.ext ez ez ez ez
     have zLt := dw_rep_lt hz
     bstep ptr hptr
-    refine (cellsM_bwp 26 (by omega)).step ?_
-    intro more k _ _ ⟨_, _, hmore⟩
+    refine (header_bwp 26 zero (by omega)).step ?_
+    intro more k _ _ ⟨_, hmore, reads⟩
+    rw [hptr] at reads
     let y : Nat → Wire := fun i => more.toArray[i]?.getD zero
     let b : Nat → DW := fun i => ⟨y (4*i), y (4*i+1), y (4*i+2), y (4*i+3)⟩
+    have atBlock (i : Nat) (hi : i < 13) : (b i).v V = headerBlock mem (w64 start) i :=
+      headerBlock_eq (w := y) reads i (by omega)
     have blt : ∀ i, (b i).Lt k := fun i =>
       dw_array_lt (arrayGetD_lt hmore (Nat.lt_of_lt_of_le hz (by omega))) (4*i)
     refine (eqD_bwp (blt 0) (zLt.mono (by omega))).step ?_
     intro eqz _ _ _ ⟨_, _, heq⟩
     bstep active hact
-    refine (whenActive_bwp (P := WebAnswer H Q C mem (authority.v V) (config.v V) ((b 0).v V))
+    refine (whenActive_bwp (P := WebAnswer H Q C mem (authority.v V) (config.v V) ((b 0).v V) (headerBlock mem (w64 start)))
       (by omega) ?_).step ?_
     · intro g' m es' hm
       refine (chainM_bwp hs _ (zLt.mono (by omega)) (by
@@ -1220,16 +1227,23 @@ private theorem editTrailerM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec →
       rw [zV] at hp hd hu nonzero ans
       simp only [List.map_cons, List.map_nil, hp.1] at hd
       simp only [List.map_cons, List.map_nil, hd.1] at hu
-      exact ⟨by omega, (fun i => (b i).v V), V base.id,
-        ⟨(same rfl).trans hu.1, hu.2, hd.2, hp.2, nonzero⟩, pos, ans⟩
+      have opening : WebOpening H Q (authority.v V) (fun i => (b i).v V) :=
+        ⟨(same rfl).trans hu.1, hu.2, hd.2, hp.2, nonzero⟩
+      simp only [WebOpening, atBlock 1 (by decide), atBlock 2 (by decide), atBlock 3 (by decide),
+        atBlock 4 (by decide), atBlock 5 (by decide), atBlock 6 (by decide),
+        atBlock 7 (by decide), atBlock 8 (by decide), atBlock 9 (by decide),
+        atBlock 10 (by decide), atBlock 11 (by decide), atBlock 12 (by decide)] at opening
+      rw [baseAt, atBlock 12 (by decide)] at ans
+      rw [baseAt] at pos
+      exact ⟨by omega, opening, pos, ans⟩
     · intro _ _ _ _ ⟨_, owed⟩
       refine .pure fun _ _ _ => ⟨by omega, ?_, ?_⟩
       · intro d hd
         obtain rfl := List.mem_singleton.mp hd
         exact (blt 0).mono (by omega)
-      · change ∃ due, [(b 0).v V] = [due] ∧
-          (due ≠ Dg.zero → WebAnswer H Q C mem (authority.v V) (config.v V) due)
-        refine ⟨_, rfl, fun ne => owed ?_⟩
+      · simp only [CheckedTrailer, ↓reduceIte, List.map_cons, List.map_nil]
+        rw [← atBlock 0 (by decide)]
+        refine ⟨rfl, fun ne => owed ?_⟩
         rw [hact, BitVec.getLsbD_not, heq, zV]
         simp [show (b 0).v V ≠ Dg.zero from ne]
 
@@ -1259,12 +1273,12 @@ def EditLegRun (web : Bool) (H : Comp) (Q : Asked) (sponge : SpongeRel) (C : SRe
     slot = w 2 ∧
     Q a meta0 ∧ preF.directory = H a meta0 ∧
     Q b meta1 ∧ postF.directory = H b meta1 ∧
-    CheckedTrailer web H Q C mem authority config extra ∧
+    CheckedTrailer web H Q C mem (26 + (c.numWords + 1) / 2) authority config extra ∧
     fact = chain H (editBlocks keyC a b meta0 meta1 w ++ extra) ∧
     ChainIn H Q Dg.zero (editBlocks keyC a b meta0 meta1 w ++ extra) ∧
     Q (postF.commit H) fact ∧
     ChainIn H Q pre [inst, tx, key, ⟨nonce, slot, Kind.edit.code, 0#64⟩] ∧
-    editPin ≠ Dg.zero ∧ 0 < base.toNat ∧
+    editPin ≠ Dg.zero ∧ base = (mem 5#64).1 ∧ 0 < base.toNat ∧
     Answers C mem base editPin config
       (chainFrom H pre [inst, tx, key, ⟨nonce, slot, Kind.edit.code, 0#64⟩])
       (H (postF.commit H) fact)
@@ -1280,8 +1294,9 @@ private theorem editBody_bwp (web : Bool) {mem : Heap} {sponge : SpongeRel} {C :
   refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
   intro zero n₁ _ _ ⟨l₁, hzero, _, hvzero⟩
   have hzv : (⟨zero, zero, zero, zero⟩ : DW).v V = Dg.zero := Dg.ext hvzero hvzero hvzero hvzero
-  refine SemBWP.step (cellsM_bwp 26 hzero) ?_
-  intro hdr n₂ _ _ ⟨l₂, _, hhdr⟩
+  refine SemBWP.step (header_bwp 26 zero hzero) ?_
+  intro hdr n₂ _ _ ⟨l₂, hhdr, reads⟩
+  rw [hvzero] at reads
   let x : Nat → Wire := fun i => hdr.toArray[i]?.getD zero
   let blk : Nat → DW := fun i => ⟨x (4 * i), x (4 * i + 1), x (4 * i + 2), x (4 * i + 3)⟩
   have hxlt : ∀ i, (x i).id < n₂ := arrayGetD_lt hhdr (Nat.lt_of_lt_of_le hzero l₂)
@@ -1328,7 +1343,7 @@ private theorem editBody_bwp (web : Bool) {mem : Heap} {sponge : SpongeRel} {C :
   intro dir1 n₁₃ _ _ ⟨l₁₃, hdir1, hvdir1⟩
   obtain ⟨dir1Eq, dir1Q⟩ := hvdir1 rfl
   refine (editTrailerM_bwp web _ hs ((hblt 3).mono (by omega)) (hcfg.mono (by omega))
-    (Nat.lt_of_lt_of_le (hxlt 11) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero).step ?_
+    (Nat.lt_of_lt_of_le (hxlt 11) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero (reads 11 (by decide))).step ?_
   intro extra _ _ _ ⟨_, bextra, hextra⟩
   rw [hcfgDw] at hextra
   refine SemBWP.step (constantKey_bwp keyC) ?_
@@ -1385,7 +1400,7 @@ private theorem editBody_bwp (web : Bool) {mem : Heap} {sponge : SpongeRel} {C :
     by rw [← hcfgDw]; exact hpostAsk,
     hretPost.trans hpostCommit, hretOuts,
     hand, hmul, haSp, hbSp, hslotEq rfl, hd0Q, (hdirSame rfl).trans hd0Eq, dir1Q, dir1Eq,
-    hextra, hfactEq, hfactAsk, hsetQ, hboundQ, hpinNe, hbasePos, hans⟩
+    hextra, hfactEq, hfactAsk, hsetQ, hboundQ, hpinNe, reads 10 (by decide), hbasePos, hans⟩
 
 -- Eliminate the pure trailer while both circuits are abstract. Reducing
 -- the whole compiled Mosaic circuit here exhausts the kernel's stack.
@@ -1443,7 +1458,7 @@ private theorem entryM_edit_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → 
   refine (ordinaryBody_bwp hs Edit.policyCircuit Edit.circuit hn).weaken ?_
   intro r m _ _ ⟨le, hr, tx, key, inst, auth, editPin, gatePin, studioPin, nonce, slot,
     preF, postF, w, a, b, meta0, meta1, fact, base, extra, hcfg, hcfgA, hpc, hpoc, hst, hdrs, hpre, hpreA,
-    hpostA, hretP, hretO, hand, hmul, haSp, hbSp, hslot, hq0, hdir0, hq1, hdir1, hextra, hfact, _, _, _, hne, hpos, hans⟩
+    hpostA, hretP, hretO, hand, hmul, haSp, hbSp, hslot, hq0, hdir0, hq1, hdir1, hextra, hfact, _, _, _, hne, _, hpos, hans⟩
   have emp : extra = [] := hextra
   rw [emp, List.append_nil] at hfact
   exact ⟨le, hr, tx, key, inst, auth, editPin, gatePin, studioPin, nonce, slot, preF, postF,
@@ -1933,23 +1948,24 @@ theorem WebOpening.pinned {authority : Dg} {b b' : Nat → Dg} (nb : ¬ Book.Bro
 
 /-- Opening the policy to a particular descriptor obtains a proof of that
 descriptor on the exact debt or two different descriptors with the same name. -/
-theorem WebAnswer.proof {dom : UInt8} {mem : Heap} {authority config due : Dg}
-    {b : Nat → Dg} (nb : ¬ Book.Broken H Q)
-    (answer : WebAnswer H Q (BookSem webEditBook mem (realSponge 12 dom)) mem authority config due)
+theorem WebAnswer.proof {dom : UInt8} {sp : SpongeRel} (real : ∀ io, sp io → realSponge 12 dom io)
+    {mem : Heap} {authority config due : Dg}
+    {b other : Nat → Dg} (nb : ¬ Book.Broken H Q)
+    (answer : WebAnswer H Q (BookSem webEditBook mem sp) mem authority config due other)
     (pins : WebOpening H Q authority b)
     (D : List Word) (c : Child) (desc : describes D c = true)
     (pin : b 12 = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
-    ∃ base : Word, 0 < base.toNat ∧
-      ((readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
+    0 < (mem 5#64).2.toNat ∧
+      ((readBy mem (mem 5#64).2.toNat ≠ D ∧ nameOf 12 (readBy mem (mem 5#64).2.toNat) = nameOf 12 D) ∨
         ∃ S : Streams, IsProof c S ∧
-          (∀ j w, c.stated[j]? = some w → Closing.outOf mem base (nameWords + j) = S 0 w) ∧
-          dgS (Closing.outOf mem base) (nameWords + instAt) = config ∧
-          dgS (Closing.outOf mem base) (nameWords + preAt) = Dg.zero ∧
-          dgS (Closing.outOf mem base) (nameWords + settledAt) = due) := by
-  obtain ⟨other, base, opening, pos, ans⟩ := answer
+          (∀ j w, c.stated[j]? = some w → Closing.outOf mem (mem 5#64).2 (nameWords + j) = S 0 w) ∧
+          dgS (Closing.outOf mem (mem 5#64).2) (nameWords + instAt) = config ∧
+          dgS (Closing.outOf mem (mem 5#64).2) (nameWords + preAt) = Dg.zero ∧
+          dgS (Closing.outOf mem (mem 5#64).2) (nameWords + settledAt) = due) := by
+  obtain ⟨opening, pos, ans⟩ := answer
   have eq := WebOpening.pinned nb opening pins
   simp only [List.cons.injEq, and_true] at eq
-  exact ⟨base, pos, receiver_proof webEdit_is_machine ans D c desc (eq.2.2.2.2.2.trans pin)⟩
+  exact ⟨pos, receiver_proof webEdit_is_machine (ans.on_machine real) D c desc (eq.2.2.2.2.2.trans pin)⟩
 
 #assert_std_axioms webEdit_is_machine webEdit_run WebOpening.pinned WebAnswer.proof
 

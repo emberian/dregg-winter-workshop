@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredDirectoryWebSound
+import PanZk.Zkvm.SolanaSquaredDirectoryWebGifts
 import PanZk.Zkvm.DirectoryWebAttestedChild.Certificate
+import PanZk.Zkvm.DirectoryWebAttestedChild.JsonAtPath
 
 /-! Open the web entry's settled claim against the matching edit. The name
 and the identity use the same profile bytes. The quorum signs under the
@@ -13,8 +15,8 @@ open PanZk.Zkvm.SolanaSquared.DirectoryFrame
 open PanZk.Zkvm.SolanaSquared.DirectoryEditChild
 open PanZk.Zkvm.SolanaSquared.DirectoryWebChild
 open PanZk.Zkvm.SolanaSquared.DirectoryWebAttested (webIdentity webNameKey challengeRaw)
-open PanZk.Zkvm.MlDsaBook (arrBytes)
-open PanZk.WitnessedCall (ofU8 toU8)
+open PanZk.Zkvm.MlDsaBook (arrBytes wd)
+open PanZk.WitnessedCall (ofU8 toU8 PathSeg)
 
 set_option autoImplicit false
 
@@ -44,9 +46,10 @@ theorem Checked.match_facts (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cfg
     (web : IsWeb t x) (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sp) (hp : Book.IsPerm keccakP12Perm sp)
     {v : WebVals} {out : Word} (f : WebEntryFacts sp H Q webMem Dg.zero cfg out v)
     (settled : recAt webMem (webMem out).1 = t.due) :
-    ∃ b base, MatchingWeb H Q mem webMem sp cfg t x out b base v := by
+    MatchingWeb H Q mem webMem sp cfg t x out (trailer mem) (mem 5#64).2 v := by
   obtain ⟨ne, stmt, debt, chainAsked, nameAsked, stmtAsked⟩ := e.claim web
-  obtain ⟨b, base, opening, pos, ans⟩ := h.web ne
+  let b := trailer mem
+  obtain ⟨opening, pos, ans⟩ := h.web ne
   have cfgVal := h.cfgVal
   have cfgAsk := h.cfgAsk
   have opn := opening
@@ -58,7 +61,7 @@ theorem Checked.match_facts (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cfg
   have eq := (f.settled_eq (name := x.act.nameKey) (stmt := x.stmt) (ident := x.webIdentity)
     nameAsked stmtAsked chainAsked (settled.trans debt)).resolve_left nb
   have msg := eq.2.1.trans stmt
-  refine ⟨b, base, opening, e.policy nb opening, pos, ans, f, ?_, eq.1, msg, eq.2.2,
+  refine ⟨opening, e.policy nb opening, pos, ans, f, ?_, eq.1, msg, eq.2.2,
     eq.1.symm.trans f.identity.2, eq.2.2.symm.trans f.identity.1,
     f.quoted.trans (congrArg challengeRaw msg), ?_⟩
   · simpa only [List.cons.injEq, and_true] using pins
@@ -66,20 +69,128 @@ theorem Checked.match_facts (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cfg
   rw [pins.1, pins.2.1, pins.2.2.1, pins.2.2.2.1, pins.2.2.2.2.1] at signed
   exact signed
 
-/-- Open a successful receiver execution on the exact debt and configuration
-checked by the leg. The zero place follows from the web entry itself. -/
-theorem Checked.web_facts (h : Checked H Q mem sp cfg t) (e : OpenEdit H Q cfg t arena ret x)
-    (web : IsWeb t x) (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sp) (hp : Book.IsPerm keccakP12Perm sp)
+/-- A nonzero debt and matching executions suffice. The edit run determines
+the operation and mode. The web run fixes the field, both quotation marks
+and the challenge at the addresses in its original header. -/
+theorem Checked.web_facts (h : Checked H Q mem sp cfg t)
+    (active : trailer mem 0 ≠ Dg.zero) (nb : ¬ Book.Broken H Q)
+    (hs : IsComp H Q sp) (hp : Book.IsPerm keccakP12Perm sp)
+    {er : SRec} (edit : BookSem webEditChildBook arena sp er)
+    (reg : er.region = 0#64) (success : er.status = 0#64)
+    (bound : dgAt er.carry 0 = t.bound) (ecfg : dgAt er.carry 4 = cfg)
+    (post : recAt arena (arena er.ret).1 = t.settled H)
     {r : SRec} (run : BookSem directoryWebChildBook webMem sp r)
     (entry : r.region = 0#64) (ok : r.status = 0#64)
     (config : dgAt r.carry 4 = cfg) (out : recAt webMem (webMem r.ret).1 = t.due) :
-    ∃ b base v, MatchingWeb H Q mem webMem sp cfg t x r.ret b base v := by
+    ∃ x v, OpenEdit H Q cfg t arena er.ret x ∧ IsWeb t x ∧
+      MatchingWeb H Q mem webMem sp cfg t x r.ret (trailer mem) (mem 5#64).2 v ∧
+      SegAt webMem (wd webMem 0#64 75) (.key (webEndpoint webMem v).field) ∧
+      PiecesAt webMem (wd webMem 0#64 81) 0#64 [⟨w64 cConst, w64 oQuote, 1#64, 0#64⟩] ∧
+      PiecesAt webMem (wd webMem 0#64 81) 65#64 [⟨w64 cConst, w64 oQuote, 1#64, 0#64⟩] ∧
+      ofU8 (arrBytes webMem (wd webMem 0#64 81) 66) = challengeRaw (DirectoryWebEdit.registration x) ∧
+      ∀ s : PathSeg, SegAt webMem (wd webMem 0#64 75) s → s = .key (webEndpoint webMem v).field := by
+  obtain ⟨x, e⟩ := h.open_edit nb hs hp edit reg success bound ecfg post
+  have web := e.isWeb_of_due (fun z => active (h.dueAt.symm.trans z))
   obtain ⟨v, f⟩ := directoryWebChild_facts hs hp directoryWebChild_unique directoryWebChild_has
     webMem r run entry ok
   have zero := f.preZero
   rw [zero, config] at f
-  obtain ⟨b, base, matched⟩ := h.match_facts e web nb hs hp f out
-  exact ⟨b, base, v, matched⟩
+  have matched := h.match_facts e web nb hs hp f out
+  have path := f.path
+  rw [f.hdr 75 (by decide)] at path
+  refine ⟨x, v, e, web, matched, path.1, ?_, ?_, ?_, ?_⟩
+  · rw [← f.hdr 81 (by decide)]
+    exact f.quoteA
+  · rw [← f.hdr 81 (by decide)]
+    exact f.quoteB
+  · rw [← f.hdr 81 (by decide)]
+    exact matched.quoted
+  · intro s seg
+    have other : PathAt webMem (wd webMem 0#64 75) [s] := ⟨seg, trivial⟩
+    exact (List.cons.inj (other.unique path rfl)).1
+
+open PanZk.Zkvm.SemVmRegionsEmit.SemReg
+open PanZk.Zkvm.SemVmLinks
+open PanZk.Zkvm.TransparentDuplex (realSponge)
+open PanZk.Zkvm.SolanaSquared.DirectoryReceiver (Descriptor Collision Accepted)
+
+/-- The parent and the matching children have different sets of calls.
+The opening argument only compares queries in those traces. -/
+def recordedRows (ts : List Trace) : SpongeRel :=
+  fun io => ∃ t ∈ ts, t.spongeRel io
+
+theorem trace_rows (ts : List Trace) (dom : UInt8)
+    (tab : ∀ t ∈ ts, ∀ j, j < 2 ^ t.spongeLg →
+      ∃ v, (keccakSponge64Circuit 12 dom).Sat v ∧ spongeRec t j = spongeRecOf 12 v)
+    (aligned : ∀ t ∈ ts, ∀ l ∈ t.tabs, ∀ p ∈ (compile l.1).alignedPorts, ¬ isPerm p →
+      ∀ i, i < l.2.length →
+        ∃ v, (keccakSponge64Circuit 12 dom).Sat v ∧ compRec t l.1 p i = spongeRecOf 12 v)
+    (perms : ∀ t ∈ ts, ∀ l ∈ t.tabs, ∀ p ∈ (compile l.1).alignedPorts, isPerm p →
+      ∀ w ∈ l.2, PermReal 12 (p.vals.map w)) :
+    (∀ io, recordedRows ts io → realSponge 12 dom io) ∧
+      IsComp (rowComp dom) (rowQueries (recordedRows ts)) (recordedRows ts) ∧
+      Book.IsPerm keccakP12Perm (recordedRows ts) := by
+  have real : ∀ io, recordedRows ts io → realSponge 12 dom io := by
+    rintro io ⟨t, h, row⟩
+    exact spongeRel_real t 12 dom (tab t h) (aligned t h) (perms t h) io row
+  exact ⟨real, compression_of_rows real, GiftLeg.permutation_of_rows real⟩
+
+/-- A registration from the parent and both matching executions. The
+matching edit's two roots are fixed by the proof at the primary address.
+The web result must be the debt in the original trailer. Its descriptor
+comparison is at the secondary address, on the same public configuration. -/
+theorem trace_registration (parent edit web : Trace) (dom : UInt8)
+    (tab : ∀ t ∈ [parent, edit, web], ∀ j, j < 2 ^ t.spongeLg →
+      ∃ v, (keccakSponge64Circuit 12 dom).Sat v ∧ spongeRec t j = spongeRecOf 12 v)
+    (aligned : ∀ t ∈ [parent, edit, web], ∀ l ∈ t.tabs, ∀ p ∈ (compile l.1).alignedPorts, ¬ isPerm p →
+      ∀ i, i < l.2.length →
+        ∃ v, (keccakSponge64Circuit 12 dom).Sat v ∧ compRec t l.1 p i = spongeRecOf 12 v)
+    (perms : ∀ t ∈ [parent, edit, web], ∀ l ∈ t.tabs, ∀ p ∈ (compile l.1).alignedPorts, isPerm p →
+      ∀ w ∈ l.2, PermReal 12 (p.vals.map w))
+    (nb : ¬ Book.Broken (rowComp dom) (rowQueries (recordedRows [parent, edit, web])))
+    {r er wr : SRec}
+    (run : BookSem webEditBook (heapOf parent.arena) parent.spongeRel r)
+    (entry : r.region = 9#64) (ok : r.status = 0#64) (active : trailer (heapOf parent.arena) 0 ≠ Dg.zero)
+    (child : BookSem webEditChildBook (heapOf edit.arena) edit.spongeRel er)
+    (reg : er.region = 0#64) (success : er.status = 0#64)
+    (bound : dgAt er.carry 0 = dgS (Closing.outOf (heapOf parent.arena) (heapOf parent.arena 5#64).1)
+      (nameWords + preAt))
+    (ecfg : dgAt er.carry 4 = dgAt r.carry 4)
+    (post : recAt (heapOf edit.arena) (heapOf edit.arena er.ret).1 =
+      dgS (Closing.outOf (heapOf parent.arena) (heapOf parent.arena 5#64).1) (nameWords + settledAt))
+    (profile : BookSem directoryWebChildBook (heapOf web.arena) web.spongeRel wr)
+    (start : wr.region = 0#64) (good : wr.status = 0#64) (config : dgAt wr.carry 4 = dgAt r.carry 4)
+    (out : recAt (heapOf web.arena) (heapOf web.arena wr.ret).1 = trailer (heapOf parent.arena) 0) :
+    let H := rowComp dom
+    let sp := recordedRows [parent, edit, web]
+    let Q := rowQueries sp
+    let mem := heapOf parent.arena
+    let cfg := dgAt r.carry 4
+    ∃ t x v, Checked H Q mem sp cfg t ∧ OpenEdit H Q cfg t (heapOf edit.arena) er.ret x ∧
+      IsWeb t x ∧ MatchingWeb H Q mem (heapOf web.arena) sp cfg t x wr.ret (trailer mem) (mem 5#64).2 v ∧
+      WebAnswer H Q (BookSem webEditBook mem sp) mem t.authority cfg
+        (chain H (webBlocks H x.act.nameKey (registration x) x.webIdentity)) (trailer mem) ∧
+      ∀ d : Descriptor, trailer mem 12 = d.name → d.forBook directoryWebChildBook = true →
+        Collision d mem (mem 5#64).2 ∨ Accepted d directoryWebChildBook cfg Dg.zero
+          (chain H (webBlocks H x.act.nameKey (registration x) x.webIdentity)) := by
+  obtain ⟨verified, hs, hp⟩ := trace_rows [parent, edit, web] dom tab aligned perms
+  let rows := recordedRows [parent, edit, web]
+  have joined {b : SemBook} {u : Trace} {s : SRec} (hu : u ∈ [parent, edit, web])
+      (call : BookSem b (heapOf u.arena) u.spongeRel s) : BookSem b (heapOf u.arena) rows s :=
+    bookSem_mono _ _ (fun _ row => ⟨u, hu, row⟩) _ call
+  obtain ⟨t, h, _, opn, _, receiver⟩ :=
+    checked_receiver verified (joined (by simp) run) entry ok active
+  have primary := h.edit
+  rw [h.baseAt] at primary
+  obtain ⟨x, v, e, mode, matched, _⟩ :=
+    h.web_facts active nb hs hp
+      (joined (by simp) child) reg success (bound.trans primary.2.2.1) ecfg (post.trans primary.2.2.2)
+      (joined (by simp) profile) start good config (out.trans h.dueAt.symm)
+  refine ⟨t, x, v, h, e, mode, matched, h.registration e mode, ?_⟩
+  intro d pin valid
+  obtain ⟨_, stmt, debt, _⟩ := e.claim mode
+  rw [← stmt, ← debt, h.dueAt]
+  exact receiver d _ nb opn pin valid
 
 /-- In particular, a response for the same profile cannot stand in for
 one quoting a different registration. -/
@@ -97,6 +208,6 @@ one quoting a different registration. -/
   · exact bad (s.trans stmt)
   · exact bad i
 
-#assert_std_axioms Checked.match_facts Checked.web_facts wrong_claim_refused
+#assert_std_axioms trace_rows trace_registration Checked.match_facts Checked.web_facts wrong_claim_refused
 
 end PanZk.Zkvm.SolanaSquared.DirectoryWebEdit
