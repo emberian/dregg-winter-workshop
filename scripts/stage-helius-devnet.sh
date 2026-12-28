@@ -101,8 +101,9 @@ PUBLIC_FAUCET_ADDR="${SSQ_PUBLIC_FAUCET_ADDR:-127.0.0.1:19890}"
 PUBLIC_EXPLORER_ADDR="${SSQ_PUBLIC_EXPLORER_ADDR:-127.0.0.1:19892}"
 
 # Proof-settled multi-seat + pool + GGM tickets + HORNET relays topology
-PRODUCERS="${SSQ_PRODUCERS:-30,25,20,15,10}"
-SEATS="${SSQ_SEATS:-16}"
+PRODUCERS="${SSQ_PRODUCERS:-20,20,20,20,20}"
+# None named: one for each producer where all have the same stake, and else 16.
+SEATS="${SSQ_SEATS:-}"
 # The normal proposer can speak each Solana slot. The outage lottery still needs
 # a block and its proof to reach all producers within four ledger slots.
 SLOT_LEN="${SSQ_SLOT_LEN:-}"
@@ -124,7 +125,8 @@ LEASE_SLOTS="${SSQ_LEASE_SLOTS:-216000}"
 UNBOND_SLOTS="${SSQ_UNBOND_SLOTS:-216000}"
 WIND_SLOTS="${SSQ_WIND_SLOTS:-6480000}"
 MAX_SEQS="${SSQ_MAX_SEQS:-16384}"
-# Members of unequal stakes have keys for private orders for the first epoch alone, and nobody renews them yet: this is how long the network takes such orders. Every batch counts.
+# Producers of equal stake with one seat each can open private orders in a batch of any number. With other stakes or seats the keys for that are of the first epoch alone, and nobody renews them yet: this is
+# how long such a network takes private orders. Every batch counts.
 # The keys of 4,096 take some two minutes to make, once, and 180 MB with all members; 64 took ten seconds, and a busy network was past them in six minutes.
 FIRST_EPOCH="${SSQ_FIRST_EPOCH:-4096}"
 GATHER_MS="${SSQ_GATHER_MS:-4000}"
@@ -280,8 +282,10 @@ Options:
                               vault that checks each batch's proof itself. Fixed at `network`.
   --funder-key PATH           Devnet deployer/funder keypair JSON path.
   --solana-bin-dir PATH       Directory containing `solana`.
-  --producers CSV             Unequal producer stakes (4..7 entries; default: 30,25,20,15,10).
-  --seats N                   Slot-encryption seats (default: 16).
+  --producers CSV             Producer stakes (4..7 entries; default: 20,20,20,20,20). With
+                              unequal ones private orders end with the first epoch.
+  --seats N                   Seats for sealed and private orders (default: one a producer
+                              where the stakes are equal, else 16).
   --slot-len N                Solana slots per ledger slot (default 1). On demand, then the
                               private lottery after a stall of 12 ledger slots.
   --lottery-only              Blocks by the private lottery alone, one in forty ledger slots, as the
@@ -465,7 +469,7 @@ validate_topology() {
   [[ -z "$REFILL_LAMPORTS_A_DAY" || "$REFILL_LAMPORTS_A_DAY" =~ ^[1-9][0-9]{0,18}$ ]] || die "SSQ_REFILL_LAMPORTS_A_DAY is a number of lamports"
   [[ "$REFILL_LEAVES" =~ ^[0-9]{1,19}$ ]] || die "SSQ_REFILL_LEAVES is a number of lamports"
   [[ "$PROVERS" =~ ^[1-9][0-9]{0,4}$ && "$BASE_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || die "invalid prover count or base port"
-  [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid timeout or seat count"
+  [[ "$READY_SECONDS" =~ ^[1-9][0-9]*$ && "$SEATS" =~ ^([1-9][0-9]{0,3})?$ ]] || die "invalid timeout or seat count"
   [[ "$SLOT_LEN" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slot-len must be 1..999"
   [[ "$LOTTERY_ONLY" =~ ^[01]$ ]] || die "SSQ_LOTTERY_ONLY is 0 or 1"
   [[ "$PRODUCERS" != *, ]] || die "trailing comma in --producers"
@@ -475,7 +479,7 @@ validate_topology() {
   [[ "$RELAYS" == "2" ]] || die "--relays must be 2 for HORNET two-hop relay privacy (got '$RELAYS')"
   [[ "$POOL_LAMPORTS" =~ ^[0-9]+$ && "$POOL_LAMPORTS" -ge 100000000 ]] || die "--pool-lamports must be >= 100000000 (0.1 SOL)"
 
-  # Validate multi-seat unequal-stake producers (4..7 entries, non-zero, unequal)
+  # 4 to 7 producers, each with a stake
   IFS=',' read -r -a stakes <<< "$PRODUCERS"
   local count="${#stakes[@]}"
   if (( count < 4 || count > 7 )); then
@@ -488,8 +492,12 @@ validate_topology() {
       all_equal=0
     fi
   done
-  if (( all_equal == 1 )); then
-    die "--producers '$PRODUCERS' has equal stakes; use unequal stakes (e.g. 30,25,20,15,10)"
+  if [[ -z "$SEATS" ]]; then
+    if (( all_equal == 1 )); then SEATS="$count"; else SEATS=16; fi
+  fi
+  # More than one seat each brings back the end of the private orders, for nothing.
+  if (( all_equal == 1 && SEATS != count )); then
+    die "producers of equal stake have one seat each: --seats $count, or none named (got $SEATS)"
   fi
   [[ "$DEPLOY_DIR" != *[[:space:]]* ]] || die "unit files name the deployment directory: no spaces in it"
   python3 -I - "$SEATS" "$PRODUCERS" "$BASE_PORT" "$PROVERS" \

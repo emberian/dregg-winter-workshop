@@ -864,6 +864,50 @@ fn a_batch_in_flight_from_before_its_chain_began_holds_up_nobody() {
     s.until("it has the state", 90_000, |s| s.nodes[&p(4)].as_ref().unwrap().head().unwrap().seq + 3 > s.settled());
 }
 
+/// Five producers of equal stake have one seat of Flow each, and every one has a share for a batch of any number. So private orders do not end with the numbers that the first deal has share proofs for: a pair
+/// is paid well past them, and another after a producer began again. With other seats they do end ([`weighted_flow_retry_at_the_end_of_the_proof_window`]).
+#[test]
+fn equal_producers_take_private_orders_past_the_first_deal() {
+    use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow;
+    const END: u64 = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear: true, drawn: Some([51; 32]), lease_slots: 3_000, ..options(&[20; 5], END, 5, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    s.fixed_link_ms = Some(50);
+    s.l1_slot_ms = 400;
+    let caught_up = |s: &Sim| s.agree() && s.settled() == s.producer(0).head().unwrap().seq;
+    let p = PeerId::Producer(0);
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && caught_up(s));
+    let mut people = [1, 2, 3, 4].map(Trader::new);
+    for id in people.each_mut().map(|t| s.act(p, MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) })) {
+        s.told(id).unwrap();
+    }
+    s.look_for(&mut people.each_mut(), [2; 4]);
+    for (pair, past) in [([0, 1], END + 3), ([2, 3], END + 8)] {
+        while s.producer(0).head().unwrap().seq < past {
+            let before = s.producer(0).head().unwrap().seq;
+            s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+            s.until("one more batch", 240_000, |s| s.producer(0).head().unwrap().seq > before && caught_up(s));
+        }
+        let at = s.producer(0).status();
+        assert_eq!((&at["flow_window"]["covered"], &at["flow_window"]["refused"]), (&false.into(), &serde_json::Value::Null), "{at}");
+        let (buy, _, _) = people[pair[0]].offer_of_with(s.producer(0), FlowSide::Buy, &people[pair[0]].largest(NATIVE), SOL, 62, 1_000, TradeNow);
+        let first = s.act(p, buy);
+        assert_eq!(s.told(first).unwrap()["waits"], true);
+        s.until("the resting bid", 60_000, caught_up);
+        let (sell, _, _) = people[pair[1]].offer_of_with(s.producer(0), FlowSide::Sell, &people[pair[1]].largest(usd(s.producer(0))), 100_000_000, 32, 1_000, TradeNow);
+        let second = s.act(p, sell);
+        assert!(s.told(second).unwrap()["clearing_tick"].is_number());
+        let cleared = s.producer(0).head().unwrap().cleared.clone().unwrap();
+        assert!(cleared.seq >= past && cleared.filled == 2, "batch {} filled {}", cleared.seq, cleared.filled);
+        println!("two private orders paid in batch {}, the deal's share proofs end at {END}", cleared.seq);
+        s.until("L1 has it", 240_000, |s| s.settled() > cleared.seq && s.producer(0).status()["unsettled"] == 0);
+        s.nodes.insert(p, None);
+        s.up(p);
+        s.until("one state again", 120_000, caught_up);
+    }
+}
+
 /// The last covered sum and its successor are consecutive logical headers.
 /// A client that missed the answer gets that same result on both sides
 /// of a producer restart. The next order has a genuinely unspent note.

@@ -1,0 +1,1 @@
+private-orders-no-end	solana-squared-node	test:samasika_consensus	-	private::equal_producers_take_private_orders_past_the_first_deal private::weighted_flow_retry_at_the_end_of_the_proof_window	heavy	-	--nocapture
