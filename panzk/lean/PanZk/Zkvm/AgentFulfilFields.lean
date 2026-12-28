@@ -6,7 +6,11 @@ import PanZk.Zkvm.MlDsaBook.ShakeBridge
 /-! # The request fields in the formatted quorum message
 
 The message includes a 21-byte context prefix. The server ID, template
-and seat-key commitment each cross word boundaries. -/
+and seat-key commitment each cross word boundaries. We also recover
+the group and the output cells checked against the signed context,
+server traffic-secret commitment and response commitment. The latter
+equalities identify the outputs. Interpreting the calls that wrote them
+requires the sponge and tree proofs. -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
@@ -134,7 +138,62 @@ local macro "openBlock" o:ident b:ident h:ident : tactic => `(tactic| (
   intro $o _ _ _ ⟨_, $b, $h⟩
   replace $h := $h rfl))
 
-theorem fields_region (K : BookContracts book) (h : K ridEntry = fieldsC) :
+/-- The two cells of a linear digest. The first may be odd. -/
+def digestAt (mem : Heap) (p : Word) : Dg :=
+  ⟨(mem p).1, (mem p).2, (mem (p + 1#64)).1, (mem (p + 1#64)).2⟩
+
+def commitmentsC : RegionContract := fun mem _ _ _ _ =>
+  let arena := shifted mem (cellD mem cFulfil).a
+  let msg := arrBytes arena 128#64 408
+  (msg.drop 71).take 32 = blockBytes (digestAt mem (w64 (cCtxOut + 11))) ∧
+  (msg.drop 211).take 32 = blockBytes (digestAt mem (w64 cSatsOut)) ∧
+  (msg.drop 376).take 32 = blockBytes (digestAt mem (w64 cRespOut)) ∧
+  (wd arena 128#64 13 >>> 56) ^^^
+    (w64 ((wd arena 128#64 14).toNat % 256) <<< 8) = (cellD mem (cCall 4)).a
+
+private theorem askOutput {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt} {me req kpr : DW} {ep pl : U} :
+    SemBWP mem sponge CallOk V g true n es (checkAskContext me req kpr ep pl)
+      (fun d n' _ => n ≤ n' ∧ d.Lt n' ∧ d.v V = digestAt mem (w64 (cCtxOut + 11))) := by
+  unfold checkAskContext
+  dsimp only
+  iterate 44 passOp
+  unfold lit
+  mstep p hp
+  refine (PublicHttps.readLinearD_bwp (by widx)).weaken ?_
+  intro d _ _ _ ⟨_, bd, hd⟩
+  exact ⟨by omega, bd, by rw [hd rfl, hp]; rfl⟩
+
+private theorem keccakOutput {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt} {p : U}
+    {label : String} {fields : List (Nat × U)} {delimit : Bool} (hp : p.id < n) :
+    SemBWP mem sponge CallOk V g true n es (keccak1 p label fields delimit)
+      (fun d n' _ => n ≤ n' ∧ d.Lt n' ∧ d.v V = digestAt mem (V p.id)) := by
+  unfold keccak1
+  iterate 7 passOp
+  refine (PublicHttps.readLinearD_bwp (by omega)).weaken ?_
+  intro d _ _ _ ⟨_, bd, hd⟩
+  exact ⟨by omega, bd, hd rfl⟩
+
+private theorem responseField {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {m : List U} {n : Nat} {es : ESt}
+    (hm : Below m n) (hmlen : m.length = 52) :
+    SemBWP mem sponge CallOk V g true n es (stmtField m 355) (fun out n' _ =>
+      n ≤ n' ∧ Below out n' ∧ out.length = 4 ∧
+      ∀ i, i < 32 →
+        wordByte ((vs V out).getD (i / 8) 0#64) (i % 8) =
+          wordByte ((vs V m).getD ((21 + 355 + i) / 8) 0#64) ((21 + 355 + i) % 8)) := by
+  change SemBWP _ _ _ _ _ _ _ _ (pure (((m.drop 47).take 5).take 4)) _
+  refine .pure fun _ _ _ => ⟨Nat.le_refl _, fun u hu =>
+    hm u (List.mem_of_mem_drop (List.mem_of_mem_take (List.mem_of_mem_take hu))),
+    by simp [hmlen], fun i hi => ?_⟩
+  simp only [vs, List.getD_eq_getElem?_getD, List.getElem?_map,
+    List.getElem?_take_of_lt (show i / 8 < 4 by omega),
+    List.getElem?_take_of_lt (show i / 8 < 5 by omega), List.getElem?_drop,
+    show (21 + 355 + i) / 8 = 47 + i / 8 by omega, show (21 + 355 + i) % 8 = i % 8 by omega]
+
+private theorem checkedFields (K : BookContracts book) {E : RegionContract} (h : K ridEntry = E)
+    (use : ∀ mem a b cs ret, fieldsC mem a b cs ret → commitmentsC mem a b cs ret → E mem a b cs ret) :
     RegionSatisfiesContract book sp K entrySrc := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
@@ -142,19 +201,39 @@ theorem fields_region (K : BookContracts book) (h : K ridEntry = fieldsC) :
   clear hvc hcs
   unfold entryProg
   simp only [show cellM = Sovereign.Book.cellM from rfl, lit]
-  iterate 45 passOp -- openings
+  mstep zero hzero
+  iterate 44 passOp -- openings
   iterate 14 passOp -- deletion
   iterate 29 passOp -- payout and transaction
   passOp -- request tag
   openBlock pins bp hp
   openBlock server bs hs
   openBlock template bt ht
-  iterate 14 passOp -- request and path
+  openBlock metadata bmeta hmeta
+  iterate 13 passOp -- request and path
   openBlock ful bful eful
   iterate 8 passOp -- quorum
   refine (bwp_cellsW bful.a 26 128 (by omega)).step ?_
   intro m _ _ _ ⟨_, bm, hmLen, hmVal⟩
-  iterate 8 passOp -- context and group
+  refine askOutput.step ?_
+  intro ctx _ _ _ ⟨_, bctx, hctx⟩
+  refine (stmtField_bwp 50 (Below.mono' bm (by omega)) hmLen (by decide) (by decide)).step ?_
+  intro sf50 _ _ _ ⟨_, b50, l50, h50⟩
+  refine (bwp_sameL rfl _ _ (belowDW (DW.Lt.mono bctx (by omega))) b50).step ?_
+  intro _ _ _ _ ⟨_, eq50⟩
+  have atM : ∀ j, j < 52 → m.getD j zero ∈ m := by
+    intro j hj
+    simp [List.getD_eq_getElem?_getD, show j < m.length by omega, List.getElem_mem]
+  have low := bm _ (atM 13 (by decide))
+  refine (SemBWP.of_semWP (wp_shrW (by omega))).step ?_
+  intro lo _ _ _ ⟨_, _, _, hlo⟩
+  have high := bm _ (atM 14 (by decide))
+  refine (bwp_lowW (by decide) (by omega)).step ?_
+  intro raw _ _ _ ⟨_, _, hraw⟩
+  mstep highByte hhi
+  mstep group hgroup
+  have := bmeta.a
+  mstep u heq
   refine (stmtField_bwp 94 (Below.mono' bm (by omega)) hmLen (by decide) (by decide)).step ?_
   intro sf94 _ _ _ ⟨_, b94, l94, h94⟩
   refine (bwp_sameL rfl _ _ (belowDW (DW.Lt.mono bs (by omega))) b94).step ?_
@@ -167,6 +246,23 @@ theorem fields_region (K : BookContracts book) (h : K ridEntry = fieldsC) :
   intro sf254 _ _ _ ⟨_, b254, l254, h254⟩
   refine (bwp_sameL rfl _ _ (belowDW (DW.Lt.mono bp (by omega))) b254).step ?_
   intro _ _ _ _ ⟨_, eq254⟩
+  iterate 2 passOp -- response advice address and secret
+  mstep pSats eSats
+  refine (keccakOutput (by widx)).step ?_
+  intro sats _ _ _ ⟨_, bsats, hsats⟩
+  refine (stmtField_bwp 190 (Below.mono' bm (by omega)) hmLen (by decide) (by decide)).step ?_
+  intro sf190 _ _ _ ⟨_, b190, l190, h190⟩
+  refine (bwp_sameL rfl _ _ (belowDW (DW.Lt.mono bsats (by omega))) b190).step ?_
+  intro _ _ _ _ ⟨_, eq190⟩
+  iterate 2 passOp -- record verifier
+  iterate 15 passOp -- bounds and tree through session ID
+  mstep pResponse eResponse
+  refine (keccakOutput (by widx)).step ?_
+  intro response _ _ _ ⟨_, bresponse, hresponse⟩
+  refine (responseField (Below.mono' bm (by omega)) hmLen).step ?_
+  intro sf355 _ _ _ ⟨_, b355, l355, h355⟩
+  refine (bwp_sameL rfl _ _ (belowDW (DW.Lt.mono bresponse (by omega))) b355).step ?_
+  intro _ _ _ _ ⟨_, eq355⟩
   refine ⟨fun _ _ _ _ _ _ => ?_⟩
   have hmWd : ∀ j, j < 52 → (vs V m).getD j 0#64 = wd mem ((cellD mem cFulfil).a + 128#64) j := fun j hj => by
     have hg := hmVal j hj
@@ -186,20 +282,44 @@ theorem fields_region (K : BookContracts book) (h : K ridEntry = fieldsC) :
     have hi32 : i < 32 := List.mem_range.1 hi
     have hq : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3 := by omega
     rcases hq with hq | hq | hq | hq <;> simp [hq, vs, DW.wires, DW.v, Dg.words]
-  unfold fieldsC
   have moved : arrBytes (shifted mem (cellD mem cFulfil).a) 128#64 408 =
       arrBytes mem ((cellD mem cFulfil).a + 128#64) 408 := by
     simp only [arrBytes, wd, shifted, BitVec.add_assoc]
-  rw [moved, ← hs, ← ht, ← hp]
-  exact ⟨hFieldEq server sf94 94 (by decide) l94 h94 eq94,
-    hFieldEq template sf126 126 (by decide) l126 h126 eq126,
-    hFieldEq pins sf254 254 (by decide) l254 h254 eq254⟩
+  apply use
+  · unfold fieldsC
+    rw [moved, ← hs, ← ht, ← hp]
+    exact ⟨hFieldEq server sf94 94 (by decide) l94 h94 eq94,
+      hFieldEq template sf126 126 (by decide) l126 h126 eq126,
+      hFieldEq pins sf254 254 (by decide) l254 h254 eq254⟩
 
-theorem fields_of_run {mem : Heap} {r : SRec}
+  · dsimp only [commitmentsC]
+    rw [moved]
+    rw [eSats] at hsats
+    rw [eResponse] at hresponse
+    refine ⟨(hFieldEq ctx sf50 50 (by decide) l50 h50 eq50).trans (congrArg blockBytes hctx),
+      (hFieldEq sats sf190 190 (by decide) l190 h190 eq190).trans (congrArg blockBytes hsats),
+      (hFieldEq response sf355 355 (by decide) l355 h355 eq355).trans (congrArg blockBytes hresponse), ?_⟩
+    have atWord : ∀ j, j < 52 → V (m.getD j zero).id =
+        wd (shifted mem (cellD mem cFulfil).a) 128#64 j := by
+      intro j hj
+      rw [← getD_vs (V := V) (i := j) m zero (by omega), hmWd j hj]
+      simp only [wd, shifted, BitVec.add_assoc]
+    have byte : V raw.id = w64 ((V (m.getD 14 zero).id).toNat % 256) :=
+      BitVec.eq_of_toNat_eq (hraw.trans (w64_toNat (by omega)).symm)
+    rw [hgroup, hlo, hhi, byte, atWord 13 (by decide), atWord 14 (by decide),
+      show V metadata.a.id = (cellD mem (cCall 4)).a from congrArg Dg.a hmeta] at heq
+    exact heq
+
+theorem fields_region (K : BookContracts book) (h : K ridEntry = fieldsC) :
+    RegionSatisfiesContract book sp K entrySrc :=
+  checkedFields K h (fun _ _ _ _ _ fields _ => fields)
+
+private theorem checked_of_run {E : RegionContract}
+    (use : ∀ mem a b cs ret, fieldsC mem a b cs ret → commitmentsC mem a b cs ret → E mem a b cs ret) {mem : Heap} {r : SRec}
     (run : BookSem book mem sp r) (hr : r.region = 0#64) (ok : r.status = 0#64) :
-    fieldsC mem r.arg0 r.arg1 r.carry r.ret := by
+    E mem r.arg0 r.arg1 r.carry r.ret := by
   let K : BookContracts book := fun i =>
-    if i = 0 then fieldsC else fun _ _ _ _ _ => True
+    if i = 0 then E else fun _ _ _ _ _ => True
   have all : ∀ src ∈ book.srcs, RegionSatisfiesContract book sp K src := by
     intro src hm
     by_cases h : src.regionId = 0
@@ -208,7 +328,7 @@ theorem fields_of_run {mem : Heap} {r : SRec}
       have eq := uniqueRegionIds_eq_of_bv agentFulfil_unique src hm entrySrc he
         (by rw [h, entrySrc, PublicHttps.regionC_id]; rfl)
       rw [eq]
-      exact fields_region K rfl
+      exact checkedFields K rfl use
     · intro m a b fuel cs rs hc status env
       simp only [K, ite_eq_right h]
   have result := prove_sembook_all_records book (uniqueRegionIds_lt agentFulfil_unique)
@@ -216,5 +336,15 @@ theorem fields_of_run {mem : Heap} {r : SRec}
   rw [hr] at result
   exact result
 
-#assert_std_axioms stmtField_bwp fields_region fields_of_run
+theorem fields_of_run {mem : Heap} {r : SRec}
+    (run : BookSem book mem sp r) (hr : r.region = 0#64) (ok : r.status = 0#64) :
+    fieldsC mem r.arg0 r.arg1 r.carry r.ret :=
+  checked_of_run (E := fieldsC) (fun _ _ _ _ _ fields _ => fields) run hr ok
+
+theorem commitments_of_run {mem : Heap} {r : SRec}
+    (run : BookSem book mem sp r) (hr : r.region = 0#64) (ok : r.status = 0#64) :
+    commitmentsC mem r.arg0 r.arg1 r.carry r.ret :=
+  checked_of_run (E := commitmentsC) (fun _ _ _ _ _ _ outputs => outputs) run hr ok
+
+#assert_std_axioms stmtField_bwp fields_region fields_of_run commitments_of_run
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
