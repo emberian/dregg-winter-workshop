@@ -76,7 +76,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
   // A node that has just taken a batch, or is busy, says to ask again: so this asks until it has the terms.
   const [price, { refetch }] = createResource(
     () => session.me() && p.chain.network() ? session.me()!.address + "/" + p.chain.network()!.vault + "/" + p.chain.network()!.instance : undefined,
-    async (_, { refetching }) => {
+    async (_, { refetching }): Promise<DirectoryQuote | { error: string }> => {
       clearTimeout(again);
       if (!refetching) { setSaved([]); setAlternative(undefined); }
       let quotes = false;
