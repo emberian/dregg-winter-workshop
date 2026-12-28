@@ -195,6 +195,18 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     assert_eq!(n.shown(&alice.account, &deployed).2, had - price);
     assert_eq!(unhex(&n.get(&format!("/solana/programs/{}", hex::encode(program)))["elf_hex"]), elf);
 
+    // A stranger with a local build needs neither a signing key nor a committee connection.
+    let address = Pubkey::new_from_array(program).to_string();
+    let verify = |file: &str| command(&["verify", "--network", network, &address, file]);
+    let seen: Value = serde_json::from_str(&verify(so).unwrap()).unwrap();
+    assert_eq!(seen["address"], address);
+    assert_eq!(seen["name_hex"], hex::encode(above(&checked.name)));
+    assert_eq!(seen["ledger_root_hex"], hex::encode(&deployed.state));
+    assert_eq!(seen["settled_batches"], after.to_string());
+    let other = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../solana-lift/programs/spl_token.so");
+    let mismatch = verify(other).unwrap_err();
+    assert!(mismatch.contains("different name"), "{mismatch}");
+
     // The file is in the published data of its batch, which a member serves, and in no other's.
     let held = (0..after).filter_map(|s| solana_squared_node::book::programs_of(&served_batch(m, &n.bearer, s).3)).flatten().collect::<Vec<_>>();
     assert_eq!(held, [(program, elf.clone())]);

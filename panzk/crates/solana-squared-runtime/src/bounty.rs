@@ -157,9 +157,12 @@ pub(crate) fn num(v: &Value, what: &str) -> Result<u64, String> {
 
 impl Desk {
     pub(crate) fn new(at: &At) -> Result<Self, String> {
-        let m = NetworkManifest::load(&at.network)?;
+        Self::from_manifest(&NetworkManifest::load(&at.network)?, at.node.as_deref())
+    }
+
+    pub(crate) fn from_manifest(m: &NetworkManifest, node: Option<&str>) -> Result<Self, String> {
         let tickets = m.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| s.digest());
-        let node = at.node.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
+        let node = node.unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
         Ok(Desk { inst: m.step_chain()?.instance(), tickets, node })
     }
 

@@ -125,6 +125,7 @@ Anybody deploys a Solana program on a network with a [custody vault](localnet.md
 ```sh
 solana-squared solana-program check program.so
 solana-squared solana-program deploy --network net/network.toml --key-file me.key --pay 40000000 program.so
+solana-squared solana-program verify --network net/network.toml <address> program.so
 solana-squared solana-program call --network net/network.toml --payer solana.json --account payer:ws --account system --data 0401 <address>
 solana-squared solana-program account --network net/network.toml <address>
 ```
@@ -132,7 +133,8 @@ solana-squared solana-program account --network net/network.toml <address>
 * **The file.** What `cargo build-sbf` writes, for sBPF versions 0 to 3, up to 1 MiB. Every node reads it with Solana's loader and refuses what that refuses, and a file that calls a syscall which Solana does not have. A syscall that Solana has and the ledger does not (the clock, Keccak, curves) is named before you pay: a run that comes to one fails.
 * **The price.** `(128 + bytes) * 6960` lamports out of an account under one-time keys, into the ledger's fees. They are not given back.
 * **The address** is a hash of the program and a number. The same program under another number is a second copy. An address that somebody paid into before keeps those lamports in the program's account.
-* **For good.** There is no upgrade authority and no closing. To know what a program is, build its source and compare the name that `check` gives your file with the name in the ledger: the name is of what the loader makes of a file. Nothing signs for a program's account (`DeployedPrograms.a_program_stays`).
+* **For good.** There is no upgrade authority and no closing. Nothing signs for a program's account (`DeployedPrograms.a_program_stays`).
+* **Check a deployment.** Build the program locally and run `verify` with its address and your file. Use a manifest and Solana RPC you trust. The command gets the account opening from the node and checks it against the vault root read over RPC. It compares the program as loaded, so differences in file metadata can leave the same program name. The file stays on your machine. The command needs no signing key. If the node and the vault are on different batches, wait for them to catch up and try again.
 * **From the next batch on,** where the network’s proof takes calls (`calls` in `GET /solana/programs`). A call in the batch of the deployment is refused. The messages of one batch have 1,400,000 compute units together, and one instruction 200,000. What does not fit goes in the next batch.
 
 **A program that has its address compiled in** (`declare_id!`, so every Anchor program) refuses to run anywhere else. Make its address first, build it for that, and deploy it there:

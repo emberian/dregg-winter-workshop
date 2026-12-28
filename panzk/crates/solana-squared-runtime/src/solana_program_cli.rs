@@ -8,20 +8,21 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::deployed;
+use panzk_zkvm::solana_squared::{Account, deployed};
 use panzk_zkvm::solana_squared::evidence::{Instruction, message, message_accounts};
-use panzk_zkvm::solana_squared::step::claims::Claim;
-use panzk_zkvm::solana_squared::step::{Moves, Root, tx_of};
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
+use panzk_zkvm::solana_squared::step::{Moves, Root, narrow, program_witness::check_program, settle::Opening, tx_of};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 
 use crate::book::deployments::{ReservedAddress, quote};
 use crate::book::{PLAIN, address_of, unhex};
-use crate::bounty::{At, Desk};
+use crate::bounty::{At, Desk, text};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, load_ed25519_signing_key, write_secret_0600};
 use crate::front::{DEPLOY, DEPLOYED};
 use crate::holder::Holder;
+use crate::l1::{L1Adapter as _, SolanaRpcL1Client};
 use crate::wire::MempoolAction;
 
 #[derive(Debug, Subcommand)]
@@ -31,6 +32,13 @@ pub enum Operation {
         file: PathBuf,
         #[arg(long, default_value_t = 0)]
         number: u64,
+    },
+    /// Check that the local file loads as the program deployed at this address under the settled vault root.
+    Verify {
+        #[command(flatten)]
+        at: At,
+        program: String,
+        file: PathBuf,
     },
     /// Make an address for a program that has its address compiled in (`declare_id!`). Build it for the address that this prints, and deploy it with `--at`.
     Reserve {
@@ -141,12 +149,43 @@ fn priced(file: &Path, number: u64, at: Option<Root>) -> Result<(Vec<u8>, crate:
     Ok((elf, q))
 }
 
+/// Read only the account and its opening from the light client. The root comes from the vault
+/// and the program from the caller's file, even when the node also supplies a name or an ELF.
+fn verified_name(program: &[u8; 32], file: &[u8], view: &Value, state: &[u8]) -> Result<Root, String> {
+    let state = state.try_into().map_err(|_| "invalid vault state length")?;
+    let root = narrow(state).ok_or("invalid step ledger root")?;
+    let bytes = unhex("account", text(view, "account_hex")?)?;
+    let mut rest = bytes.as_slice();
+    let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("invalid program account")?;
+    let opening = Opening::from_bytes(&unhex("opening", text(view, "opening_hex")?)?).ok_or("invalid program opening")?;
+    Ok(check_program(&key_of(program), file, &account, &opening, &root)?.name)
+}
+
 impl Operation {
     pub fn run(self) -> Result<(), String> {
         match self {
             Operation::Check { file, number } => {
                 let (_, q) = priced(&file, number, None)?;
                 say(&serde_json::to_value(q).map_err(|e| e.to_string())?);
+                Ok(())
+            }
+            Operation::Verify { at, program, file } => {
+                let key = address(&program)?;
+                let elf = read(&file)?;
+                let manifest = NetworkManifest::load(&at.network)?;
+                let l1 = SolanaRpcL1Client::from_manifest(&manifest, None, None)?;
+                let desk = Desk::from_manifest(&manifest, at.node.as_deref())?;
+                let view = desk.ask(&format!("/light/account/{}", hex::encode(key)), None)?;
+                if view.is_null() {
+                    return Err("the node supplied no account at this address".into());
+                }
+                let vault = l1.observe_vault()?;
+                let name = verified_name(&key, &elf, &view, &vault.state)?;
+                say(&json!({
+                    "address": shown(&key), "name_hex": hex::encode(address_of(&name)),
+                    "vault": shown(&manifest.vault_address()?), "settled_batches": vault.seq.to_string(),
+                    "ledger_root_hex": hex::encode(&vault.state),
+                }));
                 Ok(())
             }
             Operation::Reserve { at, secret } => {
@@ -250,6 +289,35 @@ impl Call {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_uses_the_local_program_and_the_vault_root() {
+        use panzk_zkvm::solana_squared::step::{Ledger, account};
+
+        let file = include_bytes!("../../../../solana-lift/programs/spl_token.so");
+        let name = deployed::check(file).unwrap().name;
+        // A reserved address need not be derived from this program's name.
+        let address = [0x55; 32];
+        let key = key_of(&address);
+        let record = account(&deployed::vk(), &name);
+        let ledger = Ledger::genesis(vec![(key, record.clone())], &[]).unwrap();
+        let mut view = json!({
+            "account_hex": hex::encode(record.to_bytes()), "opening_hex": hex::encode(ledger.open(&key).to_bytes()),
+            "name_hex": "unrelated", "elf_hex": "00",
+        });
+        let root = ledger.commitment();
+        assert_eq!(verified_name(&address, file, &view, &root), Ok(name));
+        assert!(verified_name(&address, b"no ELF", &view, &root).is_err());
+        assert!(verified_name(&[0x56; 32], file, &view, &root).is_err());
+        assert!(verified_name(&address, file, &view, &root[..32]).is_err());
+        for byte in [0, 49] {
+            let mut other = root;
+            other[byte] ^= 1;
+            assert!(verified_name(&address, file, &view, &other).is_err());
+        }
+        view["account_hex"] = json!(format!("{}00", hex::encode(record.to_bytes())));
+        assert!(verified_name(&address, file, &view, &root).is_err());
+    }
 
     #[test]
     fn accounts_are_read_as_they_are_written() {
