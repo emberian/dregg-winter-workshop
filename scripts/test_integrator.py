@@ -688,11 +688,27 @@ class Shares(unittest.TestCase):
             n[at] += 1
         self.assertTrue(all(n.values()), n)
 
+    def test_project_deadline_does_not_prevent_a_second_project(self):
+        limits = []
+        def step(who, name, cmd, lg, mem, limit, cwd, *args, **kwargs):
+            if name == "emit":
+                raise StopIteration
+            limits.append((name, limit))
+            return (124 if name == "build-first" else 0, 1, 0, False)
+        with tempfile.TemporaryDirectory() as d, patch.multiple(I, LEAN=Path(d), ROOT=Path(d), LOOP=Path(d)), \
+                patch.object(I, "tree_gb", return_value=0), patch.object(I, "uniting", return_value=None), \
+                patch.object(I, "gate_lean_exes", return_value=[("first", "a"), ("second", "b")]), \
+                patch.object(I, "doing"), patch.object(I, "art_jobs", return_value=[]), patch.object(I, "step", step):
+            with self.assertRaises(StopIteration):
+                I.emit("commit")
+        self.assertEqual(limits, [("build-first", 2700), ("build-second", 2700)])
+
     def test_a_feature_set_does_not_wait_for_the_files_of_red_jobs(self):
-        jobs = [{"name": "red", "outputs": "r"}, {"name": "good", "outputs": "g"}]
+        red = [f"red{i}" for i in range(I.FEW + 1)]
+        jobs = [{"name": n, "outputs": n} for n in red] + [{"name": "good", "outputs": "g"}]
         for have, want in (({"g"}, "E"), (set(), None)):
             with tempfile.TemporaryDirectory() as d, patch.object(I, "ARTS", Path(d)), patch.object(I, "parse_jobs", return_value=jobs), \
-                    patch.object(I.registries, "at", return_value=""), patch.object(I, "ensure"), patch.dict(I.S, {"emitted": {"commit": "E", "failed": ["red"]}, "emit": {}}):
+                    patch.object(I.registries, "at", return_value=""), patch.object(I, "ensure"), patch.dict(I.S, {"emitted": {"commit": "E", "failed": red}, "emit": {}}):
                 for f in have:
                     (Path(d) / f).touch()
                 self.assertEqual(I.whole("P"), want)

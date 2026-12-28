@@ -661,7 +661,7 @@ LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-was
               "hfhss/wire-wasm", "dragons/studio-wasm"}
 
 
-FEW = 10                     # failed emission jobs with which a commit is still judged. More mean that a crate did not compile, and what is built on that says nothing
+FEW = 10                     # only for verifying a pool base. Independent integrator gates can still run.
 
 
 def emission_record(raw):
@@ -791,7 +791,7 @@ def emit(commit):
         doing("lean", f"{label} at {commit[:9]}")
         lg = d / f"{label}.log"
         command = "lake build -q --log-level=error " + " ".join(targets)
-        rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 3 * 3600, src / proj, env, "integ-lean", weight=400)
+        rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 45 * 60, src / proj, env, "integ-lean", weight=400)
         secs += s
         for target in targets:
             path = lean_exe_path(proj, target)
@@ -2294,12 +2294,12 @@ def whole(pick):
     """The newest commit with all of its declared artifacts in the store: `pick`, or the one they are of, or none."""
     if not lacks(pick):
         return pick
-    # Without the files of a few red jobs, as the batches: the live custody test, of a feature set, had no run for hours for two red recorders (2026-12-27).
+    # Allow missing files only for the named failed jobs: the live custody test, of a feature set, had no run for hours for two red recorders (2026-12-27).
     e = S["emitted"]
     red = {*S["emit"], *e.get("failed", ())} if e else set()
     if e:
         ensure(e["commit"])                      # hbox's mirror is shallow
-    return e["commit"] if e and len(red) < FEW and not lacks(e["commit"], red) else None
+    return e["commit"] if e and not lacks(e["commit"], red) else None
 
 
 AIM = [None]                 # the commit that the light part would judge now
@@ -2405,8 +2405,8 @@ def batch_loop():
                 diff = changed(e["commit"], pick)
                 if needs_emission(diff) or lacks(pick):
                     red = {*S["emit"], *e.get("failed", ())}          # a machine that does not emit knows them from the marker alone
-                    # A few failed jobs keep only their own readers from an answer: one red recorder had held back every heavy gate for an hour (2026-12-27).
-                    if len(red) < FEW and e["commit"] != last and not lacks(e["commit"], red):
+                    # Failed jobs keep only their own readers from an answer: one red recorder had held back every heavy gate for an hour (2026-12-27).
+                    if e["commit"] != last and not lacks(e["commit"], red):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
                         doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(red)} jobs failed in the last one)")
