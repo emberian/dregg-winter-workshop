@@ -67,6 +67,8 @@ To send someone a link, check the destination and choose **Invite someone to wri
 
 The name receipt saved under **Network → Receipts** discloses the lookup to anyone who receives a copy. Check the submission batch and the agent’s inbox or episodes separately for delivery. If the reply is lost, inspect wallet activity before sending again.
 
+To come back for a payment, choose **Check** beside the saved name receipt. Once its batch has settled, choose **Open the original agent to check for payments**. This opens the address at the time of the lookup, even if the name now leads somewhere else. Under **Payments to collect**, choose **Find my payments**, review the amount and collect before the listed deadline. Opening a receipt alone sends nothing.
+
 ## Create and fund a threshold rebalancer
 
 The first letter supplies both the observation and the amount to request. **Anyone can supply that observation.** The installed program can pay the sender when the number is at least 150,000,000 and the spending rules allow it. It does not fetch a price. Use test funds on a local network. Funding is permanent.
@@ -86,3 +88,5 @@ DEMO_PATIENCE_MS=600000 node ../../scripts/browser-network.mjs --no-maker \
 4. The requester collects 100,000 lamports. With the local faucet’s 0.02 SOL starting balances the creator should have 18,005,000 lamports, the requester 20,095,000 and the agent 1,900,000.
 
 The walk checks each balance change against the submitted action, a certified account opening and the header in the finalized vault. A queued request alone cannot satisfy it.
+
+To exercise a public invitation, run the same command with `--named-rebalancer` in place of `--rebalancer`. The creator also pays 0.001 SOL for a name and publishes the rebalancer at that name. The second browser opens the invitation, supplies its own observation and request, then returns through the saved receipt to collect. After collection the creator has 17,005,000 lamports. The other balances are unchanged from the address-only walk.

@@ -67,7 +67,7 @@ async function opening(subject, prior) {
   });
   assert.equal(account.key_hex, address);
   const blob = unhex(account.package_hex), anchor = net.anchor;
-  const { digest } = core.call({ verifyLight: { anchor } }, blob);
+  const header = core.call({ verifyLight: { anchor } }, blob), { digest } = header;
   const shown = core.call({ verifyAccount: { anchor, account: { address, opening: account.escape.self, held: null } } }, blob);
   assert.equal(shown.seq, account.seq);
   assert.equal(shown.lamports, account.lamports);
@@ -85,6 +85,15 @@ async function opening(subject, prior) {
     assert.ok(agent.agent_hex.startsWith(draft.mind_hex), "different rules");
     assert.equal(agent.held, shown.lamports);
     assert.equal(commitment(agent, subject.pin) + "00".repeat(18), shown.commitment, "agent fields do not open under the certified header");
+    if (subject.pin) {
+      const { matchAgentOpening } = await import("../src/lib/verified_agent.ts");
+      const checked = matchAgentOpening({ account, agent }, header, shown, {
+        vault: net.vault, shape: net.agentShape, beacon: net.agentBeacon, addressHex: address,
+        installed: { pin: subject.pin, shape: net.agentBrainShape }, expectedMindHex: agent.mind.digest,
+        minimumSeq: Number(prior?.seq ?? 0),
+      }, [header]);
+      assert.equal(checked.digest, digest);
+    }
     if (prior) assert.notEqual(shown.commitment, prior.commitment);
     else checkHome(address, shown, BigInt(draft.number));
   }
@@ -347,9 +356,9 @@ async function relaySplit() {
 }
 
 try {
-  if (process.argv[2] === "--rebalancer") {
+  if (process.argv[2] === "--rebalancer" || process.argv[2] === "--named-rebalancer") {
     const { rebalancerWalk } = await import("./rebalancer-walk.mjs");
-    await rebalancerWalk({ site, net, ask, visitor, submit, agents, policies, opening, prove, onAgent, move, fund, until, log, T });
+    await rebalancerWalk({ site, node, execution, named: process.argv[2] === "--named-rebalancer", net, ask, visitor, submit, agents, policies, opening, prove, onAgent, move, fund, until, log, T });
   } else {
     assert.equal(process.argv.length, 2, "unknown relay walk");
     await relaySplit();
