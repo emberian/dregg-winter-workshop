@@ -3,6 +3,7 @@
 // page does not show what came of it, or where it says something on the console. What the page says is held against what the node and Solana's RPC say to this script.
 //   against a network that runs:   DEMO_SITE=http://127.0.0.1:4392 DEMO_NODE=http://127.0.0.1:18902 node --test scripts/demo-journeys.test.mjs
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
+//   two issuers on an isolated proof localnet: DEMO_ONLY=portfolio with the two binary paths above. See portfolio-walk.mjs.
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
 // The row "tree" gives its receipt to the program at CHECK_NAME_RECEIPT (`cargo build -p oblivious-naming --bin check-name-receipt`), if it is set.
@@ -35,6 +36,7 @@ if (shots) mkdirSync(shots, { recursive: true });
 const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
 // The same for forced: the queue of a vault beside a verifier takes sealed entries.
 const forced = only?.length === 1 && only[0] === "forced" && !env.DEMO_NODE && !env.DEMO_SITE, custody = !!spl || forced;
+const portfolio = only?.includes("portfolio");
 const batch = { timeout: T };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
@@ -49,6 +51,10 @@ const lamportsOnSolana = async address => (await (await fetch(net.rpc, { method:
 
 const free = port => new Promise(done => { const s = tcp(); s.once("error", () => done(false)); s.listen(port, "127.0.0.1", () => s.close(() => done(true))); });
 before(async () => {
+  if (portfolio) {
+    assert.deepEqual(only, ["portfolio"]);
+    assert.ok(!SITE && !NODE, "the portfolio journey creates its own local proof network");
+  }
   if (SITE) NODE ??= SITE + "/node";
   let proxy;
   if (!NODE) {
@@ -62,9 +68,17 @@ before(async () => {
     let faucet;
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
+    // No seed orders, reporter process or background market maker. Only
+    // this walk advances the enrolled feed to the two distinct deadlines.
     const mode = custody ? [...(spl ? ["--bridge-mint", spl.address + ":6"] : []), "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
-    if (feeds) mode.push("--bearer-feeds", resolve(feeds), "--no-agent", "--relays", "0", "--max-seqs", "64");
-    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", ...(forced ? [] : ["--demo"]), ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
+    let feedFile = feeds;
+    if (portfolio) {
+      const { feed } = await import("./portfolio-walk.mjs");
+      feedFile = join(dir, "portfolio-feed.json");
+      writeFileSync(feedFile, JSON.stringify([feed]));
+    }
+    if (feedFile) mode.push("--bearer-feeds", resolve(feedFile), "--no-agent", "--relays", "0", "--max-seqs", "64");
+    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", ...(forced || portfolio ? [] : ["--demo"]), ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
     // Keep the public opening grant separate from the credential issuer's daily claim when present.
@@ -835,6 +849,17 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
   await until("the account has the rest", async () => await here.innerText() === sol(initial + 199_995_000n));
   await v.end();
 });
+
+row("portfolio: fund two issuers and collect independently after restoring both wallets", async (t, visitor) => {
+  assert.equal(portfolio, true);
+  for (const url of [SITE, NODE, net.rpc]) {
+    assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname), "portfolio requires loopback");
+  }
+  proofNetwork(net, await ask("/manifest"), await ask("/status"));
+  const { walkPortfolio } = await import("./portfolio-walk.mjs");
+  await walkPortfolio({ t, visitor, ask, until, net, sol, site: SITE, node: NODE,
+    settle: async () => waitForSettlement(NODE, (await ask("/state")).batches, T) });
+}, { skip: !portfolio });
 
 // This row consumes the first slot of an empty book and makes real withdrawals on localnet.
 // Run it alone with DEMO_ONLY=shared_book. The general walk can visit an already active network.
