@@ -65,7 +65,7 @@ private theorem masked {x m : Word} (h : x &&& ~~~m = 0#64) : x = x &&& m := by
   rw [BitVec.getLsbD_and]
   cases hx : x.getLsbD i <;> cases hm : m.getLsbD i <;> simp_all
 
-private theorem InputPadding.old (pad : InputPadding mem p) {a : Word}
+theorem InputPadding.old (pad : InputPadding mem p) {a : Word}
     (ha : a.toNat < (keyCount mem (inputMsg mem p)).toNat)
     {j : Nat} (hj : j < accountWords mem (cellsAtKey mem p a)) :
     (mem (cellsAtKey mem p a + BitVec.ofNat 64 j)).1 =
@@ -84,6 +84,30 @@ private theorem InputPadding.old (pad : InputPadding mem p) {a : Word}
     · rename_i nlt
       rw [ite_eq_right nlt]
       exact ok
+
+/-- A record's logical cell has this old word even when the machine never
+touched it. The last physical word (rent) lies beyond the logical span. -/
+theorem InputPadding.cell {i : Word} (pad : InputPadding mem p) (sizes : InputSizes mem p)
+    (layout : RecordLayout mem p base end_) (hi : i.toNat < (places mem p).toNat)
+    (fresh : firstAtKey mem p (placeKey mem p i) = i)
+    (j : Nat) (hj : j < accountWords mem (cellsAtKey mem p (placeKey mem p i))) :
+    LegacyWord mem p dataAt len key (recordStart mem p i.toNat + j)
+      (accountCell mem p (placeKey mem p i, j)).1 := by
+  have row := (layout.rows i.toNat hi).1
+  rw [BitVec.ofNat_toNat, BitVec.setWidth_eq] at row
+  have ok := sizes _ row.index
+  have upper := (cellSpan_value ok.1 ok.2).2.2.2
+  have lt : j+1 < recordWords mem p i := by
+    simp only [recordWords, fresh, Nat.lt_irrefl, ↓reduceIte]
+    omega
+  have word := LegacyWord.record (mem := mem) (p := p) (dataAt := dataAt)
+    (len := len) (key := key) i.toNat j hi (by
+      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+      exact Nat.lt_of_succ_lt lt)
+  simp only [BitVec.ofNat_toNat, BitVec.setWidth_eq, legacyRecordWord, fresh,
+    Nat.lt_irrefl, Nat.ne_of_lt lt, ↓reduceIte] at word
+  rw [accountCell, pad.old row.index hj]
+  exact word
 
 private theorem offset_nat {s : Segment} {t : Touched} (h : s.start.toNat ≤ (wordPosition t).toNat) :
     (wordPosition t).toNat = s.start.toNat + (s.offset t).toNat := by
@@ -250,6 +274,6 @@ theorem InputCoverage.before {machine ret n dict : Word} {sponge : SpongeRel}
   · rename_i other
     simpa [Segment.old, Segment.inside, Segment.here, other] using v.checked.before
 
-#assert_std_axioms TailChecked.word Visit.legacy InputCoverage.before
+#assert_std_axioms InputPadding.old InputPadding.cell TailChecked.word Visit.legacy InputCoverage.before
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
