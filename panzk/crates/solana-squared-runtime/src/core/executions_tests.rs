@@ -66,17 +66,63 @@ fn post(b: &Bus, m: &[u8]) {
     b.l1.enqueue(Kind::Public, payer, 0, None, m, None).unwrap();
 }
 
+/// Another sender using the same key posts the same message after we
+/// read the head. Once our send is confirmed the client gets no more
+/// reads, as its record may have been consumed already.
 #[test]
 fn each_post_returns_its_own_queue_position() {
+    use crate::l1::{L1Account, L1Rpc, Unlanded, VaultClient};
+    use solana_address::Address as Pubkey;
+    use solana_hash::Hash;
+    use solana_transaction::versioned::VersionedTransaction;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+    struct Race<'a> {
+        other: &'a InMemoryLiteSvmL1,
+        payer: [u8; 32],
+        message: &'a [u8],
+        attempts: AtomicUsize,
+    }
+
+    impl L1Rpc for Race<'_> {
+        fn accounts(&self, keys: &[Pubkey]) -> Result<Vec<Option<L1Account>>, String> {
+            assert!(self.attempts.load(SeqCst) < 2, "record scan after confirmation");
+            self.other.rpc.accounts(keys)
+        }
+        fn heads(&self, keys: &[Pubkey], len: usize) -> Result<Vec<Option<L1Account>>, String> {
+            assert!(self.attempts.load(SeqCst) < 2, "head read after confirmation");
+            self.other.rpc.heads(keys, len)
+        }
+        fn owned(&self, program: &Pubkey, len: usize) -> Result<Vec<(Pubkey, L1Account)>, String> {
+            self.other.rpc.owned(program, len)
+        }
+        fn rent_exempt_minimum(&self, len: usize) -> Result<u64, String> {
+            self.other.rpc.rent_exempt_minimum(len)
+        }
+        fn latest_blockhash(&self) -> Result<Hash, String> {
+            self.other.rpc.latest_blockhash()
+        }
+        fn submit(&self, tx: &VersionedTransaction) -> Result<u64, Unlanded> {
+            if self.attempts.fetch_add(1, SeqCst) == 0 {
+                self.other.enqueue(Kind::Public, self.payer, 5_000, None, self.message, None).unwrap();
+            }
+            self.other.rpc.submit(tx)
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let b = counting(dir.path());
     let me = payer(&b.made);
     let msg = count(&b, 12, 1);
-    // Two deposits precede the calls. Only their accompanying credit differs.
+    let rpc = Arc::new(Race { other: &b.l1, payer: me, message: &msg, attempts: AtomicUsize::new(0) });
+    let signer = crate::config::load_solana_keypair(b.made.keys_dir.join("payer.key")).unwrap();
+    let client = VaultClient::new(rpc.clone(), &b.made.manifest, Some(Arc::new(signer)), None).unwrap();
+    let entry = crate::message_cli::enqueue(&client, &me, 7_000, &msg).unwrap();
+    assert_eq!(rpc.attempts.load(SeqCst), 2);
+    assert_eq!(entry, 3);
+    // Read through the independent observer. Two setup deposits preceded the calls.
     for (seq, credit) in [(2, 5_000), (3, 7_000)] {
-        let entry = crate::message_cli::enqueue(&b.l1, &me, credit, &msg).unwrap();
-        assert_eq!(entry, seq);
-        let r = b.l1.inbox_record(entry).unwrap();
+        let r = b.l1.inbox_record(seq).unwrap();
         assert_eq!((r.kind, r.recipient, r.refund, r.amount), (Kind::Public, me, me, credit));
         assert_eq!(r.payload, msg);
     }
