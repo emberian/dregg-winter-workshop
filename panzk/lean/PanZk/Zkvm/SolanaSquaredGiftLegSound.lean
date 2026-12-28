@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredGiftLeg
-import PanZk.Zkvm.SolanaSquaredDirectoryFrameSound
+import PanZk.Zkvm.SolanaSquaredDirectoryHeader
 
 /-!
 # What an accepted leg of the gift board says
@@ -21,7 +21,7 @@ open PanZk.Zkvm.SemBookWP PanZk.Zkvm.SemVmState
 open PanZk.Zkvm.SolanaSquared.Book PanZk.Zkvm.SolanaSquared.Fold
 open PanZk.Zkvm.SolanaSquared.Closing (meets_of_bwp regionC_id)
 open PanZk.Zkvm.SolanaSquared.DirectoryFrame
-  (Wire Frame commitM commitM_bwp limbM limbM_bwp siblings requireChildM requireChildM_bwp Answers ExtendsPath receiver_proof)
+  (Wire Frame header_bwp headerBlock_eq headerBlock commitM commitM_bwp limbM limbM_bwp siblings requireChildM requireChildM_bwp Answers ExtendsPath receiver_proof)
 open PanZk.Zkvm.SolanaSquared.DirectoryIndex (Node)
 open PanZk.Zkvm.SolanaSquared.DirectoryEditChild
   (ts12Hash32M ts12Hash32M_bwp ts12Perm32 framedSegs framedBytes strBytes leBytesN dgBytes hashRegisterM hashRegisterM_bwp hashRegister
@@ -91,6 +91,40 @@ structure Place where
   nonce : Word
   slot : Word
 
+/-- Original inputs shared by all four entries, read before the act. -/
+def accountAt (mem : Heap) (cfg : Dg) : Account :=
+  let b := headerBlock mem 0#64
+  ⟨b 8, b 9, b 10, cfg, [b 12, b 13, b 14, b 15, b 16],
+    (mem 34#64).1, (mem 34#64).2, b 18, b 19⟩
+
+def placeAt (mem : Heap) : Place :=
+  let b := headerBlock mem 0#64
+  ⟨b 0, b 1, b 11, (mem 4#64).1, (mem 4#64).2⟩
+
+def termsAt (mem : Heap) : Terms :=
+  let b := headerBlock mem 0#64
+  ⟨b 20, b 21, b 22, b 23, b 24, b 25, b 26, (mem 54#64).1, (mem 54#64).2⟩
+
+def payeeAt (mem : Heap) : Payee :=
+  let b := headerBlock mem 0#64
+  ⟨b 28, b 29, b 30⟩
+
+def actAt (mem : Heap) : Kind → Act
+  | .lock => .lock (termsAt mem)
+  | .approve => .approve (termsAt mem) (payeeAt mem)
+  | .graduate => .graduate (termsAt mem) (payeeAt mem)
+  | .refund => .refund (termsAt mem)
+
+/-- A lock checks the refund note in advance. Approval checks the note
+which graduation will pay. The two payments check their respective notes again. -/
+def targetAt (mem : Heap) : Kind → Dg
+  | .lock | .refund => (termsAt mem).back
+  | .approve | .graduate => (payeeAt mem).note
+
+def noteAt (P : Permutation) (mem : Heap) : Dg :=
+  noteOf P (termsAt mem).value (headerBlock mem 0#64 54)
+    (mem 110#64).1 (mem 110#64).2 (mem 111#64).1
+
 /-- What the child of an approval was asked, on a claim of the web account behind `t.policy`. -/
 structure Claim where
   identity : Dg
@@ -102,6 +136,15 @@ structure Claim where
   record : Dg
   blob : Dg
   lease : Word
+
+private def nodeAt (mem : Heap) (i : Nat) : D50 :=
+  let w := PanZk.Zkvm.MlDsaBook.wd mem 0#64
+  ⟨w (4*i), w (4*i+1), w (4*i+2), w (4*i+3), w (4*i+4), w (4*i+5), w (4*i+6)⟩
+
+/-- The registration in blocks 32 through 43 of this approval. -/
+def claimAt (mem : Heap) : Claim :=
+  let b := headerBlock mem 0#64
+  ⟨b 32, b 33, nodeAt mem 34, nodeAt mem 36, nodeAt mem 38, b 40, b 41, b 42, (mem 86#64).1⟩
 
 /-- The registration that the web account's challenge is of. Its fee nullifier is the approved leaf. -/
 def Claim.statement (c : Claim) (H : Comp) (P : Permutation) (t : Terms) (p : Payee) : D50 :=
@@ -133,6 +176,10 @@ structure Authority where
   policy : Dg × Dg × Dg × Dg × Dg
   web : Dg
 
+def authorityAt (mem : Heap) : Authority :=
+  let b := headerBlock mem 0#64
+  ⟨b 44, b 45, b 46, b 47, (b 48, b 49, b 50, b 51, b 52), b 53⟩
+
 def Authority.webBlocks (u : Authority) : List Dg := [u.policy.1, u.policy.2.1, u.policy.2.2.1, u.policy.2.2.2.1, u.policy.2.2.2.2, u.web]
 def Authority.directoryBlocks (u : Authority) (H : Comp) (toprf home : D50) : List Dg :=
   [commitD50 H toprf, commitD50 H home, u.treasury, u.lease, u.roster, chain H u.webBlocks]
@@ -154,7 +201,8 @@ theorem Authority.pins (nb : ¬ Book.Broken H Q) {u v : Authority} {t h t' h' : 
   simp only [Authority.webBlocks, List.cons.injEq, and_true] at w
   exact ⟨w.2.2.2.2.2, e.1, e.2.1⟩
 
-/-- The transaction pays the gift's value into one note, `note`, which is of that value: a payment into notes has this salt. -/
+/-- The gift leg checks a note of the exact value and binds its salt and
+the two keys. A credit on the notes account needs a separate check. -/
 def Pays (H : Comp) (Q : Asked) (P : Permutation) (at_ : Place) (t : Terms) (note : Dg) : Prop :=
   IsOf P note t.value ∧ at_.tx = twoLegs H (shieldSalt P note at_.nonce) at_.key t.notes ∧ TwoLegsIn H Q (shieldSalt P note at_.nonce) at_.key t.notes
 
@@ -162,10 +210,12 @@ def Pays (H : Comp) (Q : Asked) (P : Permutation) (at_ : Place) (t : Terms) (not
 def Shows (H : Comp) (Q : Asked) (P : Permutation) (C : SRec → Prop) (mem : Heap) (at_ : Place) (auth config : Dg) : Act → Prop
   | .lock t => at_.slot.toNat < t.expires.toNat ∧ IsOf P t.back t.value ∧ ∃ payer, at_.tx = twoLegs H (Stage.open_.leaf H t) payer at_.key ∧
       TwoLegsIn H Q (Stage.open_.leaf H t) payer at_.key
-  | .approve t p => at_.slot.toNat < t.expires.toNat ∧ IsOf P p.note t.value ∧ ∃ (c : Claim) (u : Authority) (base : Word),
+  | .approve t p => at_.slot.toNat < t.expires.toNat ∧ IsOf P p.note t.value ∧
+      let c := claimAt mem
+      let u := authorityAt mem
       (t.policy = H c.identity c.salt ∧ Q c.identity c.salt) ∧
       auth = chain H (u.blocks H c.toprf c.home) ∧ u.AskedIn H Q c.toprf c.home ∧ c.AskedIn H Q P t p ∧
-      Answers C mem base u.web config Dg.zero (c.fact H P t p)
+      Answers C mem (mem 5#64).1 u.web config Dg.zero (c.fact H P t p)
   | .graduate t p => ((∃ seed, t.lock = H seed t.id ∧ Q seed t.id) ∨ t.expires.toNat ≤ at_.slot.toNat) ∧ Pays H Q P at_ t p.note
   | .refund t => t.expires.toNat ≤ at_.slot.toNat ∧ Pays H Q P at_ t t.back
 
@@ -242,19 +292,71 @@ theorem chain0_bwp (hs : IsComp H Q sponge) (hx : x.Ok V n) (l : List DW) (hl : 
     rw [hx.zv] at h
     exact ⟨le, lt, h⟩
 
-theorem layM_bwp : SemBWP mem sponge C V g true n es layM (fun o m _ => n ≤ m ∧ o.Ok V m) := by
+def Laid.Read (x : Laid) (mem : Heap) (V : Nat → Word) : Prop :=
+  ∀ j < 4 * blocksRead, V (x.w j).id = PanZk.Zkvm.MlDsaBook.wd mem 0#64 j
+
+theorem Laid.Read.block (read : x.Read mem V) (i : Nat) (hi : i < blocksRead) :
+    (x.b i).v V = headerBlock mem 0#64 i :=
+  headerBlock_eq (w := x.w) read i (by omega)
+
+private theorem Laid.Read.node (read : x.Read mem V) (i : Nat) (hi : i + 1 < blocksRead) :
+    (x.node i).val V = nodeAt mem i := by
+  unfold DirectoryIndex.Node.val Laid.node Laid.b nodeAt
+  dsimp only
+  rw [read _ (by omega), read _ (by omega), read _ (by omega), read _ (by omega),
+      read _ (by omega), read _ (by omega), read _ (by omega)]
+
+theorem Laid.Read.account (read : x.Read mem V) (cfg : Dg) :
+    x.account V cfg = accountAt mem cfg := by
+  unfold Laid.account Laid.held
+  rw [read.block 8 (by decide), read.block 9 (by decide), read.block 10 (by decide),
+    read.block 12 (by decide), read.block 13 (by decide), read.block 14 (by decide),
+    read.block 15 (by decide), read.block 16 (by decide), read 68 (by decide), read 69 (by decide),
+    read.block 18 (by decide), read.block 19 (by decide)]
+  rfl
+
+theorem Laid.Read.terms (read : x.Read mem V) : x.terms V = termsAt mem := by
+  unfold Laid.terms Laid.value Laid.expires
+  rw [read.block 20 (by decide), read.block 21 (by decide), read.block 22 (by decide),
+    read.block 23 (by decide), read.block 24 (by decide), read.block 25 (by decide),
+    read.block 26 (by decide), read 108 (by decide), read 109 (by decide)]
+  rfl
+
+theorem Laid.Read.payee (read : x.Read mem V) : x.payee V = payeeAt mem := by
+  unfold Laid.payee
+  rw [read.block 28 (by decide), read.block 29 (by decide), read.block 30 (by decide)]
+  rfl
+
+theorem Laid.Read.place (read : x.Read mem V) : x.place V = placeAt mem := by
+  unfold Laid.place Laid.slot
+  rw [read.block 0 (by decide), read.block 1 (by decide), read.block 11 (by decide),
+    read 8 (by decide), read 9 (by decide)]
+  rfl
+
+/-- Construct the actual layout returned by `layM`. Even the default
+wire must be in scope. All in-range header words read from address zero. -/
+private theorem laid_of_header {zero : Wire} {ws : List Wire}
+    (hz : zero.id < n) (z : V zero.id = 0#64) (hw : ∀ w ∈ ws, w.id < n)
+    (reads : ∀ j < 2 * (2 * blocksRead),
+      V (ws.toArray[j]?.getD zero).id = PanZk.Zkvm.MlDsaBook.wd mem (V zero.id) j) :
+    let x : Laid := ⟨zero, fun i => ws.toArray[i]?.getD zero⟩
+    x.Ok V n ∧ x.Read mem V := by
+  rw [z] at reads
+  refine ⟨⟨hz, fun i => ?_, z⟩, reads⟩
+  have e : ws.toArray[i]? = ws[i]? := by simp
+  show (ws.toArray[i]?.getD zero).id < n
+  rw [e]
+  cases h : ws[i]? with
+  | none => exact hz
+  | some u => exact hw u (List.mem_of_getElem? h)
+
+theorem layM_bwp : SemBWP mem sponge C V g true n es layM (fun o m _ => n ≤ m ∧ o.Ok V m ∧ o.Read mem V) := by
   unfold layM
   refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
   intro zero n₁ _ _ ⟨l₁, hz, _, z⟩
-  refine (cellsM_bwp (2 * blocksRead) hz).step ?_
-  intro ws n₂ _ _ ⟨l₂, _, hw⟩
-  refine .pure fun _ _ _ => ⟨by omega, Nat.lt_of_lt_of_le hz l₂, fun i => ?_, z⟩
-  have e : ws.toArray[i]? = ws[i]? := by simp
-  show (ws.toArray[i]?.getD zero).id < n₂
-  rw [e]
-  cases h : ws[i]? with
-  | none => exact Nat.lt_of_lt_of_le hz l₂
-  | some u => exact hw u (List.mem_of_getElem? h)
+  refine (header_bwp (2 * blocksRead) zero hz).step ?_
+  intro ws n₂ _ _ ⟨l₂, hw, reads⟩
+  exact .pure fun _ _ _ => ⟨by omega, laid_of_header (Nat.lt_of_lt_of_le hz l₂) z hw reads⟩
 
 theorem accountM_bwp (hs : IsComp H Q sponge) (hx : x.Ok V n) {config root : DW} {held : Wire}
     (hc : config.Lt n) (hr : root.Lt n) (hh : held.id < n) :
@@ -419,14 +521,20 @@ theorem noteM_bwp {P : Permutation} (hp : Book.IsPerm P sponge) {value s0 s1 s2 
   exact Dg.ext ((getD_wire z 0).trans (by rw [eo]; rfl)) ((getD_wire z 1).trans (by rw [eo]; rfl)) ((getD_wire z 2).trans (by rw [eo]; rfl))
     ((getD_wire z 3).trans (by rw [eo]; rfl))
 
-theorem ofValueM_bwp {P : Permutation} (hp : Book.IsPerm P sponge) (hx : x.Ok V n) {note : DW} (hn : note.Lt n) :
-    SemBWP mem sponge C V g true n es (ofValueM x note) (fun _ m _ => n ≤ m ∧ IsOf P (note.v V) (V x.value.id)) := by
+theorem ofValueM_bwp {P : Permutation} (hp : Book.IsPerm P sponge) (hx : x.Ok V n) (read : x.Read mem V) {note : DW} (hn : note.Lt n) :
+    SemBWP mem sponge C V g true n es (ofValueM x note) (fun _ m _ => n ≤ m ∧ IsOf P (note.v V) (V x.value.id) ∧
+      note.v V = noteAt P mem) := by
   unfold ofValueM
   refine (noteM_bwp hp (hx.w 108) (hx.b 54) (hx.w 220) (hx.w 221) (hx.w 222) hx.zero hx.is0).step ?_
   intro o n₁ _ _ ⟨l₁, ho, eo⟩
   refine (sameD_bwp ho (hn.mono l₁)).weaken ?_
   intro _ m _ _ ⟨l₂, s⟩
-  exact ⟨by omega, _, _, _, _, (s rfl).symm.trans eo⟩
+  have eq := (s rfl).symm.trans eo
+  refine ⟨by omega, ⟨_, _, _, _, eq⟩, ?_⟩
+  unfold Laid.value at eq
+  rw [read 108 (by decide), read.block 54 (by decide), read 220 (by decide),
+    read 221 (by decide), read 222 (by decide)] at eq
+  exact eq
 
 theorem termsM_bwp (hs : IsComp H Q sponge) (hx : x.Ok V n) :
     SemBWP mem sponge C V g true n es (termsM x) (fun o m _ => n ≤ m ∧ o.Lt m ∧
@@ -530,11 +638,14 @@ variable {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word
 
 /-- What an act's program returns. -/
 def Ends (H : Comp) (Q : Asked) (P : Permutation) (C : SRec → Prop) (mem : Heap) (k : Kind) (pre config : Dg) (ret : Word) : Prop :=
-  ∃ a at_ act auth root held, Run H Q P C mem k pre config ret a at_ act auth root held
+  targetAt mem k = noteAt P mem ∧ ∃ root held,
+    Run H Q P C mem k pre config ret (accountAt mem config) (placeAt mem)
+      (actAt mem k) (headerBlock mem 0#64 3) root held
 
 private theorem payM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25)
     (hx : x.Ok V n) {config terms prior note : DW} (hc : config.Lt n) (ht : terms.Lt n) (h₀ : prior.Lt n) (hw : note.Lt n)
-    (act : Act) (k : Kind) (kind : Kind.of act = k) (is : act.terms = x.terms V)
+    (read : x.Read mem V) (act : Act) (k : Kind) (atAct : act = actAt mem k)
+    (atNote : note.v V = targetAt mem k) (kind : Kind.of act = k) (is : act.terms = x.terms V)
     (out : act.after H = closedBlocks H (x.terms V)) (gain : act.gain = 0#64 - (x.terms V).value)
     (moves : ∀ held held' : Word, (x.terms V).value.toNat ≤ held.toNat → held' = held - (x.terms V).value → act.Moves held held')
     (ec : config.v V = (dwAt 6).v V) (op : Opened H Q x V ((dwAt 6).v V) ((dwAt 2).v V))
@@ -547,8 +658,8 @@ private theorem payM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (l
   unfold payM
   refine (SemBWP.of_semWP (wp_requireLeW (hx.w 108) (hx.w 69))).step ?_
   intro _ n₁ _ _ ⟨l₁, _, le⟩
-  refine (ofValueM_bwp hp (hx.mono (Nat.le_of_lt l₁)) (hw.mono (Nat.le_of_lt l₁))).step ?_
-  intro _ n₁' _ _ ⟨l₁', is_of⟩
+  refine (ofValueM_bwp hp (hx.mono (Nat.le_of_lt l₁)) read (hw.mono (Nat.le_of_lt l₁))).step ?_
+  intro _ n₁' _ _ ⟨l₁', is_of, originalNote⟩
   have hx₁ := hx.mono (show n ≤ n₁' by omega)
   refine (shieldSaltM_bwp hp len (hw.mono (show n ≤ n₁' by omega)) (hx₁.w 8) hx₁.zero hx.is0).step ?_
   intro salt n₂ _ _ ⟨l₂, hsalt, esalt⟩
@@ -583,16 +694,18 @@ private theorem payM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (l
   have there : (x.b 20).v V = act.terms.id := by rw [is]; rfl
   rw [e₀, there] at p
   rw [enext, there] at q
-  refine ⟨x.account V ((dwAt 6).v V), x.place V, act, (x.b 3).v V, root.v V, V held.id,
+  refine ⟨(atNote).symm.trans originalNote, root.v V, V held.id, ?_⟩
+  rw [← read.account, ← read.place, ← atAct, ← read.block 3 (by decide)]
+  refine
     { kind := kind, opened := rfl, terms := ⟨_, _, _, op.terms, op.termsIn⟩, names := rfl, before := op.pre, after := after.trans epost,
       asked := op.asked, asked' := qpost, outs := ?_, path := ⟨path, plen, p, q⟩, blocks := is ▸ qt, found := q₀, left := qnext,
-      moves := moves _ _ (le rfl) eheld, shows := shows ?_ }⟩
+      moves := moves _ _ (le rfl) eheld, shows := shows ?_ }
   · rw [outs, egn, gain]; rfl
   · rw [esalt] at etx qtx
     exact ⟨is_of, (stx rfl).symm.trans etx, qtx⟩
 
 theorem graduateM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25)
-    (hx : x.Ok V n) (hn : 11 ≤ n) :
+    (hx : x.Ok V n) (read : x.Read mem V) (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es (graduateM x) (fun r _ _ => Ends H Q P C mem .graduate ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold graduateM
   refine (openM_bwp hs hx hn).step ?_
@@ -627,11 +740,12 @@ theorem graduateM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len 
     simp [approvedBlocks, Laid.payee, et]
   rw [eq] at eprior qprior
   refine payM_bwp hs hp len (hx₄.mono l₅) (hc.mono (by omega)) (ht.mono (by omega)) hprior ((hx₄.b 28).mono l₅)
-    (.graduate (x.terms V) (x.payee V)) .graduate rfl rfl rfl rfl (fun _ _ a b => ⟨a, b⟩) ec op et qt eprior qprior fun tx => ?_
+    read (.graduate (x.terms V) (x.payee V)) .graduate (by rw [read.terms, read.payee]; rfl)
+    (read.block 28 (by decide)) rfl rfl rfl rfl (fun _ _ a b => ⟨a, b⟩) ec op et qt eprior qprior fun tx => ?_
   exact ⟨leave, tx⟩
 
 theorem refundM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25)
-    (hx : x.Ok V n) (hn : 11 ≤ n) :
+    (hx : x.Ok V n) (read : x.Read mem V) (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es (refundM x) (fun r _ _ => Ends H Q P C mem .refund ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold refundM
   refine (openM_bwp hs hx hn).step ?_
@@ -650,9 +764,10 @@ theorem refundM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : 
   have eq : [terms].map (DW.v V) = openBlocks H (x.terms V) := by simp [openBlocks, et]
   rw [eq] at eprior qprior
   exact payM_bwp hs hp len (hx₃.mono l₄) (hc.mono (by omega)) (ht.mono (by omega)) hprior ((hx₃.b 25).mono l₄)
-    (.refund (x.terms V)) .refund rfl rfl rfl rfl (fun _ _ a b => ⟨a, b⟩) ec op et qt eprior qprior fun tx => ⟨due rfl, tx⟩
+    read (.refund (x.terms V)) .refund (by rw [read.terms]; rfl)
+    (read.block 25 (by decide)) rfl rfl rfl rfl (fun _ _ a b => ⟨a, b⟩) ec op et qt eprior qprior fun tx => ⟨due rfl, tx⟩
 
-theorem lockM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (hx : x.Ok V n) (hn : 11 ≤ n) :
+theorem lockM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (hx : x.Ok V n) (read : x.Read mem V) (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es (lockM x) (fun r _ _ => Ends H Q P C mem .lock ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold lockM
   refine (openM_bwp hs hx hn).step ?_
@@ -660,8 +775,8 @@ theorem lockM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (hx : x.O
   refine (termsM_bwp hs (hx.mono l₁)).step ?_
   intro terms n₂ _ _ ⟨l₂, ht, et, qt⟩
   have hx₂ := hx.mono (show n ≤ n₂ by omega)
-  refine (ofValueM_bwp hp hx₂ (hx₂.b 25)).step ?_
-  intro _ n₂' _ _ ⟨l₂', refund⟩
+  refine (ofValueM_bwp hp hx₂ read (hx₂.b 25)).step ?_
+  intro _ n₂' _ _ ⟨l₂', refund, originalNote⟩
   refine (SemBWP.of_semWP (wp_constW _)).step ?_
   intro limit n₃ _ _ ⟨l₃, hl, _, el⟩
   have hx₃ := hx₂.mono (Nat.le_trans l₂' (Nat.le_of_lt l₃))
@@ -705,10 +820,12 @@ theorem lockM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (hx : x.O
   rw [hx.zv] at p
   rw [eleaf] at q
   have lim : (V limit.id).toNat = 2 ^ 62 := by rw [el]; rfl
-  refine ⟨x.account V ((dwAt 6).v V), x.place V, .lock (x.terms V), (x.b 3).v V, root.v V, V held.id,
+  refine ⟨(read.block 25 (by decide)).symm.trans originalNote, root.v V, V held.id, ?_⟩
+  rw [← read.account, ← read.place, actAt, ← read.terms, ← read.block 3 (by decide)]
+  refine
     { kind := rfl, opened := rfl, terms := ⟨_, _, _, op.terms, op.termsIn⟩, names := rfl, before := op.pre, after := after.trans epost,
       asked := op.asked, asked' := qpost, outs := outs, path := ⟨path, plen, p, q⟩, blocks := qt, found := trivial, left := qleaf,
-      moves := ⟨?_, lim ▸ small rfl, lim ▸ room rfl, eheld⟩, shows := ⟨early rfl, refund, (x.b 31).v V, (stx rfl).symm.trans etx, qtx⟩ }⟩
+      moves := ⟨?_, lim ▸ small rfl, lim ▸ room rfl, eheld⟩, shows := ⟨early rfl, refund, (x.b 31).v V, (stx rfl).symm.trans etx, qtx⟩ }
   have := pos rfl
   rw [hx.is0] at this
   exact this
@@ -770,7 +887,7 @@ theorem authorityM_bwp (hs : IsComp H Q sponge) (hx : x.Ok V n) :
   exact ⟨by omega, (s rfl).symm.trans ea, ⟨qa, qd, qw⟩⟩
 
 theorem approveM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25)
-    (hx : x.Ok V n) (hn : 11 ≤ n) :
+    (hx : x.Ok V n) (read : x.Read mem V) (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es (approveM x) (fun r _ _ => Ends H Q P C mem .approve ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold approveM
   refine (openM_bwp hs hx hn).step ?_
@@ -782,8 +899,8 @@ theorem approveM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len :
   have hx₂ := hx.mono (show n ≤ n₂ by omega)
   refine (SemBWP.of_semWP (wp_requireLtW (hx₂.w 9) (hx₂.w 109))).step ?_
   intro _ n₃ _ _ ⟨l₃, _, early⟩
-  refine (ofValueM_bwp hp (hx₂.mono (Nat.le_of_lt l₃)) ((hx₂.b 28).mono (Nat.le_of_lt l₃))).step ?_
-  intro _ n₃' _ _ ⟨l₃', is_of⟩
+  refine (ofValueM_bwp hp (hx₂.mono (Nat.le_of_lt l₃)) read ((hx₂.b 28).mono (Nat.le_of_lt l₃))).step ?_
+  intro _ n₃' _ _ ⟨l₃', is_of, originalNote⟩
   have hx₃ := hx₂.mono (show n₂ ≤ n₃' by omega)
   refine (hashD_bwp hs (hx₃.b 32) (hx₃.b 33)).step ?_
   intro pol n₄ _ _ ⟨l₄, hpol, epol⟩
@@ -854,24 +971,44 @@ theorem approveM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len :
   rw [blocks] at efact qfact
   have queries : c.AskedIn H Q P (x.terms V) (x.payee V) :=
     ⟨qname, qstmt, qfact⟩
-  rw [efact] at ans
-  refine ⟨x.account V ((dwAt 6).v V), x.place V, .approve (x.terms V) (x.payee V), (x.b 3).v V, root.v V, V x.held.id,
+  have addr : V (x.w 10).id = (mem 5#64).1 := read 10 (by decide)
+  have fixed : c = claimAt mem := by
+    unfold c claimAt
+    dsimp only
+    rw [read.block 32 (by decide), read.block 33 (by decide), read.node 34 (by decide),
+      read.node 36 (by decide), read.node 38 (by decide), read.block 40 (by decide),
+      read.block 41 (by decide), read.block 42 (by decide), read 172 (by decide)]
+    rfl
+  have original : x.authority V = authorityAt mem := by
+    unfold Laid.authority authorityAt
+    dsimp only
+    rw [read.block 44 (by decide), read.block 45 (by decide), read.block 46 (by decide),
+      read.block 47 (by decide), read.block 48 (by decide), read.block 49 (by decide),
+      read.block 50 (by decide), read.block 51 (by decide), read.block 52 (by decide),
+      read.block 53 (by decide)]
+  rw [efact, addr] at ans
+  refine ⟨(read.block 28 (by decide)).symm.trans originalNote, root.v V, V x.held.id, ?_⟩
+  rw [← read.account, ← read.place, actAt, ← read.terms, ← read.payee, ← read.block 3 (by decide)]
+  refine
     { kind := rfl, opened := rfl, terms := ⟨_, _, _, op.terms, op.termsIn⟩, names := rfl, before := op.pre, after := after.trans epost,
       asked := op.asked, asked' := qpost, outs := ?_, path := ⟨path, plen, p, q⟩, blocks := qt, found := qprior, left := qnext,
-      moves := rfl, shows := ⟨early rfl, is_of, c, x.authority V, V (x.w 10).id, ⟨((epol rfl).1.symm.trans (spol rfl)).symm, (epol rfl).2⟩, eauth, qauth, queries, ans⟩ }⟩
-  rw [outs, hx.is0]; rfl
+      moves := rfl, shows := ?_ }
+  · rw [outs, hx.is0]; rfl
+  · simp only [Shows, ← fixed, ← original]
+    exact ⟨early rfl, is_of, ⟨((epol rfl).1.symm.trans (spol rfl)).symm, (epol rfl).2⟩,
+      eauth, qauth, queries, ans⟩
 
 theorem entryM_bwp (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge) (len : ∀ l, l.length = 25 → (P l).length = 25) (k : Kind)
     (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es (entryM k) (fun r _ _ => Ends H Q P C mem k ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold entryM
   refine layM_bwp.step ?_
-  intro x m _ _ ⟨l, hx⟩
+  intro x m _ _ ⟨l, hx, reads⟩
   cases k with
-  | lock => exact lockM_bwp hs hp hx (by omega)
-  | approve => exact approveM_bwp hs hp len hx (by omega)
-  | graduate => exact graduateM_bwp hs hp len hx (by omega)
-  | refund => exact refundM_bwp hs hp len hx (by omega)
+  | lock => exact lockM_bwp hs hp hx reads (by omega)
+  | approve => exact approveM_bwp hs hp len hx reads (by omega)
+  | graduate => exact graduateM_bwp hs hp len hx reads (by omega)
+  | refund => exact refundM_bwp hs hp len hx reads (by omega)
 
 end
 
@@ -921,8 +1058,9 @@ seal entryM in
 theorem book_run {sponge : SpongeRel} {P : Permutation} (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge)
     (len : ∀ l, l.length = 25 → (P l).length = 25) (k : Kind) (mem : Heap) (r : SRec) (d : BookSem (book k) mem sponge r)
     (reg : r.region = BitVec.ofNat 64 (entryId k)) (st : r.status = 0#64) :
-    ∃ a at_ act auth root held,
-      Run H Q P (fun c => BookSem (book k) mem sponge c) mem k (dgAt r.carry 0) (dgAt r.carry 4) r.ret a at_ act auth root held := by
+    targetAt mem k = noteAt P mem ∧ ∃ root held,
+      Run H Q P (BookSem (book k) mem sponge) mem k (dgAt r.carry 0) (dgAt r.carry 4) r.ret
+        (accountAt mem (dgAt r.carry 4)) (placeAt mem) (actAt mem k) (headerBlock mem 0#64 3) root held := by
   cases d with
   | mk _ calls runs called =>
     obtain ⟨src, m, id, clen, rs, ret, _, status, filt, logOk⟩ := runs
@@ -976,22 +1114,24 @@ theorem Run.once {P : Permutation} {C C' : SRec → Prop} {mem mem' : Heap} {k k
 /-- **An approval rests on a proof** of the program whose name the directory's authority holds last in its web policy: its statement is
 `Claim.fact`, with no place in it, of the naming key and the home that the authority has. Or the descriptor that was read has the
 pinned name and is another one. `v` is the authority as the network was opened with. -/
-theorem Run.approval {dom : UInt8} {P : Permutation} {mem : Heap} {pre config : Dg} {ret : Word} {a : Account} {at_ : Place}
+theorem Run.approval {dom : UInt8} {sp : SpongeRel} (real : ∀ io, sp io → realSponge 12 dom io)
+    {P : Permutation} {mem : Heap} {pre config : Dg} {ret : Word} {a : Account} {at_ : Place}
     {t : Terms} {p : Payee} {auth root : Dg} {held : Word} (nb : ¬ Book.Broken H Q)
-    (r : Run H Q P (fun c => BookSem (book .approve) mem (realSponge 12 dom) c) mem .approve pre config ret a at_ (.approve t p) auth root held)
+    (r : Run H Q P (BookSem (book .approve) mem sp) mem .approve pre config ret a at_ (.approve t p) auth root held)
     {v : Authority} {toprf home : D50} (opened : auth = chain H (v.blocks H toprf home)) (asked : v.AskedIn H Q toprf home)
     (D : List Word) (c : Child) (desc : describes D c = true) (pin : v.web = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
-    ∃ (claim : Claim) (base : Word), claim.AskedIn H Q P t p ∧ (t.policy = H claim.identity claim.salt ∧ Q claim.identity claim.salt) ∧
+    let claim := claimAt mem
+    claim.AskedIn H Q P t p ∧ (t.policy = H claim.identity claim.salt ∧ Q claim.identity claim.salt) ∧
       commitD50 H claim.toprf = commitD50 H toprf ∧ commitD50 H claim.home = commitD50 H home ∧
-      ((readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
+      ((readBy mem (mem 5#64).1.toNat ≠ D ∧ nameOf 12 (readBy mem (mem 5#64).1.toNat) = nameOf 12 D) ∨
         ∃ S : Streams, IsProof c S ∧
-          (∀ j w, c.stated[j]? = some w → Closing.outOf mem base (nameWords + j) = S 0 w) ∧
-          dgS (Closing.outOf mem base) (nameWords + instAt) = config ∧
-          dgS (Closing.outOf mem base) (nameWords + preAt) = Dg.zero ∧
-          dgS (Closing.outOf mem base) (nameWords + settledAt) = claim.fact H P t p) := by
-  obtain ⟨_, _, claim, u, base, policy, e, a, queries, ans⟩ := r.shows
+          (∀ j w, c.stated[j]? = some w → Closing.outOf mem (mem 5#64).1 (nameWords + j) = S 0 w) ∧
+          dgS (Closing.outOf mem (mem 5#64).1) (nameWords + instAt) = config ∧
+          dgS (Closing.outOf mem (mem 5#64).1) (nameWords + preAt) = Dg.zero ∧
+          dgS (Closing.outOf mem (mem 5#64).1) (nameWords + settledAt) = claim.fact H P t p) := by
+  obtain ⟨_, _, policy, e, a, queries, ans⟩ := r.shows
   obtain ⟨w, t, h⟩ := Authority.pins nb a asked (e.symm.trans opened)
-  exact ⟨claim, base, queries, policy, t, h, receiver_proof approve_is_machine ans D c desc (w.trans pin)⟩
+  exact ⟨queries, policy, t, h, receiver_proof approve_is_machine (ans.on_machine real) D c desc (w.trans pin)⟩
 
 /-- **The approved claim is of the web account that the sender meant**: whoever opened the policy, as the sender did, opened it to the identity
 that the receiver's proof is of. -/
@@ -999,9 +1139,10 @@ theorem Run.for_whom {P : Permutation} {C : SRec → Prop} {mem : Heap} {pre con
     {t : Terms} {p : Payee} {auth root : Dg} {held : Word} (nb : ¬ Book.Broken H Q)
     (r : Run H Q P C mem .approve pre config ret a at_ (.approve t p) auth root held) {identity salt : Dg}
     (meant : t.policy = H identity salt) (asked : Q identity salt) :
-    ∃ (c : Claim) (web : Dg) (base : Word), c.identity = identity ∧ c.AskedIn H Q P t p ∧ Answers C mem base web config Dg.zero (c.fact H P t p) := by
-  obtain ⟨_, _, c, u, base, ⟨e, q⟩, _, _, queries, ans⟩ := r.shows
-  exact ⟨c, u.web, base, (block_inj nb q asked (e.symm.trans meant)).1, queries, ans⟩
+    let c := claimAt mem
+    c.identity = identity ∧ c.AskedIn H Q P t p ∧ Answers C mem (mem 5#64).1 (authorityAt mem).web config Dg.zero (c.fact H P t p) := by
+  obtain ⟨_, _, ⟨e, q⟩, _, _, queries, ans⟩ := r.shows
+  exact ⟨(block_inj nb q asked (e.symm.trans meant)).1, queries, ans⟩
 
 /-- A run is one `GiftBoard.Taken`, so that `Acts.pays_once` and `Acts.books` are of any batches of them. -/
 theorem Run.taken {P : Permutation} {C : SRec → Prop} {mem : Heap} {k : Kind} {pre config : Dg} {ret : Word} {a : Account} {at_ : Place} {act : Act}
@@ -1029,6 +1170,7 @@ theorem begins (H : Comp) (Q : Asked) (h : ∀ x y, emptyAsked H 64 x y → Q x 
     TreeIn H Q 64 (fun _ => Dg.zero) ∧ Books H Q (fun _ => Dg.zero) 0#64 [] :=
   ⟨empty_tree H 64 Dg.zero fun d hd => h _ _ ⟨rfl, d, hd, rfl⟩, .empty⟩
 
+#assert_std_axioms Laid.Read.account Laid.Read.place Laid.Read.payee Laid.Read.terms layM_bwp
 #assert_std_axioms joinsM_bwp noteM_bwp ofValueM_bwp Authority.pins authorityM_bwp shieldSaltM_bwp climbM_bwp tellM_bwp lockM_bwp approveM_bwp graduateM_bwp refundM_bwp entryM_bwp
   approve_is_machine book_run Run.step Run.once Run.taken Run.approval Run.for_whom begins
 
