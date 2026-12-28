@@ -2,6 +2,7 @@
 import SolanaLift.Vault.AccountScanCalls
 import SolanaLift.Vault.AccountScanRuntime
 import SolanaLift.Vault.World
+import SolanaLift.Vault.Bystanders
 import SolanaLift.Vault.CommitteeVouch
 
 /-!
@@ -174,11 +175,70 @@ theorem committee_preserved (H : Calls S) (B : Began g₀ g c A L D l) (W : Whol
   have keep := eq (aData + vCommittee,bodyLen) member
   exact committee_of_bytes (a := A i) B.flat flat rd keep sc
 
+/-- FLOW reads the vault at index 1. Its loop writes a separate check
+account. Include the sequence, inbox endpoint, execution key and
+committee fields used when reconstructing settlement. -/
+def flowReads : List (MemWidth × Nat) :=
+  [(.b4,aData + vCommittee + 104), (.b4,aData + vCommittee + 108),
+   (.b4,aData + vCommittee + 112), (.b1,aData + vEntries),
+   (.b8,aData + vSeq), (.b8,aData + vInbox)] ++
+  (List.range 4).map (fun j => (.b8,aData + vInboxChain + 8*j)) ++
+  (List.range 4).map (fun j => (.b8,aData + vExecution + 8*j))
+
+def readsOld (r : Nat) (o : After) : Bool :=
+  o.rest = [] && flowReads.all fun p =>
+    decide (p.2 + size p.1 ≤ 10328 ∧
+      Sym.look p.1 r p.2 o.sym.cells = some (.old p.1 r p.2))
+
+theorem flow_sweep :
+    sweeps 3 (fun who => flowsJ (who 2 + 1)) Settle.flows 2000
+      (fun who o => readsOld (who 1 + 1) o.at_) = true := by decide +kernel
+
+/-- Follow the alias representative selected by the account walk.
+The successful reads themselves are preserved at the original pointer. -/
+theorem flow_reads_kept (T : Tidy' S) (Y : SystemDoes S) (B : Began g₀ g c A L D l)
+    (run : Settle.flows.eval S statements (n+1) d g = .ok m) :
+    ∀ p ∈ flowReads, ∀ x, g.load p.1 (.ofNat (A 1 + p.2)) = some x →
+      m.load p.1 (.ofNat (A 1 + p.2)) = some x := by
+  obtain rfl := count_is (N := 3) (by decide +kernel) B run
+  obtain ⟨who,o,ε,q,says,eb,_,e0,K,_⟩ := sweeps_ok T Y B flow_sweep run
+  obtain ⟨first,fixed,same⟩ := q.first 1 (by decide)
+  have there : who 1 + 1 ∈ regions 3 who :=
+    mem_regions.2 (.inr (.inr (.inr ⟨who 1,by omega,fixed,rfl⟩)))
+  have base : ε.base (who 1 + 1) = A 1 := by rw [eb,base_acct (by omega : who 1 < 32),← same]
+  have room_ : 10328 ≤ room (who 1 + 1) := by
+    unfold room aData growth
+    split
+    · omega
+    · split <;> omega
+  simp only [readsOld,Bool.and_eq_true,List.all_eq_true,decide_eq_true_eq] at says
+  intro p hp x read
+  have at_ : ε.at_ (who 1 + 1) p.2 = .ofNat (A 1 + p.2) :=
+    congrArg (fun a => UInt64.ofNat (a + p.2)) base
+  obtain ⟨bound,look⟩ := says.2 p hp
+  have field := K.field there (Nat.le_trans bound room_) look (y := x) (by rw [e0,at_]; exact read)
+  rw [at_] at field
+  refine field.trans ?_
+  show some ((ε.g0.load p.1 (ε.at_ (who 1 + 1) p.2)).getD 0) = _
+  rw [e0,at_,read]
+  rfl
+
+theorem flow_committee (T : Tidy' S) (Y : SystemDoes S) (B : Began g₀ g c A L D l)
+    (run : Settle.flows.eval S statements (n+1) d g = .ok m)
+    {vn vf vq : UInt64} (sc : Settle.SoundCommittee g (A 1) vn vf vq) :
+    Settle.SoundCommittee m (A 1) vn vf vq := by
+  have kept := flow_reads_kept T Y B run
+  exact ⟨kept (.b4,aData + vCommittee + 104) List.mem_cons_self vn sc.readN,
+    kept (.b4,aData + vCommittee + 108) (List.mem_cons_of_mem _ List.mem_cons_self) vf sc.readF,
+    kept (.b4,aData + vCommittee + 112) (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)) vq sc.readQ,
+    sc.le64,sc.qLeN,sc.quorum⟩
+
 #tooth tooth_freeze_changes_flag : guarded 1 vaultAllProt freeze = false := by decide +kernel
 #tooth tooth_execution_write_rejected :
     guarded 1 vaultFreezeProt (.st .b8 (acct 0) (aData + vExecution) 1) = false := by decide +kernel
 
-#assert_std_axioms committee_of_bytes committee_preserved close_guarded check_guarded shown_guarded
+#assert_std_axioms flow_sweep flow_reads_kept flow_committee
+  committee_of_bytes committee_preserved close_guarded check_guarded shown_guarded
   guarded_ok freeze_guarded freeze_preserves tooth_freeze_changes_flag
   tooth_execution_write_rejected
 end SolanaLift.Vault.GuardScan
