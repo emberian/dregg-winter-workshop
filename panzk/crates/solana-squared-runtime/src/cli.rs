@@ -683,6 +683,9 @@ impl LocalnetAction {
             return None;
         };
         let named = profile.of(LocalnetOptions::new(dir));
+        // A bridged mint selects custody. Its proof has no credential or dealer
+        // program. Keep explicit credential requests for the normal compatibility check.
+        let market_demo = demo && bridged_mints.is_empty();
         let relayer = demo_cohort
             .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
             .flatten();
@@ -708,11 +711,11 @@ impl LocalnetAction {
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
             agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
-            credentials: credentials || demo || demo_cohort,
+            credentials: credentials || market_demo || demo_cohort,
             layers,
             name,
             public_url,
-            demo_dealer: demo,
+            demo_dealer: market_demo,
             bearer_feeds,
             demo_cohort,
             relayer,

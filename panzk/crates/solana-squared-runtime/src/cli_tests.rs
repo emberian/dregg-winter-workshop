@@ -550,7 +550,18 @@ fn demo_flags_and_credentials_faucet_wire_cleanly() {
     let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--demo"]).unwrap();
     let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
     let opts = action.options().unwrap();
-    assert!(opts.credentials && opts.pool);
+    assert!(opts.credentials && opts.pool && opts.demo_dealer);
+
+    let mint = format!("{}:6", Pubkey::new_from_array([55; 32]));
+    for explicit in [false, true] {
+        let mut args = vec!["solana-squared", "localnet", "up", "--dir", "net", "--demo", "--bridge-mint", &mint, "--no-pool", "--no-agent"];
+        if explicit { args.push("--credentials"); }
+        let Commands::Localnet { action } = Cli::try_parse_from(args).unwrap().command else { panic!("expected localnet") };
+        let opts = action.options().unwrap();
+        assert_eq!(opts.bridged_mints, [crate::config::BridgedMint::of(&[55; 32], 6)]);
+        assert!(!opts.demo_dealer && !opts.pool);
+        assert_eq!(opts.credentials, explicit);
+    }
 
     let seed_cli = Cli::try_parse_from([
         "solana-squared",
