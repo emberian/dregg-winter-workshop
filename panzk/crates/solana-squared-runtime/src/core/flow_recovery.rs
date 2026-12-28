@@ -22,6 +22,9 @@ struct Answer {
 pub(super) struct Replies {
     seq: u64,
     answers: Vec<Answer>,
+    // Only assembly can mark these. Older records carry no such evidence.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rolled_back: BTreeSet<usize>,
 }
 
 /// The keeper capability is local to a producer. Match all public fields.
@@ -76,7 +79,13 @@ fn request(vault: &Hash, action: &MempoolAction) -> Option<Hash> {
 }
 
 impl Replies {
-    pub(super) fn of(
+    pub(super) fn assembled(vault: &Hash, pre: &DeskState, p: &PublicPart, a: &Assembled) -> Self {
+        let mut replies = Self::of(vault, a.header.seq, p, &a.results);
+        replies.rolled_back = a.rolled_back_orders(pre, p);
+        replies
+    }
+
+    fn of(
         vault: &Hash,
         seq: u64,
         p: &PublicPart,
@@ -96,7 +105,7 @@ impl Replies {
                 })
             })
             .collect();
-        Self { seq, answers }
+        Self { seq, answers, ..Self::default() }
     }
 
     // A batch can certify a resting order without opening a sum. Keep
@@ -109,13 +118,24 @@ impl Replies {
             if result["waits"] != true { return None; }
             Some(Answer { escrow, request: request(vault, &it.action)?, item, result: Ok(result.clone()) })
         }).collect();
-        Self { seq, answers }
+        Self { seq, answers, ..Self::default() }
+    }
+
+    /// Keep this request with the other desk waiters until the certificate
+    /// or settlement publishes its result. A single producer has no gossip
+    /// guard against an early error being interpreted as a fresh refusal.
+    pub(super) fn early_refusal(&self, item: usize, result: &Result<Value, String>) -> Option<String> {
+        result.as_ref().err().filter(|_| !self.rolled_back.contains(&item)).cloned()
     }
 
     pub(super) fn publish(&self, desk: &crate::net::swap::Desk) {
         for a in &self.answers {
             if let Ok(result) = &a.result {
                 desk.included(a.request, self.seq, result);
+            } else if self.rolled_back.contains(&a.item) {
+                // This is a certified no-trade result. Preserve the original
+                // RPC error and leave all spending decisions to wallet checks.
+                desk.included(a.request, self.seq, &json!({"waits": false, "met": false, "rolledBack": true}));
             }
         }
     }
@@ -334,6 +354,44 @@ mod tests {
                 _ => spend_wire_hex.truncate(10),
             }
             assert_eq!(taken(&candidate), (change == 0).then_some(2));
+        }
+    }
+
+    #[test]
+    fn rolled_back_sum_reports_only_the_bound_item_after_publication_and_restart() {
+        let vault = [5; 32];
+        let actions = [order([1; 32]), order([2; 32])];
+        let p = PublicPart {
+            items: actions.iter().cloned().map(Into::into).collect(),
+            flow_items: vec![0, 1],
+            ..PublicPart::default()
+        };
+        let failed = Err("the pool did not trade".to_owned());
+        let mut replies = Replies::of(&vault, 7, &p, &[failed.clone(), failed.clone()]);
+        let desk = crate::net::swap::Desk::default();
+        let keys = actions.each_ref().map(|a| request(&vault, a).unwrap());
+        let restart = |r: &Replies| {
+            let mut b = beside(&None, None).unwrap();
+            r.append(&mut b, MAX_REPLIES);
+            read_beside(&b).unwrap().1
+        };
+        // An old record with the identical error has no rollback evidence.
+        restart(&replies).publish(&desk);
+        assert!(keys.iter().all(|k| desk.reported(*k).is_none()));
+        replies.rolled_back.insert(1);
+        assert_eq!(replies.early_refusal(0, &failed), failed.clone().err());
+        assert_eq!(replies.early_refusal(1, &failed), None);
+        let saved = restart(&replies);
+        assert_eq!(saved.matching([2; 32], keys[1]).unwrap().result, failed);
+        assert!(keys.iter().all(|k| desk.reported(*k).is_none()));
+        for r in [&replies, &saved] {
+            let desk = crate::net::swap::Desk::default();
+            r.publish(&desk);
+            assert_eq!(desk.reported(keys[0]), None);
+            assert_eq!(desk.reported(keys[1]), Some((7, json!({"waits":false,"met":false,"rolledBack":true}))));
+            let mut changed = actions[1].clone();
+            if let MempoolAction::FlowCurveOrder { until, .. } = &mut changed { *until += 1; }
+            assert_eq!(desk.reported(request(&vault, &changed).unwrap()), None);
         }
     }
 

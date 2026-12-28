@@ -1810,6 +1810,33 @@ fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
     let before = t.state.clone();
     let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
     assert!(paid_all(&a), "{:?}", a.results);
+    // Exercise the same opened pair with a clearing that cannot pay it.
+    // Replay retains both checked inputs without keeping either order body.
+    {
+        let mut public = PublicPart::from_bytes(&a.script.public).unwrap();
+        assert!(a.rolled_back_orders(&before, &public).is_empty());
+        public.flow_paid_hex = Some(vec![0u8].into());
+        let mut failed = assemble(&mut t.sequencer, &before, &public, &[], true).unwrap();
+        assert!(failed.results.iter().all(Result::is_err), "{:?}", failed.results);
+        failed.replays(&mut t.member, &before, &public, &[], NonZeroU64::MAX).unwrap();
+        let expected = BTreeSet::from([0, 1]);
+        assert_eq!(failed.rolled_back_orders(&before, &public), expected);
+        assert!(failed.rolled_back_orders(&before, &failed.settlement_public().unwrap()).is_empty());
+        // A second public use is outside the sum. Its error cannot be
+        // resolved by attributing the same pair to two different positions.
+        let mut repeated = public.clone();
+        repeated.items.push(repeated.items[0].clone());
+        let duplicate = assemble(&mut t.sequencer, &before, &repeated, &[], true).unwrap();
+        assert_eq!(duplicate.rolled_back_orders(&before, &repeated), BTreeSet::from([1]));
+        let mut old = before.clone();
+        old.opened_notes.insert(orders[0].1.nullifiers);
+        assert_eq!(failed.rolled_back_orders(&old, &public), BTreeSet::from([1]));
+        let mut changed = public.clone();
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut changed.items[0].action { *until += 1; }
+        assert!(failed.rolled_back_orders(&before, &changed).is_empty());
+        failed.after.opened_notes.remove(&orders[1].1.nullifiers);
+        assert_eq!(failed.rolled_back_orders(&before, &public), BTreeSet::from([0]));
+    }
     let x = flow_audit(&pool, &before, &t.state, &clear_of(&a), &caps_of(&orders));
     assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid, x.pool_fee), ([80, 0], false, 1_840_320, 327_680, 412_827, 5_521));
     assert_eq!((x.reserve_gain, x.reserve), ([0, 85_147], [0, 85_147]));

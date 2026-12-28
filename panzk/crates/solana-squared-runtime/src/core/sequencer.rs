@@ -4406,7 +4406,7 @@ impl Sequencer {
         let public = f.public;
         let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes().into() } else { f.p.public };
         let sums = public.summed();
-        let replies = Replies::of(&c.env.instance, seq, &public, &a.results);
+        let replies = Replies::assembled(&c.env.instance, &self.head, &public, &a);
         let resting = Replies::resting(&c.env.instance, seq, &public, &a.results);
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
@@ -4444,7 +4444,7 @@ impl Sequencer {
         }
         let mut waiting = vec![];
         for w in f.waiting {
-            let refused = w.item.and_then(|i| a.results[i].as_ref().err().cloned());
+            let refused = w.item.and_then(|i| replies.early_refusal(i, &a.results[i]));
             if let Some(e) = refused {
                 out.extend(tell(w.req_id, Err(e)));
             } else if w.desk {

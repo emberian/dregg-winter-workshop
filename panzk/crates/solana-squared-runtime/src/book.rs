@@ -7022,6 +7022,49 @@ impl Assembled {
         Ok(Idle::read(&self.script.public)?.0)
     }
 
+    /// A failed clearing can still have consumed the orders' one opening.
+    /// Use the original public positions and the replay receipts made at
+    /// admission. The compact script alone has placeholders at those positions.
+    pub(crate) fn rolled_back_orders(&self, pre: &DeskState, public: &PublicPart) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
+        let Some(inputs) = &self.original_inputs else { return found };
+        if self.header.seq != pre.seq || !public.flow_items.iter().any(|i| self.results.get(*i as usize).is_some_and(Result::is_err)) {
+            return found;
+        }
+        let Ok((_, idle)) = Idle::read(&self.script.public) else { return found };
+        if idle.rolled_back.is_none() || *inputs != public.inputs() {
+            return found;
+        }
+        // Count uses across the entire batch. Even a rejected second use
+        // must not inherit another item's outcome through a shared input.
+        let mut seen = BTreeSet::new();
+        let mut repeated = BTreeSet::new();
+        for nf in public.items.iter().flat_map(|it| spent_nullifiers(&it.action)) {
+            if !seen.insert(nf) {
+                repeated.insert(nf);
+            }
+        }
+        for &index in &public.flow_items {
+            let i = index as usize;
+            let Some(row) = idle.orders.get(&i) else { continue };
+            let Some(intent) = row.intent else { continue };
+            let Some(it) = public.items.get(i) else { continue };
+            let pair = intent.nullifiers;
+            // run retains a pair in opened_notes only while both inputs are
+            // unspent. Reject any overlap with a previously opened order.
+            if row.at.is_some() && row.opened && row.named == Some(intent.note)
+                && intent_of(&it.action) == Some(intent.note) && spends(&it.action) == Some(pair)
+                && self.results.get(i).is_some_and(Result::is_err)
+                && self.after.opened_notes.contains(&pair)
+                && !pair.iter().any(|n| repeated.contains(n))
+                && !pre.opened_notes.iter().flatten().any(|n| pair.contains(n))
+            {
+                found.insert(i);
+            }
+        }
+        found
+    }
+
     fn signed_inputs(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         match &self.original_inputs {
             Some(b) => Ok(std::borrow::Cow::Borrowed(b)),
