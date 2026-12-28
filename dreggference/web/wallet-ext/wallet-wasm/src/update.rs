@@ -372,7 +372,13 @@ impl Update {
                 12,
                 [&directory.0[..], &treasury.0[..], &statement.0[..]].concat(),
             ),
-            What::Margin(m) => (17, m.shown(self.salt)),
+            What::Margin(m) => {
+                // A rotation authorizes no payment, even if the caller later
+                // supplies a different history of used one-time keys.
+                let mut data = m.shown(self.salt);
+                data.push(u8::from(self.places(0, 0, None).is_ok_and(|(change, _, _)| change.is_some())));
+                (17, data)
+            }
             What::Venue { venue, number, cash, asset, tokens, rights } => {
                 let mut data = [&venue.0[..], &number.0.to_le_bytes(), &cash.0.to_le_bytes(), &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat();
                 for (k, d) in rights {
@@ -509,6 +515,12 @@ impl Update {
         let at_link = |l: &Link| Ok::<_, String>(account(&solana_key(&step::account_at(&link_keys(&pins.vault.as_ref().ok_or(NO_VAULT)?.0, &l.seed.0).vk())), &me.public_key.0));
         // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
         let (change_at, leg_at, _) = self.places(0, 0, None)?;
+        if matches!(&self.what, What::Margin(_)) && change_at.is_some() {
+            return Ok(("Rotate this account’s signing key", vec![
+                info("Public account", "The address stays the same."),
+                warn("Key change only", "No funds move. Check the portfolio again to approve a payment under the new key."),
+            ]));
+        }
         let (n, fee) = (sol(self.lamports.0), effect(Level::Pay, "Fee", sol(self.fee.0)));
         let link_amount = |l: &Link| match l.tokens {
             Some([a, t]) => format!("{} and {}", n, of_asset(a.0, t.0)),
@@ -720,6 +732,9 @@ impl Update {
         let now = later.as_deref().unwrap_or(&*first);
         let choice = u32::try_from(self.choice.map_or(0, |c| c.0)).map_err(|_| "not a choice")?;
         let (plan_change, plan_leg, change_choice) = self.places(choice, draw(0), Some(now.choice()))?;
+        if matches!(&self.what, What::Margin(_)) && plan_change.is_some() != self.places(0, 0, None)?.0.is_some() {
+            return Err("The portfolio key changed. Review the account again.".into());
+        }
         let next = if let Some(n) = plan_change {
             let at = short(&here);
             let next = now.next(self.nonce.0, change_choice).ok_or("an account that has counted to its end")?;

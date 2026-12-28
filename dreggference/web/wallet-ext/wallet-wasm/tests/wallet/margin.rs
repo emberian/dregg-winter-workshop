@@ -68,7 +68,15 @@ fn a_portfolio_signs_only_its_bound_funding_and_exact_positive_receipts() {
         assert_eq!(raw.len(), Signature::BYTES);
         assert!(sig_ok(&vk, nonce, &digest, &Signature::from_bytes(&raw).unwrap()));
     }
+    let first = make(fund.clone(), 0, 5000, 152);
+    let mut unknown = first.clone();
+    unknown["update"]["signed"] = Value::Null;
+    let only = review(&unknown);
+    assert!(text_of(&only).contains("Key change only"));
+    assert!(sign(&first, &only["shown"]).is_err());
+    assert!(sign(&unknown, &review(&first)["shown"]).is_err());
     let rotate = make(fund, 800, 5000, 152);
+    assert!(text_of(&review(&rotate)).contains("Key change only"));
     let signed = sign(&rotate, &review(&rotate)["shown"]).unwrap();
     assert!(!signed["change"].is_null());
     assert_eq!(signed["auth"], json!([]), "a new key needs its own quote");
