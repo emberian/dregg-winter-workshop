@@ -69,7 +69,19 @@ pub(crate) fn checked_at(env: &crate::book::Env, s: &crate::book::DeskState, mes
     if s.ledger.is_done(&run.transaction().digest()) {
         return Err("this message has run already: another number in it makes another".into());
     }
-    evidence(chain, &s.ledger).provable(&run, s.ledger.slot + 1).map_err(|e| format!("nobody can prove this run: {e:?}"))?;
+    // A fitting execution still needs a fitting ledger step. Apply the first
+    // queued call to a private copy with the same tick and fee draw as Draft.
+    // This endpoint previews the CLI's self-funded call with a self-refund.
+    let mut step = panzk_zkvm::solana_squared::step::Batch::new(env.inst, &s.ledger);
+    step.tick();
+    let due = env.draws(&s.ledger);
+    if due != 0 {
+        step.draw(due).map_err(why)?;
+    }
+    let to = panzk_zkvm::solana_squared::step::claims::key_of(payer);
+    step.call(to, lamports, to, run.transaction()).map_err(why)?;
+    env.has_room(&mut step, 0).map_err(|e| format!("the call alone does not fit the batch: {e}"))?;
+    evidence(chain, &s.ledger).provable(&run, step.ledger().slot).map_err(|e| format!("nobody can prove this run: {e:?}"))?;
     let after = |a: &AccountInfoSnapshot| json!({ "address": hex::encode(a.pubkey), "owner": hex::encode(a.owner), "lamports": a.lamports, "data_hex": hex::encode(&a.data) });
     Ok(json!({ "units": run.io().map_or(dsig_solana_wire::crossing::SYSTEM_UNITS, |io| io.cu_used), "fee": run.transaction().fee, "accounts": run.after().iter().map(after).collect::<Vec<_>>() }))
 }

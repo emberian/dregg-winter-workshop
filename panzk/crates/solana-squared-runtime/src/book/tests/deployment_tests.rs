@@ -516,6 +516,13 @@ fn paid_inbox_uses_the_deployment_before_the_batch() {
     assert_eq!(given.tape.pre, start.ledger.root());
     assert_eq!(t.state.svm[&n], Held { owner: program, data: vec![], mark: Held::BORN });
     let first = t.state.clone();
+    // The instruction fits the execution child. The standalone open step
+    // has no slots for a paid call, while the recursive open step does.
+    let span = t.member.room.replace(crate::core::room("open").unwrap());
+    let refused = ask(&t.member, &first, &call).unwrap_err();
+    assert!(refused.contains("the call alone does not fit the batch"), "{refused}");
+    assert!(Draft::new(&mut t.member, &first, std::slice::from_ref(&call)).is_err());
+    t.member.room = span;
     let preview = ask(&t.member, &first, &call).unwrap();
     assert_eq!(preview["fee"], 5000);
     let mut expected = vec![0u8; 16];
