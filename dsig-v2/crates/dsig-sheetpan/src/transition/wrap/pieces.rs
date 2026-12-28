@@ -25,6 +25,14 @@ pub(super) enum Rows {
     /// segments route, fibers, tree.
     LeavesOne,
     LeavesAll,
+    /// `Dsig.Sheetpan.FinalValue.value`: segment data.
+    FinalValue,
+    /// `Dsig.Sheetpan.Weight.weight`: segments weight, coins, point.
+    Weight,
+    /// `Dsig.Sheetpan.Sigma.sigma`: segments data, tape, alpha.
+    Sigma,
+    /// `Dsig.Sheetpan.RingCoeffs.coefficients`: segment data.
+    RingCoeffs,
 }
 
 impl Rows {
@@ -38,7 +46,7 @@ impl Rows {
         words: &mut [u64],
         spec: &mut UnifiedStepSpec,
     ) -> Result<(), String> {
-        static CACHE: [OnceLock<Result<Template, String>>; 8] = [const { OnceLock::new() }; 8];
+        static CACHE: [OnceLock<Result<Template, String>>; 12] = [const { OnceLock::new() }; 12];
         let bytes: &[u8] = match self {
             Self::Points => include_bytes!("../../../descriptors/fiber_points.spg"),
             Self::Folds => include_bytes!("../../../descriptors/fiber_folds.spg"),
@@ -48,6 +56,10 @@ impl Rows {
             Self::PathsAll => include_bytes!("../../../descriptors/opening_paths_all.spg"),
             Self::LeavesOne => include_bytes!("../../../descriptors/opening_leaves_one.spg"),
             Self::LeavesAll => include_bytes!("../../../descriptors/opening_leaves_all.spg"),
+            Self::FinalValue => include_bytes!("../../../descriptors/opening_final_value.spg"),
+            Self::Weight => include_bytes!("../../../descriptors/opening_weight.spg"),
+            Self::Sigma => include_bytes!("../../../descriptors/opening_sigma.spg"),
+            Self::RingCoeffs => include_bytes!("../../../descriptors/opening_ring_coeffs.spg"),
         };
         let ps: Vec<u64> = ps.iter().map(|&p| p as u64).collect();
         install_with(&CACHE[self as usize], bytes, &ps, layout, segs, words, spec)

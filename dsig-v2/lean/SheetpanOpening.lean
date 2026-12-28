@@ -2,6 +2,10 @@ import Dsig.Sheetpan.Fibers
 import Dsig.Sheetpan.Route
 import Dsig.Sheetpan.Paths
 import Dsig.Sheetpan.Leaves
+import Dsig.Sheetpan.FinalValue
+import Dsig.Sheetpan.Weight
+import Dsig.Sheetpan.Sigma
+import Dsig.Sheetpan.RingCoeffs
 
 /-!
 Emit the templates of the opening a cycle key verifies in circuit, which
@@ -19,7 +23,9 @@ def outputs : List (String × ByteArray) :=
   [("fiber_points.spg", Fibers.points.bytes), ("fiber_folds.spg", Fibers.folds.bytes),
    ("fiber_select.spg", Fibers.select.bytes), ("opening_route.spg", Route.route.bytes),
    ("opening_paths_one.spg", (Paths.paths 1).bytes), ("opening_paths_all.spg", (Paths.paths 3).bytes),
-   ("opening_leaves_one.spg", (Leaves.leaves 1).bytes), ("opening_leaves_all.spg", (Leaves.leaves 3).bytes)]
+   ("opening_leaves_one.spg", (Leaves.leaves 1).bytes), ("opening_leaves_all.spg", (Leaves.leaves 3).bytes),
+   ("opening_final_value.spg", FinalValue.value.bytes), ("opening_weight.spg", Weight.weight.bytes),
+   ("opening_sigma.spg", Sigma.sigma.bytes), ("opening_ring_coeffs.spg", RingCoeffs.coefficients.bytes)]
 
 def main (args : List String) : IO UInt32 := do
   match args with
