@@ -24,7 +24,7 @@ variable {big : SemBook} {cell : Nat} {H : Comp} {Q : Asked}
 
 /-- Project an adjacent call before identifying the values of the
 dynamically computed wires. `es.v` gives the actual queried arguments. -/
-private theorem adjacent {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
+theorem adjacent_bwp {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
     {gv : Bool} {n : Nat} {es : ESt} {callee a0 a1 : U} {cs : List U}
     (live : gv = true) :
     SemBWP mem sp CallOk V g gv n es (callNextW callee a0 a1 cs)
@@ -103,7 +103,7 @@ theorem final_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
   repeat jsonBeforeSelf
   jsonLit selfW hself ridJsonExtract
   refine bwp_withGuard_bind (by omega) fun _ n' es' _ _ => ?_
-  refine (adjacent (by rw [live]; rfl)).weaken ?_
+  refine (adjacent_bwp (by rw [live]; rfl)).weaken ?_
   intro _ _ _ _ ⟨child, ih, cr, cs, ca, cc, look⟩
   refine SemBWP.pure fun _ _ _ => ?_
   rw [cr, look selfW.id (by omega), hself] at ih
@@ -118,7 +118,7 @@ theorem final_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     input (2+15) (by decide), input (2+16) (by decide), v1, vc 0 (by decide), vc 5 (by decide),
     vc 6 (by decide), vc 15 (by decide), vc 16 (by decide)]
 
-#assert_std_axioms final_of_run
+#assert_std_axioms adjacent_bwp final_of_run
 #print axioms final_of_run
 
 /-- What is checked at EOF with the entry's original path, value length,
