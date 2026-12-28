@@ -247,13 +247,45 @@ struct Queue {
 
 type Waits = (Instant, Arc<Said>, Option<Place>);
 
-/// What a message says that is sent again and again until its peer has answered: its kind, and what it is of.
-type Says = (u8, u64, u64);
+/// A two-gear proposal may be retried several times while the peer is
+/// still checking the first copy. Keep distinct evidence in the same
+/// round independent. Large public and availability payloads are shared.
+#[derive(Clone, PartialEq, Eq)]
+struct Says {
+    key: (u8, u64, u64),
+    proposal: Option<Arc<ProposalCall>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ProposalCall {
+    block: String,
+    body: Option<crate::wire::BodyWire>,
+    polka: Option<String>,
+    reports: Vec<crate::wire::ViewWord>,
+    signature: String,
+}
+
+impl std::hash::Hash for Says {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        // Compare the complete call on a match, without hashing a
+        // multi-megabyte body for each recipient and every retry.
+        self.key.hash(h);
+    }
+}
 
 /// A member checks the proofs of a batch for as long as it takes, twenty seconds for five private orders, and is asked for its word of it twice a second, with a strip of 19 MB each time.
 /// One of each is enough: another is taken when that one was answered, or was too old to be sent.
 fn says(m: &WireMsg) -> Option<Says> {
-    Some(match m {
+    let key = match m {
+        WireMsg::ProposeBlock { number, round, block_hex, body, polka_hex, proof: Some(proof) } => {
+            return Some(Says {
+                key: (4, *number, *round),
+                proposal: Some(Arc::new(ProposalCall {
+                    block: block_hex.clone(), body: body.clone(), polka: polka_hex.clone(),
+                    reports: proof.reports.clone(), signature: proof.signature_hex.clone(),
+                })),
+            });
+        }
         WireMsg::PublishDaStrip { seq, .. } => (0, *seq, 0),
         WireMsg::CertifySettledBatch { at_seq, .. } => (1, *at_seq, 0),
         WireMsg::RequestTicketRelease { batch_wire_hex, public_hex, .. } => {
@@ -263,7 +295,8 @@ fn says(m: &WireMsg) -> Option<Says> {
         }
         WireMsg::FetchTicketColumn { slab, ticket, of } => (3, u64::from(*slab) << 32 | u64::from(*ticket), of.map_or(0, |m| 1 + u64::from(m))),
         _ => return None,
-    })
+    };
+    Some(Says { key, proposal: None })
 }
 
 /// The place of a message in [`Queue::there`], for as long as it is in the queue or with its peer.
@@ -278,9 +311,13 @@ impl Drop for Place {
 impl Queue {
     fn put(&self, at: Instant, msg: Arc<Said>) {
         let of = usize::from(msg.bulk);
-        let place = match msg.says {
-            Some(s) if !self.there.lock().unwrap_or_else(|e| e.into_inner()).insert(s) => return,
-            s => s.map(|s| Place(self.there.clone(), s)),
+        let place = if let Some(s) = &msg.says {
+            if !self.there.lock().unwrap_or_else(|e| e.into_inner()).insert(s.clone()) {
+                return;
+            }
+            Some(Place(self.there.clone(), s.clone()))
+        } else {
+            None
         };
         if self.tx[of].try_send((at, msg, place)).is_err() {
             self.lost[of].fetch_add(1, Ordering::Relaxed);
@@ -3564,13 +3601,21 @@ mod tests {
 
     /// A peer that reads what comes and tells of it. It answers blocks of the chain when `lets` says so.
     fn listens(rt: &tokio::runtime::Runtime, lets: std_mpsc::Receiver<()>) -> (Queue, std_mpsc::Receiver<String>, watch::Sender<bool>) {
+        listening_peer(rt, lets, false)
+    }
+
+    fn listening_peer(rt: &tokio::runtime::Runtime, lets: std_mpsc::Receiver<()>, reject_first: bool)
+        -> (Queue, std_mpsc::Receiver<String>, watch::Sender<bool>)
+    {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/peer", listener.local_addr().unwrap());
         let (got_tx, got) = std_mpsc::channel::<String>();
         let lets = Arc::new(Mutex::new(lets));
         std::thread::spawn(move || {
             use std::io::{BufRead as _, Read as _, Write as _};
+            let mut first = reject_first;
             for conn in listener.incoming() {
+                let reject = std::mem::take(&mut first);
                 let (got_tx, lets) = (got_tx.clone(), lets.clone());
                 std::thread::spawn(move || {
                     let mut r = std::io::BufReader::new(conn.unwrap());
@@ -3587,10 +3632,14 @@ mod tests {
                     let mut b = vec![0; len];
                     r.read_exact(&mut b).unwrap();
                     let said = String::from_utf8(b).unwrap();
-                    let waits = said.contains("chain_blocks");
+                    let waits = reject || said.contains("chain_blocks");
                     let _ = got_tx.send(said);
                     if waits {
                         let _ = lets.lock().unwrap().recv();
+                    }
+                    if reject {
+                        let _ = r.get_mut().write_all(b"HTTP/1.1 503 Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        return;
                     }
                     let _ = r.get_mut().write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"ok\":[]}");
                 });
@@ -3644,6 +3693,109 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         ask(9);
         assert!(next().contains("9"));
+    }
+
+    /// A real peer can read a proposal and fail to answer it. Only the
+    /// retransmissions requested after that failure should need a new POST.
+    #[test]
+    fn a_failed_delivery_frees_the_proposal_for_the_next_retry() {
+        for suppress in [false, true] {
+            let (rt, (lets, waits)) = (one_worker(), std_mpsc::channel());
+            let (q, got, _stops) = listening_peer(&rt, waits, true);
+            let next = || got.recv_timeout(Duration::from_secs(20)).expect("a message");
+            let proposal = || {
+                let mut call = Said::new(WireMsg::ProposeBlock {
+                    number: 7, round: 3, block_hex: "ab".into(), body: None, polka_hex: None,
+                    proof: Some(crate::wire::ViewProof { reports: vec![], signature_hex: "cd".into() }),
+                });
+                // Compare the same transport with and without the per-peer place.
+                if !suppress { Arc::get_mut(&mut call).unwrap().says = None; }
+                call
+            };
+            q.put(Instant::now(), proposal());
+            let first = next();
+            assert!(first.contains("propose_block"));
+            for _ in 0..20 { q.put(Instant::now(), proposal()); }
+            q.put(Instant::now(), Said::new(WireMsg::PolkaReached { polka_cert_hex: "ef".into() }));
+            assert_eq!(q.tx[0].max_capacity() - q.tx[0].capacity(), if suppress { 1 } else { 21 });
+            lets.send(()).unwrap();
+            let mut ahead = 0;
+            loop {
+                let msg = next();
+                if msg.contains("polka_reached") { break; }
+                assert_eq!(msg, first);
+                ahead += 1;
+            }
+            println!("Identical proposal POSTs ahead of the certificate (suppression={suppress}): {ahead}");
+            assert_eq!(ahead, if suppress { 0 } else { 20 });
+            assert!(q.there.lock().unwrap().is_empty());
+            q.put(Instant::now(), proposal());
+            assert_eq!(next(), first);
+        }
+    }
+
+    /// Hold a delivery open exactly as Outbox::run does across its await.
+    /// Neither the second peer nor a different view shares this place.
+    #[test]
+    fn a_certificate_does_not_queue_behind_retries_of_the_same_proposal() {
+        let pair = |room| {
+            let (round, rx) = mpsc::channel(room);
+            let (bulk, _) = mpsc::channel(1);
+            (Queue { tx: [round, bulk], lost: Arc::default(), there: Arc::default() }, rx)
+        };
+        let (q, mut rx) = pair(8);
+        let public = vec![3; 1 << 20];
+        let proposal = |round: u64, block: u8, data: &[u8], prior: Option<String>| WireMsg::ProposeBlock {
+            number: 7, round, block_hex: hex::encode([block]),
+            body: Some(crate::wire::BodyWire {
+                batch_wire_hex: "ab".into(), availability_wire_hex: vec![2].into(),
+                public_hex: data.to_vec().into(), shows: Default::default(),
+            }),
+            polka_hex: prior,
+            proof: Some(crate::wire::ViewProof { reports: vec![], signature_hex: "cd".into() }),
+        };
+        let retry = || Said::new(proposal(3, 1, &public, None));
+        let put = |msg| q.put(Instant::now(), msg);
+        put(retry());
+        let active = rx.try_recv().unwrap();
+        let (elsewhere, mut other) = pair(1);
+        elsewhere.put(Instant::now(), retry());
+        assert!(other.try_recv().is_ok());
+        for _ in 0..20 { put(retry()); }
+        let certificate = Said::new(WireMsg::PolkaReached { polka_cert_hex: "ef".into() });
+        put(certificate.clone());
+        assert_eq!(q.lost[0].load(Ordering::Relaxed), 0, "a retry displaced the certificate");
+        assert!(Arc::ptr_eq(&rx.try_recv().unwrap().1, &certificate));
+        assert!(rx.try_recv().is_err());
+
+        let mut evidence = proposal(3, 1, &public, None);
+        let WireMsg::ProposeBlock { proof: Some(proof), .. } = &mut evidence else { unreachable!() };
+        proof.signature_hex = "dc".into();
+        let mut later = proposal(3, 1, &public, None);
+        let WireMsg::ProposeBlock { number, .. } = &mut later else { unreachable!() };
+        *number += 1;
+        let mut absent = proposal(3, 1, &public, None);
+        let WireMsg::ProposeBlock { body, .. } = &mut absent else { unreachable!() };
+        *body = None;
+        for msg in [
+            later,
+            absent,
+            proposal(4, 1, &public, None),
+            proposal(3, 2, &public, None),
+            proposal(3, 1, &[4], None),
+            proposal(3, 1, &public, Some("01".into())),
+            evidence,
+        ] {
+            let fresh = Said::new(msg);
+            put(fresh.clone());
+            assert!(Arc::ptr_eq(&rx.try_recv().unwrap().1, &fresh));
+        }
+        put(retry());
+        assert!(rx.try_recv().is_err());
+        drop(active);
+        assert!(q.there.lock().unwrap().is_empty());
+        put(retry());
+        assert!(rx.try_recv().is_ok());
     }
 
     /// Neither blocks of four megabytes that a peer does not answer nor thousands of questions hold up a vote, what is behind them waits its turn, and a certificate stays behind the proposal that it is of.
