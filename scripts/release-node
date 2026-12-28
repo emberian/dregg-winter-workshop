@@ -39,8 +39,10 @@ rm -rf "${WORK:?}/$name" && mkdir -p "$WORK/$name/rooms"
 cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
 cp -r "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
 # What it reads besides, by its own list (`deploy::write_artifacts`): the statements that certificates and contracts are checked against, and beside the rooms what folds, finality and bounties are made with.
-docker run --rm --user "$(id -u):$(id -g)" -v "$WORK:$WORK" debian:12 "$WORK/$name/solana-squared" artifacts --out-dir "$WORK/$name"
-docker run --rm --user "$(id -u):$(id -g)" -v "$WORK:$WORK" debian:12 "$WORK/$name/solana-squared" artifacts --room custody --out-dir "$WORK/$name"
+rooms=(venues custody custody-span)
+for room in "${rooms[@]}"; do
+  docker run --rm --user "$(id -u):$(id -g)" -v "$WORK:$WORK" debian:12 "$WORK/$name/solana-squared" artifacts --room "$room" --out-dir "$WORK/$name"
+done
 # Finder-named payment folds specialize a lemma in the existing export.
 cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/zklean_ratchet_proofs.export" "$WORK/$name/"
 cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
@@ -63,9 +65,10 @@ from the directory containing the program.
 
     export SSQ_L1_DIR="\$PWD/rooms"
 
-For a network pinned to the included custody circuit, this also selects
-rooms/custody. The prover checks the key from the rows and plan against
-the manifest before serving. LAST_PROOF_ROOM overrides that directory.
+The custody: and custody-span: pins in network.toml select different
+circuits under rooms/custody. Keep the span book beside rooms. The prover
+checks the key from the rows and plan against the manifest before serving.
+LAST_PROOF_ROOM overrides rooms/custody only.
 E
 build=$(docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared --version)
 if [ "$build" != "solana-squared $rev" ]; then
@@ -74,8 +77,9 @@ if [ "$build" != "solana-squared $rev" ]; then
 fi
 docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared follow --help > /dev/null
 # Where the checkout is not, everything on that list is found in the archive.
-docker run --rm -e SSQ_L1_DIR=/here/rooms -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared artifacts --out-dir /all
-docker run --rm -e SSQ_L1_DIR=/here/rooms -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared artifacts --room custody --out-dir /all
+for room in "${rooms[@]}"; do
+  docker run --rm -e SSQ_L1_DIR=/here/rooms -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared artifacts --room "$room" --out-dir /all
+done
 tar -C "$WORK" -czf "$out/$name.tar.gz" "$name"
 ( cd "$out" && sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256" )
 [ -z "$tag" ] || gh release create "$tag" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256" --target "$rev" --title "solana-squared $tag" \

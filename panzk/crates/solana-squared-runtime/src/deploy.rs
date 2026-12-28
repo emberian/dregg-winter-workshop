@@ -14,7 +14,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use panzk_zkvm::solana_squared::step::{fold, l1::Programs};
+use panzk_zkvm::solana_squared::step::{closed::custody_span::SPAN_BOOK, fold, l1::Programs};
 use serde_json::json;
 
 use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RelayHost, RelayHosts, RoleConfig, RoleKind, for_the_owner};
@@ -461,13 +461,23 @@ fn local_url(n: &ClusterNodeSpec) -> Result<String, String> {
 /// The key of a provider of Solana's RPC, as a host has it.
 const PROVIDER_KEY: &str = "provider.key";
 
+/// Both receipt provers read their own circuit from the same installation.
+fn custody_stem(room: &str) -> Option<&'static str> {
+    match room {
+        "custody" => Some("last_proof"),
+        "custody-span" => Some("last_proof_span"),
+        _ => None,
+    }
+}
+
 /// What this program reads at run time out of the checkout it was built in, and where that goes in a directory of its own: the statements, and the verifier of `room`, with what roots are made with.
 pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
     let rooms = crate::core::rooms_dir();
     let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
-    if room == Some("custody") {
-        files.extend(crate::core::custody_files()?);
+    let custody = room.and_then(custody_stem);
+    if let Some(stem) = custody {
+        files.extend(crate::core::custody_files(stem)?);
     } else if let Some(name) = room {
         files.extend(of(name));
     }
@@ -475,9 +485,12 @@ pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(P
         files.extend(of(fold::ROOT));
         files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
     }
-    if roots || room == Some("custody") {
-        // The directory and Studio also load descriptors from this set on a custody network without roots.
+    if roots || custody.is_some() {
         let beside = rooms.parent().ok_or("no directory of the programs")?;
+        if room == Some("custody-span") {
+            files.push((beside.join(SPAN_BOOK), SPAN_BOOK.into()));
+        }
+        // The directory and Studio also load descriptors from this set on a custody network without roots.
         files.extend(fold::files().into_iter().chain(fold::beside(beside)).map(|f| (beside.join(&f), f)));
     }
     Ok(files)
@@ -490,10 +503,11 @@ pub fn write_artifacts(room: &str, out: &Path) -> Result<Vec<PathBuf>, String> {
         copy(&from, out.join(to), &mut written)?;
     }
     // The standalone archive carries the matching verifier too. A rollout already installs it via vault_program::beside.
-    if room == "custody" {
-        let path = out.join("rooms/custody/last_proof.so");
-        let source = crate::core::custody_dir().join("last_proof.so");
-        let verifier = crate::vault_program::last_proof_of(Some(&source))?.ok_or("emit solift/last-proof-custody before exporting its verifier")?;
+    if let Some(stem) = custody_stem(room) {
+        let name = format!("{stem}.so");
+        let path = out.join("rooms/custody").join(&name);
+        let source = crate::core::custody_dir().join(name);
+        let verifier = crate::vault_program::last_proof_of(Some(&source))?.ok_or("missing custody verifier")?;
         fs::write(&path, verifier).map_err(|e| format!("{}: {e}", path.display()))?;
         written.push(path);
     }
@@ -906,23 +920,39 @@ mod tests {
 
     #[test]
     fn custody_exports_the_plan_of_its_rows_and_the_directory_descriptors() {
-        let dir = tempfile::tempdir().unwrap();
-        let written = write_artifacts("custody", dir.path()).unwrap();
-        let room = dir.path().join("rooms/custody");
-        let verifier = room.join("last_proof.so");
-        assert!(written.contains(&verifier));
-        assert_eq!(fs::read(verifier).unwrap(), fs::read(crate::core::custody_dir().join("last_proof.so")).unwrap());
-        let rows = fs::read(room.join("last_proof.rows")).unwrap();
-        let k = dsig_lastproof::circuit::Circuit::read(&rows).unwrap().k;
-        let plan = fs::read_to_string(room.join(format!("wired-{k}.plan"))).unwrap();
-        assert_eq!(dsig_lastproof::prover::Plan::read(&plan).unwrap().k, k);
-        let name = fs::read_to_string(room.join("last_proof.name")).unwrap();
-        crate::config::decode_hex_exact::<32>("custody", name.trim()).unwrap();
-        assert!(!room.join("verifier.vops").exists());
-        // A rollout omits root keys here, but still needs the directory to construct genesis.
-        let deployment = read_at_run_time(Some("custody"), false).unwrap();
-        assert!(deployment.iter().any(|(_, p)| p == Path::new("verifier/directory_edit_child/verifier.desc")));
-        assert!(deployment.iter().all(|(_, p)| written.contains(&dir.path().join(p))));
+        for (name, stem) in [("custody", "last_proof"), ("custody-span", "last_proof_span")] {
+            let dir = tempfile::tempdir().unwrap();
+            let written = write_artifacts(name, dir.path()).unwrap();
+            let room = dir.path().join("rooms/custody");
+            let verifier = room.join(format!("{stem}.so"));
+            assert!(written.contains(&verifier));
+            let elf = fs::read(verifier).unwrap();
+            assert_eq!(elf, fs::read(crate::core::custody_dir().join(format!("{stem}.so"))).unwrap());
+            let rows = fs::read(room.join(format!("{stem}.rows"))).unwrap();
+            let k = dsig_lastproof::circuit::Circuit::read(&rows).unwrap().k;
+            let plan = fs::read_to_string(room.join(format!("wired-{k}.plan"))).unwrap();
+            assert_eq!(dsig_lastproof::prover::Plan::read(&plan).unwrap().k, k);
+            let pin = fs::read_to_string(room.join(format!("{stem}.name"))).unwrap();
+            let pin = crate::config::decode_hex_exact::<32>(name, pin.trim()).unwrap();
+            assert_eq!(dir.path().join(SPAN_BOOK).is_file(), name == "custody-span");
+            // Open the exported book and registry through the node's own span reader.
+            let prover = if name == "custody-span" {
+                let span = crate::l1::CustodySpanProver::read(dir.path(), &room, [1; 32]).unwrap();
+                assert_eq!(span.keys.digest(), crate::core::tree_keys().unwrap().digest());
+                span.last
+            } else {
+                crate::l1::last_proof::LastProver::new(&plan, &rows, [1; 32]).unwrap()
+            };
+            assert_eq!(prover.circuit_name(), pin);
+            let cap = prover.commitment();
+            assert!(elf.windows(cap.len()).any(|w| w == cap), "{stem}.so lacks its circuit commitment");
+            assert!(!room.join("verifier.vops").exists());
+            // A rollout omits root keys here, but still needs the directory to construct genesis.
+            let deployment = read_at_run_time(Some(name), false).unwrap();
+            assert!(deployment.iter().any(|(_, p)| p == Path::new("verifier/directory_edit_child/verifier.desc")));
+            assert_eq!(deployment.iter().any(|(_, p)| p == Path::new(SPAN_BOOK)), name == "custody-span");
+            assert!(deployment.iter().all(|(_, p)| written.contains(&dir.path().join(p))));
+        }
     }
 
     /// Where everything is emitted already nobody sees that a job is not named. A fresh checkout emits what `scripts/emit-all --run` says for a node, and sends that.
@@ -931,12 +961,20 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         // Each of these can export the deployment without building either of the other binaries.
         let programs = Path::new("panzk/crates/panzk-zkvm/artifacts/sem_vm");
+        let mut needed: Vec<_> = fold::files().into_iter().map(|f| programs.join(f)).collect();
+        needed.push(programs.join(SPAN_BOOK));
+        let last = Path::new("dsig-v2/crates/dsig-lastproof/artifacts");
+        for stem in ["last_proof", "last_proof_span"] {
+            let files = crate::core::custody_files(stem).unwrap();
+            needed.extend(files.into_iter().map(|(_, path)| last.join(path.file_name().unwrap())));
+            needed.push(last.join(format!("{stem}.so")));
+        }
         for package in ["solana-squared-node", "solana-squared-runtime", "solana-squared-rehearsal"] {
             let said = std::process::Command::new("scripts/emit-all").args(["--run", package, "--outputs"]).current_dir(&repo).output().unwrap();
             assert!(said.status.success(), "{package}: {}", String::from_utf8_lossy(&said.stderr));
             let said = String::from_utf8(said.stdout).unwrap();
             let written: std::collections::BTreeSet<&Path> = said.lines().map(Path::new).collect();
-            let missing: Vec<_> = fold::files().into_iter().filter(|f| !written.contains(programs.join(f).as_path())).collect();
+            let missing: Vec<_> = needed.iter().filter(|f| !written.contains(f.as_path())).collect();
             assert!(missing.is_empty(), "no job of package.metadata.artifacts of {package} writes {missing:?}");
         }
     }

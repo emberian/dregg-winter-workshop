@@ -39,7 +39,7 @@ pub(super) fn draft_room() -> Result<SemTileCounts, String> {
     Ok(room)
 }
 
-/// An explicit installation wins. A bundle keeps its primary prover under rooms/custody.
+/// An explicit installation wins. Both custody circuits live under rooms/custody in a bundle.
 pub(crate) fn artifacts() -> PathBuf {
     if let Some(dir) = std::env::var_os("LAST_PROOF_ROOM") {
         return PathBuf::from(dir);
@@ -55,18 +55,22 @@ pub(crate) fn artifacts() -> PathBuf {
 }
 
 /// The rows determine which emitted plan is needed, both when exporting and when opening a prover.
-fn rows_and_plan(dir: &Path) -> Result<(Vec<u8>, String), String> {
-    let path = dir.join("last_proof.rows");
-    let rows = std::fs::read(&path).map_err(|e| format!("{}: {e} (emit solift/last-proof-custody)", path.display()))?;
+fn rows_and_plan(dir: &Path, stem: &str) -> Result<(Vec<u8>, String), String> {
+    let path = dir.join(format!("{stem}.rows"));
+    let rows = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all --run solana-squared-node)", path.display()))?;
     let k = dsig_lastproof::circuit::Circuit::read(&rows)?.k;
     Ok((rows, format!("wired-{k}.plan")))
 }
 
-/// Export only the primary room. Optional smaller rooms are installed by the prover operator.
-pub(crate) fn custody_files() -> Result<[(PathBuf, PathBuf); 3], String> {
+/// Export the selected circuit. Optional smaller rooms are installed by the prover operator.
+pub(crate) fn custody_files(stem: &str) -> Result<[(PathBuf, PathBuf); 3], String> {
     let dir = artifacts();
-    let (_, plan) = rows_and_plan(&dir)?;
-    Ok(["last_proof.rows", "last_proof.name", plan.as_str()].map(|name| (dir.join(name), Path::new("rooms/custody").join(name))))
+    let (_, plan) = rows_and_plan(&dir, stem)?;
+    // CustodySpanProver::read opens only the plan installed for its span book.
+    if stem == "last_proof_span" && plan != "wired-19.plan" {
+        return Err(format!("the installed span prover needs wired-19.plan, but the span rows need {plan}"));
+    }
+    Ok([format!("{stem}.rows"), format!("{stem}.name"), plan].map(|name| (dir.join(&name), Path::new("rooms/custody").join(name))))
 }
 
 type Pair = (Address, Address);
@@ -114,7 +118,7 @@ fn choose(dir: &Path, primary: Pair, others: &[Pair], used: &SemTileCounts) -> R
 
 /// The prover of the rows in `dir`, made from the files Lean wrote there. Making a circuit's key takes longer than a proof under it.
 fn made(plans: &Path, dir: &Path, verifier: Address, gpu: bool) -> Result<LastProver, String> {
-    let (rows, plan) = rows_and_plan(dir)?;
+    let (rows, plan) = rows_and_plan(dir, "last_proof")?;
     let plan = plans.join(plan);
     let plan = std::fs::read_to_string(&plan).map_err(|e| format!("{}: {e}", plan.display()))?;
     LastProver::with_gpu(&plan, &rows, verifier, gpu)

@@ -199,9 +199,18 @@ A custody vault can pin up to eight verifier and circuit pairs when it opens. Th
 
 A node with matching prover plans and rows can choose the smallest installed room that covers the run. `micro` allows a tick, one native deposit, one transaction with two legs and one exit. `small` allows two transactions. The full room also handles bridged tokens and committee actions. The prover checks region counts, arena size and hash operations, so counting payments alone can underestimate the room needed. A [custody span](provers.md#settle-a-custody-span) has its own verifier and must be registered separately.
 
-For a host without the checkout, run `solana-squared artifacts --room custody --out-dir bundle` on the build machine. Copy the whole bundle and set `SSQ_L1_DIR` to the absolute path of `bundle/rooms`. The directory `rooms/custody` holds the primary rows, circuit name, plan and verifier. The prover derives the key from the rows and plan and checks it against the network's pin at startup.
+For a host without the checkout, read `execution.room` in the trusted `network.toml`. On the build machine, use the room name before the colon. For a `custody-span:` pin, run
 
-An explicit `LAST_PROOF_ROOM` takes precedence over the bundle. With the checkout’s own rooms or no `SSQ_L1_DIR`, the default is the LastProof artifacts directory in the build checkout. A custody prover refuses to start if the selected bundle lacks the custody directory. Put each optional room’s `last_proof.name` and `last_proof.rows` in its own `micro/` or `small/` subdirectory. Keep the `wired-<k>.plan` files in the parent directory. An absent name skips the tier. If the chosen rows give a different name, the prover stops before it submits the proof. See [the room comparison](../notes/last-proof.md#one-vault-with-several-custody-circuits) for the emission commands.
+```sh
+scripts/emit-all --run solana-squared-node
+solana-squared artifacts --room custody-span --out-dir bundle
+```
+
+For a `custody:` pin, use `--room custody`. Copy the whole bundle with the matching binary and set `SSQ_L1_DIR` to the absolute path of `bundle/rooms`. Linux archives built by `scripts/release-node` at this revision include both circuits. The prover uses the CPU by default. To run it on a GPU, use a build with the `vulkan` feature and start the prover with `node --gpu`.
+
+The span export keeps `solana_squared_custody_span.semstate` and `verifier/` beside `rooms/`. Under `rooms/custody/` it puts `wired-19.plan` and the `.name`, `.rows` and `.so` files for `last_proof_span`. Plain custody uses `last_proof` and its own plan. Compare the selected name with the manifest pin. At startup the prover checks the key derived from the rows and plan. A span prover also checks the fold keys against `execution.tree`. If either differs, use the matching build and its complete bundle. An open vault keeps its original keys.
+
+An explicit `LAST_PROOF_ROOM` takes precedence over the bundle. With the checkout’s own rooms or no `SSQ_L1_DIR`, the default is the LastProof artifacts directory in the build checkout. A custody prover refuses to start if the selected bundle lacks the custody directory. For plain custody, put each optional room’s `last_proof.name` and `last_proof.rows` in its own `micro/` or `small/` subdirectory. Keep the `wired-<k>.plan` files in the parent directory. An absent name skips the tier. If the chosen rows give a different name, the prover stops before it submits the proof. See [the room comparison](../notes/last-proof.md#one-vault-with-several-custody-circuits) for the emission commands.
 
 ### What a custody span costs
 
