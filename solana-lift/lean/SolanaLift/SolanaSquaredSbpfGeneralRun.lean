@@ -62,7 +62,8 @@ theorem posted_executes (r : JoinedRun H Q mem sponge p claim next)
     (policy : ∀ tape, RunTape H mem (r.advice.getD 0 0#64) (r.machine.hdr.getD 44 0#64)
         (r.machine.hdr.getD 45 0#64) r.machine.calls tape →
       tape = [] ∨ Rent.Bank env ∧ Destinations env tape) :
-    ∃ tape, RunTape H mem (r.advice.getD 0 0#64) (r.machine.hdr.getD 44 0#64)
+    let tape := traceTape mem (r.advice.getD 0 0#64) r.machine.hdr
+    RunTape H mem (r.advice.getD 0 0#64) (r.machine.hdr.getD 44 0#64)
         (r.machine.hdr.getD 45 0#64) r.machine.calls tape ∧
       (Executes d (invocation r tape) t instr ∨ d.NameClash H r.image ∨ d.DeployedClash H r.image ∨
         SbpfChipletSound.Clash (compToH H) sponge

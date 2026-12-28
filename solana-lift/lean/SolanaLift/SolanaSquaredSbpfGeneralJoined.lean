@@ -30,6 +30,38 @@ def Destinations (env : ExecEnv) (t : List SbpfWordSem.CallRecord) : Prop :=
     (r.hash = sysGetSysvar → env.features.active .syscall_parameter_address_restrictions = true →
       (r.args.getD 1 0#64).toNat < inputBase.toNat)
 
+/-- Project the records of a checked tape. The typed and slice encodings
+use eight and eleven cells respectively. Only the variable fields are
+needed here. The RunTape proof checks the entire encoding, including the
+padding, prices and end marker. This projection is not a validator. -/
+def rentTape : List (Word × Word) → List SbpfWordSem.CallRecord
+  | (tag, spent) :: (_, a) :: (b, c) :: (d, e) :: _ :: _ :: _ :: _ :: rest =>
+    if tag = 0xbf7188f6#64 then typedRent spent a b c d e :: rentTape rest
+    else
+      match rest with
+      | _ :: _ :: _ :: tail => getRent spent a b e :: rentTape tail
+      | _ => []
+  | _ => []
+
+theorem rentTape_cells {t : List SbpfWordSem.CallRecord} (valid : ∀ r ∈ t, RentRecord r) :
+    rentTape (SbpfWordSem.tapeCells t) = t := by
+  induction t with
+  | nil => rfl
+  | cons r t ih =>
+    have tail := ih (fun x hx => valid x (List.mem_cons_of_mem _ hx))
+    cases valid r List.mem_cons_self with
+    | typed spent a b c d e _ =>
+      simp only [SbpfWordSem.tapeCells, List.flatMap_cons, typedRent_cells,
+        List.cons_append, List.nil_append]
+      exact congrArg (List.cons (typedRent spent a b c d e)) tail
+    | get spent a b e =>
+      simp only [SbpfWordSem.tapeCells, List.flatMap_cons, getRent_cells,
+        List.cons_append, List.nil_append]
+      exact congrArg (List.cons (getRent spent a b e)) tail
+
+def traceTape (mem : Heap) (base : Word) (hdr : List Word) :=
+  rentTape (SbpfChipletSound.heapCells mem (base + hdr.getD 44 0#64) (hdr.getD 45 0#64).toNat)
+
 theorem machine_executes
     (hs : IsComp H Q sponge)
     (tabs : OpTabBothOk mem (mem 14#64).1 (mem 14#64).2)
@@ -42,13 +74,20 @@ theorem machine_executes
     (policy : ∀ t, RunTape H mem base (m.hdr.getD 44 0#64) (m.hdr.getD 45 0#64) m.calls t →
       t = [] ∨ Rent.Bank env ∧ Destinations env t) :
     TouchResult H Q mem m.dict segs (m.hdr.getD 18 0#64) changes ∧
-    ∃ t, RunTape H mem base (m.hdr.getD 44 0#64) (m.hdr.getD 45 0#64) m.calls t ∧
+    let t := traceTape mem base m.hdr
+    RunTape H mem base (m.hdr.getD 44 0#64) (m.hdr.getD 45 0#64) m.calls t ∧
       (let c := callAt mem m.dict m.hdr len cu t
        Executes d c txn instr ∨ d.NameClash H img ∨ d.DeployedClash H img ∨
          SbpfChipletSound.Clash (compToH H) sponge
            (SbpfSparseSound.sparseBlocks (d.statement c) (compToH H) SbpfChipletSound.zeroD)) := by
   obtain ⟨seen, t, tape, r, image, _, _⟩ := machine_receipt d hs tabs touch asks m length
-  refine ⟨seen, t, tape, ?_⟩
+  have decode : traceTape mem base m.hdr = t := by
+    unfold traceTape
+    rw [tape.cells, rentTape_cells tape.records]
+  refine ⟨seen, ?_⟩
+  dsimp only
+  rw [decode]
+  refine ⟨tape, ?_⟩
   let c := callAt mem m.dict m.hdr len cu t
   have initial : Entry d c txn instr :=
     ⟨entry.legacy, entry.height, entry.key, entry.count, entry.resolves, entry.units,
@@ -67,6 +106,6 @@ theorem machine_executes
   · exact Or.inr (Or.inl bad)
   · exact Or.inr (Or.inr (Or.inl bad))
 
-#assert_std_axioms machine_executes
+#assert_std_axioms rentTape_cells machine_executes
 
 end SolanaLift.SolanaSquared.SbpfGeneral

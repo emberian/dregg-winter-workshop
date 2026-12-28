@@ -15,6 +15,24 @@ def Covers (instr : InstrInfo) (ws : List Nat) : Prop :=
 
 variable {t t' : TxnCtx} {instr : InstrInfo} {buf : ByteArray} {k i : Nat} {ws : List Nat}
 
+/-- Use transaction indices, including every writable occurrence even
+when an earlier occurrence of the same index was read-only. -/
+def writableIndices (instr : InstrInfo) : List Nat :=
+  (instr.accounts.toList.filter (·.isWritable)).map (·.indexInTxn)
+
+theorem covers_writable (instr : InstrInfo) : Covers instr (writableIndices instr) := by
+  intro i a pos wr
+  unfold writableIndices
+  exact List.mem_map.mpr ⟨a, List.mem_filter.mpr
+    ⟨Array.mem_toList_iff.mpr (Array.mem_of_getElem? pos), wr⟩, rfl⟩
+
+/-- A receiver can check a differently ordered, deduplicated selection
+against the instruction, including additional keys such as the payer. -/
+theorem covers_of_check (ok : (writableIndices instr).all (fun i => ws.contains i) = true) :
+    Covers instr ws := by
+  intro i a pos wr
+  exact List.contains_iff_mem.mp (List.all_eq_true.mp ok _ (covers_writable instr i a pos wr))
+
 theorem Patch.Permitted.readOnly {x : Patch} (h : x.Permitted t instr i)
     (ro : x.ia.isWritable ≠ true) : x.account = x.old := by
   have pay : x.lamports = x.old.lamports :=
@@ -48,6 +66,6 @@ theorem Walk.off (w : Walk t instr buf) (all : Covers instr ws) (away : k ∉ ws
     | succ j ih => exact ((w.records j hj).off all away).trans (ih (by omega))
   exact same _ (Nat.le_refl _)
 
-#assert_std_axioms Patch.Permitted.readOnly Record.off Walk.off
+#assert_std_axioms covers_writable covers_of_check Patch.Permitted.readOnly Record.off Walk.off
 
 end SolanaLift.SolanaSquared.SbpfGeneral

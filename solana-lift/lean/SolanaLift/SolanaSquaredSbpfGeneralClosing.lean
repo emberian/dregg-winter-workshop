@@ -150,10 +150,10 @@ theorem accepts_marks (hs : IsComp H Q sponge) (nb : ¬ Broken H Q)
   let e := posted_entry r hs (r.sparse manifest.tabs) projected.accounts projected.count a.bank []
   let w : MarkedRun H Q sponge := ⟨m, p, claim, next, r, rows, projected⟩
   refine ⟨.inr w, ordered_received.mpr ⟨rfl, manifest, deployed, a, e, ?_⟩⟩
-  obtain ⟨tape, checked, result⟩ :=
+  obtain ⟨checked, result⟩ :=
     posted_success r hs nb manifest deployed a.installed projected a.bank
       (fun t ht => by rw [a.sameTape ht]; exact a.policy) (a.view e) (a.columns e)
-  refine ⟨tape, checked, ?_⟩
+  refine ⟨_, checked, ?_⟩
   rcases result with good | name | later | collision
   · exact good
   · exact (a.unique.1 name).elim

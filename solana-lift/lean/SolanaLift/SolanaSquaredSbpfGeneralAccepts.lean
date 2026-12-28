@@ -38,7 +38,8 @@ theorem posted_success (r : JoinedRun H Q mem sponge p claim next)
       tape = [] ∨ Rent.Bank env ∧ Destinations env tape)
     (v : ReadsRun d (invocation r []) t₀ t instr key mark (written rows))
     (cols : ∀ a ∈ rows, a.view.program = false → v.Columns H mem a) :
-    ∃ tape, RunTape H mem (r.advice.getD 0 0#64) (r.machine.hdr.getD 44 0#64)
+    let tape := traceTape mem (r.advice.getD 0 0#64) r.machine.hdr
+    RunTape H mem (r.advice.getD 0 0#64) (r.machine.hdr.getD 44 0#64)
         (r.machine.hdr.getD 45 0#64) r.machine.calls tape ∧
       ((let o := bankRun d t instr
         let sv := stOf r.tx r.slot feeW (.posted :: rows.flatMap AccountRow.items)
@@ -54,9 +55,9 @@ theorem posted_success (r : JoinedRun H Q mem sponge p claim next)
        SbpfChipletSound.Clash (compToH H) sponge
          (SbpfSparseSound.sparseBlocks (d.statement (invocation r tape)) (compToH H)
            SbpfChipletSound.zeroD)) := by
-  obtain ⟨tape, checked, result⟩ :=
+  obtain ⟨checked, result⟩ :=
     posted_executes r hs nb manifest deployment pins pr.accounts pr.count bank policy
-  refine ⟨tape, checked, result.imp_left ?_⟩
+  refine ⟨checked, result.imp_left ?_⟩
   rintro ⟨sr, ser, run⟩
   have eq : bankRun d t instr =
       { txn := v.walk.result, cu := 200000 - (r.advice.getD 3 0#64).toNat, result := .ok () } :=
