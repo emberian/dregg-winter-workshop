@@ -278,14 +278,14 @@ theorem custodySpanBook_custody_writes {M : Type} {H : Comp} {Q : Asked} {P : Pe
     change dgS (SpanChildChecked.stream mem run.base) (nameWords + instAt) = run.inst at h1
     rw [← h1, run.base_eq, hinst]
   have hbuiltin : ∀ s p, be.builtin s p = false := fun s p => by
-    dsimp only [be, insideBackend, ev, deployedEv]
+    dsimp only [be, insideBackend, ev, deployedEv, successOnly]
     rw [ite_eq_left rfl]
     cases p <;> rfl
   have hbc : be.bytecode = (withMarkedRuns H env (headDgOf d.counterImg) (l1Backend H Q N inst0)).bytecode := by
-    dsimp only [be, insideBackend, ev, deployedEv]
+    dsimp only [be, insideBackend, ev, deployedEv, successOnly]
     rw [ite_eq_left rfl]
   have hord : be.ordered = (withMarkedRuns H env (headDgOf d.counterImg) (l1Backend H Q N inst0)).ordered := by
-    dsimp only [be, insideBackend, ev, deployedEv]
+    dsimp only [be, insideBackend, ev, deployedEv, successOnly]
     rw [ite_eq_left rfl]
   refine .inr ⟨run, hrun_inst, hchain, hwords, htak, hcons, fun queue => ?_⟩
   obtain ⟨acts, st', hap, hg', hw', hri', hroot', hexits, hfew, hinbox, hforced, hnocall⟩ := hset queue
@@ -294,8 +294,10 @@ theorem custodySpanBook_custody_writes {M : Type} {H : Comp} {Q : Asked} {P : Pe
     applyAll_markedRan_of_exec hbuiltin hbc hord hap, ?_, hnocall⟩
   intro hcom
   obtain ⟨howes, hcalls, hends, hrep⟩ := hforced hcom
-  refine ⟨howes, hcalls, fun law => ?_, hrep⟩
-  obtain ⟨as, st_f, htook, hin_f, hg_f, hw_f, hri_f, hroot_f⟩ := hends law
+  have honest : ∀ law, PanZk.Zkvm.SolanaSquared.Book.Honest H Q cfg be law :=
+    fun _ _ _ _ _ _ _ _ h => Bool.noConfusion h
+  refine ⟨howes, hcalls, fun law => ?_, fun law => hrep law (honest law)⟩
+  obtain ⟨as, st_f, htook, hin_f, hg_f, hw_f, hri_f, hroot_f⟩ := hends law (honest law)
   have hap_f := took_applyAll htook
   refine ⟨as, st_f, htook, hap_f, hin_f, hg_f, hw_f, hri_f, hroot_f, fun a ex b pos => ?_⟩
   obtain ⟨p, hpOrd, hwr⟩ := took_exec_ordered htook a ex b pos

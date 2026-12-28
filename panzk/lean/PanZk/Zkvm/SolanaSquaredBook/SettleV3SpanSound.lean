@@ -27,7 +27,7 @@ import Dsig.Tooth
 * `custodySpan_entries_alone`: under force window (`s.committee = 0`), collapses the linked multi-batch span
   via `BatchSpan.span_is_one_run` and applies `MempoolBook.entries_alone` + `MempoolBook.solana_settles`
   to show `Ends` (`Mempool.Took`) and `Mempool.replay` of Solana's inbox entries alone (including native
-  `kind = 1` forced calls and refunds), with `Honest` automatic because `Closing.insideBackend.stuck = false`.
+  `kind = 1` forced calls and refunds), assuming `Honest` for the execution backend.
 * `custodySpan_settles`: given `SpanRun` and `Closing.Runs` for the child's statement, settles the kernel
   (retaining `StateIn H Q st'` and `RootIn H Q st'`, and including `Ends` / `Mempool.replay` under force window).
 * `custodySpanBook_settles`: ONE single end-to-end theorem from `BookSem (custodySpanBook fixed)` and
@@ -37,12 +37,12 @@ import Dsig.Tooth
   (Note: exit payment `acts.flatMap exitsOf = run.es.map (·.pays H)` is stated of the `acts` witness from
   `Closing.runs_settle`, whereas `Ends` provides the `Mempool.Took` list `as` under force window.)
 
-## Note on bounced / stuck forced calls (`kind = 1`)
-`custodySpanBook` requires `st.claims = 0` on its child proof, and `Closing.insideBackend.stuck` is
-identically `false` (no closing lane currently discharges `Claim::Stuck`). Thus while a native `kind = 1`
-forced call that runs cleanly or is refunded (`kBack`) can settle under `custodySpanBook`, a bounced/stuck
-forced call leaves a `stuckOf` claim that cannot currently satisfy `st.claims = 0`. Public vaults must keep
-native `kind = 1` closed at `SolanaLift.Vault.Clean.enqueue` until a `Claim::Stuck` closing lane exists.
+## Bounced calls
+A refund consumes a posted call and pays its BACK exit. The child must have
+discharged its Stuck claim at the root before credit. The execution backend
+must justify the failure under the replay law. The singleton failed execution
+does not cover all calls, and public enqueue stays closed.
+
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Book
@@ -920,16 +920,11 @@ theorem span_kid_proof (fixed : Dg) {mem : Heap} {dom : UInt8} {inst : Dg} {firs
 
 /-! ## Kernel settlement for folded & closed spans -/
 
-/-- `Closing.insideBackend` never accepts a stuck-call claim, so `MempoolBook.Honest` holds unconditionally. -/
-private theorem insideBackend_honest {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst : Dg} (law : Mempool.Law) :
-    Honest H Q cfg (Closing.insideBackend H Q ev Says inst) law :=
-  fun _ _ _ _ _ _ _ h => Bool.noConfusion h
-
 /-- **Force-window entries-alone theorem (W2)**: for any `SpanRun` with `r.s.committee = Dg.zero` whose
 child satisfies `Closing.Runs`, collapsing the linked span via `BatchSpan.span_is_one_run` and applying
 `MempoolBook.entries_alone` + `MempoolBook.solana_settles` shows that the whole multi-batch span is
 `Ends` (`Mempool.Took`) and `Mempool.replay` of Solana's inbox entries alone (including native `kind = 1`
-forced calls and refunds). `Honest` holds automatically because `Closing.insideBackend.stuck = false`. -/
+forced calls and refunds). The execution backend must justify its refusals under that law. -/
 theorem custodySpan_entries_alone {E : Type} [Nonempty E] {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap} {fixed pre vault : Dg} {ret : Word}
     (bc : BookCfg H Q cfg) (r : SpanRun H Q P C mem fixed pre vault ret)
     (hchild : Closing.Runs H Q ev Says r.inst pre r.s.post (spanChildOuts mem r.base r.key))
@@ -937,8 +932,8 @@ theorem custodySpan_entries_alone {E : Type} [Nonempty E] {ev : Dg → Backend E
     {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st) (e : rootOf H st = pre)
     (queue : ∀ j (hj : j < r.rs.length), cfg.deposits[st.inbox + j]? = some (spanDepositOf H r.rs[j])) :
     Broken H Q ∨
-      (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
-      (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
+      (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says r.inst) law → Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
+      (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
         r.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take r.rs.length))) := by
   by_cases nb : Broken H Q
   · exact .inl nb
@@ -972,11 +967,11 @@ theorem custodySpan_entries_alone {E : Type} [Nonempty E] {ev : Dg → Backend E
   have hcnt : (total ps).acts = owes (total ps).exits (w64 st.inbox) (total ps).deposits := by
     rw [count, howes, i0e, ed, ee]
   have hlen_eq : (total ps).deposits.length = r.rs.length := by rw [ed, ← r.taken.length]
-  refine .inr ⟨fun law => ?_, fun law hf hk => ?_⟩
-  · rcases entries_alone bc (insideBackend_honest law) (Closing.insideBackend_sigs r.inst) oneStep all g w ri e nd hcnt with b | ends
+  refine .inr ⟨fun law honest => ?_, fun law honest hf hk => ?_⟩
+  · rcases entries_alone bc honest (Closing.insideBackend_sigs r.inst) oneStep all g w ri e nd hcnt with b | ends
     · exact absurd b nb
     · rwa [hlen_eq] at ends
-  · rcases solana_settles bc (insideBackend_honest law) hf hk (Closing.insideBackend_sigs r.inst) oneStep all g w ri e nd hcnt with b | rep
+  · rcases solana_settles bc honest hf hk (Closing.insideBackend_sigs r.inst) oneStep all g w ri e nd hcnt with b | rep
     · exact absurd b nb
     · rwa [hlen_eq] at rep
 
@@ -1004,8 +999,8 @@ theorem custodySpan_settles {E : Type} [Nonempty E] {ev : Dg → Backend E} {Say
           (r.s.committee = Dg.zero →
             acts.length = owes r.es (w64 st.inbox) r.ds ∧
             acts.length = r.rs.length + spanCalls r.es (w64 st.inbox) r.ds ∧
-            (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
-            (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
+            (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says r.inst) law → Ends H Q cfg (Closing.insideBackend H Q ev Says r.inst) law st r.rs.length r.s.post) ∧
+            (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Faithful cfg (Closing.insideBackend H Q ev Says r.inst) law → Mempool.Keeps law →
               r.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take r.rs.length)))) ∧
           (r.s.committee = Dg.zero → (∀ rec ∈ r.rs, ¬(rec.mint = Dg.zero ∧ rec.kind = 1#64)) →
             acts.length = r.rs.length ∧ acts = forcedPlan H cfg st r.rs ∧
@@ -1096,8 +1091,8 @@ theorem custodySpanBook_settles {E : Type} [Nonempty E] {ev : Dg → Backend E} 
             (run.s.committee = Dg.zero →
               acts.length = owes run.es (w64 st.inbox) run.ds ∧
               acts.length = run.rs.length + spanCalls run.es (w64 st.inbox) run.ds ∧
-              (∀ (law : Mempool.Law), Ends H Q cfg (Closing.insideBackend H Q ev Says run.inst) law st run.rs.length run.s.post) ∧
-              (∀ (law : Mempool.Law), Mempool.Faithful cfg (Closing.insideBackend H Q ev Says run.inst) law → Mempool.Keeps law →
+              (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says run.inst) law → Ends H Q cfg (Closing.insideBackend H Q ev Says run.inst) law st run.rs.length run.s.post) ∧
+              (∀ (law : Mempool.Law), Honest H Q cfg (Closing.insideBackend H Q ev Says run.inst) law → Mempool.Faithful cfg (Closing.insideBackend H Q ev Says run.inst) law → Mempool.Keeps law →
                 run.s.post = rootOf H (Mempool.replay cfg law st ((cfg.deposits.drop st.inbox).take run.rs.length)))) ∧
             (run.s.committee = Dg.zero → (∀ rec ∈ run.rs, ¬(rec.mint = Dg.zero ∧ rec.kind = 1#64)) →
               acts.length = run.rs.length ∧ acts = forcedPlan H cfg st run.rs ∧

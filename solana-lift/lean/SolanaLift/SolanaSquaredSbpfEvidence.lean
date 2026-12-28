@@ -59,7 +59,7 @@ open PanZk.Zkvm.SolanaSquared (Backend Config L2State Exec Action SvmStatement E
 open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg D50 Word EvItem Discharge ChainIn chain chainFrom
   evBlocks stOf feeW emptyData wallet tokens wide nar nar_wide goodSol orderedAs recAt dgAt IsComp
   headDg headD50 absorbed twoBlocks solanaBlocks instanceBlocks spill Seen)
-open PanZk.Zkvm.SolanaSquared.Closing (EvidenceBatch ledgerVk)
+open PanZk.Zkvm.SolanaSquared.Closing (EvidenceBatch ExecutionBatch ledgerVk)
 open PanZk.Zkvm.SolanaSquared.Fold (dgS nameWords preAt instAt settledAt outsAt)
 open PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
@@ -5280,6 +5280,18 @@ noncomputable def bookAttestedExec {P : Type} (H : Comp) (Q : Asked) (sponge : S
   stuck r d p := p.elim (be.stuck r d) fun _ => false
 
 open Classical in
+/-- The two fixed layouts discharge only successful executions. Keep the
+native L1 refusal handler out of this execution backend. -/
+def successOnly {E : Type} (be : Backend E) : Backend E :=
+  { be with stuck := fun _ _ _ => false }
+
+private theorem successOnly_batch {E : Type} {H : Comp} {Q : Asked} {be : Backend E}
+    {i pre post : Dg} {n : Word} {ds : List (Discharge E)} (b : EvidenceBatch H Q be i pre post n ds) :
+    ExecutionBatch H Q (successOnly be) i pre post n ds := by
+  refine .inl { b with valid := List.all_eq_true.mpr fun d hd => ?_ }
+  obtain ⟨tx, slot, fee, items, e, rfl⟩ := b.evidence d hd
+  cases e <;> exact List.all_eq_true.mp b.valid _ hd
+
 /-- Instance-indexed execution backend for a fixed deployment at `inst0`:
 - at `i = inst0`: `withMarkedRuns H env counterProg (l1Backend H Q N inst0)` (full runtime `Received`
   under `readingOf` with per-run marks and mint binding);
@@ -5288,7 +5300,7 @@ open Classical in
 noncomputable def deployedEv {M : Type} (H : Comp) (Q : Asked) (sponge : SpongeRel)
     (env : ExecEnv) (N : PanZk.Zkvm.SolanaSquared.Book.Native M) (inst0 counterProg : Dg) (i : Dg) :
     Backend (Seen M ⊕ List (BookRun (compToH H))) :=
-  if i = inst0 then withMarkedRuns H env counterProg (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0)
+  successOnly <| if i = inst0 then withMarkedRuns H env counterProg (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0)
   else bookAttestedExec H Q sponge i (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N i)
 
 private theorem project_mintWritesNamed {H : Comp} {Q : Asked} {mem : Heap} {spl : Bool} {p dict n ret : Word}
@@ -5435,13 +5447,14 @@ theorem sbpfEvidenceBook_joined {M : Type} {H : Comp} {Q : Asked} {sponge : Spon
   by_cases hi : i = inst0
   · have hi' : dgS S (nameWords + instAt) = inst0 := hi
     rw [hi'] at hder
-    change ∃ ds, EvidenceBatch H Q (deployedEv H Q sponge env N inst0 (headDgOf d.counterImg) i) i pre _ _ ds
+    change ∃ ds, ExecutionBatch H Q (deployedEv H Q sponge env N inst0 (headDgOf d.counterImg) i) i pre _ _ ds
     rw [hi]
     have h := sbpfEvidenceBook_discharges_deployed
       (be := PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0) hs hp henv d noClash hfi hder
     unfold deployedEv
     rw [ite_eq_left rfl, ← hpost, ← hcount]
-    exact h
+    obtain ⟨ds, b⟩ := h
+    exact ⟨ds, successOnly_batch b⟩
   · have hcs : (pre.words ++ i.words).length = 8 := by
       rcases pre with ⟨_, _, _, _⟩; rcases i with ⟨_, _, _, _⟩; rfl
     have hdgPre : dgAt (pre.words ++ i.words) 0 = pre := by
@@ -5500,10 +5513,10 @@ theorem sbpfEvidenceBook_joined {M : Type} {H : Comp} {Q : Asked} {sponge : Spon
       asked := hhas
       hashed := by rw [hmap]; exact e.chain_in
       endAt := by rw [hmap, e.chain_eq] }
-    have hbeEq : deployedEv H Q sponge env N inst0 (headDgOf d.counterImg) i = beI := by
+    have hbeEq : deployedEv H Q sponge env N inst0 (headDgOf d.counterImg) i = successOnly beI := by
       unfold deployedEv; rw [ite_eq_right hi]
     rw [hbeEq, ← hpost, ← hcount]
-    exact ⟨bundle, hbatch⟩
+    exact ⟨bundle, successOnly_batch hbatch⟩
 
 /-- **Tree-level `Closing.Runs` with `sbpfEvidenceBook` closing slots 6/7**:
 composes `Closing.tree_runs` with `sbpfEvidenceBook_joined` across arbitrary closing/fold trees. -/
@@ -5611,10 +5624,15 @@ theorem sbpfEvidenceBook_tree_settles {M : Type} {H : Comp} {Q : Asked} {sponge 
     · refine h.held fun tx key com d0 a d1 before vk nonce slot pr => ?_
       obtain ⟨_, ok⟩ := PanZk.Zkvm.SolanaSquared.Closing.provenBackend_proofs Says inst0 tx key com d0 a d1 before vk nonce slot pr
       exact ⟨.inl (.oneTime default []), by show (_ || _) = true; rw [ok]; rfl⟩
-    · have hev0 : ev inst0 = withMarkedRuns H env (headDgOf d.counterImg) (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0) := by
-        unfold ev deployedEv; exact ite_eq_left rfl
+    · have hev0 : ev inst0 = successOnly (withMarkedRuns H env (headDgOf d.counterImg) (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0)) := by
+        unfold ev deployedEv; rw [ite_eq_left rfl]
       rw [hev0] at h
-      exact (h.of_same_exec (be' := be) (by funext st p; cases p <;> rfl) rfl rfl).held
+      rcases h with success | ⟨_, _, _, _, _, ok, _⟩
+      · exact (success.of_same_exec
+          (be := successOnly (withMarkedRuns H env (headDgOf d.counterImg)
+            (PanZk.Zkvm.SolanaSquared.Book.l1Backend H Q N inst0)))
+          (be' := be) (by funext st p; cases p <;> rfl) rfl rfl).held
+      · exact Bool.noConfusion ok
     · refine ⟨_, .leg (g'.tx H b) g'.key b.post g'.gain 0#64 0#64 b.pre
         (ledgerVk H program g'.code) g'.nonce g'.slot (.inl (.oneTime default [])) ?_,
         i.asked, i.leg.symm⟩

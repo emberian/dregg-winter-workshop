@@ -34,7 +34,7 @@ def Answer (H : Comp) (Q : Asked) (be : Backend E) (inst y : Dg) : Prop :=
 The instance and both accumulators are read directly from the verifier's output. -/
 def Joined (H : Comp) (Q : Asked) (be : Backend E) (C : SRec → Prop) (mem : Heap) (ns : List Dg) : Prop :=
   ∀ (j : Nat) (name : Dg) (base : Word), 5 < j → j < 8 → ns[j]? = some name → Checked C mem base name →
-    ∃ ds : List (Discharge E), EvidenceBatch H Q be (dgS (outOf mem base) (nameWords + instAt))
+    ∃ ds : List (Discharge E), ExecutionBatch H Q be (dgS (outOf mem base) (nameWords + instAt))
       (dgS (outOf mem base) (nameWords + preAt)) (dgS (outOf mem base) (nameWords + settledAt))
       (outOf mem base (nameWords + outsAt)) ds
 
@@ -46,10 +46,13 @@ theorem execution_answers (nb : ¬ Broken H Q) (known : ChainIn H Q Dg.zero ns)
   subst names
   obtain ⟨ds, batch⟩ := joined j name base lo hi slot checked
   rw [ledger, start, finish, size] at batch
-  refine ⟨_, batch.hashed, batch.endAt, ?_⟩
-  intro z hz
-  obtain ⟨d, hd, rfl⟩ := List.mem_map.mp hz
-  exact ⟨d, List.all_eq_true.mp batch.valid d hd, batch.asked d hd, rfl⟩
+  rcases batch with b | ⟨r, k, s, amount, p, _, rfl, ok, q, c, last⟩
+  · refine ⟨_, b.hashed, b.endAt, ?_⟩
+    intro z hz
+    obtain ⟨d, hd, rfl⟩ := List.mem_map.mp hz
+    exact ⟨d, List.all_eq_true.mp b.valid d hd, b.asked d hd, rfl⟩
+  · refine ⟨_, c, last, fun z hz => ?_⟩
+    exact ⟨.stuck r k s amount kCall p, ok, q, (List.mem_singleton.mp hz).symm⟩
 
 private theorem collect : ∀ l : List Dg, (∀ y ∈ l, Answer H Q be inst y) →
     ∃ bundle : List (Discharge E), bundle.all (Discharge.ok (H := H) be) = true ∧
@@ -159,6 +162,7 @@ private noncomputable def insideLeg (H : Comp) (Q : Asked) (ev : Dg → Backend 
       st = g.states H b ∧ Runs H Q ev Says b.inst b.pre b.post (saidOuts H b))
   handover vk u key n next _ := (provenBackend H Q Says inst).handover vk u key n next ()
   floor _ _ _ := false
+  stuck r d p := (ev inst).stuck r d (.inl p)
 
 open Classical in
 /-- **Tree-level runtime safety over arbitrary folds and closings.**
@@ -210,7 +214,7 @@ theorem tree_custody_writes {cfg : Config} {Says : Dg → (Nat → Word) → Pro
     · refine h.held fun tx key com d0 a d1 before vk nonce slot pr => ?_
       obtain ⟨_, ok⟩ := provenBackend_proofs Says inst tx key com d0 a d1 before vk nonce slot pr
       exact ⟨.inl (.oneTime default []), by show (_ || _) = true; rw [ok]; rfl⟩
-    · exact (h.of_same_exec (be' := be) (by funext st p; cases p <;> rfl) rfl rfl).held
+    · exact (h.of_same_exec (be' := be) (by funext st p; cases p <;> rfl) rfl rfl (by funext r d p; cases p <;> rfl)).held
     · refine ⟨_, .leg (g'.tx H b) g'.key b.post g'.gain 0#64 0#64 b.pre (ledgerVk H program g'.code) g'.nonce g'.slot (.inl (.oneTime default [])) ?_, i.asked, i.leg.symm⟩
       show (_ || decide _) = true
       rw [decide_eq_true ⟨y, g', program, b, i, rfl, rfl, r'⟩, Bool.or_true]

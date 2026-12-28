@@ -231,7 +231,7 @@ structure Inside (H : Comp) (Q : Asked) (inst y : Dg) (g : ChildLeg) (program : 
 execution stretches registered under `Joined`. -/
 def ShownBy {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Backend E) (Says : Dg → (Nat → Word) → Prop)
     (P : Dg → Dg → Dg → List Word → Prop) (inst y : Dg) : Prop :=
-  Shown_ H Q Says inst y ∨ EvidenceHeld H Q (ev inst) inst y ∨
+  Shown_ H Q Says inst y ∨ ExecutionHeld H Q (ev inst) inst y ∨
     ∃ g program b, Inside H Q inst y g program b ∧ P b.inst b.pre b.post (saidOuts H b)
 
 theorem ShownBy.mono {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop}
@@ -326,6 +326,7 @@ noncomputable def insideBackend (H : Comp) (Q : Asked) (ev : Dg → Backend E) (
   builtin := (ev inst).builtin
   bytecode := (ev inst).bytecode
   ordered := (ev inst).ordered
+  stuck := (ev inst).stuck
   leg vk st _ := (provenBackend H Q Says inst).leg vk st () ||
     decide (∃ y g program b, Inside H Q inst y g program b ∧ vk = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ Runs H Q ev Says b.inst b.pre b.post (saidOuts H b))
   handover vk u key n next _ := (provenBackend H Q Says inst).handover vk u key n next ()
@@ -348,7 +349,7 @@ theorem ShownBy.held [Nonempty E] {inst y : Dg} (h : ShownBy H Q ev Says (Runs H
   · refine h.held fun tx key com d0 a d1 before vk nonce slot pr => ?_
     obtain ⟨_, ok⟩ := provenBackend_proofs Says inst tx key com d0 a d1 before vk nonce slot pr
     exact ⟨e₀, by show (_ || _) = true; rw [ok]; rfl⟩
-  · exact (h.of_same_exec (be' := insideBackend H Q ev Says inst) rfl rfl rfl).held
+  · exact (h.of_same_exec (be' := insideBackend H Q ev Says inst) rfl rfl rfl rfl).held
   · refine ⟨_, .leg (g.tx H b) g.key b.post g.gain 0#64 0#64 b.pre (ledgerVk H program g.code) g.nonce g.slot e₀ ?_, i.asked, i.leg.symm⟩
     show (_ || decide _) = true
     rw [decide_eq_true ⟨y, g, program, b, i, rfl, rfl, r⟩, Bool.or_true]
@@ -391,7 +392,7 @@ def withEv {P E : Type} (be : Backend P) (ev : Backend E) : Backend (P ⊕ E) wh
   leg vk st := Sum.elim (be.leg vk st) (fun _ => false)
   handover vk u k n next := Sum.elim (be.handover vk u k n next) (fun _ => false)
   floor f vk := Sum.elim (be.floor f vk) (fun _ => false)
-  stuck r d := Sum.elim (be.stuck r d) (fun _ => false)
+  stuck r d := Sum.elim (be.stuck r d) (ev.stuck r d)
 
 theorem Held.inl {P : Type} {be : Backend P} {eb : Backend E} {inst y : Dg} (h : Held H Q be inst y) :
     Held H Q (withEv be eb) inst y := by
@@ -413,6 +414,12 @@ theorem EvidenceHeld.inr {P : Type} {be : Backend P} {eb : Backend E} {inst y : 
   refine Discharge.held (d := .evidence tx slot fee items (mapEvidence Sum.inr e)) ?_ ?_
   · cases e <;> simpa [Discharge.ok, orderedAs, PanZk.Zkvm.SolanaSquared.evidenceOk, withEv, mapEvidence] using ok
   · exact ⟨hq.claim, (fun _ _ _ _ _ heq => by cases heq), (fun _ _ _ _ _ heq => by cases heq; exact hq.items _ _ _ _ _ rfl)⟩
+
+theorem ExecutionHeld.inr {P : Type} {be : Backend P} {eb : Backend E} {inst y : Dg} (h : ExecutionHeld H Q eb inst y) :
+    Held H Q (withEv be eb) inst y := by
+  rcases h with h | ⟨r, k, s, amount, p, ok, q, rfl⟩
+  · exact h.inr
+  · exact ⟨_, .stuck r k s amount kCall (.inr p) ok, q, rfl⟩
 
 theorem TakesSigs.inl {P : Type} {be : Backend P} {eb : Backend E} {inst : Dg} (h : TakesSigs H Q be inst) :
     TakesSigs H Q (withEv be eb) inst where
@@ -518,6 +525,6 @@ theorem root_settles_on_l1 {M : Type} {cfg : Config} (bc : BookCfg H Q cfg) (N :
     obtain ⟨len, ex⟩ := passes_totals pass
     exact ⟨ed, ee, as, s', pass, run, g', e'.trans last, by rw [len]; exact bound, len.trans count, by rw [len, enc], by rw [ex, ee]⟩
 
-#assert_std_axioms child_count_bound fold_counts_fit link_spans passes_totals ClosedAlong.singleton run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold Runs.shown tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.inl EvidenceHeld.inr TakesSigs.inl Held.more ShownBy.more TakesSigs.more root_settles_on_l1
+#assert_std_axioms child_count_bound fold_counts_fit link_spans passes_totals ClosedAlong.singleton run_closed kids_closed fold_closed marks_join closing_closed Runs.fold Runs.unfold Runs.shown tree_runs insideBackend_sigs ShownBy.held runs_settle inside_covered Held.inl EvidenceHeld.inr ExecutionHeld.inr TakesSigs.inl Held.more ShownBy.more TakesSigs.more root_settles_on_l1
 
 end PanZk.Zkvm.SolanaSquared.Closing

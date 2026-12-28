@@ -94,7 +94,9 @@ theorem joinedAt_of_rows {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (read : AcceptsRows H Q sponge CurveOk ev)
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.JoinedAt H Q ev Says ns :=
-  fun j name S lo hi atSlot said => (slots j name S lo hi atSlot said).batch hs hp assignRead read
+  fun j name S lo hi atSlot said => by
+    obtain ⟨ds, b⟩ := (slots j name S lo hi atSlot said).batch hs hp assignRead read
+    exact ⟨ds, .inl b⟩
 
 theorem joined_of_rows {be : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)

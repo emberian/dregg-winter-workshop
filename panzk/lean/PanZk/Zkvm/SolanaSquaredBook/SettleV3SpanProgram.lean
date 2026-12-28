@@ -16,13 +16,11 @@ the whole span) against `st.deposits` and `st.exits`, checks committee `Approval
 consumed by `SolanaLift.Vault.Clean` (`OP_SETTLE`).
 (Note: the `1..=64` batch cap is a property of the fold room, not of `custodySpanBook` itself.)
 
-## Note on bounced / stuck forced calls (`kind = 1`)
-`custodySpanBook` requires `st.claims = 0` on its child proof, and no current closing lane discharges
-`Claim::Stuck` (`Closing.insideBackend.stuck = fun _ _ _ => false`). Accordingly, while a native `kind = 1`
-forced call that runs cleanly or is refunded (`kBack` on the exit tape) can settle under `custodySpanBook`,
-a bounced/stuck forced call produces a `stuckOf` claim that cannot currently close `st.claims = 0`. Public
-vaults must keep native `kind = 1` closed at `SolanaLift.Vault.Clean.enqueue` until a `Claim::Stuck` closing
-lane exists.
+## Bounced calls
+A refund consumes a posted call and pays its BACK exit. The child must have
+discharged its Stuck claim at the root before credit. The execution backend
+must justify the failure under the replay law. The singleton failed execution
+does not cover all calls, and public enqueue stays closed.
 
 ## Regions (`0..18`)
 * `0..8`: `TransparentMachine.machineBook.srcs` (the universal child verifier)

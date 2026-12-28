@@ -105,7 +105,8 @@ theorem joinedAt_of_messages {E : Type} {ev : Dg → Dg → Backend E}
   rw [← post, ← count, out, ← root]
   have walk : MessagePost H Q mem (step mem) (mem 0#64).2 (mem 0#64).1 acc.words (mem ret).1 :=
     first.elim (fun run => run.use (messages mem) rfl) (fun run => run.use (assignments mem) rfl)
-  exact evidenceBatch_of_messages walk pos limit (read mem inst _ opened manifest)
+  obtain ⟨ds, b⟩ := evidenceBatch_of_messages walk pos limit (read mem inst _ opened manifest)
+  exact ⟨ds, .inl b⟩
 
 #assert_std_axioms public_of_run provides_bounded entry_provides joinedAt_of_messages
 

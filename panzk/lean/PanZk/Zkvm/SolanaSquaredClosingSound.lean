@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredClosing
+import PanZk.Zkvm.SolanaSquaredSbpfStuckBatch
 import PanZk.Zkvm.SbpfChipletSound.Runs
 import PanZk.Zkvm.SolanaSquaredFoldSound
 import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
@@ -1940,7 +1941,7 @@ This is the tree-level premise matching `CustodySbpf.Joined` at every closing no
 def Joined {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Backend E)
     (Says : Dg → (Nat → Word) → Prop) (ns : List Dg) : Prop :=
   ∀ (j : Nat) (name : Dg) (S : Nat → Word), 5 < j → j < 8 → ns[j]? = some name → Says name S →
-    ∃ ds : List (Discharge E), EvidenceBatch H Q (ev (dgS S (nameWords + instAt)))
+    ∃ ds : List (Discharge E), ExecutionBatch H Q (ev (dgS S (nameWords + instAt)))
       (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
       (dgS S (nameWords + settledAt)) (S (nameWords + outsAt)) ds
 
@@ -1950,25 +1951,25 @@ def Joined {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Backend E)
   rw [List.getElem?_eq_none (by omega)] at slot
   contradiction
 
-/-- What an execution stretch states under `Joined`: 1..64 evidence claims
+/-- What an execution stretch states under `Joined`: 1..64 successful executions or one failed call
 connecting `x` to `x'`, each valid under `ev inst`. -/
 theorem Executed.shown (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {ns : List Dg}
     {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst x x' : Dg}
     (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
     (hns : ChainIn H Q Dg.zero ns) (joined : Joined H Q ev Says ns)
     (h : Executed H Q C mem inst (chain H ns) x x') :
-    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, EvidenceHeld H Q (ev inst) inst y := by
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, ExecutionHeld H Q (ev inst) inst y := by
   obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _, _⟩ := h
   obtain rfl : names = ns := chain_eq nb asked hns eq
   obtain ⟨ds, batch⟩ := joined j name (outOf mem base) lo hi slot (sound base name checked)
   rw [ledger, start, finish, size] at batch
-  exact ⟨_, batch.hashed, batch.endAt, batch.evidence_shown⟩
+  exact ⟨_, batch.result⟩
 
 /-- What each registered execution descriptor states when the verifiers of evidence are told the state, too: `ev inst root` takes the runs of the programs in the chain's name, and of those that the ledger with this
 root has a record of. The child names the root in its outputs. -/
 def JoinedAt {E : Type} (H : Comp) (Q : Asked) (ev : Dg → Dg → Backend E) (Says : Dg → (Nat → Word) → Prop) (ns : List Dg) : Prop :=
   ∀ (j : Nat) (name : Dg) (S : Nat → Word), 5 < j → j < 8 → ns[j]? = some name → Says name S →
-    ∃ ds : List (Discharge E), EvidenceBatch H Q (ev (dgS S (nameWords + instAt)) (dgS S (nameWords + (outsAt + 1)))) (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
+    ∃ ds : List (Discharge E), ExecutionBatch H Q (ev (dgS S (nameWords + instAt)) (dgS S (nameWords + (outsAt + 1)))) (dgS S (nameWords + instAt)) (dgS S (nameWords + preAt))
       (dgS S (nameWords + settledAt)) (S (nameWords + outsAt)) ds
 
 /-- **Every run that a closing takes is of a program of the chain's name or of one that is on the ledger where the closed proof begins**: the stretch is of claims that are valid for the verifiers that are told the root `pre`
@@ -1977,21 +1978,24 @@ theorem Executed.shown_from_first (nb : ¬ Book.Broken H Q) {C C' : SRec → Pro
     {E : Type} {ev : Dg → Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {pre inst inst' keys left x x' : Dg} {r : Word}
     (run : ClosingRun H Q C' mem pre inst' keys r left) (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
     (hns : ChainIn H Q Dg.zero ns) (joined : JoinedAt H Q ev Says ns) (h : Executed H Q C mem inst (chain H ns) x x') :
-    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, EvidenceHeld H Q (ev inst pre) inst y := by
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, ExecutionHeld H Q (ev inst pre) inst y := by
   obtain ⟨names, name, base, j, count, eq, asked, lo, hi, slot, checked, start, ledger, finish, size, _, _, root⟩ := h
   obtain rfl : names = ns := chain_eq nb asked hns eq
   obtain ⟨ds, batch⟩ := joined j name (outOf mem base) lo hi slot (sound base name checked)
   rw [ledger, start, finish, size, root, run.first] at batch
-  exact ⟨_, batch.hashed, batch.endAt, batch.evidence_shown⟩
+  exact ⟨_, batch.result⟩
 
 /-- For verifiers `ev inst` that take every run that those told a root take, whatever the root, the descriptors state what `Joined` asks. -/
 theorem JoinedAt.joined {E : Type} {ev : Dg → Dg → Backend E} {ev' : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (more : ∀ inst root tx slot fee items e, Discharge.ok (H := H) (ev inst root) (.evidence tx slot fee items e) = true → Discharge.ok (H := H) (ev' inst) (.evidence tx slot fee items e) = true)
+    (stuck : ∀ inst first r d p, (ev inst first).stuck r d p = true → (ev' inst).stuck r d p = true)
     (h : JoinedAt H Q ev Says ns) : Joined H Q ev' Says ns := fun j name S lo hi slot said => by
   obtain ⟨ds, b⟩ := h j name S lo hi slot said
-  refine ⟨ds, { b with valid := List.all_eq_true.mpr fun d hd => ?_ }⟩
-  obtain ⟨tx, sl, fee, items, e, rfl⟩ := b.evidence d hd
-  exact more _ _ _ _ _ _ _ (List.all_eq_true.mp b.valid _ hd)
+  rcases b with b | ⟨r, k, s, amount, p, size, eq, ok, q, c, last⟩
+  · refine ⟨ds, .inl { b with valid := List.all_eq_true.mpr fun d hd => ?_ }⟩
+    obtain ⟨tx, sl, fee, items, e, rfl⟩ := b.evidence d hd
+    exact more _ _ _ _ _ _ _ (List.all_eq_true.mp b.valid _ hd)
+  · exact ⟨ds, .inr ⟨r, k, s, amount, p, size, eq, stuck _ _ _ _ _ ok, q, c, last⟩⟩
 
 /-- Verifiers that are not told the state take only runs of the programs in the chain's name. A descriptor that is right for them is right in every state. -/
 theorem Joined.at_any_root {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg} (h : Joined H Q ev Says ns) : JoinedAt H Q (fun inst _ => ev inst) Says ns := h
@@ -2002,7 +2006,7 @@ theorem Stretch.shown (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend 
     {ns : List Dg} (hns : ChainIn H Q Dg.zero ns) (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S)
     (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → RightsSay H Q S)
     (joined : Joined H Q ev Says ns) {inst x x' : Dg} (h : Stretch H Q C mem inst (chain H ns) x x') :
-    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y ∨ EvidenceHeld H Q (ev inst) inst y := by
+    ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, Shown_ H Q Says inst y ∨ ExecutionHeld H Q (ev inst) inst y := by
   rcases h with h | h | h
   · obtain ⟨m, h₁, h₂, h₃⟩ := h.shown nb sound hns signed
     exact ⟨m, h₁, h₂, fun y hy => .inl (h₃ y hy)⟩
