@@ -5,16 +5,15 @@ import PanZk.Zkvm.SovereignReflex
 /-!
 # The receipts of an agent's calls
 
-An agent names the service, request and reveal by digest and reserves money for one `Ask`. The current Rust receiver uses
-`readOrigin` below. The application service authenticates both direction roots of its own session and the context. WitnessedCall checks
-what they open to. The keeper receives one payment per offer, even if the service signs multiple sessions.
+An agent reserves money for one `Ask`. The request digest names the ordered notary
+pins and threshold, server identity, group, request template, layout and JSON path.
+The keeper chooses `askContext` before the TLS keys are made. The HTTPS service
+does not see it. The pqtlsn seats sign it as part of a 387-byte statement.
 
-The earlier seat protocol remains a separate model for comparison. Of the 387 bytes that the
-seats sign (`PqTlsn.Spec.Wire`), 32 are the session's `context`, which the prover fixes in its hello, before the session's keys are made. For an agent's call they are `askContext`: the Keccak-256 of the agent's account, the
-number, the request's digest and the account of the keeper. The service sees nothing of it.
-
-`reads` is what a receiver makes of what a keeper shows (`hand`): the number and the keeper in the clear, and the session, which the notary's keys, the certificates and the terms of the call are checked on outside this
-file (`notary`). The current receiver rejects that wire format.
+`reads` consumes a checked session. Its `notary` parameter includes parsing the
+call terms and checking the proof against them. The Rust reader reconstructs
+the public statement of `PanZk.WitnessedCall.Notarized.book`, whose quorum verifier
+soundness is proved in `PanZk.WitnessedCall.QuorumSound` (`quorumBook_sound`).
 
 * `reads_hand`: a session made for a call, a number and a keeper is read as that.
 * `a_session_is_of_one_call`: a session's signed statement is of one agent, one number, one request and one keeper, whatever is shown with it, or two different contexts are here with one Keccak-256.
@@ -148,15 +147,10 @@ theorem a_session_pays_once {M : Type} {H : Host M} {T : Terms} {s t u : Agent M
     step H T j u (.fulfil l r') = none ∨ GuardedWallet.Broken keccak256Sponge [askPreimage me a.ask a.request a.keeper, askPreimage me a'.ask a'.request a'.keeper] :=
   (a_session_is_of_one_call hr hr' hx hx' same).imp (fun one => a_call_is_paid_once g (by rw [host]; exact hr) (by rw [host]; exact hr') one.2.1.symm first run) id
 
-/-! ## Origin authentication
+/-! ## Earlier cooperating-origin model
 
-The parser recovers the call terms, context, signed roots, signature, proof and
-reveal from the bytes after the offer number and keeper. The request digest
-identifies the origin key, template layout and JSON path. Both validators
-consume exactly the same roots and request. Signature verification is a host
-operation. The proof verifier checks the registered WitnessedCall program.
-These are parameters here, with no claim that a TLS traffic secret alone
-authenticates a server or that the signature is checked by the VM. -/
+This separate model describes the superseded SSQCALL2 wire for comparison.
+The SSQCALL3 receiver accepts only the quorum book and uses no origin signature. -/
 
 structure OriginReceipt where
   request : Digest

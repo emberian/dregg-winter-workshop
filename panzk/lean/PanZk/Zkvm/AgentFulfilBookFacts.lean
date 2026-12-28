@@ -104,13 +104,18 @@ private theorem own_program {α : SemTy} {rid : Nat} {name : String} {cost nc : 
 private theorem subprogram {t : SemSrc} (ht : t ∈ publicHttpsSrcs cWordsDg) : t ∈ book.srcs :=
   List.mem_append_left _ (List.mem_append_right _ ht)
 
+/-- The quorum has its own range, independent of the record verifier. -/
+theorem quorum_locations : ∀ s ∈ book.srcs, 1 ≤ s.regionId % 2 ^ 64 → s.regionId % 2 ^ 64 < 19 →
+    s ∈ relocate ridQuorum PanZk.WitnessedCall.Quorum.book :=
+  in_range quorum_ids (fun _ h =>
+    subprogram (List.mem_append_left _ (List.mem_append_left _ h)))
+
 /-- Only relocation, checked by the emitter, is needed in addition to the ID proof. -/
 theorem agentFulfil_hasPublicHttps
     (hq : PanZk.Zkvm.FpPcsLink.relocatable ridQuorum PanZk.WitnessedCall.Quorum.book = true)
     (hr : PanZk.Zkvm.FpPcsLink.relocatable ridRecord PanZk.WitnessedCall.RecordBook.recordBook = true) :
     HasPublicHttps book cWordsDg where
-  onlyQuorum := in_range quorum_ids (fun _ h =>
-    subprogram (List.mem_append_left _ (List.mem_append_left _ h)))
+  onlyQuorum := quorum_locations
   onlyRecord := in_range record_ids (fun _ h =>
     subprogram (List.mem_append_left _ (List.mem_append_right _ h)))
   onlyTree := own_program (subprogram (List.mem_append_right _ (List.mem_cons_self ..)))
@@ -121,5 +126,5 @@ theorem agentFulfil_hasPublicHttps
   quorumMoves := hq
   recordMoves := hr
 
-#assert_std_axioms all_ids agentFulfil_unique agentFulfil_hasPublicHttps
+#assert_std_axioms all_ids agentFulfil_unique quorum_locations agentFulfil_hasPublicHttps
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook

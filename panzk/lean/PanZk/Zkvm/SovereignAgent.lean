@@ -38,9 +38,8 @@ receipt (`Move.fulfil`), is paid, and the answer is a letter to the agent, from 
 
 Each call has a number of its own (`Ask`): the episode that asked for it and the place among that episode's acts. No agent has two calls of one number (`Good.apart`). A receipt is of one number (`Answer`), so it
 pays once (`receipt_pays_once`), however often the agent asks for the same request, and it asks nothing of the order in which calls are answered (`fulfil_iff`, `fulfil_commutes_out_of_order`).
-The keeper and service agree on a 32-byte context before the request. It binds the agent, offer number, request digest and keeper (`SovereignCall.askContext`).
-The service signs this context and the request and response roots of its own TLS session. The host checks that signature and a WitnessedCall proof over the same roots.
-`SovereignCall.readOrigin` models these two checks as parameters of the receiver. `SovereignCall.origin_pays_once` covers a second proof for the same context.
+The keeper gives the notary a 32-byte context before the request. It binds the agent, offer number, request digest and keeper (`SovereignCall.askContext`).
+The seats sign it along with the session commitments. `SovereignCall.a_session_pays_once` gives the payment result for checked sessions.
 
 **What is assumed.** `Host.beacon` is a function: a slot has one draw. The draws are of the agent's own terms (`SovereignReflex`, `Terms.Draws`, `draws_unique`): each root that the terms name is of a tree with a secret for
 every slot. They are fixed when the trees are made, so nobody grinds them. Whoever has the secrets under all roots knows every draw beforehand, and can choose letters and the slot of a cut by it. Whoever alone has those
