@@ -45,15 +45,18 @@ theorem loadBytes_eq (r : Pool5FlowClear.Plain.Room) (b : SemBook) (a : StateAbi
     split <;> rfl
   simp only [loadBytes, Pool5FlowClear.Plain.load, e, show (decoded bs).size = bs.size / 8 by simp [decoded]]
 
--- Keep the conversion outside the per-word closure, as in Plain.read.
-@[noinline] private def prepared {α β : Type} (x : α) (use : α → β) := use x
+-- Pass the array itself to the partially applied lookup. A function
+-- returning Heap can be eta-expanded, putting toArray inside every read.
+def indexed (cells : Array (Word × Word)) : Heap :=
+  fun a => cells.getD a.toNat (0, 0)
 
-def heap (c : Trace) : Heap :=
-  prepared c.arena.toArray fun cells => fun a => cells.getD a.toNat (0, 0)
+def heap (c : Trace) : Heap := indexed c.arena.toArray
+
+private theorem heap_def (c : Trace) : heap c = indexed c.arena.toArray := rfl
 
 theorem heap_eq (c : Trace) : heap c = arena c := by
   funext i
-  simp [heap, prepared, arena, SemVmLinks.heapOf, Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD]
+  simp [heap, indexed, arena, SemVmLinks.heapOf, Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD]
 
 private theorem permutation_eq : PanZk.Zkvm.TransparentDuplex.perm 12 = permute := by
   funext a
@@ -98,8 +101,9 @@ theorem home_eq (pre : Dg) : home pre = address pre := by
 
 def pin (m : Heap) (base : Word) (ds : List Word) (child : Child) : Bool :=
   if 16 * ((word m (2 * base.toNat)).toNat % 4294967296) = ds.length then
+    let name := descriptorName ds
     decide (readBy m base.toNat = ds) &&
-    decide (installed = dgS (fun j => (descriptorName ds).getD j 0#64) 0) &&
+    decide (installed = dgS (fun j => name.getD j 0#64) 0) &&
     describesFast ds child
   else false
 
@@ -112,7 +116,7 @@ theorem pin_eq (c : Trace) (base : Word) (ds : List Word) (child : Child) :
 def receive (c : Trace) (base : Word) (ds : List Word) (child : Child) (t : Trace)
     (n : Option GiftDelivery.Record) : Bool :=
   let x := invoice (arena t)
-  let m := heap c
+  let m := indexed c.arena.toArray
   decide (child.stated.length = 41 ∧ x.account = home (dgAt (traceRecord abi t).carry 0) ∧
     RecordFits x n) &&
   matchesEntry t (outOf m base) && pin m base ds child && replay t
@@ -120,7 +124,7 @@ def receive (c : Trace) (base : Word) (ds : List Word) (child : Child) (t : Trac
 theorem receive_eq (c : Trace) (base : Word) (ds : List Word) (child : Child) (t : Trace)
     (n : Option GiftDelivery.Record) :
     receive c base ds child t n = NoteBox.check c base ds child t n := by
-  simp only [receive, NoteBox.check, home_eq, pin_eq]
+  simp only [receive, NoteBox.check, home_eq, ← heap_def, pin_eq]
   simp only [heap_eq, Bool.and_left_comm, Bool.and_comm]
 
 #assert_std_axioms loadBytes_eq heap_eq permutation_eq comp_eq descriptor_eq home_eq pin_eq receive_eq
@@ -195,7 +199,7 @@ def claimsMatch (c : Trace) (inst tx key com before : Dg)
   let vk := pairedKey h (chain h [installed]) Dg.zero 0
   let y := chain h (legOf tx key com d0 a d1 before vk inst nonce slot)
   decide (dgAt (GiftDelivery.entry c closingAbi).carry 4 = inst ∧
-    chain h cs = (kidAt (heap c) 0).claims ∧
+    chain h cs = (kidAt (indexed c.arena.toArray) 0).claims ∧
     chain h ls = dgAt (GiftDelivery.publicOut c closingAbi) 1 ∧ y ∈ cs ∧ y ∉ ls)
 
 theorem claimsMatch_iff (c : Trace) (inst tx key com before : Dg)
@@ -206,7 +210,7 @@ theorem claimsMatch_iff (c : Trace) (inst tx key com before : Dg)
       chain compress ls = dgAt (GiftDelivery.publicOut c closingAbi) 1 ∧
       chain compress (boxLeg inst tx key com before d0 a d1 nonce slot) ∈ cs ∧
       chain compress (boxLeg inst tx key com before d0 a d1 nonce slot) ∉ ls := by
-  simp only [claimsMatch, decide_eq_true_eq, heap_eq, boxLeg, comp_eq]
+  simp only [claimsMatch, decide_eq_true_eq, ← heap_def, heap_eq, boxLeg, comp_eq]
 
 #assert_std_axioms claimsMatch_iff
 

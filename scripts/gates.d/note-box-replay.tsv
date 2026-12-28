@@ -1,0 +1,1 @@
+note-box-replay	panzk-ledger	test:note_box_replay	-	paired_invoice_matches_lean	heavy	GATE_GB=32 DSIG_PIN=0 RUST_MIN_STACK=67108864 RAYON_NUM_THREADS=4 DSIG_THREADS=4	--ignored --exact --nocapture

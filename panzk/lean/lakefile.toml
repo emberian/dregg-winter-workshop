@@ -128,6 +128,10 @@ root = "PanZk.Zkvm.HidingLegEmit"
 name = "FlowOwnerReplay"
 roots = ["PanZk.Zkvm.SolanaSquaredPool5FlowClearParity"]
 
+# Interpreted by scripts/check-note-box-replay.sh on the local Rust capture.
+[[lean_lib]]
+name = "NoteBoxReplay"
+
 [[lean_exe]]
 name = "panzk-transparent320-emit"
 root = "Transparent320Emit"
