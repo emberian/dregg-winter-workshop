@@ -8,7 +8,7 @@
 //!     -p dsig-slab --test hotwire_surface -- --nocapture --test-threads=1
 
 use dsig_binfield::wire::Reader;
-use dsig_binfield::{BinTarget, BinZkProfile};
+use dsig_binfield::{BinExt, BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::SlabOpening;
 use dsig_slab::skew_mosaic::{
@@ -216,7 +216,15 @@ fn refusals(book: &SkewMosaicBook, tick: &Tick, engine: Engine) -> Vec<u8> {
     let mut frame = Reader::new(&proof);
     frame.part(8).unwrap();
     let opening = frame.count().unwrap();
+    // The final byte of an opening can belong to a length. Also change a
+    // field value while keeping the wire decodable and the root unchanged.
+    let mut decoded = SlabOpening::from_bytes(frame.part(opening).unwrap()).unwrap();
+    decoded.pcs.lane_evals[0][0] ^= BinExt::ONE;
     let mut changed = proof.clone();
+    changed[16..16 + opening].copy_from_slice(&decoded.to_bytes());
+    assert_eq!(SlabOpening::from_bytes(&changed[16..16 + opening]).unwrap(), decoded);
+    assert!(!accepts(s, &changed));
+    changed.clone_from(&proof);
     for at in [16 + opening - 1, proof.len() - 1] {
         changed[at] ^= 1;
         assert!(!accepts(s, &changed));
@@ -225,6 +233,24 @@ fn refusals(book: &SkewMosaicBook, tick: &Tick, engine: Engine) -> Vec<u8> {
     assert!(!accepts(s, &proof[..proof.len() - 1]));
     changed.push(0);
     assert!(!accepts(s, &changed));
+
+    // Charge six instead of seven on the last tick. Keep its successor
+    // and the public exit consistent, so the arithmetic row must refuse.
+    let mut wrong = other();
+    wrong.exit[6] -= 1;
+    let mut lanes = steps(book, tick);
+    let end = lanes.len() - 1;
+    lanes[end - 1].direct[book.regions[1].exit[6]] = wrong.exit[6];
+    lanes[end].direct[book.regions[2].entry[6]] = wrong.exit[6];
+    lanes[end].direct[book.regions[2].exit[6]] = wrong.exit[6];
+    let bad = book.witness_bytes(&lanes).unwrap();
+    let call = Tick {
+        statement: wrong,
+        witness: &bad,
+        active: tick.active,
+        shape: tick.shape.clone(),
+    };
+    assert_eq!(engine.prove(book, &call, &bad).unwrap_err(), Error::Circuit);
 
     let mut bad = tick.witness.to_vec();
     // SKWMOSW1, digest, step count, then the first region index.
