@@ -70,6 +70,9 @@ try {
   const minimumLine = await trade.locator("dt", { hasText: /^Minimum if filled whole$/ }).locator("xpath=following-sibling::dd[1]").innerText();
   const { of } = await ask("/state");
   if (of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
+  // Whoever trades beside us decides whether the page asks.
+  const alone = trade.getByRole("group", { name: "When to trade" }).getByRole("button", { name: "Trade now", exact: true });
+  if (await alone.isVisible()) await alone.click();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = ana.page.locator("dialog main");
   await until("the wallet to show the order", async () => { await ana.well(); return dialog.isVisible(); });

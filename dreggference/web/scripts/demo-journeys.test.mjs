@@ -1187,6 +1187,8 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   if (before.of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   const owner = before.of.exit?.legs ? undefined : observeCollection(context, NODE, T);
   const minimumLine = await trade.locator("dt", { hasText: /^Minimum if filled whole$/ }).locator("xpath=following-sibling::dd[1]").innerText();
+  // Nobody else trades here. Said before the proof, one proof is enough.
+  await trade.getByRole("group", { name: "When to trade" }).getByRole("button", { name: "Trade now", exact: true }).click();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = page.locator("dialog main");
   await until("private order review", async () => { await v.noFailure(); return dialog.isVisible(); });

@@ -75,6 +75,8 @@ const STEPS = {
     await page.getByLabel("Give").first().fill("0.02");
     // A vault that cannot let the wallet settle by itself says so, and asks the visitor to let somebody else.
     if ((await getJson(SITE + "/node/state")).of.exit?.legs) await page.getByLabel("Let a keeper collect for me").check();
+    const lone = page.getByRole("group", { name: "When to trade" }).getByRole("button", { name: "Trade now", exact: true });
+    if (await lone.isVisible()) await lone.click();
     await page.locator("main .go button", { hasText: /^Swap$/ }).click();
     await button("Approve").click();
     await until("the page says what came of the order", () => page.locator("main .outcome[data-is=done], main .outcome[data-is=unconfirmed]").count());

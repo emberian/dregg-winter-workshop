@@ -43,24 +43,24 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
     const check = (why, ok) => { if (!ok) throw Error(why + " | " + root.innerText.slice(0, 900)); passed.push(why); };
     // Whatever the form asks that this test says nothing of is an empty answer.
     const answers = of => new Proxy(of, { get: (x, k) => k in x ? x[k] : () => undefined });
-    const [verified, setVerified] = createSignal(true);
+    const [verified, setVerified] = createSignal(true), [company, setCompany] = createSignal([]);
     const [refused, setRefused] = createSignal(false);
     window.verified = verified; window.refused = refused;
     const account = "11".repeat(32), state = { batches: "7", commitment: "c", light: "l", pool: { lamports: "1000000000000", tokens: "1000000000000" }, of: { account, asset: "5", recordsWhole: true, records: [] } };
     const network = { name: "Test", vault: "v", instance: "i", anchor: "a", flow: {} }, link = { is: "up" };
-    const chain = answers({ url: () => "http://node", network: () => network, state: () => state, status: () => ({}), link: () => link, light: () => undefined, runs: () => ({}) });
+    const chain = answers({ url: () => "http://node", network: () => network, state: () => ({ ...state, slot: "10", window: company() }), status: () => ({}), link: () => link, light: () => undefined, runs: () => ({}) });
     const view = { account: {}, batch: undefined, activity: [], names: [], notes: [{ asset: "0", amount: "15000000", spent: false }] };
     const me = { address: "wallet", publicKey: "bb".repeat(32) };
     const [current, show] = createSignal(view);
     let answer, acted;
     const session = answers({
       me: () => me, view: current, asset: () => "5", showing: () => true, elsewhere: () => false, hasExtension: () => false,
-      actEntry: () => new Promise((resolve, reject) => { sent.push(1); answer = { resolve, reject }; }),
+      actEntry: run => new Promise((resolve, reject) => { void run({ swap: (...terms) => sent.push(terms) }); answer = { resolve, reject }; }),
       act: () => new Promise((resolve, reject) => { acted = { resolve, reject }; }),
     });
     const drop = render(() => TradeCash({ chain, session, kind: "notes", address: account }), root);
     await tick();
-    const give = () => root.querySelector('input[aria-label="Give"]'), go = () => [...root.querySelectorAll(".go button")].find(b => /^(Swap|Approve)/.test(b.innerText));
+    const give = () => root.querySelector('input[aria-label="Give"]'), go = () => [...root.querySelectorAll(".go button")].find(b => /^(Swap|Choose)/.test(b.innerText));
     const batch = async () => { setVerified(false); await tick(); };
     check("the form is there", give() && go());
     give().value = "0.01"; give().dispatchEvent(new InputEvent("input", { bubbles: true })); await tick();
@@ -69,9 +69,18 @@ test("a private order's form keeps its draft and its answer when a batch comes, 
     check("a draft stays while the newest batch is not verified", give() === first && give().value === "0.01");
     check("nothing can be sent meanwhile", go().disabled);
     setVerified(true); await tick();
-    check("the draft can be sent once it is", give() === first && give().value === "0.01" && !go().disabled);
+    const when = name => [...root.querySelectorAll('[aria-label="When to trade"] button')].find(b => b.innerText === name);
+    check("somebody alone is asked before the proof when to trade", go().disabled && go().innerText === "Choose when to trade" && root.innerText.includes("No other private order is waiting."));
+    const order = (intent, more) => ({ intent, until: "99", ...more });
+    setCompany([order("m", { crowd: "public_maker" }), order("a"), order("old", { until: "9" }), order("shut", { shut: true })]); await tick();
+    check("the standing maker, an old and a closed order are no company", !!when("Trade now") && root.innerText.includes("One other private order is waiting."));
+    setCompany([order("a"), order("b")]); await tick();
+    check("with two others nothing is asked", !when("Trade now") && go().innerText === "Swap" && !go().disabled);
+    setCompany([]); await tick();
+    when("Trade now").click(); await tick();
+    check("the draft can be sent once it is", give() === first && give().value === "0.01" && go().innerText === "Swap" && !go().disabled);
     go().click(); await tick();
-    check("one order went to the wallet", sent.length === 1);
+    check("one order went to the wallet, and it says to trade now", sent.length === 1 && sent[0][5].tradeNow === true);
     await batch(); setVerified(true); await tick();
     answer.resolve({ status: "unconfirmed", detail: "The node has your order." }); await tick();
     const outcome = () => root.querySelector('.outcome[data-is="unconfirmed"]');

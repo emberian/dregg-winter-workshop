@@ -8,7 +8,7 @@ import type { Chain } from "../chain";
 import { actionMethod, flowProof, flowReadiness } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Entry } from "../../wallet-ext/src/ledger";
+import { LEAST_PRIVATE_ORDERS, type Entry } from "../../wallet-ext/src/ledger";
 import { Unconfirmed, type Cleared, type ClearedFlow } from "../../wallet-ext/src/node";
 import { invoiceHolding } from "../lib/invoice_note";
 import { InvoiceDrawer } from "./named_invoice";
@@ -303,6 +303,10 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
   const [keeper, setKeeper] = createSignal(false), [typed, setTyped] = createSignal(false);
   /** Where Solana follows every leg of the notes, no order goes without its terms told to the producers. */
   const mustTell = () => (p.chain.state()?.of?.exit as { legs?: boolean } | undefined)?.legs === true && !keeper();
+  /** The private orders that wait now. The standing maker's terms are public, so it hides nobody. */
+  const others = () => { const s = p.chain.state(); return s?.window?.filter(w => !w.shut && w.crowd !== "public_maker" && BigInt(w.until) >= BigInt(s.slot)).length ?? 0; };
+  /** With too few of them the owner says before the proof whether to trade at once. The word is in the proof, so to ask afterwards costs a second one. */
+  const lone = () => others() < LEAST_PRIVATE_ORDERS - 1, [how, setHow] = createSignal<"" | "now" | "wait">("");
   // The example amount is one that this wallet can give.
   createEffect(() => { const h = p.hand.held(!sell()), n = units(amount(), sell() ? 6 : 9); if (!typed() && !sell() && h && n && n > h) setAmount(decimal(h, 9).replaceAll(",", "")); });
   const write = (v: string) => { setTyped(true); setAmount(v); };
@@ -344,7 +348,9 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
     if (error || !n || !l) throw new Error(error ?? "Check the order.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
-    const entry = await p.session.actEntry(x => x.swap(sell(), n, l, other || undefined, keeper()));
+    if (lone() && !how()) throw new Error("Choose whether to trade now or to wait for others.");
+    const tradeNow = lone() && how() === "now";
+    const entry = await p.session.actEntry(x => x.swap(sell(), n, l, other || undefined, keeper(), { tradeNow }));
     const detail = plainly(entry.detail, p.session.asset());
     if (entry.status === "unconfirmed") throw new Unconfirmed(detail);
     return detail;
@@ -362,6 +368,12 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
     <p class="fine">You trade with the other orders in your batch. The pool takes only what rounding leaves. All get one price, never a worse one than your minimum comes to. If too few want the other side, only part of your order fills, or none, and the rest of what you give comes back.</p>
     <Show when={buyLot()}>{cost => <p class="fine">One lot at the pool’s price costs {sol(cost())}, including fees.</p>}</Show>
     <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
+    <Show when={lone()}>
+      <Choice name="When to trade" of={[["now", "Trade now"], ["wait", "Wait for others"]]} value={how()} set={setHow} />
+      <p class="fine">{others() ? "One other private order is waiting." : "No other private order is waiting."} {how() === "now" ? "Yours trades in the next batch. The others in that batch may work out your order."
+        : how() === "wait" ? `Yours waits until ${LEAST_PRIVATE_ORDERS} are there. Then no other trader can work it out from the batch’s sum alone. You can still trade at once later, which takes another proof.`
+        : "Trade at once, or wait for company that hides your order better."}</p>
+    </Show>
     <WayOut session={p.session} into="trade" />
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>
     <Lines of={[
@@ -372,7 +384,7 @@ function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; h
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
     <Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Send proceeds to another wallet</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show>
-    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : mustTell() ? "Allow the keeper to go on" : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Approve it in the wallet. This device then proves it…" disabled={!!p.stop || !privateOrders(p.chain) || short() || mustTell() || !!orderError()} /></Do>
+    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : mustTell() ? "Allow the keeper to go on" : lone() && !how() ? "Choose when to trade" : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Approve it in the wallet. This device then proves it…" disabled={!!p.stop || !privateOrders(p.chain) || short() || mustTell() || (lone() && !how()) || !!orderError()} /></Do>
   </div></>;
 }
 
