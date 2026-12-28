@@ -477,11 +477,7 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
             let (shut, said) = (window.get(&hex::encode(o.intent)).copied(), self.s.replies.get(&o.asked.id));
             let end = if o.nullifiers.iter().any(|n| spent.contains(&hex::encode(n))) {
                 "private orders paid"
-            } else if let Some(seq) = self.summed.get(&o.intent).filter(|_| shut == Some(true) || matches!(said, Some(Ok(v)) if v["waits"] == false)) {
-                // What people read is certified, and that comes after the opening. Until then the order waits.
-                // Every buyer here takes a higher price than any seller asks for.
-                let meets = self.offers.iter().any(|x| x.sell != o.sell && self.summed.get(&x.intent) == Some(seq));
-                assert!(!meets, "a private order of {} ms was in the sum of batch {seq} with one of the other side that takes its price, and it is not paid: its owner heard {said:?}", o.at);
+            } else if self.unpaid_sum(o, &desk, shut).unwrap_or_else(|e| panic!("{e}")) {
                 "private orders that met no price"
             } else if shut == Some(true) || matches!(said, Some(Err(e)) if e.contains("in a sum that was opened")) {
                 panic!("a private order of {} ms was opened, and no locked batch has it: its owner heard {said:?}", o.at)
@@ -526,6 +522,29 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
         }
     }
 
+    /// The order has not been paid. Did its sum open without a match?
+    fn unpaid_sum(&self, o: &Offer, desk: &Value, shut: Option<bool>) -> Result<bool, String> {
+        let Some(&seq) = self.summed.get(&o.intent) else { return Ok(false) };
+        let said = self.s.replies.get(&o.asked.id);
+        if shut != Some(true) && !matches!(said, Some(Ok(v)) if v["waits"] == false) {
+            // A resting order keeps its first "waits" reply. When a later sum opens without
+            // a match, the certified desk drops the intent and lists the two nullifiers together.
+            let batches = desk["batches"].as_str().and_then(|s| s.parse::<u64>().ok());
+            if shut.is_some() || batches.is_none_or(|n| n <= seq) || !o.nullifiers.iter().all(|n| self.summed.get(n) == Some(&seq)) {
+                return Ok(false);
+            }
+            let [a, b] = o.nullifiers.map(hex::encode);
+            if !desk["openedNotes"].as_array().is_some_and(|ns| ns.chunks_exact(2).any(|p| p[0] == a && p[1] == b)) {
+                return Ok(false);
+            }
+        }
+        // Every buyer here takes a higher price than any seller asks for.
+        if self.offers.iter().any(|x| x.sell != o.sell && self.summed.get(&x.intent) == Some(&seq)) {
+            return Err(format!("a private order of {} ms was in the sum of batch {seq} with one of the other side that takes its price, and it is not paid: its owner heard {said:?}", o.at));
+        }
+        Ok(true)
+    }
+
     /// Read the locked blocks since the last look for the orders that they have in a sum that is opened.
     fn sums(&mut self, best: PeerId) {
         // As far as the state goes that this one shows: the lock of a batch opens it, and that takes the members' answers.
@@ -538,11 +557,16 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
             let public = self.s.live().find_map(|(_, n)| n.body(&root)).map(|b| PublicPart::from_bytes(&b.public).unwrap());
             match public {
                 Some(p) => {
-                    for intent in p.flow_items.iter().filter_map(|i| intent_of(&p.items[*i as usize].action)) {
+                    for action in p.flow_items.iter().map(|i| &p.items[*i as usize].action) {
+                        let intent = intent_of(action).expect("a summed item is an order");
                         assert_eq!(self.summed.insert(intent, seq), None, "an order is in the sum of batch {seq}, and in an earlier one");
-                    }
-                    for note in p.flow_items.iter().flat_map(|i| solana_squared_node::book::spent_nullifiers(&p.items[*i as usize].action)) {
-                        assert_eq!(self.summed.insert(note, seq), None, "a note is in the sum of batch {seq}, and in an earlier one by another order");
+                        let notes = solana_squared_node::book::spends(action).expect("a summed order has two input nullifiers");
+                        if let Some(o) = self.offers.iter().find(|o| o.intent == intent) {
+                            assert_eq!(notes, o.nullifiers, "batch {seq} names the order with different inputs");
+                        }
+                        for note in notes {
+                            assert_eq!(self.summed.insert(note, seq), None, "a note is in the sum of batch {seq}, and in an earlier one by another order");
+                        }
                     }
                 }
                 None if empty => {}
@@ -971,4 +995,72 @@ fn drawn_two_gear() {
 #[ignore = "a sweep: CHAOS_SEEDS=<first>..<past the last>"]
 fn sweep() {
     scenario::drive::<Storm>(Family::Producers, scenario::asked(Family::Producers));
+}
+
+/// One buy waits in its own batch. Another buy arrives later. Their sum opens without
+/// a seller, so neither note is spent, and the first RPC still says "waits".
+#[test]
+fn a_resting_buy_leaves_the_queue_when_a_later_sum_has_no_seller() {
+    let buy = |user| Step::Order { user, sell: false, lasts: 0 };
+    let of = Scenario {
+        seed: 9, kind: Kind::Producers, corrupt: 0, wrong: vec![],
+        drift: Kind::Producers.nodes().into_iter().map(|p| (p, 0)).collect(),
+        storm: 0, steps: vec![(0, buy(2))], ends: false, proved: false,
+    };
+    let mut w: Storm = Storm::begin(&of, &Made::default());
+    let advance = |w: &mut Storm, until: fn(&Storm) -> bool| {
+        let end = w.now() + 120_000;
+        while !until(w) {
+            assert!(w.now() < end, "orders at {} ms: {:?}", w.now(), w.told);
+            w.pass(TICK);
+            w.watch();
+        }
+    };
+    w.does(&buy(2));
+    advance(&mut w, |w| w.offers.len() == 1 && w.s.replies.contains_key(&w.offers[0].asked.id) && w.s.agree());
+    let first = w.offers[0].asked.id;
+    assert_eq!(w.s.replies[&first].as_ref().unwrap()["waits"], true);
+    assert_eq!(w.wait(), 1);
+    assert!(!w.summed.contains_key(&w.offers[0].intent));
+    let before = w.s.producer(0).head().unwrap().seq;
+    assert_eq!(w.s.producer(0).head().unwrap().window[0].intent, w.offers[0].intent);
+    w.does(&buy(0));
+    advance(&mut w, |w| w.offers.len() == 2 && w.offers.iter().all(|o| w.summed.contains_key(&o.intent) && w.s.replies.contains_key(&o.asked.id))
+        && w.s.agree() && w.s.settled() > w.summed[&w.offers[0].intent]);
+    w.looks_now();
+    let seq = w.summed[&w.offers[0].intent];
+    assert!(seq >= before);
+    assert_eq!(w.summed[&w.offers[1].intent], seq);
+    let head = w.s.producer(0).head().unwrap();
+    assert!(head.window.is_empty());
+    for o in &w.offers {
+        assert!(head.opened_notes.contains(&o.nullifiers));
+    }
+    assert_eq!(w.s.replies[&first].as_ref().unwrap()["waits"], true);
+    assert_eq!(w.wait(), 0, "{:?}", w.told);
+    assert_eq!(w.told["private orders that met no price"], 2);
+
+    // Hold the observations fixed. Missing data, an older state or another sum cannot retire the buy.
+    let id = w.s.ask(PeerId::Producer(0), RpcRequest::GetDeskState);
+    let desk = w.s.replies.remove(&id).unwrap().unwrap();
+    let first = &w.offers[0];
+    assert!(w.unpaid_sum(first, &desk, None).unwrap());
+    assert!(!w.unpaid_sum(first, &desk, Some(false)).unwrap());
+    let mut partial = desk.clone();
+    partial["openedNotes"] = serde_json::json!([]);
+    assert!(!w.unpaid_sum(first, &partial, None).unwrap());
+    partial["openedNotes"] = serde_json::json!([hex::encode(first.nullifiers[0])]);
+    assert!(!w.unpaid_sum(first, &partial, None).unwrap());
+    partial["openedNotes"] = serde_json::json!([hex::encode(first.nullifiers[0]), hex::encode(w.offers[1].nullifiers[1]),
+        hex::encode(w.offers[1].nullifiers[0]), hex::encode(first.nullifiers[1])]);
+    assert!(!w.unpaid_sum(first, &partial, None).unwrap());
+    let mut stale = desk.clone();
+    stale["batches"] = seq.to_string().into();
+    assert!(!w.unpaid_sum(first, &stale, None).unwrap());
+    w.summed.insert(first.nullifiers[1], seq + 1);
+    assert!(!w.unpaid_sum(first, &desk, None).unwrap());
+    w.summed.insert(first.nullifiers[1], seq);
+    // If the other order had been a seller, this same unpaid result must fail the storm.
+    w.offers[1].sell = true;
+    assert!(w.unpaid_sum(&w.offers[0], &desk, None).unwrap_err().contains("it is not paid"));
 }
