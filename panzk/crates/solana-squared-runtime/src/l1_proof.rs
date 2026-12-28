@@ -154,3 +154,6 @@ fn settles(t: &Takes, w: Words<'_>, of: &Claimed<'_>, claims: Option<&[u64]>) ->
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod shared_book;

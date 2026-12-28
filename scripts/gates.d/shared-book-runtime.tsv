@@ -1,0 +1,2 @@
+shared-book-runtime	solana-squared-runtime	lib	-	l1_proof::shared_book::three_fills_in_one_shared_book_claim	light	RUST_MIN_STACK=16777216	--exact --nocapture
+shared-book-runtime	solana-squared-runtime	lib	-	l1_proof::shared_book::three_fills_through_child_and_root	heavy	GATE_GB=16 RUST_MIN_STACK=16777216	--exact --ignored --nocapture
