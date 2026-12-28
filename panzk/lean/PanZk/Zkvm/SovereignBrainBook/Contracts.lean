@@ -659,7 +659,7 @@ theorem zD_vB {V : Nat → Word} {z : W .u64} (h : V z.id = 0#64) : (zD z).v V =
 
 set_option maxHeartbeats 1600000 in
 theorem brainPath_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 9, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 9, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨11⟩ true 12 es₁ brainPathProg (fun r _ _ =>
       brainPathC H Q mem a0 a1 cs (V r.id)) := by
   have hi : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -711,7 +711,7 @@ theorem brainPath_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
 
 set_option maxHeartbeats 2400000 in
 theorem brainBeacon_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 10, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 10, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨12⟩ true 13 es₁ brainBeaconProg (fun r _ _ =>
       brainBeaconC H Q mem a0 a1 cs (V r.id)) := by
   have cj : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -842,7 +842,7 @@ theorem brainWords_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
 
 set_option maxHeartbeats 2400000 in
 theorem brainLetters_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 10, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 10, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨12⟩ true 13 es₁ brainLettersProg (fun r _ _ =>
       brainLettersC H Q mem a0 a1 cs (V r.id)) := by
   have cidx : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -851,7 +851,7 @@ theorem brainLetters_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word
   unfold brainLettersProg; dsimp only
   mstep p hp; mstep n hn; mstep idx hidx; mstep total htot
   change V idx.id = V 2 at hidx; change V total.id = V 3 at htot
- 
+
   mstep zero h0; mstep one h1; mstep two h2; mstep more hm
   bone (wp_isZeroW (by widx)) with isFirst hfirst
   refine bwp_withGuard_bind (by widx) fun _ _ _ _ _ => ?_
@@ -950,7 +950,7 @@ theorem brainLetters_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word
 
 set_option maxHeartbeats 1600000 in
 theorem brainWithout_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 13, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 13, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨15⟩ true 16 es₁ brainWithoutProg (fun r _ _ =>
       brainWithoutC H Q mem a0 a1 cs (V r.id)) := by
   have ci : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -1036,7 +1036,7 @@ theorem brainCaps_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
   unfold brainCapsProg; dsimp only
   mstep p hp; mstep n hn; mstep target htarget; mstep found hfound; mstep res hres; mstep cap hcap
   change V target.id = V 2 at htarget; change V found.id = V 3 at hfound; change V res.id = V 4 at hres; change V cap.id = V 5 at hcap
- 
+
   mstep zero h0; mstep one h1; mstep more hm
   refine bwp_withGuard_bind (by widx) fun _ _ _ _ _ => ?_
   refine (readD_bwp (by widx)).step ?_; intro row _ _ _ ⟨_, _, hrow⟩
@@ -1117,7 +1117,7 @@ theorem brainAmounts_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word
   unfold brainAmountsProg; dsimp only
   mstep p hp; mstep n hn; mstep target htarget; mstep found hfound; mstep val hval
   change V target.id = V 2 at htarget; change V found.id = V 3 at hfound; change V val.id = V 4 at hval
- 
+
   mstep zero h0; mstep one h1; mstep more hm
   refine bwp_withGuard_bind (by widx) fun _ _ _ _ _ => ?_
   refine (readD_bwp (by widx)).step ?_; intro row _ _ _ ⟨_, _, hrow⟩
@@ -1180,7 +1180,7 @@ theorem brainAmounts_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word
 
 set_option maxHeartbeats 2400000 in
 theorem brainVaultsCut_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 17, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 17, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨19⟩ true 20 es₁ brainVaultsCutProg (fun r _ _ =>
       brainVaultsCutC H Q mem a0 a1 cs (V r.id)) := by
   have csep : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -1260,7 +1260,7 @@ theorem brainVaultsCut_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Wo
 
 set_option maxHeartbeats 3200000 in
 theorem brainVaultsDebit_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 15, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 15, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨17⟩ true 18 es₁ brainVaultsDebitProg (fun r _ _ =>
       brainVaultsDebitC H Q mem a0 a1 cs (V r.id)) := by
   have ccnt : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
@@ -1407,7 +1407,7 @@ theorem brainVaultsDebit_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List 
 
 set_option maxHeartbeats 1600000 in
 theorem brainADues_bwp (hs : IsComp H Q sponge) {a0 a1 : Word} {cs : List Word}
-    (e0 : V 0 = a0) (e1 : V 1 = a1) (hvc : ∀ i < 4, V (2 + i) = cs.getD i 0#64) :
+    (e1 : V 1 = a1) (hvc : ∀ i < 4, V (2 + i) = cs.getD i 0#64) :
     SemBWP mem sponge (Known H Q sponge mem) V ⟨6⟩ true 7 es₁ brainADuesProg (fun r _ _ =>
       brainADuesC H Q mem a0 a1 cs (V r.id)) := by
   have cacc : (dwAt 2).v V = dgAt cs 0 := carried4B hvc 0 (by decide)

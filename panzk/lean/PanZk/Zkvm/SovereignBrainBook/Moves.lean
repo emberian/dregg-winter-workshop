@@ -487,11 +487,11 @@ theorem brainBook_known (hs : IsComp H Q sponge) (mem : Heap) :
     | 10 =>
       have hs' : src = pathSrc := hhas 10 pathSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rPath "brain_path" 1 9 brainPathProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainPath_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainPath_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 11 =>
       have hs' : src = beaconSrc := hhas 11 beaconSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rBeacon "brain_beacon" 1 10 brainBeaconProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainBeacon_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainBeacon_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 12 =>
       have hs' : src = mailSrc := hhas 12 mailSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rMail "brain_mail" 1 4 brainMailProg
@@ -523,7 +523,7 @@ theorem brainBook_known (hs : IsComp H Q sponge) (mem : Heap) :
     | 19 =>
       have hs' : src = lettersSrc := hhas 19 lettersSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rLetters "brain_letters" 1 10 brainLettersProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainLetters_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainLetters_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 20 =>
       have hs' : src = wordsSrc := hhas 20 wordsSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rWords "brain_words" 1 10 brainWordsProg
@@ -531,7 +531,7 @@ theorem brainBook_known (hs : IsComp H Q sponge) (mem : Heap) :
     | 21 =>
       have hs' : src = withoutSrc := hhas 21 withoutSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rWithout "brain_without" 1 13 brainWithoutProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainWithout_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainWithout_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 22 =>
       have hs' : src = capsSrc := hhas 22 capsSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rCaps "brain_caps" 1 8 brainCapsProg
@@ -543,16 +543,33 @@ theorem brainBook_known (hs : IsComp H Q sponge) (mem : Heap) :
     | 24 =>
       have hs' : src = vaultsCutSrc := hhas 24 vaultsCutSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rVaultsCut "brain_vaults_cut" 1 17 brainVaultsCutProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainVaultsCut_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainVaultsCut_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 25 =>
       have hs' : src = vaultsDebitSrc := hhas 25 vaultsDebitSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rVaultsDebit "brain_vaults_debit" 1 15 brainVaultsDebitProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainVaultsDebit_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainVaultsDebit_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | 26 =>
       have hs' : src = aDuesSrc := hhas 26 aDuesSrc rfl src hsrc (congrArg (BitVec.ofNat 64) h); subst hs'
       exact meets_of_bwp rADues "brain_adues" 1 4 brainADuesProg
-        (fun a0 a1 cs _ V es₁ e0 e1 hvc => brainADues_bwp hs e0 e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
+        (fun a0 a1 cs _ V es₁ _ e1 hvc => brainADues_bwp (a0 := a0) hs e1 hvc) r.arg0 r.arg1 r.fuelIn r.carry rs hclen hok hlog
     | n + 27 => omega
+
+/-- The accepted cut region opens both asset snapshots of the new cut. -/
+theorem brainCut_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
+    (hder : BookSem brainBook mem sponge r) (hreg : r.region = BitVec.ofNat 64 rCut)
+    (hst : r.status = 0#64) : brainCutC H Q mem := by
+  have hk := (brainBook_known hs mem r hder).2 hst
+  rw [hreg, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide)] at hk
+  exact hk
+
+/-- The crank region retains the verifier call and uses its own carried terms. -/
+theorem brainCrank_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
+    (hder : BookSem brainBook mem sponge r) (hreg : r.region = BitVec.ofNat 64 rCrank)
+    (hst : r.status = 0#64) :
+    brainCrankC H Q (BookSem brainBook mem sponge) mem (dgAt r.carry 0) := by
+  have hk := (brainBook_known hs mem r hder).2 hst
+  rw [hreg, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide)] at hk
+  exact hk
 
 /-- **Accepted entry run of `brainBook` satisfies `brainEntryC`.** -/
 theorem brainBook_run (hs : IsComp H Q sponge) (mem : Heap) (r : SRec)
@@ -566,6 +583,6 @@ end MoveBwp
 
 #assert_std_axioms brainFund_bwp brainMail_bwp brainPass_bwp brainCollect_bwp brainLapse_bwp
   brainCut_bwp brainCrankPreM_bwp brainCrankChildM_bwp brainCrankNativeM_bwp brainCrankPayVecM_bwp
-  brainCrank_bwp brainEntry_bwp brainBook_known brainBook_run
+  brainCrank_bwp brainEntry_bwp brainBook_known brainCut_run brainCrank_run brainBook_run
 
 end PanZk.Zkvm.SolanaSquared.Sovereign.BrainBook
