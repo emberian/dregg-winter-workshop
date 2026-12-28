@@ -135,7 +135,9 @@ pub(super) fn claim(l: &InMemoryLiteSvmL1, headers: [vault::Header; 3], exits: V
     assert_eq!(prepared.pay(0, None).unwrap_err(), "no outstanding exits");
     l.warp_slots(1).unwrap();
     let err = l.send(&[replay], &[l.payer().unwrap()], crate::l1::HEAVY_UNITS).unwrap_err();
-    assert!(err.contains("InstructionError(0,"), "{err}");
+    // Clean.claimExit rejects a closed outbox at its length/tag check.
+    // An unrelated instruction failure must not satisfy this control.
+    assert!(err.contains("InstructionError(0, Custom(404))"), "{err}");
     assert_eq!(balances(), expected);
     assert!(l.unclaimed(p.outbox, 1).unwrap().is_empty());
     eprintln!("D12 credit paid {PAY} lamports once, fee {FEE}, vault rejected replay ({err})");
