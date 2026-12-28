@@ -23,6 +23,7 @@ use crate::solana_squared::step::{
 use crate::verifier_machine::Descriptor;
 
 mod terms;
+pub mod delivery;
 pub use terms::*;
 
 /// A lock bounds the incoming value and the sum *before* the addition (Lean `Act.Moves`).
@@ -307,6 +308,12 @@ pub struct Beside {
 impl GiftLeg {
     /// `gifts` is the board that `beside.meta` commits to. The board after comes with the leg.
     pub fn new(pins: Pins, binding: Binding, before: Frame, beside: Beside, gifts: &Gifts, act: Act, brings: &Brings) -> Result<(Self, Gifts), StepError> {
+        Self::prepare(pins, binding, before, beside, gifts, act, brings, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(pins: Pins, binding: Binding, before: Frame, beside: Beside, gifts: &Gifts, act: Act,
+               brings: &Brings, helper: Option<Root>) -> Result<(Self, Gifts), StepError> {
         let Beside { state, meta } = beside;
         if pins.config() != before.config || h(state, meta.commitment()) != before.directory || meta.mail_root != gifts.root() || meta.mail_count != gifts.held() {
             return Err(StepError::Refused);
@@ -315,7 +322,11 @@ impl GiftLeg {
         let t = act.terms();
         let after = Frame { directory: h(state, DirectoryMeta { mail_root: next.root(), mail_count: next.held(), ..meta }.commitment()), ..before };
         let payer = if let Brings::Payer(p, _) = brings { *p } else { ZERO };
-        if act.tx(binding.account, binding.nonce, payer).is_some_and(|tx| tx != binding.tx) {
+        let required = match helper {
+            None => act.tx(binding.account, binding.nonce, payer),
+            Some(pin) => Some(delivery::Payment::tx(&act, binding.account, binding.nonce, pin)?),
+        };
+        if required.is_some_and(|tx| tx != binding.tx) {
             return Err(StepError::Shape("the transaction is not the one of this gift"));
         }
         let mut b = [ZERO; 128];
