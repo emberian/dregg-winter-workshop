@@ -31,10 +31,12 @@ cat > .lb-look.patch
 at() { git checkout -q -f "$1" 2>/dev/null || { timeout 20 git fetch -q origin main && git checkout -q -f "$1"; }; }
 at "$parent" || end none no parent
 # Files that an earlier question added.
-if [ -s .lb-look.added ]; then git ls-files -z --others --pathspec-from-file=.lb-look.added --pathspec-file-nul 2>/dev/null | xargs -0r rm -f --; fi
+drop_added() { xargs -0r git ls-files -z --others -- < .lb-look.added | xargs -0r rm -f --; }
+touch .lb-look.added; drop_added
 : > .lb-look.added
 if [ -s .lb-look.patch ]; then
   git apply --numstat -z .lb-look.patch | sed -z 's/^[^\t]*\t[^\t]*\t//' > .lb-look.added
+  drop_added # what a question that was cut off left at these paths
   git apply --whitespace=nowarn .lb-look.patch || end none the diff does not apply
 fi
 # First the libraries and programs of the workspace, then in the time that is left the tests of the crates that the diff touches: two of the first three
