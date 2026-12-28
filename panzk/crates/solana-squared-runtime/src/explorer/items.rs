@@ -3,7 +3,7 @@
 //! The web app reads the same tape after it has checked it (`dreggference/web/src/batch.ts`), and both write an item the same way.
 
 use dsig_solana_wire::bridge_vault::SETTLER;
-use dsig_solana_wire::ledger_run::home_of;
+use dsig_solana_wire::ledger_run::{GENERATION, home_of, update_of};
 use serde::{Deserialize, Serialize};
 
 /// A root or an address, in hex.
@@ -83,6 +83,22 @@ const HEAD: usize = 20;
 /// `None` for data that is no batch's, or that has an item of a kind not known here.
 pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
     let words: Vec<u64> = data.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+    decode(&words, None)
+}
+
+/// Read exactly one transaction with this digest on a tape the caller has already
+/// checked and run. Limit its legs to plain accounts, before and after.
+pub fn plain_transaction(words: &[u64], tx: &str) -> Option<Vec<Item>> {
+    // The step book starts where cell 8 says. Do not show a prefix it skipped.
+    if *words.get(17)? != (HEAD / 2) as u64 {
+        return None;
+    }
+    let mut found = decode(words, Some(tx))?.into_iter().filter(|s| s.digest.as_deref() == Some(tx));
+    let one = found.next()?;
+    found.next().is_none().then_some(one.items)
+}
+
+fn decode(words: &[u64], plain: Option<&str>) -> Option<Vec<Step>> {
     let (mut t, mut out, mut open) = (HEAD, Vec::<Step>::new(), false);
     loop {
         // A tag has a block of its own.
@@ -96,7 +112,11 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
         let signed = |i: usize| w(i).map(|x| x.cast_signed().to_string());
         let holds = |i: usize| -> Option<Option<Holds>> { Some(if w(i)? == 0 { None } else { Some(Holds { lamports: n(i + 1)?, asset: n(i + 2)?, tokens: n(i + 3)? }) }) };
         // The word that says how an update is authorized: whether by a signature in the proof, and how many of the account's nonces it leaves out.
-        let count = |i: usize| w(9)?.checked_add(w(i)? >> 1).map(|x| x.to_string());
+        let count = || {
+            // A leg also packs the slot distance above the skip (ledger_run::leg_how).
+            let how = w(31)? >> 1;
+            update_of(w(9)?, if tag == 8 { how % GENERATION } else { how }).map(|x| x.to_string())
+        };
         let (item, len) = match tag {
             3 => return Some(out),
             4 => (None, 0),
@@ -108,12 +128,17 @@ pub fn steps(data: &[u8]) -> Option<Vec<Step>> {
             }
             7 => (Some(Item::Account { account: root(0)?, was: if w(21)? == 0 { None } else { holds(8)? }, now: holds(16)? }), 24),
             8 => {
-                let leg = Item::Leg { account: root(0)?, key: root(4)?, floor: named(12)?, nonce: count(31)?, lamports: signed(28)?, asset: n(29)?, amount: signed(30)?, signed: w(31)? & 1 == 1 };
+                if open && plain.is_some() && out.last()?.digest.as_deref() == plain
+                    && (w(8)? != 5 || raw(16)? != crate::book::PLAIN || raw(24)? != crate::book::PLAIN)
+                {
+                    return None;
+                }
+                let leg = Item::Leg { account: root(0)?, key: root(4)?, floor: named(12)?, nonce: count()?, lamports: signed(28)?, asset: n(29)?, amount: signed(30)?, signed: w(31)? & 1 == 1 };
                 (Some(leg), 36)
             }
             9 => (Some(Item::Exit { to: root(0)?, lamports: n(12)? }), 16),
             10 => (Some(Item::Fee { lamports: n(0)? }), 4),
-            11 => (Some(Item::Upgrade { account: root(0)?, from: root(4)?, to: root(24)?, floor: named(12)?, nonce: count(31)? }), 36),
+            11 => (Some(Item::Upgrade { account: root(0)?, from: root(4)?, to: root(24)?, floor: named(12)?, nonce: count()? }), 36),
             12 => (Some(Item::Deposit { to: root(0)?, lamports: n(12)?, made: w(14)? == 0 }), 20),
             13 => (Some(Item::Arrival { account: root(0)?, lamports: n(4)? }), 16),
             14 => {
@@ -170,7 +195,7 @@ mod tests {
         let mut t = vec![0; HEAD];
         put(&mut t, 12, 20, &[(0, 7), (12, 500), (14, 0)]);
         put(&mut t, 6, 12, &[(0, 9)]);
-        put(&mut t, 8, 36, &[(0, 7), (9, 4), (28, (-300i64).cast_unsigned()), (31, 2 << 1 | 1)]);
+        put(&mut t, 8, 36, &[(0, 7), (9, 4), (28, (-300i64).cast_unsigned()), (31, (64 * GENERATION + 2) << 1 | 1)]);
         put(&mut t, 9, 16, &[(0, 8), (12, 295)]);
         put(&mut t, 10, 4, &[(0, 5)]);
         put(&mut t, 17, 16, &[(12, 11)]);

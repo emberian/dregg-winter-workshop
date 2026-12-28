@@ -102,6 +102,34 @@ You still trust the manifest to be of the network you mean, and the RPC to tell 
 
 `GET /light/account/<address in hex>`, `/light/batch/<number>`, `/light/notes`, `/ledger/<account>`, `/manifest`, `/network`, `/status`, `/ready` and `/health`, as in the [reference](http-api.md). A follower knows accounts and batches, and, in a network that has them, the public history of the private notes: every note's commitment, every nullifier and every sealed payment. It checks that history against the ledger, and an owner needs it to leave. It does not know what only the nodes keep beside the ledger, such as names and markets, and it takes no actions.
 
+## Check one public payment
+
+A recipient can check one ordinary transfer between two plain one-time accounts without a wallet. Use a checkout matching the network's step book and the current header wire. This example covers a direct proof vault only. The older public Devnet wire above and custody vaults are outside its scope.
+
+Choose the local public manifest and its SHA-256 independently of the batch server. The manifest pins the Solana vault address, owner program, handoff anchor, ledger instance and proof keys. Choose a **trusted Solana RPC on that cluster**. You must also trust that the pinned program has continued to enforce its rules. An owner address cannot tell you whether somebody replaced the code. If you cannot establish that assumption, treat the result as inconclusive.
+
+From the repository root, after [preparing the build](localnet.md#what-you-need), use public inputs only. Keep signing material, authenticated URLs and wallet files out of the command. Both URLs take HTTPS or loopback HTTP.
+
+```sh
+scripts/emit-all --for solana-squared-runtime
+cargo run --release --locked -p solana-squared-runtime --example payment-receipt -- \
+  --manifest "$PUBLIC_TOML" --manifest-sha256 "$PIN" --rpc "$RPC" --node "$LIGHT" \
+  --seq "$BATCH" --tx "$TX" --from "$PAYER" --to "$MY_ACCOUNT" \
+  --nonce "$DEBIT_NONCE" --to-nonce "$CREDIT_NONCE" --lamports "$NET" --fee "$FEE"
+```
+
+Use the zero-based batch index, transaction digest and both account addresses from the public transfer (32 bytes each in lowercase hex for the digest and addresses). Use the signed nonces of those legs, including any skipped numbers. The transaction digest commits to the salt, exits and ordered accounts. Supply your own expected net credit and fee in integer lamports. The debit must equal their sum. For a public token movement add `--asset ID --tokens UNITS` in ledger units. Both default to zero.
+
+The command prints one JSON result. The exit codes below are those of the example itself.
+
+* **finalized** (0) means the wallet verified the certificate from the anchor and the published tape, the step book replayed both signatures and the full batch to the stated root, and the pinned vault at finalized commitment retained that same header digest at exactly this index.
+* **certified** (1) means the payment checked but the finalized vault has yet to reach that index. A certificate alone cannot establish settlement.
+* **inconclusive** (2) includes a reason. A different payment or header, unsupported wire or profile, batch requiring external claims, unavailable evidence and an index outside the retained window all stop the check. Newer certifications can reuse slots in the 256-entry window. An inconclusive result does not prove nonpayment.
+
+The checker requests one `/light/batch/<index>` (8 MiB response, 1 MiB tape) and one finalized `getAccountInfo` (64 KiB), each with a ten-second timeout and no redirects. It ignores the server's settlement flag. It relies on the certified publication and the vault's retained history, including intermediate headers of a span. It does not independently verify Solana consensus, the preceding chain of states or an individual L1 proof per header. This is a credit on the ledger. A later withdrawal or the recipient's current balance requires separate evidence.
+
+For an offline example, run `cargo test --locked -p solana-squared-runtime --example payment-receipt`. The holder signs two payments of equal value in memory. The tests certify and publish the tape locally and model the Solana RPC answer.
+
 ## Leave with what you kept
 
 When no batch has settled for longer than the vault's lease and wind time together, 18.6 days on the public network at Devnet's 0.24 s a slot, anybody can close the vault for good. Solana then pays each account to its holder. It has to be shown the account's record and its path to the last settled state. You can have that from three places:

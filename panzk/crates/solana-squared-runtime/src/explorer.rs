@@ -29,8 +29,15 @@ use crate::config::{L1ExecutionKind, NetworkManifest};
 use crate::l1::{HttpRpc, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client, room_name, rpc_url};
 use crate::net::{Reply, refuse, reply};
 use crate::wire::{BinReader, read_op_cert};
-use items::{Item, Step};
+pub use items::{Item, plain_transaction};
+use items::Step;
 use solana::{Act, News, Reader, Row, Settlement, VaultTx};
+
+/// Package the evidence of one /light/batch response for the wallet's verifyBatch.
+/// This only encodes it. The caller must verify it with the published data and a pinned anchor.
+pub fn batch_evidence(batch: &Value) -> Result<Vec<u8>, String> {
+    crate::follow::package_of(batch)
+}
 
 /// Batches, and crossings, in one answer.
 const PAGE: usize = 50;
