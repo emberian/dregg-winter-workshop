@@ -917,6 +917,29 @@ mod tests {
         assert_eq!(of(w.result_for(second, 1, 3_000, 500)), 1);
     }
 
+    /// A prover brought a batch's closing for L1 when the sequencer had to have it folded after all. It is asked for the child then, and does not answer with the closing, which it has. No two jobs that begin with one batch have
+    /// one number.
+    #[test]
+    fn a_closing_for_l1_is_no_answer_to_who_asks_for_the_child() {
+        use super::super::{roots::Task, sequencer::job_number};
+        let (of, first) = (0x1234_5678_9ABC_DEF0, 3);
+        let (closing, child) = (job_number(of, &Task::Child(first), true), job_number(of, &Task::Child(first), false));
+        let output = WireMsg::SubmitProverOutput {
+            output: ProverOutput::Folded { job_id: closing, prover_id: 1, first_seq: first, mid_seq: first, last_seq: first, child: vec![7; 9] },
+        };
+        let mut w = Worker::new(1);
+        w.keep_result(closing, PeerId::Sequencer, output, 1_000);
+        assert!(w.result_for(PeerId::Sequencer, closing, 2_000, 500).unwrap().is_some());
+        assert!(w.result_for(PeerId::Sequencer, child, 3_000, 500).is_none(), "it has to make that one");
+
+        let spans = (first..first + 64).flat_map(|last| {
+            let folds = (first + 1..=last).map(move |mid| Task::Fold { first, mid, last });
+            folds.chain([Task::Root { first, last }, Task::Span { first, last }])
+        });
+        let all: Vec<u64> = [Task::Committee(first), Task::Alone(first), Task::Child(first)].into_iter().chain(spans).map(|t| job_number(of, &t, false)).chain([closing]).collect();
+        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len());
+    }
+
     fn two_blocks(key: &SigningKey) -> Twice {
         let of = |digest| {
             let b = SignedBlock { instance: [7; 32], slot: 40, digest };

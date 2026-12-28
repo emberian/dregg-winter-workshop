@@ -801,6 +801,22 @@ struct Lent {
     passed: BTreeMap<u32, u64>,
 }
 
+/// The number of the job for `t`, where the batch that it begins with has the job `of`, and `closes` when a child is asked for that L1 takes at once. **Two jobs have two numbers**: a prover keeps what it made and answers a number
+/// with it ([`super::observer`]), so one that is asked for another proof under the same number sends the first for ever, and nothing settles.
+pub(super) fn job_number(of: u64, t: &Task, closes: bool) -> u64 {
+    let far = |last: u64| 2 * (last + 1) * (1 << 20);
+    let n = match *t {
+        Task::Committee(_) => return of,
+        Task::Alone(_) => return of ^ 1,
+        Task::Child(_) => if closes { 2 } else { 1 },
+        // A fold is of its first batch and of how far it goes.
+        Task::Fold { mid, last, .. } => far(last) + 2 * mid,
+        Task::Root { last, .. } => far(last) + 1,
+        Task::Span { last, .. } => far(last) + 3,
+    };
+    (of ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 1
+}
+
 /// Whether the prover `id` says every while that it is still at what it was given. One outside asks for a job and brings the proof, and says nothing between.
 fn speaks(id: u32) -> bool {
     id < crate::prove::OUTSIDE
@@ -4736,13 +4752,16 @@ impl Sequencer {
         let (L1ExecutionKind::L1ZkProof { room, root, .. }, q) = (&c.manifest.execution, self.behind.get(&t.first())?);
         let ProverJob::OffchainStepBatch { job_id, tape_wire_hex, .. } = &q.job else { return None };
         let seq = t.first();
-        // Of a batch no two jobs have one number, and a fold is of its first batch and of how far it goes.
-        let id = |n: u64| (job_id ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 1;
+        let closing_key = match (t, &c.manifest.execution) {
+            (Task::Child(_), L1ExecutionKind::L1ZkProof { closing, .. }) => closing.clone().filter(|_| self.roots.as_ref().is_some_and(|r| r.by_itself(seq))),
+            _ => None,
+        };
+        let job_id = job_number(*job_id, t, closing_key.is_some());
         Some(match *t {
             Task::Committee(_) => q.job.clone(),
-            Task::Alone(_) => ProverJob::L1TransparentSpan { job_id: job_id ^ 1, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() },
+            Task::Alone(_) => ProverJob::L1TransparentSpan { job_id, first_seq: seq, last_seq: seq, room_name: room.clone(), tape_wire_hex: tape_wire_hex.clone() },
             Task::Span { first, last } => ProverJob::L1TransparentSpan {
-                job_id: id(2 * (last + 1) * (1 << 20) + 3),
+                job_id,
                 first_seq: first,
                 last_seq: last,
                 room_name: room.clone(),
@@ -4750,19 +4769,17 @@ impl Sequencer {
             },
             Task::Child(_) => {
                 let inside = q.inside().map(|(at, p)| Some((at as u32, hex::encode(wire::encode_claim_proof(p).ok()?)))).collect::<Option<_>>()?;
-                let L1ExecutionKind::L1ZkProof { closing, .. } = &c.manifest.execution;
-                let closing_key = closing.clone().filter(|_| self.roots.as_ref().is_some_and(|r| r.by_itself(seq)));
-                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside, closing_key }
+                ProverJob::Child { job_id, seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside, closing_key }
             }
             Task::Fold { first, mid, last } => {
                 let Halves(of) = self.roots.as_ref()?.halves(t)?;
                 let halves = of.map(|(told, child)| (wire::encode_told(told), child.to_bytes()));
-                ProverJob::Fold { job_id: id(2 * (last + 1) * (1 << 20) + 2 * mid), first_seq: first, mid_seq: mid, last_seq: last, halves }
+                ProverJob::Fold { job_id, first_seq: first, mid_seq: mid, last_seq: last, halves }
             }
             Task::Root { first, last } => {
                 let (told, child) = self.roots.as_ref()?.whole(t)?;
                 let (told_hex, span_hex) = (hex::encode(wire::encode_told(told)), hex::encode(child.to_bytes()));
-                ProverJob::Root { job_id: id(2 * (last + 1) * (1 << 20) + 1), first_seq: first, last_seq: last, root_key: root.clone()?, told_hex, span_hex }
+                ProverJob::Root { job_id, first_seq: first, last_seq: last, root_key: root.clone()?, told_hex, span_hex }
             }
         })
     }
