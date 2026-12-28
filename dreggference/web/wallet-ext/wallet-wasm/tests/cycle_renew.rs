@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The D12 Renew input to a verified Cycle leaf. Run the wallet, Machine
+//! verifier and the successor program on the same 41 words. Checking the
+//! trace does not establish the Base proof or decide a Cycle receipt.
+
+#[path = "cycle_renew/step.rs"]
+mod step;
+
+use std::time::Instant;
+
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree, pool5_input_index, pool5_nullifier};
+use dsig_slab::slab_circuit::machine;
+use serde_json::{Value, json};
+use solana2_prover::shielded_note::{Job, MASP_ASSET, note_asset, renew_binding, scope, words};
+use solana2_prover::shielded_spend::{Proven, Spend, spend_circuit};
+use solana2_wallet::{call, json::hex, open, take_job};
+use zeroize::Zeroizing;
+
+const INSTANCE: [u8; 32] = [10; 32];
+const ACCOUNT: [u8; 32] = [0xc5; 32];
+
+fn wallet(op: &str, args: Value) -> Result<Value, String> {
+    call(json!({ op: args }).to_string().as_bytes(), &[])
+        .map(|v| serde_json::from_str(&v.to_string()).unwrap())
+}
+
+fn hash(v: &Value) -> [u8; 32] {
+    let s = v.as_str().unwrap();
+    assert_eq!(s.len(), 64);
+    std::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+}
+
+struct Renew {
+    spend: Spend,
+    public: [u64; 37],
+    context: [u8; 32],
+    leaves: [[u8; 32]; 2],
+    records: Vec<Value>,
+    after_root: [u8; 32],
+}
+
+impl Renew {
+    // Opt-in interchange with the separate runtime test workspace. Only
+    // public wire data and expected results cross the process boundary.
+    fn export(&self, expected: &dsig_sheetpan::transition::prefix::Accepted) {
+        let Some(path) = std::env::var_os("SSQ_RENEW_FIXTURE") else { return };
+        let records: Vec<_> = self.records.iter().enumerate().map(|(i, r)| json!({
+            "leaf_index": i, "commitment_hex": r["commitment"],
+            "ciphertext_hex": r["ciphertext"], "body_hex": r["body"], "sealed_hex": r["sealed"],
+        })).collect();
+        let packet = json!({
+            "version": 1, "instance": hex(&INSTANCE), "account": hex(&ACCOUNT),
+            "leaves": self.leaves.map(|cm| hex(&cm)), "records": records,
+            "spend": hex(&self.spend.to_bytes()), "after_root": hex(&self.after_root),
+            "start": self.start().as_slice(), "state": expected.state,
+            "public": expected.public, "digest": expected.digest, "circuit": hex(spend_circuit().digest50()),
+        });
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &packet).unwrap();
+    }
+
+    fn start(&self) -> [u64; 41] {
+        let mut state = [0; 41];
+        state[..37].copy_from_slice(&self.public);
+        state[37..].copy_from_slice(&words(&self.context));
+        state
+    }
+}
+
+fn authorized_renew() -> Renew {
+    let start = Instant::now();
+    let pins = json!({
+        "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]),
+        "chain": hex(&[11; 50]), "instance": hex(&INSTANCE),
+    });
+    open(&mut [9; 32]);
+    let to = wallet("address", json!({ "nonce": "99" })).unwrap()["address"].clone();
+    open(&mut [7; 32]);
+    let from = wallet("address", json!({ "nonce": "1" })).unwrap()["address"].clone();
+    assert_ne!(from, to);
+    let records = [8u8, 7].map(|asset| {
+        wallet("pay", json!({
+            "address": from, "note": { "asset": asset.to_string(), "amount": "900" },
+            "random": hex(&[40 + asset; 32]),
+        })).unwrap()
+    });
+    let leaves = records.each_ref().map(|r| hash(&r["commitment"]));
+    assert_eq!(POOL5_QUAD_DEPTH, 12);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    for leaf in leaves {
+        tree.insert(leaf).unwrap();
+    }
+    let mut pool = json!({
+        "account": hex(&ACCOUNT), "asset": MASP_ASSET.to_string(), "pool": hex(&[0; 50]),
+        "slack": ["0", "0"], "floor": "1", "epochSlots": "16", "exit": Value::Null,
+        "profile": "standard128", "leaves": leaves.map(|cm| hex(&cm)),
+        "spent": [], "records": records, "recordsWhole": true,
+    });
+    let request = |amount: &str| json!({ "shieldedPay": {
+        "of": pool, "asset": "7", "lamports": amount, "to": to,
+    }});
+    let review = wallet("review", json!({ "request": request("650"), "pins": pins })).unwrap();
+    assert!(review["refused"].is_null() && !review["shown"].is_null(), "{review}");
+    let authorize = |req| wallet("authorize", json!({
+        "request": req, "pins": pins, "shown": review["shown"], "random": hex(&[41; 32]),
+    }));
+    let mut elsewhere = request("650");
+    elsewhere["shieldedPay"]["of"]["account"] = json!(hex(&[0xc6; 32]));
+    for wrong in [request("651"), elsewhere] {
+        assert!(authorize(wrong).is_err());
+        assert!(take_job().is_none());
+    }
+    let posted = authorize(request("650")).unwrap();
+    let raw = take_job().unwrap();
+    assert_eq!(&raw[..8], b"SSQZKU11");
+    // Same bounded job decoder as prove_machine_spend. The removed profile
+    // byte is a parser placeholder. The proof's profile is fixed by Machine.
+    let bytes = Zeroizing::new([b"SSQSPND1\0".as_slice(), &raw[8..]].concat());
+    let job = Job::from_bytes(&bytes).unwrap();
+    assert_eq!(job.circuit, *spend_circuit().digest50());
+    assert_eq!(hex(&job.circuit), "fe0ad5383a727871400019b9721c29404b45be486e968082a9f71ca0b97e6c262d89a32655c06ddfb14f12e5a360478f74df");
+    let work = &job.spending;
+    let domain = scope(&words(&INSTANCE), &words(&ACCOUNT));
+    let context = renew_binding(&domain);
+    assert_eq!((work.scope, work.binding, work.out), (domain, context, 0));
+    assert_eq!((work.at, work.root), (1, tree.root()));
+    assert_eq!(work.owned.note.commitment(), leaves[1]);
+    assert!(work.second.is_none());
+    assert_eq!(work.owned.note.asset_id, note_asset(7));
+    assert_eq!(work.owned.note.amount, 900);
+    assert_eq!(work.made.map(|n| n.amount), [650, 250, 0]);
+    assert!(work.made[..2].iter().all(|n| n.asset_id == note_asset(7)));
+    let made = work.made.map(|n| n.commitment());
+    assert_eq!(made[0], hash(&posted["payout"]["commitment"]));
+    assert_eq!(made[1], hash(&posted["change"]["commitment"]));
+    let (key, _, pad) = work.second_input(job.seed);
+    let nfs = [work.nullifier(), pool5_nullifier(&key, &pad.commitment(), pool5_input_index(0, true), &domain)];
+    assert_eq!(hash(&posted["root"]), tree.root());
+    assert_eq!(hash(&posted["nullifier"]), nfs[0]);
+    assert!(posted["secondNullifier"].is_null());
+    assert_ne!(nfs[0], nfs[1]);
+    assert!(!nfs.contains(&[0; 32]));
+    let mut public = [0; 37];
+    for (i, value) in [tree.root(), domain, nfs[0], nfs[1], made[0], made[1], made[2]].iter().enumerate() {
+        public[4 * i..4 * i + 4].copy_from_slice(&words(value));
+    }
+    public[33..].copy_from_slice(&words(&context));
+    let prepared = start.elapsed();
+    let proof_start = Instant::now();
+    let wire = solana2_prover::prove(&raw).unwrap();
+    let proved = proof_start.elapsed();
+    let spend = Spend::from_bytes(&wire).unwrap();
+    assert_eq!(spend.to_bytes(), wire);
+    assert_eq!(spend.words(&domain, 0, &context), public);
+    eprintln!("D12 leaves={:?} circuit={} wallet={prepared:?} job={} prove+check={proved:?} spend={}",
+              leaves.map(|cm| hex(&cm)), hex(&job.circuit), raw.len(), wire.len());
+
+    // An independent seed must open just the payment. Reopen the sender
+    // from seed and recover the change plus the untouched asset.
+    for cm in made {
+        pool["leaves"].as_array_mut().unwrap().push(json!(hex(&cm)));
+        tree.insert(cm).unwrap();
+    }
+    pool["spent"] = json!(nfs.map(|nf| hex(&nf)));
+    for name in ["payout", "change"] {
+        pool["records"].as_array_mut().unwrap().push(posted[name].clone());
+    }
+    for (seed, expected) in [(9, vec![(7, 650)]), (7, vec![(7, 250), (8, 900)])] {
+        open(&mut [seed; 32]);
+        let list = wallet("holdings", json!({ "of": pool, "pins": pins })).unwrap();
+        let mut unspent = list.as_array().unwrap().iter().filter(|r| r["spent"] == false)
+            .map(|r| (r["asset"].as_str().unwrap().parse::<u64>().unwrap(),
+                      r["amount"].as_str().unwrap().parse::<u64>().unwrap())).collect::<Vec<_>>();
+        unspent.sort_unstable();
+        assert_eq!(unspent, expected);
+    }
+    eprintln!("D12 renewed notes root={}", hex(&tree.root()));
+    let records = pool["records"].as_array().unwrap().clone();
+    Renew { spend, public, context, leaves, records, after_root: tree.root() }
+}
+
+#[test]
+fn d12_wallet_renew() {
+    let renew = authorized_renew();
+    let start = renew.start();
+    let c = spend_circuit();
+    let Proven::Machine(proof) = &renew.spend.proof else { panic!("expected Machine") };
+    let shape = machine::shape(c, 32).unwrap();
+    let t = Instant::now();
+    let rec = machine::record(c, &renew.public, &renew.context, proof).unwrap();
+    let elapsed = t.elapsed();
+    let at = shape.public_at;
+    assert_eq!(rec.header_words, shape.header.len());
+    assert_eq!((at, rec.header_words, rec.lanes, rec.blocks), (55, 102, 738, 94));
+    assert_eq!((rec.tap.calls.len(), rec.tap.absorbed.len(), rec.tap.squeezed.len()), (157, 1460, 113));
+    assert_eq!(rec.params.digest_width().words(), 4);
+    assert_eq!(shape.public_runs, [37]);
+    let mut header = shape.header;
+    assert_eq!(header[at - 1], 37);
+    header[at..at + 37].copy_from_slice(&start[..37]);
+    assert_eq!(header[at + 37], 32);
+    header[at + 38..at + 42].copy_from_slice(&start[37..]);
+    let root_at = header.len() - 4;
+    header[root_at..].copy_from_slice(&words(proof.opening.commitment_root()[..32].try_into().unwrap()));
+    assert_eq!(rec.tap.absorbed[..rec.header_words], header);
+    let (step, join, witness, expected) = step::renew_step(&start);
+    assert_eq!(step.copies(), 1);
+    assert_eq!(expected.state[..37], renew.public);
+    assert_eq!(expected.state[37..], [0; 4]);
+    assert_eq!(expected.public, words(&renew.context));
+    // Pin this wallet's exact start and one consumption, independently of
+    // receipt bytes. A change in the circuit or the wallet needs review.
+    assert_eq!(expected.digest, [
+        646385184754044445, 14003601025281475244, 4500568026525260977, 6185879372778057384,
+    ]);
+    assert!(step.check(&expected.state, &witness).is_err());
+    eprintln!("D12 state={start:?}");
+    eprintln!("Renew step={:?} join={:?} digest={:?}", step.capacity(), join.capacity(), expected.digest);
+    eprintln!("Machine192 record={elapsed:?} proof={} header={} public_at={at} lanes={} blocks={} absorbed={} draws={} calls={}",
+        proof.to_bytes().len(), rec.header_words, rec.lanes, rec.blocks, rec.tap.absorbed.len(),
+        rec.tap.squeezed.len(), rec.tap.calls.len());
+    // Run-length encode the actual duplex schedule, including every squeeze.
+    let mut schedule = Vec::new();
+    for call in &rec.tap.calls {
+        let event = (call.blk_len, call.is_squeeze);
+        if let Some((last, count)) = schedule.last_mut() {
+            if *last == event {
+                *count += 1;
+                continue;
+            }
+        }
+        schedule.push((event, 1usize));
+    }
+    eprintln!("Machine192 schedule={schedule:?}");
+    for i in [0, 4, 8, 12, 16, 20, 24, 28, 32, 33, 37] {
+        let mut bad = start;
+        bad[i] ^= 1;
+        let context: Vec<_> = bad[37..].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(machine::record(c, &bad[..37], &context, proof).is_err(), "accepted word {i}");
+    }
+    renew.export(&expected);
+}

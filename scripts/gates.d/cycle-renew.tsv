@@ -1,0 +1,2 @@
+cycle-renew	path:dreggference/web/wallet-ext/wallet-wasm	test:cycle_renew	-	d12_wallet_renew	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+cycle-renew	path:dreggference/web/wallet-ext/wallet-wasm	test:cycle_renew	-	step::renewal_consumes_context_and_checks_both_nullifiers	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
