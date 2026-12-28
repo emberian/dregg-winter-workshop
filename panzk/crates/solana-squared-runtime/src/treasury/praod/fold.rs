@@ -56,6 +56,8 @@ pub struct PaymentFold {
     share: u64,
     rows: u64,
     combined: u64,
+    /// The rows of the circuit that it folds to.
+    once: u64,
 }
 
 impl PaymentFold {
@@ -96,7 +98,7 @@ impl PaymentFold {
         let quantity = if a == price { b } else if b == price { a } else { return Ok(None) };
         let Some(&combined) = values.get(quantity) else { return Ok(None) };
         if share.checked_mul(c.rows) != Some(combined) { return Ok(None) }
-        let fold = Self { unit, share, rows: c.rows, combined };
+        let fold = Self { unit, share, rows: c.rows, combined, once: 1 };
         let next = fold.next();
         if !Measure::of(&next).ratchets(&Measure::of(c)) { return Ok(None) }
         // The constructive witnesses are the constant product on each
@@ -107,9 +109,26 @@ impl PaymentFold {
         Ok(Some(fold))
     }
 
+    /// The fold of the payment `c` to the circuit `next` that somebody brings: `rows` passes of `unit × share` to fewer passes of `unit × combined`, each a
+    /// power of two. Nothing here says that the two pay the same: a fold whose passes add up to another sum is one too, and the kernel refuses its derivation
+    /// ([`Self::finding`]). `None` where either circuit is of another form.
+    pub fn toward(c: &CircuitDesc, next: &CircuitDesc) -> Option<Self> {
+        let pay = |c: &CircuitDesc| match c.gates[..] {
+            [Gate::Mul(Wire::Lit(unit), Wire::Lit(share), Wire::Wit(0)), Gate::Add(Wire::Inp, Wire::Wit(0), Wire::Out)] if matches!(c.rows, 1 | 2 | 4 | 8) => Some((unit, share, c.rows)),
+            _ => None,
+        };
+        let ((unit, share, rows), (by, combined, once)) = (pay(c)?, pay(next)?);
+        (by == unit && once < rows && share > 0 && combined > 0).then_some(Self { unit, share, rows, combined, once })
+    }
+
+    /// What a payment is by the circuit in force, and by the one it folds to.
+    pub fn pays(&self) -> [u128; 2] {
+        [(self.unit, self.share, self.rows), (self.unit, self.combined, self.once)].map(|(u, s, r)| u128::from(u) * u128::from(s) * u128::from(r))
+    }
+
     pub fn next(self) -> CircuitDesc {
         let w = Wire::Wit(0);
-        CircuitDesc { rows: 1, gates: vec![Gate::Mul(Wire::Lit(self.unit), Wire::Lit(self.combined), w), Gate::Add(Wire::Inp, w, Wire::Out)] }
+        CircuitDesc { rows: self.once, gates: vec![Gate::Mul(Wire::Lit(self.unit), Wire::Lit(self.combined), w), Gate::Add(Wire::Inp, w, Wire::Out)] }
     }
 
     pub fn finding(self, dir: &Path, finder: &Root) -> Result<Finding, String> {
@@ -148,7 +167,7 @@ impl PaymentFold {
         let bits = |f: &mut LeanExportFile, n: u64| {
             (0..64 - n.leading_zeros()).rev().fold(nil, |t, i| f.apply(digits[((n >> i) & 1) as usize], &[t]))
         };
-        let [u, s, rows, total, once, j] = [self.unit, self.share, self.rows, self.combined, 1, self.rows - 2].map(|n| {
+        let [u, s, rows, total, once, j] = [self.unit, self.share, self.rows, self.combined, self.once, self.rows - self.once - 1].map(|n| {
             let b = bits(f, n);
             f.apply(num, &[b])
         });
@@ -165,16 +184,23 @@ impl PaymentFold {
         let step = f.apply(mk, &[old, new]);
         let ty = f.apply(ratchets, &[step]);
         let hk = f.apply(rfl, &[nat, rows]);
-        let a = bits(f, self.share);
-        let mut hs = f.apply(one, &[a]);
-        for i in 0..self.rows.trailing_zeros() {
-            let b = bits(f, 1 << i);
-            let c = bits(f, self.share << i);
-            hs = f.apply(twice, &[a, b, c, hs]);
-        }
-        let t = bits(f, self.combined);
-        let ht = f.apply(one, &[t]);
-        let proof = f.apply(fold, &[u, s, rows, total, once, j, total, hk, hs, ht]);
+        // `mul x n = x·n` for `n` a power of two, by doubling from `mul x 1 = x`.
+        let times = |f: &mut LeanExportFile, x: u64, n: u64| {
+            let a = bits(f, x);
+            let mut h = f.apply(one, &[a]);
+            for i in 0..n.trailing_zeros() {
+                let b = bits(f, 1 << i);
+                let c = bits(f, x << i);
+                h = f.apply(twice, &[a, b, c, h]);
+            }
+            h
+        };
+        let hs = times(f, self.share, self.rows);
+        let ht = times(f, self.combined, self.once);
+        // What the rows in force pay. Where the fold pays another sum, `ht` is of that sum and the application is no term of the kernel's.
+        let paid = bits(f, self.share * self.rows);
+        let paid = f.apply(num, &[paid]);
+        let proof = f.apply(fold, &[u, s, rows, total, once, j, paid, hk, hs, ht]);
         let name = "PanZk.ZkLean.ParetoRatchetFloor.Export.payment_fold";
         f.add_theorem(name, ty, proof).map_err(why)?;
         Ok(name.into())
@@ -220,6 +246,38 @@ mod tests {
             let (last, _) = run(&paid, Move::Pay { lamports: amount, first: true }, owner, 3).unwrap();
             assert_eq!((last.released, last.principal), (amount * 2, 0));
             println!("custom payment: {} -> {} constraint rows, both witnesses, capped prize 1", rows * 3, Measure::of(&better.circuit).cost);
+        }
+    }
+
+    /// A fold that somebody brings, to half the rows: taken where its passes add up to the payment, and where they do not (the rows dropped, the share kept, so
+    /// that it pays half), the kernel takes no derivation of it.
+    #[test]
+    fn praod_a_brought_fold_is_proved_and_a_fold_that_pays_less_is_not() {
+        let dir = crate::book::statements_dir();
+        let pins = ProvenContractEnv::load_strict(&dir).unwrap();
+        let (owner, finder) = ([1; 4], [2; 4]);
+        for rows in [2, 4, 8] {
+            let policy = Policy { owner: hex::encode(address_of(&owner)), unit: 1_000_000, share: 5, rows, flexible: false, reward: 100, number: 0 };
+            let mut c = policy.open(&pins).unwrap();
+            let amount = policy.cap().unwrap();
+            (c.held.principal, c.held.bounty) = (amount, 3 * rows as u64 * 100);
+            let pays = |share, rows| Policy { share, rows, ..policy.clone() }.first().unwrap();
+            let half = pays(5 * 2, rows / 2);
+            let fold = PaymentFold::toward(&c.held.circuit, &half).expect("a fold to half the rows");
+            assert_eq!(fold.next(), half);
+            let finding = fold.finding(&dir, &finder).unwrap();
+            let action = Move::Improve { next: half.clone() };
+            let with = With { other: finder, first: false };
+            let (_, place) = contract::place(&c.terms, &c.held, &action, c.vk(), [address(&c), [3; 4]], [1, 17], with).unwrap();
+            let leg = Leg { terms: &c.terms, before: &c.held, action: &action, finding: Some(&finding), place: &place, vk: c.vk(), with: Some(with) };
+            let (better, gain, _) = leg.run().unwrap();
+            assert_eq!((better.circuit, gain), (half, -(3 * (rows as i64 / 2) * 100)));
+
+            let fewer = pays(5, rows / 2);
+            assert!(Measure::of(&fewer).ratchets(&Measure::of(&c.held.circuit)), "it is cheaper, and only the proof can tell it from a fold");
+            let wrong = PaymentFold::toward(&c.held.circuit, &fewer).expect("of the form of a fold");
+            let e = wrong.finding(&dir, &finder).expect_err("a fold that pays half is no improvement");
+            assert!(format!("{e}").contains("not definitionally equal"), "the kernel's type check refuses it, and not something before it: {e}");
         }
     }
 }

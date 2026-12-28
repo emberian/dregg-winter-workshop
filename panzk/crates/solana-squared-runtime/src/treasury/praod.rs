@@ -261,6 +261,8 @@ fn praod_slot_selection() {
 
 /// A public, unsigned proof job. The signer supplies a fresh opening and
 /// constructs the other leg locally. Proofs are specific to a batch slot.
+/// With `next`, the job is an improvement: `owner` is then the account of the
+/// finder, whom the derivation names, and who has the prize.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prepare {
@@ -273,6 +275,9 @@ pub(crate) struct Prepare {
     bounty: u64,
     pay: u64,
     first: bool,
+    /// The code of the circuit that the finder brings, in hex.
+    #[serde(default)]
+    next: Option<String>,
 }
 
 impl Prepare {
@@ -284,6 +289,12 @@ impl Prepare {
         let expected = policy.open(&pinned)?;
         let key = key_of(&decode_hex_exact("contract", &self.address)?);
         let other = key_of(&decode_hex_exact("owner", &self.owner)?);
+        if let Some(next) = &self.next {
+            if c.terms != expected.terms || c.shapes != expected.shapes || key != address(&expected) {
+                return Err("opening does not match the pinned floor".into());
+            }
+            return self.improve(inst, &c, key, other, crate::book::circuit("next", next)?, &artifacts);
+        }
         if c.terms != expected.terms || c.shapes != expected.shapes || key != address(&expected) || other != c.terms.owner {
             return Err("opening does not match this owner and pinned floor".into());
         }
@@ -306,6 +317,33 @@ impl Prepare {
         let with = With { other, first: matches!(action, Move::Fund { .. }) };
         let ctx = Context { contract: &c, inst, key, nonce: self.nonce, other };
         let (salt, debit) = ctx.prove(&action, None, self.slot, with, &ProvenContractEnv::local_verifier_dir(&artifacts))?;
+        self.answer(key, other, salt, debit)
+    }
+
+    /// The improvement of the treasury to `next` for the finder `other`: the derivation of `Ratchets` that names it, and the proof of the move. A circuit
+    /// that is no fold of the payment has no derivation here; one that is a fold of another sum has one that the kernel refuses, and the reason says so.
+    fn improve(&self, inst: Root, c: &ProvenContract, key: Root, other: Root, next: CircuitDesc, artifacts: &Path) -> Result<Value, String> {
+        if self.principal != 0 || self.bounty != 0 || self.pay != 0 || self.first {
+            return Err("an improvement moves no principal".into());
+        }
+        if c.held.bounty == 0 {
+            return Err("this treasury has no bounty left".into());
+        }
+        let action = Move::Improve { next: next.clone() };
+        check_move(c, other, &action)?;
+        let fold = PaymentFold::toward(&c.held.circuit, &next).ok_or(
+            "not a fold of the payment in force: the same price in fewer rows, 1, 2 or 4 (a proof of any other circuit is the finder's own, `treasury upgrade --next --theorem`)")?;
+        let finding = fold.finding(artifacts, &other).map_err(|e| {
+            let [now, then] = fold.pays();
+            format!("Lean's kernel takes no proof that the two circuits make the same payments: the circuit in force pays {now} lamports a payment, this one {then} ({e})")
+        })?;
+        let with = With { other, first: false };
+        let ctx = Context { contract: c, inst, key, nonce: self.nonce, other };
+        let (salt, debit) = ctx.prove(&action, Some(&finding), self.slot, with, &ProvenContractEnv::local_verifier_dir(artifacts))?;
+        self.answer(key, other, salt, debit)
+    }
+
+    fn answer(&self, key: Root, other: Root, salt: Root, debit: AcrossLeg) -> Result<Value, String> {
         let raw = |r: &Root| hex::encode(address_of(r));
         let AcrossProof::Contract { opening_hex, proof_hex } = debit.shown else { return Err("expected contract proof".into()) };
         Ok(json!({

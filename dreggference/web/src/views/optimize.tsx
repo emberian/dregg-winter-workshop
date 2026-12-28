@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { BoundContract } from "./treasury";
+import { Bounty } from "./bounty";
 import { checkFunding, type Floor, type Funding as FloorFunding } from "../../wallet-ext/src/praod";
 import type { ProvenContract } from "../../wallet-ext/src/node";
 // Read the selected account's actual terms. The node judges the circuit before the wallet can offer it.
@@ -496,7 +497,7 @@ export function Optimize(p: Page & { at: string; embedded?: boolean }) {
       <Show when={p.at} keyed fallback={<PaymentDesk {...p} />}>
         {address => <Switch fallback={<p class="empty" role="status">No bounty account at this address. <a href="#/apps">View apps</a></p>}>
           <Match when={p.chain.state()?.provenContracts?.find(c => c.address === address)}>{c =>
-            <><BoundContract account={c()} />
+            <><Show when={c().treasury} fallback={<BoundContract account={c()} />}><Bounty chain={p.chain} session={p.session} account={c()} /></Show>
             <Show when={supported(p) && eligible(c())}><PaymentActions {...p} account={c()} /></Show></>}</Match>
           <Match when={p.chain.state()?.contracts?.find(c => c.address === address)}>{c =>
             <ContractView chain={p.chain} session={p.session} contract={c()} floor={p.floor} />}</Match>
@@ -708,6 +709,11 @@ function PaymentDesk(p: Page) {
   });
   const accounts = () => p.chain.state()?.provenContracts?.filter(eligible) ?? [];
   return <Show when={supported(p)} fallback={<p class="empty" role="status">Payment floors require a live proof network with proven treasuries. <a href="#/network/node">Check network</a></p>}>
+    <Panel title="Contracts that pay you to make them cheaper">
+      <For each={accounts()} fallback={<p class="empty">None yet.</p>}>{c =>
+        <p><a href={"#/apps/optimize/" + c.address}>{c.address.slice(0, 12)}…</a> pays {sol(c.treasury!.cap)} at a time, each payment checked by {c.cost} constraint rows. {BigInt(c.bounty) > 0n ? sol(c.bounty) + " in the pot for a cheaper circuit." : "Its pot is empty."}</p>
+      }</For>
+    </Panel>
     <Panel title="Open an optimization bounty" side={<Badge kind="ok">Settled by proof</Badge>}>
       <p>Choose an exact payment. The circuit adds equal amounts in 2, 4 or 8 passes. Anyone who proves a cheaper way to make exactly those payments earns the bounty.</p>
       <fieldset class="balance-lookup" disabled={!!pending() || deploy.state().is === "busy"}>
@@ -736,11 +742,6 @@ function PaymentDesk(p: Page) {
       <p class="fine">The owner and rule are permanent. This opens the empty account and then pays the total into it. Only a successful upgrade can spend the bounty. Any unclaimed bounty stays locked permanently.</p>
       <Show when={pending()}>{j => <p>Floor opened. <a href={"#/apps/optimize/" + j().address}>Inspect account</a></p>}</Show>
       <Go of={deploy} disabled={!preview()} name={pending() ? "Resume funding" : "Deploy and fund"} busy={pending() ? "Proving funding…" : "Opening floor…"} />
-    </Panel>
-    <Panel title="Payment floors">
-      <For each={accounts()} fallback={<p class="empty">No multi-pass floors yet.</p>}>{c =>
-        <p><a href={"#/apps/optimize/" + c.address}>{c.address.slice(0, 12)}…</a> · {sol(c.treasury!.cap)} per payment · {c.cost} rows · {sol(c.bounty)} left</p>
-      }</For>
     </Panel>
   </Show>;
 }

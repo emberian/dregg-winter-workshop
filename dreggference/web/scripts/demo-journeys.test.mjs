@@ -342,8 +342,31 @@ row("bounty: a new network pays whoever proves a cheaper circuit for its payment
   assert.equal(open.bounty, String(9n * BigInt(open.reward)));
   assert.equal(open.proofMode, "l1_proof");
   const v = await visitor("finder"), { page } = v;
+  const initial = await v.account();
   await v.go("apps/optimize");
-  await page.getByRole("link", { name: open.address.slice(0, 12) + "…" }).waitFor();
+  await page.getByRole("link", { name: open.address.slice(0, 12) + "…" }).click();
+  await page.getByText("multiply 1,000,000 by 5, and add it to what was paid out so far").first().waitFor();
+  const tries = v.panel("Try it"), offer = title => tries.locator("li").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
+  const treasury = async () => (await ask("/state")).provenContracts.find(c => c.address === open.address);
+  // Half the passes: fewer rows, and half of each payment, which the browser shows before anything is sent. The network takes no proof of it.
+  const wrong = offer("A mistake that is easy to miss");
+  await wrong.getByText(sol(10_000_000n) + ", where the circuit in force pays " + sol(20_000_000n)).waitFor();
+  await v.said(wrong, "Send it anyway", /Lean's kernel takes no proof that the two circuits make the same payments/);
+  const refusal = v.refused.findIndex(r => /\/praod\/prepare 4\d\d: .*Lean's kernel takes no proof/.test(r));
+  assert.ok(refusal >= 0, "the node said why: " + v.refused.join("; "));
+  v.refused.splice(refusal, 1);
+  assert.equal((await treasury()).circuit, open.circuit, "the refused circuit is not in force");
+  // One pass of the sum: the network proves it under a derivation that names the visitor's account, and the treasury pays the prize into it.
+  const prize = 9n * BigInt(open.reward), cheaper = offer("A cheaper circuit");
+  await cheaper.getByText(sol(prize)).waitFor();
+  await v.said(cheaper, "Send it to the network", new RegExp("The treasury paid " + sol(prize).replace(".", "\\.") + " into your account"));
+  const now = await until("the circuit in force is the finder's", async () => { const c = await treasury(); return c.rows === "1" ? c : undefined; });
+  assert.equal(now.cost, "3");
+  assert.equal(now.bounty, "0");
+  assert.equal(now.lastUpgrade.paid, String(prize));
+  await v.panel("Somebody made it cheaper").getByText("12 rows to 3").waitFor();
+  await v.go("you");
+  await until("the finder holds the prize", () => v.holds(initial + prize));
   await v.end();
 });
 

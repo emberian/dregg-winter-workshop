@@ -24,7 +24,7 @@ import type { PageStore } from "./page-records.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { describeFlow, type FlowOutcome, type Terms as FlowTerms } from "./flow-receipt.ts";
 import { flowPin } from "./wallet.ts";
-import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
+import { checkFunding, matches, prepare, prepareImprove, prizeFor, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { type CallAccount, acceptsTokenAccounts, callMessage, programPrice } from "./programs.ts";
 import { bookOrder, offerReturns, requireCollection, type Collection, paymentDelta, type BookMovement, type BookSlip } from "./book-receipt.ts";
 import { checkFields, portfolioOrder, type PortfolioIntent } from "./portfolio-order.ts";
@@ -1973,6 +1973,23 @@ export class Ledger {
       const what = { [fund ? "fund" : "earn"]: { contract: address } };
       const seq = await this.#update(account, amount, 0n, what, undefined, undefined, undefined, proof);
       return { seq: String(seq), moved: String(fund ? -amount : amount), detail: address };
+    });
+  }
+
+  /** Put the circuit `next` (its code in hex) in force in a treasury, for the prize of the rows it saves. The node proves it with a derivation of `Ratchets` that
+   * names this account, which the treasury then pays: so nobody who sees it can be paid for it instead. */
+  improveFloor(address: string, next: string): Promise<Entry> {
+    return this.#do("Put a cheaper circuit in force", async () => {
+      const { n, node, here } = await this.#pinned(), state = await node.state();
+      this.#checked(n, state);
+      const c = state.provenContracts?.find(row => row.address === address);
+      if (!n.proved || !n.oneTime || !c?.treasury || c.proofMode !== "l1_proof") throw new Error("The treasury changed.");
+      const prize = prizeFor(c, next);
+      if (!prize) throw new Error("This circuit earns nothing here: it saves no rows, or the bounty is gone.");
+      const account = await this.#mine();
+      const proof = await schedulePayment(async () => BigInt((await node.next()).slot), slot => prepareImprove(node, c, next, here, slot));
+      const seq = await this.#update(account, prize, 0n, { earn: { contract: address } }, undefined, undefined, undefined, proof);
+      return { seq: String(seq), moved: String(prize), detail: address };
     });
   }
 

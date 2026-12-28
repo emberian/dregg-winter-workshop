@@ -16,13 +16,33 @@ function le(n: bigint | string): string {
   return v.toString(16).padStart(16, "0").match(/../g)!.reverse().join("");
 }
 
+/** CircuitDesc::code of `rows` passes of `w0 = unit × share; out = in + w0`. The fixed wires are w0, input, output. */
+export function payCode(unit: bigint, share: bigint, rows: bigint): string {
+  const wire = (tag: string) => tag + le(0n);
+  return le(rows) + "0103" + le(unit) + "03" + le(share) + wire("02") + "00" + wire("00") + wire("02") + wire("01");
+}
+
 // CircuitDesc::code. The fixed wires are w0, input, output.
 export function firstCode(p: Floor): string {
   const cap = p.unit * p.share * p.rows;
   if (![2n, 4n, 8n].includes(p.rows) || p.unit <= 0n || p.share <= 0n || cap >= limit || p.reward <= 0n || p.reward >= limit)
     throw new Error("Use a positive payment and reward below the ledger limit and 2, 4 or 8 passes.");
-  const wire = (tag: string) => tag + le(0n);
-  return le(p.rows) + "0103" + le(p.unit) + "03" + le(p.share) + wire("02") + "00" + wire("00") + wire("02") + wire("01");
+  return payCode(p.unit, p.share, p.rows);
+}
+
+/** Constraint rows of a circuit's code, as `ratchet_floor::Measure` counts them: one for a product, two for a sum, in every pass. */
+export function codeCost(code: string): bigint {
+  if (!/^([0-9a-f]{2})+$/.test(code) || code.length < 16 || (code.length - 16) % 56) throw new Error("Not the code of a circuit.");
+  const rows = BigInt("0x" + code.slice(0, 16).match(/../g)!.reverse().join(""));
+  let each = 0n;
+  for (let at = 16; at < code.length; at += 56) each += code.slice(at, at + 2) === "01" ? 1n : 2n;
+  return rows * each;
+}
+
+/** Lean `prize`: the reward for each row saved, at most what the bounty has. */
+export function prizeFor(c: ProvenContract, next: string): bigint {
+  const saved = codeCost(c.circuit) - codeCost(next), whole = saved > 0n ? saved * BigInt(c.reward) : 0n;
+  return whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
 }
 
 export function checkFunding(p: Floor, f: Funding): void {
@@ -57,19 +77,35 @@ export async function prepare(node: Node, c: ProvenContract, fund: Funding | und
   const gain = fund ? a + b : -a;
   const job = { opening: c.opening, address: c.address, owner: c.owner, nonce: new U64(c.nonce), slot: new U64(slot),
     principal: new U64(fund?.principal ?? 0n), bounty: new U64(fund?.bounty ?? 0n), pay: new U64(fund ? 0n : a), first };
+  return proved(node, c, job, slot, c.owner, fields + move.map(le).join(""), gain, !!fund, "payment");
+}
+
+/** The proof that `finder` folded the treasury's circuit to `next`, which the node makes with the derivation of `Ratchets` that names `finder`: the treasury
+ * pays the prize into `finder`'s account. The node refuses a circuit whose payments differ, with the kernel's reason. */
+export async function prepareImprove(node: Node, c: ProvenContract, next: string, finder: string, slot: string) {
+  if (!root.test(finder)) throw new Error("Expected the finder's account.");
+  const prize = prizeFor(c, next);
+  if (!prize) throw new Error("This circuit earns nothing here: it saves no rows, or the bounty is gone.");
+  const job = { opening: c.opening, address: c.address, owner: finder, nonce: new U64(c.nonce), slot: new U64(slot),
+    principal: new U64(0n), bounty: new U64(0n), pay: new U64(0n), first: false, next };
+  return proved(node, c, job, slot, finder, opening(c) + le(2n) + le(BigInt(next.length / 2)) + next, -prize, false, "improvement");
+}
+
+/** Ask the node for the proof of a move whose public opening is `move` after the tag, and check that it is of that move before anybody signs. */
+async function proved(node: Node, c: ProvenContract, job: Record<string, unknown>, slot: string, other: string, move: string, gain: bigint, walletFirst: boolean, what: string) {
   const got = await node.preparePayment(job);
-  if (got.address !== c.address || got.owner !== c.owner || got.nonce !== c.nonce || got.slot !== slot || got.lamports !== String(gain)
+  if (got.address !== c.address || got.owner !== other || got.nonce !== c.nonce || got.slot !== slot || got.lamports !== String(gain)
     || !root.test(got.salt) || !root.test(got.commitment) || got.proof.length % 2 || !/^[0-9a-f]+$/.test(got.proof)
-    || got.opening !== "535351434f4e3031" + fields + move.map(le).join(""))
-    throw new Error("The returned proof describes another payment.");
+    || got.opening !== "535351434f4e3031" + move)
+    throw new Error("The returned proof describes another " + what + ".");
   return {
     salt: got.salt,
     pair(from: string, auth: string) {
-      if (from !== c.owner) throw new Error("The signing account changed.");
+      if (from !== other) throw new Error("The signing account changed.");
       const debit = { account: words(c.address), commitment: words(got.commitment), lamports: new U64(gain), asset: 0, amount: 0,
         shown: { Contract: { opening_hex: got.opening, proof_hex: got.proof } } };
       const wallet = { account: words(from), commitment: [1, 0, 0, 0], lamports: new U64(-gain), asset: 0, amount: 0, shown: { OneTime: auth } };
-      return { kind: "across_instances", salt: words(got.salt), legs: fund ? [wallet, debit] : [debit, wallet], fee: 0 };
+      return { kind: "across_instances", salt: words(got.salt), legs: walletFirst ? [wallet, debit] : [debit, wallet], fee: 0 };
     },
   };
 }
