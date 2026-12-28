@@ -557,7 +557,7 @@ try {
       return fetchReal(url, options);
     };
     const [snapshot, connect] = createSignal();
-    window.testChain = { ...chain, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
+    window.testChain = { ...chain, savedExit: () => undefined, exitProblem: () => undefined, node: () => node, network: () => net2, link: () => ({ is: "up" }), state: snapshot,
       runs: () => ({ proved: true, credentials: true, markets: true, agents: true }), restarted: () => false, light: () => undefined, networks: () => [],
       status: () => ({ proving: [work], ticket_slabs: stock, vault: { seq: 4 }, settled_by: "proof" }) };
     window.testSession = { ...session, view: () => undefined, me: () => undefined, wallets: () => [], moved() {}, resume() {}, waits: () => false, passkeys: () => "no", opening: () => false,
