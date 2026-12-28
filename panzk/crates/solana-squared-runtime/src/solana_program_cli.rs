@@ -17,7 +17,7 @@ use solana_address::Address as Pubkey;
 
 use crate::book::deployments::{ReservedAddress, quote};
 use crate::book::{PLAIN, address_of, unhex};
-use crate::bounty::{At, Desk, text};
+use crate::bounty::{At, Desk, num, text};
 use crate::cli::fresh_secret;
 use crate::config::{NetworkManifest, load_ed25519_signing_key, write_secret_0600};
 use crate::front::{DEPLOY, DEPLOYED};
@@ -161,6 +161,42 @@ fn verified_name(program: &[u8; 32], file: &[u8], view: &Value, state: &[u8]) ->
     Ok(check_program(&key_of(program), file, &account, &opening, &root)?.name)
 }
 
+/// A light view names its last batch, the vault counts batches. While the two
+/// are catching up, refresh the older side. Equal numbers never replace the
+/// check of the opening against the full root.
+fn verify_settled(
+    program: &[u8; 32],
+    file: &[u8],
+    mut account: impl FnMut() -> Result<Value, String>,
+    mut observe: impl FnMut() -> Result<(u64, Vec<u8>), String>,
+) -> Result<(Root, u64, Vec<u8>), String> {
+    let mut view = account()?;
+    let (mut settled, mut root) = observe()?;
+    let mut retries = 0;
+    loop {
+        if view.is_null() {
+            return Err("the node supplied no account at this address".into());
+        }
+        let seen = num(&view, "seq")?.checked_add(1).ok_or("invalid account batch")?;
+        if seen == settled {
+            let name = verified_name(program, file, &view, &root)?;
+            return Ok((name, settled, root));
+        }
+        if retries == 3 {
+            return Err(format!("the node has {seen} batches and the vault has settled {settled}. Try again when they agree"));
+        }
+        if retries > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        retries += 1;
+        if seen < settled {
+            view = account()?;
+        } else {
+            (settled, root) = observe()?;
+        }
+    }
+}
+
 impl Operation {
     pub fn run(self) -> Result<(), String> {
         match self {
@@ -175,16 +211,15 @@ impl Operation {
                 let manifest = NetworkManifest::load(&at.network)?;
                 let l1 = SolanaRpcL1Client::from_manifest(&manifest, None, None)?;
                 let desk = Desk::from_manifest(&manifest, at.node.as_deref())?;
-                let view = desk.ask(&format!("/light/account/{}", hex::encode(key)), None)?;
-                if view.is_null() {
-                    return Err("the node supplied no account at this address".into());
-                }
-                let vault = l1.observe_vault()?;
-                let name = verified_name(&key, &elf, &view, &vault.state)?;
+                let path = format!("/light/account/{}", hex::encode(key));
+                let (name, batches, root) = verify_settled(&key, &elf, || desk.ask(&path, None), || {
+                    let v = l1.observe_vault()?;
+                    Ok((v.seq, v.state))
+                })?;
                 say(&json!({
                     "address": shown(&key), "name_hex": hex::encode(address_of(&name)),
-                    "vault": shown(&manifest.vault_address()?), "settled_batches": vault.seq.to_string(),
-                    "ledger_root_hex": hex::encode(&vault.state),
+                    "vault": shown(&manifest.vault_address()?), "settled_batches": batches.to_string(),
+                    "ledger_root_hex": hex::encode(root),
                 }));
                 Ok(())
             }
@@ -315,6 +350,20 @@ mod tests {
             other[byte] ^= 1;
             assert!(verified_name(&address, file, &view, &other).is_err());
         }
+        // The same program after a different account was opened. A stale opening
+        // fails even if its reported sequence was edited to match the vault.
+        let newer = Ledger::genesis(vec![(key, record.clone()), (key_of(&[0x56; 32]), record.clone())], &[]).unwrap();
+        view["seq"] = json!("3");
+        let mut fresh = view.clone();
+        fresh["seq"] = json!("4");
+        let newest = (5, newer.commitment().to_vec());
+        assert!(verify_settled(&address, file, || Ok(fresh.clone()), || Ok(newest.clone())).is_err());
+        fresh["opening_hex"] = json!(hex::encode(newer.open(&key).to_bytes()));
+        let mut views = [view.clone(), fresh.clone()].into_iter();
+        let mut vaults = [(4, root.to_vec()), newest.clone()].into_iter();
+        let want = (name, newest.0, newest.1.clone());
+        assert_eq!(verify_settled(&address, file, || Ok(views.next().unwrap()), || Ok(newest.clone())), Ok(want.clone()));
+        assert_eq!(verify_settled(&address, file, || Ok(fresh.clone()), || Ok(vaults.next().unwrap())), Ok(want));
         view["account_hex"] = json!(format!("{}00", hex::encode(record.to_bytes())));
         assert!(verified_name(&address, file, &view, &root).is_err());
     }
