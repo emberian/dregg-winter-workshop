@@ -2698,6 +2698,13 @@ pub type OpenPayments = fn(&RoleConfig, &NetworkManifest) -> Result<Payments, St
 #[cfg(test)]
 include!("../../solana-squared-node/src/daemon.rs");
 
+// Both kinds of slot orders can owe a refund when several orders
+// share the cost of one publication. This is independent of prover pay.
+fn open_till(open: OpenPayments, cfg: &RoleConfig, m: &NetworkManifest) -> Result<Option<Payments>, String> {
+    let owes = m.tibe_master_pk.is_some() || m.slot_keys.is_some() || cfg.provers_share_fees || cfg.prover_lamports > 0;
+    (cfg.role == RoleKind::Sequencer && owes).then(|| open(cfg, m)).transpose()
+}
+
 pub async fn start_daemon(
     open: OpenPayments,
     cfg: RoleConfig, manifest: NetworkManifest,
@@ -2769,10 +2776,7 @@ pub async fn start_daemon(
     let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let mut earned = None;
-    // Even a producer with no external provers owes refunds for a shared key set.
-    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || cfg.prover_lamports > 0;
-    let (recorder, payments) = if makes && pays {
-        let Payments { record, report, pay } = open(&cfg, &manifest)?;
+    let (recorder, payments) = if let Some(Payments { record, report, pay }) = open_till(open, &cfg, &manifest)? {
         earned = Some(report);
         (Some(record), Some(pay))
     } else {
@@ -3123,6 +3127,51 @@ pub async fn run_with_payments(open: OpenPayments, role_cfg: RoleConfig, manifes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lattice_orders_keep_refunds_even_without_prover_pay() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        use crate::prover_market::Event;
+        use crate::till::{Till, open_payments};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 2, max_rounds: 1, ticket_bits: 1, pool: false, tickets: 4,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let mut cfg = RoleConfig::load(&made.sequencer).unwrap();
+        cfg.wal_dir = dir.path().join("maker");
+        let mut manifest = made.manifest;
+        assert!(manifest.slot_keys.is_none() && manifest.tibe_master_pk.is_some());
+        // Generated roles pay a flat fee. Exercise the supported unpaid
+        // configuration where refunds alone require opening the journal.
+        cfg.prover_lamports = 0;
+        cfg.provers_share_fees = false;
+        let journal = cfg.wal_dir.join("provers");
+        let member = RoleConfig::load(&made.committee[0]).unwrap();
+        assert!(open_till(open_payments, &member, &manifest).unwrap().is_none());
+
+        // Exercise the daemon's recorder. The amounts must survive a
+        // restart before settlement and an identical replay afterwards.
+        let amounts = std::collections::BTreeMap::from([([7; 32], 964), ([8; 32], 965)]);
+        for settled in [false, true, true] {
+            let till = open_till(open_payments, &cfg, &manifest).unwrap().expect("refund journal");
+            for event in crate::prover_market::credits(0, &amounts) {
+                (till.record)(event, None).unwrap();
+            }
+            if settled {
+                (till.record)(Event::Settled { next: 1 }, None).unwrap();
+            }
+            drop(till);
+            let t = Till::open(&journal).unwrap();
+            for (who, amount) in &amounts {
+                assert_eq!(t.owes(who), if settled { *amount } else { 0 });
+            }
+        }
+        manifest.tibe_master_pk = None;
+        assert!(open_till(open_payments, &cfg, &manifest).unwrap().is_none());
+        cfg.prover_lamports = 1;
+        assert!(open_till(open_payments, &cfg, &manifest).unwrap().is_some());
+    }
 
     #[test]
     fn next_proposal_keeps_private_refusal_on_the_producers_sequence() {
