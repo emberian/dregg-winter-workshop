@@ -2542,7 +2542,7 @@ function venueHistory(t, bid, book) {
     body.writeBigUInt64LE(mine ? net.how ?? (bid || book ? 1n + (19n << 11n) : 0n) : 0n, 31 * 8);
     return item(8, body.toString("hex"));
   };
-  wallet.network = async () => ({ ...network, proved: true, vault: net.wrongNetwork ? "aa".repeat(32) : network.vault });
+  wallet.network = async () => ({ ...network, proved: true, ...net.transport, vault: net.wrongNetwork ? "aa".repeat(32) : network.vault });
   wallet.approve = async ({ update }) => {
     net.signs++;
     net.update = update;
@@ -2892,4 +2892,24 @@ test("shared book collection cannot sign a partial fill that arrived after the r
     await assert.rejects(reopen().rest(true, 0n, 0n, undefined, { address: venue, orderId: "3", collect }), /offer changed/);
   }
   assert.deepEqual([net.signs, net.posts], [0, 0]);
+});
+
+test("a roster without a gateway preserves direct settlement, private transport makes no extra direct lookup", async t => {
+  const { run, net, reopen } = venueHistory(t, true);
+  const relays = { hops: 2, first: { seat: 1 }, second: { seat: 2 }, door: { key: h(32) } };
+  net.transport = { relays };
+  const receipt = await run();
+  assert.equal(receipt.venuePayment.settled, false);
+  net.final = true;
+  for (const transport of [
+    { relays: { ...relays, gateway: "http://127.0.0.1:2" } },
+    { onionGateway: "http://127.0.0.1:2" }, { syncMirrors: ["http://127.0.0.1:2"] },
+  ]) {
+    net.transport = transport;
+    assert.equal((await reopen().overview()).activity[0].venuePayment.settled, false);
+    assert.equal(net.finalReads ?? 0, 0);
+  }
+  net.transport = { relays };
+  assert.equal((await reopen().overview()).activity[0].venuePayment.settled, true);
+  assert.equal(net.finalReads, 1);
 });

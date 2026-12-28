@@ -567,9 +567,10 @@ export class Ledger {
     const linksPromise = this.#links(activity, options?.checkLinks ?? SHOWN_LINKS);
     const l1 = await l1Promise;
     // A relayed snapshot and a confirmed balance are not finalized history.
-    // Never make a separate RPC request around a private transport.
+    // A roster advertises seats. A configured or active gateway, private
+    // sync mirrors or an unanswered transport probe exclude a direct lookup.
     let raw: Uint8Array | undefined;
-    if (activity.some(a => a.venuePayment && !a.venuePayment.settled) && !n.onionGateway && !n.relays && !n.syncMirrors?.length &&
+    if (activity.some(a => a.venuePayment && !a.venuePayment.settled) && !n.onionGateway && !n.relays?.gateway && !n.syncMirrors?.length &&
         !("error" in l1) && !l1.clean && !(await behindRelays(node.url))) {
       const final = await failing(new Solana(n.rpc).account(base58(n.vault), "finalized"));
       if (final && !("error" in final) && final.owner === base58(n.bridge)) raw = final.data;
