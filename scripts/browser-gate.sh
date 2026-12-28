@@ -31,7 +31,7 @@ for stamp in "$(node scripts/commit.mjs)" "$(cat src/wasm/COMMIT)"; do
   [[ "$stamp" == "$SOURCE_COMMIT" || "$stamp" == "$SOURCE_COMMIT, which is not on the public main" ]] || exit 1
 done
 case "$1" in
-  scripts/demo-journeys.test.mjs|scripts/stranger-proof-trade-walk.mjs)
+  scripts/demo-journeys.test.mjs|scripts/stranger-proof-trade-walk.mjs|scripts/portfolio-walk.mjs)
     : "${SOLANA_SQUARED_SBF_SO:?}"
     test -s "$SOLANA_SQUARED_SBF_SO"
     export SOLANA_SQUARED_BIN="$BROWSER_STAGE/solana-squared"
@@ -47,6 +47,12 @@ case "$1" in
         mv -f "$SOLANA_SQUARED_BIN.new" "$SOLANA_SQUARED_BIN"
       fi
     ) 9>"$CARGO_TARGET_DIR/node.lock"
+    if [[ "$1" == scripts/portfolio-walk.mjs ]]; then
+      # The portfolio row installs its own bearer feed before genesis.
+      # It cannot use the already running demo network.
+      export DEMO_ONLY=portfolio
+      exec node --test --test-reporter=spec --test-name-pattern='^portfolio:' scripts/demo-journeys.test.mjs
+    fi
     if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
       exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
     fi
