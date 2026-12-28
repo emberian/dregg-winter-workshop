@@ -1055,6 +1055,8 @@ pub(super) struct Sequencer {
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
     provers: BTreeMap<u32, u64>,
+    /// Those of the network's own that asked last for what they can make beside a long proof. They are at one, also when their lease on it is over.
+    at_long: BTreeSet<u32>,
     owes: Owes,
     /// What was to be proved when a prover asked last, the most urgent first.
     wanted: Vec<Task>,
@@ -1380,6 +1382,7 @@ impl Sequencer {
             roots: (c.env.proved && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
+            at_long: BTreeSet::new(),
             owes: Owes::default(),
             wanted: vec![],
             pending,
@@ -4738,6 +4741,7 @@ impl Sequencer {
         let now = c.now_ms;
         if !is_stranger(id) {
             self.provers.insert(id, now);
+            if beside { self.at_long.insert(id); } else { self.at_long.remove(&id); }
         }
         let worker = id < crate::prove::OUTSIDE;
         let asks = self.gather(c, worker)?;
@@ -4765,7 +4769,7 @@ impl Sequencer {
                 true
             });
         }
-        let idle = |p: u32, heard: u64| p != id && now.saturating_sub(heard) < c.retry_ms() && !self.lent.values().any(|l| l.has(p));
+        let idle = |p: u32, heard: u64| p != id && now.saturating_sub(heard) < c.retry_ms() && !self.at_long.contains(&p) && !self.lent.values().any(|l| l.has(p));
         let t = if beside && self.provers.iter().any(|(p, heard)| idle(*p, *heard)) { None } else {
             let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b) && (!beside || matches!(t, Task::Committee(_))));
             let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);

@@ -1957,6 +1957,30 @@ fn a_prover_asks_for_a_batch_s_own_proof_beside_a_long_one() {
     assert_eq!(s.vault().seq, 0, "nothing is settled before the long proof");
 }
 
+/// Both provers of a network are at proofs of minutes, for longer than anybody has a job to itself. Neither is idle because its lease is over, so neither leaves a batch's own proof to the other.
+#[test]
+fn two_provers_at_long_proofs_do_not_wait_for_each_other() {
+    let c = proof_cluster(|_| ());
+    let mut s = Sim::from_state(&c, 5, 0, None, None, None, 1);
+    s.slow = 400_000;
+    s.until("deposit certified", 30_000, |s| s.status("certified_seq") == Some(0));
+    let long = |s: &Sim| s.queue.values().filter(|e| matches!(e, Event::Proved { output: ProverOutput::L1TransparentSpan { .. }, .. })).count();
+    s.until("both at a long one", 120_000, |s| long(s) == 2);
+    // Past every lease.
+    s.run(100_000);
+    assert_eq!(long(&s), 2, "both are still at it");
+    let (u, mut took) = (user(0), vec![]);
+    for seq in 1..=3 {
+        let begun = s.now;
+        let id = s.submit(s.pay(&u, recipient(0x51), SOL, 0));
+        s.until("payment certified", 5_000, |s| s.replies.contains_key(&id) && s.status("certified_seq") == Some(seq));
+        took.push(s.now - begun);
+        s.run(2_000);
+    }
+    println!("simulated ms from a payment to its answer beside two long proofs: {took:?}");
+    assert_eq!(s.vault().seq, 0, "nothing is settled before the long proofs");
+}
+
 /// A producer that is behind has one question of a prover waiting and not hundreds, and is sent a proof once however often it gives the job: each answer is megabytes, and what the members say would wait behind them.
 #[test]
 fn a_prover_asks_whoever_is_behind_once() {
