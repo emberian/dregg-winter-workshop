@@ -5,6 +5,8 @@
 mod custody;
 #[path = "wallet/margin.rs"]
 mod margin;
+#[path = "wallet/note_box_use.rs"]
+mod note_box_use;
 
 use dsig_binfield::zoda::{commit_zoda, open_zoda_mle};
 use dsig_binfield::{BinTranscript, GF2_64, TensorZodaPlan, ZodaSecurityTarget};
