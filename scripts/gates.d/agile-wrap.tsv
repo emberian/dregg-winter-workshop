@@ -1,0 +1,1 @@
+agile-wrap	panzk-zkvm	example:record_agile_wrap	-	init_and_fund_share_one_bound_key	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_AGILE_WRAP_CHECK=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/agile-wrap-check GATE_GB=36	--ignored --exact --nocapture
