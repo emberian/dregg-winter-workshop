@@ -910,6 +910,63 @@ fn swap(of: &Value) -> Value {
     json!({ "submitFlowOrder": { "of": of, "sell": false, "amount": "2500000000", "least": "400", "until": "99" } })
 }
 
+/// The browser worker receives one sealed Flow job. Both the disclosure
+/// decision and the receiver of the spend are fixed at approval.
+#[test]
+fn owner_order_proves_recursive_spend_and_admission() {
+    use solana2_prover::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
+    use solana2_prover::shielded_spend::Spend;
+
+    me();
+    let of = shielded();
+    let key = FlowEpochKey::from_bytes(&un(&flow_market()["epochKey"])).unwrap();
+    for (amount, second) in [("2500000000", false), ("6000000000", true)] {
+        let mut request = swap(&of);
+        request["submitFlowOrder"]["amount"] = json!(amount);
+        let ordinary = review(&request)["shown"].clone();
+        request["submitFlowOrder"]["recursiveSpend"] = json!(true);
+        let reading = review(&request);
+        assert_eq!(reading["refused"], Value::Null);
+        assert!(text_of(&reading).contains("Recursive Pool5 spend"));
+        assert!(text_of(&reading).contains("wallet keeps the opening"));
+        assert_ne!(reading["shown"], ordinary);
+        assert!(sign(&request, &ordinary).is_err() && take_job().is_none());
+        let approved = sign(&request, &reading["shown"]).unwrap();
+        assert!(approved["keeperCap"].is_null());
+        let frame = take_job().unwrap();
+        assert!(frame.starts_with(b"SSQFLOW2"));
+        let inner = spend_of(&frame);
+        assert_eq!(&inner[..8], if second { b"SSQSPND2" } else { b"SSQSPND1" });
+        assert_eq!(inner[8], 0x80);
+        assert!(Job::from_bytes(inner).is_none());
+        let mut malformed = frame.clone();
+        malformed[frame.len() - inner.len() + 8] |= 0x40;
+        assert!(solana2_prover::prove(&malformed).is_err());
+        let parts = unframe(&solana2_prover::prove(&frame).unwrap());
+        assert_eq!(parts.len(), 2);
+        let spend = Spend::from_bytes(&parts[0]).unwrap();
+        let admit = FlowAdmissionProof::from_bytes(&parts[1]).unwrap();
+        let wire = un(&approved["flowCiphertext"]);
+        let ct = FlowOrderCiphertext::from_bytes(&wire).unwrap();
+        let at = scope(&short(&[10; 32]), &short(&[0xc5; 32]));
+        let binding = flow_order_binding(&at, &ct.venue_id, 99, &wire);
+        spend.check_machine(&at, (&[0; 32], 0), &binding).unwrap();
+        assert!(spend.check(&at, 0, &binding, dsig_binfield::BinZkProfile::Everyday80).is_err());
+        let changed = flow_order_binding_with(&at, &ct.venue_id, 99, &wire, FlowOrderCrowd::TradeNow);
+        assert!(spend.check_machine(&at, (&[0; 32], 0), &changed).is_err());
+        assert_eq!(spend.made[0], ct.escrow_note_cm);
+        assert_eq!(spend.made[2], admit.fee_cm);
+        let st = AdmitStatement { venue: ct.venue_id, money: note_asset(0), goods: note_asset(7),
+            ladder: FlowLadder { base: 10_000, step: 1, size: 1 }, most: FLOW_ADMIT_MAX_LOTS };
+        verify_flow_admission(&st, &spend.made[0], &key, &ct, &admit, dsig_binfield::BinZkProfile::Everyday80).unwrap();
+        println!("owner order second={second}, recursive spend {} bytes, admission {} bytes", parts[0].len(), parts[1].len());
+    }
+    let mut wrong = swap(&of);
+    wrong["submitFlowOrder"]["recursiveSpend"] = json!(true);
+    wrong["submitFlowOrder"]["of"]["exit"] = Value::Null;
+    assert!(review(&wrong)["refused"].as_str().unwrap().contains("deferred"));
+}
+
 #[test]
 fn an_order_is_shown_and_then_left_for_the_prover() {
     use dreggference_wire::pool_spend::quad_path_root;

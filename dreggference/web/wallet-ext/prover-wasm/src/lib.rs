@@ -305,10 +305,19 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
         verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile)?;
         Ok(admit.to_bytes())
     };
-    let mut job = Job::from_bytes(inner).ok_or("Invalid flow spend job.")?;
+    // The admission uses the original profile even when its sibling spend
+    // is a recursive child. A standalone spend parser rejects the flagged job.
+    if !(9..=4096).contains(&inner.len()) { return Err("Invalid flow spend length.".into()); }
+    let mut inner = zeroize::Zeroizing::new(inner.to_vec());
+    let recursive = inner[8] & 0x80 != 0;
+    inner[8] &= 0x7f;
+    let mut job = Job::from_bytes(&inner).ok_or("Invalid flow spend job.")?;
     let res = (|| {
+        if recursive && (*spend_circuit().digest50() != job.circuit || job.seed == [0; 32]) {
+            return Err("Wrong recursive Flow circuit or missing randomness.".into());
+        }
         let admit = prove_admit(&job)?;
-        let spend = prove_spend(&job)?;
+        let spend = if recursive { machine_spend(&job)? } else { prove_spend(&job)? };
         Ok(framed(&[spend, admit]))
     })();
     wipe(&mut job);
@@ -516,17 +525,20 @@ fn prove_machine_spend(raw: &[u8]) -> Result<Vec<u8>, String> {
     let prefix = if raw[7] == b'1' { b"SSQSPND1\0" } else { b"SSQSPND2\0" };
     let bytes = zeroize::Zeroizing::new([prefix.as_slice(), &raw[8..]].concat());
     let mut job = Job::from_bytes(&bytes).ok_or("Not a recursive spend job.")?;
-    let result = (|| {
-        if *spend_circuit().digest50() != job.circuit || job.seed == [0; 32] {
-            return Err("Wrong spend circuit or missing randomness.".into());
-        }
-        let s = &job.spending;
-        let p = s.prove_machine(job.seed)?;
-        p.check_machine(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding)?;
-        Ok(p.to_bytes())
-    })();
+    let result = machine_spend(&job);
     wipe(&mut job);
     result
+}
+
+#[cfg(feature = "spends")]
+fn machine_spend(job: &Job) -> Result<Vec<u8>, String> {
+    if *spend_circuit().digest50() != job.circuit || job.seed == [0; 32] {
+        return Err("Wrong spend circuit or missing randomness.".into());
+    }
+    let s = &job.spending;
+    let p = s.prove_machine(job.seed)?;
+    p.check_machine(&s.scope, (&s.owned.note.asset_id, s.out), &s.binding)?;
+    Ok(p.to_bytes())
 }
 
 #[cfg(feature = "spends")]

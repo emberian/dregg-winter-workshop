@@ -143,6 +143,8 @@ record! {
         collect_for_me: Option<bool>,
         /// Owner's explicit consent to trade now even with fewer than 3 non-public orders.
         trade_now: Option<bool>,
+        /// Request a recursive spend child inside SSQFLOW2. The admission keeps its own profile.
+        recursive_spend: Option<bool>,
     }
 }
 
@@ -424,6 +426,7 @@ record! {
 }
 
 struct FlowJobMeta {
+    recursive: bool,
     cap: KeeperFillCap,
     enc_seed: Zeroizing<[u8; 32]>,
     epoch_key: Bytes,
@@ -471,7 +474,8 @@ impl Plan {
         let mut asked = Vec::new();
         if self.masp_renew { asked.extend_from_slice(b"MASP"); }
         // A change in who can read the order always requires fresh approval.
-        if self.flow.is_some() {
+        if let Some(flow) = &self.flow {
+            if flow.recursive { asked.extend_from_slice(b"SSQZKU1P"); }
             asked.push(u8::from(self.public.keeper_cap.is_some()));
             asked.extend_from_slice(&self.circuit);
         }
@@ -487,6 +491,11 @@ impl Plan {
             let tag = if spend.spending.second.is_some() { b"SSQZKU12" } else { b"SSQZKU11" };
             bytes[..8].copy_from_slice(tag);
             bytes.remove(8);
+        }
+        // Only in SSQFLOW2: reserve the high bit of the nested profile byte
+        // for the recursive receiver. Ordinary orders keep their exact bytes.
+        if self.flow.as_ref().is_some_and(|f| f.recursive) {
+            bytes[8] |= 0x80;
         }
         let bytes = match self.flow {
             None => bytes,
@@ -849,6 +858,9 @@ pub mod receipt;
 
 impl Swap {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        if self.recursive_spend.is_some() {
+            return Err("Only Flow orders have a recursive spend option.".into());
+        }
         let (give, want) = if self.sell { (self.of.asset.0, 0) } else { (0, self.of.asset.0) };
         if self.amount.0 == 0 || self.amount.0 >= LIMIT || self.of.asset.0 == 0 {
             return Err("an offer of nothing, of more than a ledger holds, or of lamports for lamports".into());
@@ -981,6 +993,10 @@ impl Swap {
         if on_l1 && self.collect_for_me.unwrap_or(false) {
             return Err("This vault requires settlement in the clearing batch.".into());
         }
+        let recursive = self.recursive_spend.unwrap_or(false);
+        if recursive && (on_l1 || self.of.exit.is_none() || self.of.key().is_masp() || self.use_keeper.unwrap_or(false)) {
+            return Err("Recursive orders require a deferred two-asset vault.".into());
+        }
         let keeperless = !on_l1 && !self.collect_for_me.unwrap_or(false);
         if on_l1 && !self.use_keeper.unwrap_or(false) {
             return Err("This vault requires a keeper. Review disclosure of the order terms before submitting.".into());
@@ -1059,6 +1075,9 @@ impl Swap {
             info("Pinned flow key", format!("{} (threshold {} of {seats})",
                 hex(&digest50(b"solana2-wallet.flow-key/v1", &[&market.epoch_key.0])[..16]), key.threshold_weight)),
         ];
+        if recursive {
+            effects.push(info("Spend proof", "Recursive Pool5 spend for deferred clearing. This does not confirm settlement."));
+        }
         if self.of.key().on_l1() {
             effects.push(info("Settlement", "The vault on Solana checks the spend and the keeper’s settlement."));
         }
@@ -1086,6 +1105,7 @@ impl Swap {
             spending,
             masp_renew: false,
             flow: Some(FlowJobMeta {
+                recursive,
                 cap,
                 enc_seed,
                 epoch_key: market.epoch_key.clone(),
