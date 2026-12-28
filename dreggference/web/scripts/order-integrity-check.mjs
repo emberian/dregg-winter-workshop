@@ -143,8 +143,12 @@ try {
           return new Promise(resolve => { resolveQuote = pays => resolve({ pays, proofSteps: 1, crosses: 1 }); });
         } }),
       };
-      ledger = { ...ledger, trade: async (...args) => { trades.push(args); return "Reviewed."; } };
-      const publicSession = { ...session, view: () => ({ account: { mine: true, asset: "1", lamports: "5501", tokens: "100" } }) };
+      const opened = [];
+      ledger = { ...ledger, checkSharedBook: async (anchor, state, m, address) => {
+        if (m.slot === "13") throw Error("Missing posting nonces.");
+        opened.push([anchor, state.commitment, m.slot, address]);
+      }, trade: async (...args) => { trades.push(args); return "Reviewed."; } };
+      const publicSession = { ...session, anyLedger: async () => ledger, view: () => ({ account: { mine: true, asset: "1", lamports: "5501", tokens: "100" } }) };
       dispose = render(() => Markets({ chain: publicChain, session: publicSession, kind: "clmm", address: pool, at: "", tools: () => null }), root);
       await tick();
       const btn = prefix => [...root.querySelectorAll(".form button")].find(b => b.textContent.startsWith(prefix));
@@ -155,6 +159,9 @@ try {
       input(bound(), "0.009");
       el(".form details").open = true;
       btn("Review Shared book").click();
+      check("shared book identifies the checked account and the asset", opened.length === 1 &&
+        opened[0].join() === ["anchor","state7","7",book].join() && root.innerText.includes("signed state at slot 7") &&
+        root.innerText.includes("Asset 1") && root.innerText.includes("at least 0.000066 tUSD"));
       check("local review preserves amount and limit without contacting the node", !requests.length && !trades.length &&
         give().value === "0.000000501" && bound().value === "0.009" && el('[aria-label="Estimated receipt"]').textContent === "0.000066");
       btn("Use Concentrated pool").click();
@@ -180,7 +187,7 @@ try {
       check("one order reaches the ledger with its reviewed terms", requests.length === 4 &&
         requests.every(q => q.venue === "book" && q.address === book && q.amount === "501" && !q.sell) &&
         trades.length === 1 && venue === book && !sale && amountIn === 501n && least === 66n && priceLimit === 8000000n &&
-        pin.slot === "8" && pin.commitment === "state8" && pin.address === book && pin.asset === "1" && pin.anchor === network.anchor);
+        pin.sell === false && pin.give === 501n && pin.slot === "8" && pin.commitment === "state8" && pin.address === book && pin.asset === "1" && pin.anchor === network.anchor);
       input(bound(), "0.009");
       input(el(".slack label:first-of-type input"), "3");
       btn("Use Concentrated pool").click();
@@ -199,6 +206,13 @@ try {
       btn("Review Concentrated pool").click();
       check("explicit pool review keeps the draft local", !btn("Place the order").disabled && requests.length === 5 &&
         trades.length === 2 && give().value === "0.000000501" && bound().value === "0.009");
+      nextSlot("13"); await tick();
+      btn("Review current quote")?.click();
+      btn("Use Shared book").click();
+      check("an unavailable shared account also disables its use as a floor", btn("Place the order").disabled &&
+        root.innerText.includes("Missing posting nonces") && trades.length === 2);
+      btn("Remove comparison").click();
+      check("removing that floor leaves the pool available", !btn("Place the order").disabled);
       dispose();
 
       // The wallet links by order number. Slot zero is reused by another
@@ -224,7 +238,7 @@ try {
       take("Cancel and collect").click(); await tick();
       const order = redeemed[0][4];
       check("collection review pins the address, asset, owner and both amounts before signing",
-        order.address === book && order.orderId === "3" && order.collect.owner === owner && order.collect.asset === "1" &&
+        order.review.commitment === "state10" && order.review.slot === "10" && order.address === book && order.orderId === "3" && order.collect.owner === owner && order.collect.asset === "1" &&
         order.collect.qty === "12499999" && order.collect.owed === "12500001" && order.collect.fee === 5000n);
       nextSlot("11"); await tick();
       check("a complete fill changes the review and leaves the earlier click intact",

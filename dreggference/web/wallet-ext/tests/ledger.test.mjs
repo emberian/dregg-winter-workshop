@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
+import { journalBook } from "./shared-book.mjs";
 import { Wallet } from "../src/wallet.ts";
 import { backupOf } from "../src/vault.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "../src/polytope.ts";
@@ -864,8 +865,9 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     const { wallet } = played(net);
     wallet.network = async () => ({ ...network, proved: true, oneTime: true });
     const submitted = [], approved = [];
-    const read = wallet.core.call;
-    wallet.core.call = r => r.verifyAccount ? { ...read(r), under: h(32) } : read(r);
+    const sample = journalBook(), read = wallet.core.call;
+    wallet.core.call = r => r.verifyAccount?.account.address === sample.address
+      ? { ...sample.shown, seq: String(net.batches - 1) } : r.verifyAccount ? { ...read(r), under: h(32) } : read(r);
     wallet.approve = async req => {
       approved.push(req);
       return { auth: ["aa".repeat(16)], uses: [{ account: HERE, nonce: String(req.update.nonce), digest: h(32) }],
@@ -876,17 +878,18 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     let enabled = false, firstShared = false;
     globalThis.fetch = async (url, init) => {
       const p = new URL(url).pathname;
+      if (p === "/light/account/" + sample.address) return Response.json({ ok: sample.account(net.state.slot) });
       if (p === "/markets") {
         const m = baseMarkets({ book: "l1_proof" });
+        Object.assign(m, sample.terms);
         m.slot = net.state.slot;
         m.books[0].takersOnly = true;
         if (firstShared) {
           m.ownBookProofMode = "circuit_checked";
-          m.openSharedBook = { address: "98".repeat(32), proofMode: "l1_proof" };
+          m.openSharedBook = { address: sample.address, proofMode: "l1_proof" };
         } else if (enabled) {
           m.ownBookProofMode = "l1_proof";
-          m.books.push({ ...m.books[0], house: false, shared: true, address: "98".repeat(32), nextOrderId: "259",
-            takersOnly: false, makers: [], slots: [{ maker: 0, price: "0", qty: "0", owed: "0", ask: false }] });
+          m.books.push(sample.row);
         }
         return Response.json({ ok: m });
       }
@@ -930,7 +933,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       await ledger.rest(true, 1_000_000n, 100n);
       assert.equal(submitted[1].once, 1024);
       wallet.approve = prevApprove;
-      const shared = { address: "98".repeat(32) };
+      const shared = { address: sample.address, review: sample.review(network.anchor, net.state.slot) };
       await assert.rejects(ledger.rest(true, 1_000_000n, 99_999n, undefined, shared), /minimum/);
       await ledger.rest(true, 1_000_000n, 100_000_000n, undefined, shared);
       assert.equal(submitted[2].slot, 259);
@@ -938,6 +941,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       assert.deepEqual(approved.at(-1).update.what.sharedListing.slip.slice(3, 5), [0n, 259n]);
       await assert.rejects(ledger.rest(true, 0n, 0n, 0, { ...shared, orderId: "1" }), /no longer yours/);
       firstShared = true;
+      shared.review = sample.review(network.anchor, net.state.slot, true);
       await ledger.rest(false, 1_000_000n, 100_000_000n, undefined, shared);
       assert.equal(submitted[3].slot, 1);
       assert.equal(approved.at(-1).update.what.sharedListing.market, shared.address);
@@ -2558,10 +2562,11 @@ function venueHistory(t, bid, book) {
   t.after(() => { globalThis.fetch = original; });
   const net = { batches: 3, bad: false, lost: false, skip: false, cash: 10_000n, nonce: 1n, final: false,
     wrong: false, wrongNetwork: false, signs: 0, posts: 0, has: true, checked: [] };
+  const sample = book && journalBook(book.paid && !book.sell ? "purchase" : book.collect || book.paid ? "partial" : "unused");
   const asset = "9007199254740993";
   if (book) Object.assign(net, { cash: book.cost, amount: book.amount, asset: BigInt(asset) });
   const { ledger, store, wallet } = played(net), delegated = globalThis.fetch, read = wallet.core.call;
-  const market = "d1".repeat(32), venue = "d2".repeat(32), tx = "d3".repeat(32), digest = "d4".repeat(32);
+  const market = "d1".repeat(32), venue = sample?.address ?? "d2".repeat(32), tx = "d3".repeat(32), digest = "d4".repeat(32);
   const mode = "l1_proof";
   const header = n => n.toString(16).padStart(64, "0");
   const leg = (account, amount) => {
@@ -2584,6 +2589,11 @@ function venueHistory(t, bid, book) {
     return { auth: ["ab"], from: HERE, to: venue, change: null, tx, until: String(update.until), uses: [{ account: HERE, nonce: "1", digest }] };
   };
   wallet.core.call = (r, blob) => {
+    if (sample && r.verifyLight && blob[0] === 0x99) return { ...read(r), postState: net.bookState ?? "s" };
+    if (sample && r.verifyAccount?.account.address === venue) {
+      assert.equal(blob[0], 0x99);
+      return { ...sample.shown, seq: String(net.batches - 1), ...net.shown };
+    }
     if (r.verifyAccount) return { ...read(r), under: h(32) };
     if (r.verifyBatch) {
       if (net.bad) throw new Error("unverified batch");
@@ -2602,13 +2612,14 @@ function venueHistory(t, bid, book) {
       if (JSON.parse(init.body).params[1].commitment === "finalized") net.finalReads = (net.finalReads ?? 0) + 1;
       return Response.json({ result: { value: { owner: address58(network.bridge), lamports: 1, data: ["AA==", "base64"] } } });
     }
+    if (book && pathname === "/light/account/" + venue) return ok(sample.account(net.bookSlot));
     if (pathname === "/markets" && book) {
       const row = { address: venue, proofMode: net.mode ?? mode };
-      const slots = book.collect ? [{ maker: 2, orderId: "3", ask: false, price: "5000000", qty: "12499999", owed: "12500001" }]
-        : [{ maker: 0, ask: false, price: "0", qty: "0", owed: "0" }];
-      return ok({ slot: "9", asset, feeParts: "10", openSharedBook: book.open ? row : null,
-        books: book.open ? [] : [{ ...row, house: false, shared: true, makers: [market, HERE], slots, nextOrderId: "259" }],
-        venueProofs: book.open ? [] : [{ ...row, venue: "orderbook" }] });
+      const m = { slot: "9", ...sample.terms, openSharedBook: book.open ? row : null,
+        books: book.open ? [] : [{ ...structuredClone(sample.row), ...row }],
+        venueProofs: book.open ? [] : [{ ...row, venue: "orderbook" }] };
+      net.editBook?.(m);
+      return ok(m);
     }
     if (pathname === "/markets") return ok({
       slot: "9", claims: [{ of: { address: market }, dealer: { address: venue, inventory: ["0","0"], proofMode: mode } }],
@@ -2616,7 +2627,7 @@ function venueHistory(t, bid, book) {
       venueProofs: [{ venue: bid ? "hall" : "scoringDealer", address: venue, proofMode: mode }],
     });
     if (pathname === "/markets/quote") {
-      if (book) return ok({ pays: String(net.quote ?? book.paid) });
+      if (book) return ok({ pays: String(net.quote ?? book.paid), crosses: 1, proofSteps: 1 });
       const { order } = JSON.parse(init.body);
       return ok({ holder: HERE, home: venue, tx, nonce: "1", until: String(order.until), message_hex: digest,
         lamports: "-15000", amount: "0", rights: [], proofMode: mode });
@@ -2650,9 +2661,9 @@ function venueHistory(t, bid, book) {
   const reopen = () => new Ledger(wallet, new Names(async () => { throw Error("no names"); }));
   if (book) return { net, store, wallet, reopen, asset, venue, run: () => book.paid
     ? ledger.trade(venue, book.sell, book.give, 1n, 5000000n, { anchor: network.anchor, commitment: "s", slot: "9",
-        asset, feeParts: "10", address: venue, pays: book.paid })
+        asset, feeParts: "10", address: venue, kind: "shared", sell: book.sell, give: book.give, pays: book.paid })
     : ledger.rest(book.ask, book.collect ? 0n : 4000001n, book.collect ? 0n : 25000001n, undefined,
-        { address: venue, ...(book.collect && { orderId: "3", collect: collection3 }) }) };
+        { address: venue, review: sample.review(network.anchor, "9", !!book.open), ...(book.collect && { orderId: "3", collect: collection3 }) }) };
   return { net, store, reopen, run: () => bid ? ledger.hallBid(venue, 2n, 1n, 10_000n) : ledger.dealerFill("Buy", venue, 1n, 4n, 10_000n) };
 }
 
@@ -2857,7 +2868,7 @@ test("shared book survives a wallet lock and fresh unlock with only the sealed j
   await first.create(await backupOf(new Uint8Array(32).fill(7)), password);
   wallet.lists = () => first.lists();
   net.lost = true;
-  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, orderId: "3", collect: collection3 }), /unconfirmed/);
+  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, review: journalBook().review(network.anchor), orderId: "3", collect: collection3 }), /unconfirmed/);
   await first.lock();
   assert.deepEqual(Object.keys(store.get("activity")).sort(), ["ciphertext", "iv"]);
   net.final = true;
@@ -2876,7 +2887,7 @@ test("shared book protects the alternative price, then records the excess only o
     fee: 5000n, pays: 4_895_100n,
   };
   const quote = { anchor: network.anchor, commitment: "s", slot: "9", asset, address: venue, kind: "shared",
-    feeParts: "10", pays: sale.paid, floor };
+    feeParts: "10", sell: true, give: sale.give, pays: sale.paid, floor };
   const call = (least = floor.pays, pin = quote) => reopen().trade(venue, true, sale.give, least, 5_000_000n, pin);
   const delegated = globalThis.fetch;
   let contradicted = false, unproved = false, advanced = false, duplicate = false, seen = 0;
@@ -2899,7 +2910,6 @@ test("shared book protects the alternative price, then records the excess only o
     const { ok: m } = await (await delegated(url, init)).json();
     m.clmm = { address: "a6".repeat(32), proofMode: "unproved" };
     const bid = price => ({ maker: 1, ask: false, price, qty: "5000000", seq: "0", owed: "0" });
-    m.books[0].slots = [bid("5000000")];
     m.books.push({ address: house, house: true, proofMode: unproved ? "unproved" : mode, slots: [bid("4900000")] });
     m.venueProofs.push({ address: house, venue: "orderbook", proofMode: mode });
     if (duplicate) m.books.push({ ...m.books[0], shared: false });
@@ -2940,7 +2950,7 @@ test("shared book collection cannot sign a partial fill that arrived after the r
   const { reopen, net, venue } = venueHistory(t, false, partial);
   for (const collect of [undefined, { ...collection3, owner: PAID }, { ...collection3, fee: 0n },
     { ...collection3, qty: "12500000", owed: "12500000" }, { ...collection3, asset: "2" }]) {
-    await assert.rejects(reopen().rest(true, 0n, 0n, undefined, { address: venue, orderId: "3", collect }), /offer changed/);
+    await assert.rejects(reopen().rest(true, 0n, 0n, undefined, { address: venue, review: journalBook().review(network.anchor), orderId: "3", collect }), /offer changed/);
   }
   assert.deepEqual([net.signs, net.posts], [0, 0]);
 });
@@ -2963,4 +2973,80 @@ test("a roster without a gateway preserves direct settlement, private transport 
   net.transport = { relays };
   assert.equal((await reopen().overview()).activity[0].venuePayment.settled, true);
   assert.equal(net.finalReads, 1);
+});
+
+test("shared book sale checks the reviewed side, exact payout and account even when the quote agrees", async t => {
+  const { net, reopen, venue, asset, run } = venueHistory(t, false, sale);
+  const review = { anchor: network.anchor, commitment: "s", slot: "9", asset, address: venue,
+    kind: "shared", feeParts: "10", sell: true, give: sale.give, pays: sale.paid };
+  const sell = patch => reopen().trade(venue, true, sale.give, 1n, 5000000n, { ...review, ...patch });
+  for (const patch of [{ sell: false }, { sell: undefined }, { give: sale.give - 1n }, { asset: "1" }])
+    await assert.rejects(sell(patch), /Review|snapshot/);
+  net.quote = sale.paid - 1n;
+  await assert.rejects(sell({ pays: net.quote }), /quote changed/);
+  delete net.quote;
+  for (const patch of [{ bookState: "different" }, { bookSlot: "10" }, { shown: { tokens: "12500000" } },
+    { shown: { under: h(32) } }, { editBook: m => m.books[0].slots[0].postingNonce = "7" },
+    { editBook: m => delete m.books[0].reserves }, { editBook: m => delete m.books[0].slots[0].postingNonce }]) {
+    Object.assign(net, patch);
+    await assert.rejects(run(), /shared book/);
+    for (const k in patch) delete net[k];
+  }
+  const before = globalThis.fetch;
+  let reviewed = false;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/markets/quote") reviewed = true;
+    if (path === "/state" && reviewed) net.state = { slot: "10" };
+    return before(url, init);
+  };
+  await assert.rejects(run(), /snapshot changed/);
+  assert.deepEqual([net.signs, net.posts], [0, 0]);
+});
+
+test("a shared book used only as a minimum opens before the other venue can ask for approval", async t => {
+  const { net, reopen, venue, asset, wallet } = venueHistory(t, false, sale);
+  const house = "a5".repeat(32);
+  net.editBook = m => {
+    m.clmm = { address: "a6".repeat(32), proofMode: "unproved" };
+    m.books.push({ address: house, house: true, proofMode: "l1_proof", slots: [
+      { maker: 1, ask: false, price: "5000000", qty: "5000000", seq: "0", owed: "0" }] });
+    m.venueProofs.push({ address: house, venue: "orderbook", proofMode: "l1_proof" });
+  };
+  const floor = { address: venue, kind: "shared", give: sale.give, sell: true, tolerance: 300n, slot: "9", asset,
+    fee: 5000n, pays: sale.paid };
+  const quote = { anchor: network.anchor, commitment: "s", slot: "9", asset, address: house, kind: "house",
+    feeParts: "10", sell: true, give: sale.give, pays: sale.paid, floor };
+  const run = (r = quote) => reopen().trade(house, true, sale.give, sale.paid, undefined, r);
+  wallet.approve = async ({ update }) => {
+    net.signs++;
+    assert.equal(update.what.order.market, house);
+    assert.equal(update.what.order.least, sale.paid);
+    throw Error("reached house approval");
+  };
+  for (const patch of [{ sell: false }, { asset: "1" }, { give: 1n }])
+    await assert.rejects(run({ ...quote, floor: { ...floor, ...patch } }), /comparison changed/);
+  net.bookState = "different";
+  await assert.rejects(run(), /shared book/);
+  delete net.bookState;
+  net.shown = { commitment: h(50) };
+  await assert.rejects(run(), /shared book/);
+  delete net.shown;
+  assert.deepEqual([net.signs, net.posts], [0, 0]);
+  await assert.rejects(run(), /reached house approval/);
+  assert.deepEqual([net.signs, net.posts], [1, 0]);
+});
+
+test("shared maker refuses an old review and missing or changed posting terms before approval", async t => {
+  const { run, net, reopen, venue } = venueHistory(t, false, partial);
+  const review = journalBook().review(network.anchor);
+  for (const patch of [{ slot: "10" }, { commitment: "other" }, { address: HERE }, { opening: true }])
+    await assert.rejects(reopen().rest(true, 0n, 0n, undefined, { address: venue, review: { ...review, ...patch },
+      orderId: "3", collect: collection3 }), /snapshot changed/);
+  await assert.rejects(reopen().rest(true, 5000000n, 25000000n, undefined, { address: venue, review }), /cross the book/);
+  net.editBook = m => delete m.books[0].slots[0].postingNonce;
+  await assert.rejects(run(), /posting nonces/);
+  net.editBook = m => m.books[0].slots[0].postingNonce = "19";
+  await assert.rejects(run(), /shared book/);
+  assert.deepEqual([net.signs, net.posts], [0, 0]);
 });
