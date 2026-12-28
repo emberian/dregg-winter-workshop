@@ -2151,6 +2151,7 @@ fn a_spare_prover_certifies_payments_behind_a_held_settlement() {
         assert_eq!(receipt.preconf_digest_hex, hex::encode(v.header.digest(&dsig_solana_wire::keccak::HostKeccak256)));
         assert_eq!(v.state.ledger.get(&key_of(&address(&u))).unwrap().as_vk().unwrap().nonce, seq);
         assert_eq!(s.vault().seq, 0);
+        assert_eq!(s.sequencer().unwrap().status()["standing"]["why"], "a prover holds the settlement job for batch 0");
         println!("{} ms: {spare:?} certified payment {seq}, L1 still before deposit", s.now - start);
     }
     for event in &s.proofs {

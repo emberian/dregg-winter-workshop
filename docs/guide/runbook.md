@@ -95,6 +95,11 @@ SOLANA_SQUARED_L1_RPC_URL=<other endpoint> solana-squared vault --manifest netwo
 | `no prover has proved it` | Is a prover up, and does it have memory? It logs each job. Start another with `solana-squared prove`: any key will do |
 | `… proofs of it were refused, the last one because …` | The prover is of another build. `check` on its configuration compares the keys |
 | `… members have signed its header, of …` | Members are away. Bring them back with their logs |
+| `waiting for the stake certificate after batch …` | Check which producers are online and how much stake they represent. A committee signature alone cannot advance this vault. |
+| `waiting to see the stake certificate … on Solana` | The producer has the certificate locally. Compare its final block with the vault’s recorded certificate and check the connection to Solana. |
+| `the batch covers … queue entries …` | Compare the two counts. A settlement must cover the later entries too. Check the direct span or recursive proof in progress. |
+| `a prover holds the … job` | Check `proving` for the batch range, worker and elapsed time. A lease alone cannot show how much work remains. |
+| `the vault is frozen` | Follow the frozen withdrawal procedure. The network can no longer settle batches. |
 | `L1 has not settled it` | Read `last_refusal`. Often the payer's balance: `payer_lamports` |
 | `nobody can prove it` (`batch_stuck` is 1) | It takes nothing more. A corrected build goes on from there after a restart, if no member signed the header |
 

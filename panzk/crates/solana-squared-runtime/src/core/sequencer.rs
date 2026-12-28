@@ -214,6 +214,40 @@ struct HeldBack {
     why: String,
 }
 
+/// What a certified header still needs at the front of the vault.
+/// Stake certificates name the state *after* batch seq. A custody
+/// receipt needs no separate stake statement. Queue indices are counts.
+fn certified_wait(
+    seq: u64,
+    stake: Option<(bool, Option<u64>)>,
+    inbox: u64,
+    required: u64,
+    jobs: impl Iterator<Item = Task>,
+) -> String {
+    if let Some((present, recorded)) = stake {
+        if !present {
+            return format!("waiting for the stake certificate after batch {seq}");
+        }
+        if recorded.is_none_or(|n| n <= seq) {
+            return format!("waiting to see the stake certificate after batch {seq} on Solana");
+        }
+    }
+    if required > inbox {
+        return format!("the batch covers {inbox} queue entries and Solana requires {required}");
+    }
+    for task in jobs {
+        if !matches!(task, Task::Committee(_)) && (task.first()..=task.last()).contains(&seq) {
+            let kind = if matches!(task, Task::Alone(_)) { "settlement" } else { task.name() };
+            return if task.first() == task.last() {
+                format!("a prover holds the {kind} job for batch {seq}")
+            } else {
+                format!("a prover holds the {kind} job for batches {} through {}", task.first(), task.last())
+            };
+        }
+    }
+    "L1 has not settled it".into()
+}
+
 /// The first of `n` things in their order with which what was good before is not, and why. `good(k)` asks it of the first `k`; of all of them the answer is `why`, and it was no.
 fn first_bad(n: usize, why: String, mut good: impl FnMut(usize) -> Result<(), String>) -> Result<(usize, String), String> {
     good(0)?;
@@ -1535,7 +1569,21 @@ impl Sequencer {
         if let Some((seq, q)) = self.behind.first_key_value() {
             let quorum = c.com.roster.quorum;
             return said(*seq, match (&q.settled, &q.cert, &q.refused) {
-                (_, Some(_), _) => "L1 has not settled it".into(),
+                (_, Some(_), _) => {
+                    let vault = c.l1.as_ref();
+                    if vault.is_some_and(|v| v.frozen) {
+                        return said(*seq, "the vault is frozen".into());
+                    }
+                    // Match Common::warrant. A header signature by itself
+                    // does not say where the stake certificate has reached.
+                    let stake = c.finals.as_ref().filter(|_| c.manifest.custody.is_none()).map(|f| {
+                        (seq.checked_add(1).and_then(|n| f.certified(n)).is_some(), c.final_on_l1().map(|tip| tip.number))
+                    });
+                    let required = vault.filter(|v| v.seq == *seq && !c.manifest.execution.custody_room())
+                        .map_or(0, |v| v.asks(c.l1_slot));
+                    let jobs = self.lent.iter().filter(|(_, l)| l.is_lent()).map(|(&task, _)| task);
+                    certified_wait(*seq, stake, q.a.header.inbox, required, jobs)
+                },
                 (None, None, Some((n, why))) => format!("{n} proofs of it were refused, the last one because: {why}"),
                 (None, None, None) => "no prover has proved it".into(),
                 (Some(_), None, _) => format!("{} members have signed its header, of {quorum}", q.signatures.len()),
@@ -5692,6 +5740,27 @@ impl Sequencer {
 mod apart {
     use super::super::{ROUNDS, checked, judged};
     use super::first_bad;
+
+    #[test]
+    fn certified_wait_separates_stake_queue_and_proof_progress() {
+        use super::{Task, certified_wait};
+        let wait = |stake, required| certified_wait(7, stake, 12, required, [
+            Task::Committee(7), Task::Alone(8), Task::Child(7),
+        ].into_iter());
+        assert_eq!(wait(Some((false, Some(8))), 12), "waiting for the stake certificate after batch 7");
+        for tip in [None, Some(7)] {
+            assert_eq!(wait(Some((true, tip)), 12), "waiting to see the stake certificate after batch 7 on Solana");
+        }
+        let ready = Some((true, Some(8)));
+        assert_eq!(wait(ready, 13), "the batch covers 12 queue entries and Solana requires 13");
+        assert_eq!(wait(ready, 12), "a prover holds the child job for batch 7");
+        assert_eq!(wait(None, 0), wait(ready, 12));
+        assert_eq!(certified_wait(7, None, 0, 0, [Task::Span { first: 6, last: 9 }].into_iter()),
+            "a prover holds the span job for batches 6 through 9");
+        assert_eq!(certified_wait(7, None, 0, 0, [Task::Committee(7), Task::Alone(8)].into_iter()),
+            "L1 has not settled it");
+    }
+
 
     #[test]
     fn flow_limit_tracks_attempted_orders_and_ignores_other_batches() {
