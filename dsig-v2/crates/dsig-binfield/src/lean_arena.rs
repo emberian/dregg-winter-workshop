@@ -122,9 +122,47 @@ fn hash_field_leaf<F: dsig_field::Field>(suite: BinMerkleHash, tree: u64, idx: u
     }
 }
 
+// Opening verification can grow this table past a million 40-byte values.
+// Doubling it then needs a contiguous 80 MiB allocation, even in a warm
+// worker with plenty of freed space in smaller pieces. Wasm linear memory
+// never shrinks. Store the same append-only sequence in 160 KiB pages.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct ValuePages {
+    pages: Vec<Vec<BinExt>>,
+    len: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl ValuePages {
+    const PAGE: usize = 4096;
+
+    fn push(&mut self, value: BinExt) {
+        let page = self.len / Self::PAGE;
+        if page == self.pages.len() {
+            self.pages.push(Vec::with_capacity(Self::PAGE));
+        }
+        self.pages[page].push(value);
+        self.len += 1;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, i: usize) -> Option<&BinExt> {
+        self.pages.get(i / Self::PAGE)?.get(i % Self::PAGE)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type Values = ValuePages;
+#[cfg(not(target_arch = "wasm32"))]
+type Values = Vec<BinExt>;
+
 /// The state of one evaluation.
 pub(crate) struct Arena<'a> {
-    vals: Vec<BinExt>,
+    vals: Values,
     scratch: Vec<u64>,
     scratch_w: Vec<u64>,
     // Temporary kernel inputs, separate from the compiled program's handle stacks.
@@ -165,8 +203,11 @@ impl<'a> Arena<'a> {
     ) -> Self {
         let proof = OpeningBytes::of(proof);
         let failed = proof.is_none();
+        let mut vals = Values::default();
+        vals.push(BinExt::ZERO);
+        vals.push(BinExt::ONE);
         Self {
-            vals: vec![BinExt::ZERO, BinExt::ONE],
+            vals,
             scratch: Vec::new(),
             scratch_w: Vec::new(),
             ext_buf: Vec::new(),
@@ -1085,6 +1126,22 @@ mod tests {
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    }
+
+    #[test]
+    fn paged_handles_keep_their_values_across_boundaries() {
+        let mut vals = ValuePages::default();
+        let value = |i| BinExt::from_gf64(GF2_64(i as u64));
+        for i in 0..2 * ValuePages::PAGE + 3 {
+            assert_eq!(vals.len(), i);
+            assert_eq!(vals.get(i), None);
+            vals.push(value(i));
+        }
+        for i in 0..vals.len() {
+            assert_eq!(vals.get(i), Some(&value(i)));
+        }
+        assert_eq!(vals.get(vals.len()), None);
+        assert_eq!(vals.get(usize::MAX), None);
     }
 
     /// Each operation, called as the compiled code calls it but outside its terms, fails the
