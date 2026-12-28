@@ -1332,7 +1332,7 @@ fn a_dead_committee_sends_the_accounts_home_only_with_registered_evidence() {
     assert_eq!(n.see().vault_lamports, rent + fees, "the fees are nobody's to take");
 }
 
-/// A proof network begins with two taker venues and no funded demo house.
+/// Two taker venues and one empty LP gauge, with no funded demo house.
 #[test]
 fn seeded_market_http_gauge_and_bounties() {
     use solana_squared_node::demo_seed::{SeedDemoArgs, seed_demo};
@@ -1348,13 +1348,35 @@ fn seeded_market_http_gauge_and_bounties() {
     assert_eq!(report.proved_pool_lamports, Some(n.shown(&reserve.at).lamports));
     assert!(report.proved_pool_lamports.unwrap() > 0);
     assert!(report.markets_enabled && report.books > 0);
-    assert_eq!((report.autopoietic_venues, report.polytope_covers, report.scoring_dealers), (0, 0, 0));
+    assert_eq!((report.autopoietic_venues, report.polytope_covers, report.scoring_dealers), (1, 0, 0));
     let markets = ask("GET", &format!("{}/markets", n.gateway), None).unwrap();
     let book = markets["books"].as_array().unwrap().iter().find(|b| b["house"] == true).unwrap();
     for venue in [&markets["clmm"], book] {
         assert_eq!(venue["takersOnly"], true);
         assert_eq!(venue["proofMode"], "l1_proof");
     }
+    let gauges = markets["autopoieticVenues"].as_array().unwrap();
+    assert_eq!(gauges.len(), 1);
+    let v = &gauges[0];
+    assert_eq!(v["proofMode"], "l1_proof");
+    assert_eq!(v["l1Proved"], true);
+    // The wallet checks the direct mode and each advertised index.
+    let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+    for page in [&markets, &state] {
+        let rows: Vec<_> = page["venueProofs"].as_array().unwrap().iter()
+            .filter(|r| r["venue"] == "autopoieticVenue" && r["address"] == v["address"]).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["proofMode"], v["proofMode"]);
+        assert_eq!(rows[0]["l1Proved"], true);
+    }
+    let mut query = json!({"venue":"autopoietic_venue", "address":v["address"]});
+    let q = n.post("/markets/quote", &query).unwrap();
+    assert_eq!(&q["venue"], v);
+    assert_eq!(q["cohorts"], json!([]));
+    assert_eq!(["feePot", "rewardPot", "endowment"].map(|k| num(&q[k])), [0; 3]);
+    query["position"] = json!({"epoch":num(&q["epoch"]), "shares":1});
+    let err = n.post("/markets/quote", &query).unwrap_err();
+    assert!(err.contains("within an existing cohort"), "{err}");
     assert_eq!(seed_demo(&args).unwrap().markets, report);
 }
 
