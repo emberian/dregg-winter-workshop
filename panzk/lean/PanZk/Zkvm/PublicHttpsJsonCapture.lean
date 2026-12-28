@@ -1,0 +1,424 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.PublicHttpsJsonClosed
+import PanZk.Zkvm.PublicHttpsJsonEmit
+
+/-! # The bytes and blocks of an actual region 28 derivation
+
+Both callers start with the length block (unless the quota is zero).
+On reprocessing the first array byte or the delimiter after a scalar
+the scanner does not emit. Thus each output byte comes from a different
+position of the body, in order, and the cursor cannot overflow.
+-/
+
+namespace PanZk.Zkvm.SolanaSquared.PublicHttps.Json
+
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
+open PanZk.Zkvm.SemDsl PanZk.Zkvm.SemBookWP
+open PanZk.Zkvm.SolanaSquared.Book (Word Comp Asked IsComp Dg DW dwAt dgAt recAt)
+open PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
+open PanZk.WitnessedCall (Bytes)
+open PanZk.WitnessedCall.Text (streamByte streamBytes)
+open PanZk.WitnessedCall.Resp (streamBytes_succ streamByte_lt)
+
+set_option autoImplicit false
+set_option maxRecDepth 16384
+set_option maxHeartbeats 16000000
+
+variable {big : SemBook} {mem : Heap} {sp : SpongeRel} {H : Comp} {Q : Asked} {cell : Nat}
+
+private def receipt (mem : Heap) (H : Comp) (Q : Asked) (cell : Nat) (x : SRec) : Prop :=
+  (x.carry.getD 10 0#64 = 2#64 → recAt mem (BitVec.ofNat 64 cell) = dgAt x.carry 17) ∧
+  ∀ pre : Bytes, x.carry.getD 10 0#64 ≠ 2#64 →
+    Packing H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
+      (x.carry.getD 12 0#64) (x.carry.getD 13 0#64) (x.carry.getD 14 0#64)
+      (dgAt x.carry 17) pre →
+    pre.length ≤ x.arg0.toNat → x.arg0.toNat ≤ x.arg1.toNat →
+    ∃ rest : Bytes,
+      rest.Sublist (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat)) ∧
+      Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
+        (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest)
+
+private theorem begin_receipt {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
+    {gv : Bool} {n : Nat} {es : ESt} {prog : SemM U} {x : SRec}
+    (done : x.carry.getD 10 0#64 = 2#64 → recAt mem (BitVec.ofNat 64 cell) = dgAt x.carry 17)
+    (go : ∀ pre : Bytes, x.carry.getD 10 0#64 ≠ 2#64 →
+      Packing H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
+        (x.carry.getD 12 0#64) (x.carry.getD 13 0#64) (x.carry.getD 14 0#64)
+        (dgAt x.carry 17) pre →
+      pre.length ≤ x.arg0.toNat → x.arg0.toNat ≤ x.arg1.toNat →
+      SemBWP mem sp CallOk V g gv n es prog (fun _ _ _ =>
+        ∃ rest : Bytes,
+          rest.Sublist (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat)) ∧
+          Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
+            (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest))) :
+    SemBWP mem sp CallOk V g gv n es prog (fun _ _ _ => receipt mem H Q cell x) :=
+  ⟨fun l a b d e f => ⟨done, fun pre u p i j => (go pre u p i j).hold l a b d e f⟩⟩
+
+private def suffix (m : Heap) (base i j : Word) : Bytes :=
+  streamBytes m base i.toNat (j.toNat - i.toNat)
+
+private theorem progress {base i j : Word} {pre : Bytes} {wait emit : Bool}
+    (lt : i.toNat < j.toNat) (small : pre.length ≤ i.toNat)
+    (stall : wait = true → emit = false) :
+    let b := streamByte mem base i.toNat
+    let pre' := if emit then pre ++ [b] else pre
+    let i' := if wait then i else i + 1#64
+    pre'.length ≤ i'.toNat ∧ i'.toNat ≤ j.toNat ∧
+    ∀ rest : Bytes, rest.Sublist (suffix mem base i' j) →
+      ∃ more : Bytes, more.Sublist (suffix mem base i j) ∧ pre ++ more = pre' ++ rest := by
+  have next : (i + 1#64).toNat = i.toNat + 1 := by
+    have bound := j.isLt
+    rw [BitVec.toNat_add]
+    exact Nat.mod_eq_of_lt (by change i.toNat + 1 < 2^64; omega)
+  have succ : suffix mem base i j = streamByte mem base i.toNat :: suffix mem base (i + 1#64) j := by
+    unfold suffix
+    rw [next, show j.toNat - i.toNat = (j.toNat - (i.toNat+1)) + 1 by omega, streamBytes_succ]
+  cases wait
+  · cases emit
+    · exact ⟨by simp [next] <;> omega, by simp [next] <;> omega, fun rest h =>
+        ⟨rest, by rw [succ]; exact .cons _ h, rfl⟩⟩
+    · refine ⟨?_, by simp [next] <;> omega, fun rest h => ⟨streamByte mem base i.toNat :: rest, ?_, ?_⟩⟩
+      · simp only [ite_true, Bool.false_eq_true, ite_false, List.length_append, List.length_singleton]
+        omega
+      · rw [succ]; exact .cons₂ _ h
+      · simp
+  · simp only [stall rfl, ite_true, Bool.false_eq_true, ite_false]
+    exact ⟨small, Nat.le_of_lt lt, fun rest h => ⟨rest, h, rfl⟩⟩
+
+private theorem join_receipt {x c : SRec} {pre : Bytes} {wait emit finish start : Bool}
+    (next : receipt mem H Q cell c) (lt : x.arg0.toNat < x.arg1.toNat)
+    (openNow : x.carry.getD 10 0#64 ≠ 2#64)
+    (small : pre.length ≤ x.arg0.toNat)
+    (stall : wait = true → emit = false)
+    (pos : c.arg0 = if wait then x.arg0 else x.arg0 + 1#64)
+    (lim : c.arg1 = x.arg1) (base : c.carry.getD 0 0#64 = x.carry.getD 0 0#64)
+    (cap : c.carry.getD 10 0#64 =
+      if finish then 2#64 else if start then 1#64 else x.carry.getD 10 0#64)
+    (room : c.carry.getD 15 0#64 = x.carry.getD 15 0#64)
+    (len : c.carry.getD 16 0#64 = x.carry.getD 16 0#64)
+    (out : let raw := if emit then pre ++ [streamByte mem (x.carry.getD 0 0#64) x.arg0.toNat] else pre
+      if finish then Captured H Q (c.carry.getD 16 0#64) (c.carry.getD 15 0#64)
+        (dgAt c.carry 17) raw
+      else Packing H Q (c.carry.getD 16 0#64) (c.carry.getD 15 0#64)
+        (c.carry.getD 12 0#64) (c.carry.getD 13 0#64) (c.carry.getD 14 0#64) (dgAt c.carry 17) raw) :
+    ∃ rest : Bytes, rest.Sublist (suffix mem (x.carry.getD 0 0#64) x.arg0 x.arg1) ∧
+      Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
+        (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest) := by
+  have step := progress (mem := mem) (base := x.carry.getD 0 0#64) lt small stall
+  dsimp only at step out
+  rw [← pos] at step
+  obtain ⟨a, b, join⟩ := step
+  rw [← room, ← len]
+  split at out
+  · rename_i done
+    have closed := next.1 (by rw [cap, ite_eq_left done])
+    obtain ⟨more, sub, eq⟩ := join [] (List.nil_sublist _)
+    refine ⟨more, sub, ?_⟩
+    rw [eq, List.append_nil, closed]; exact out
+  · rename_i notDone
+    have busy : c.carry.getD 10 0#64 ≠ 2#64 := by
+      rw [cap, ite_eq_right notDone]
+      split
+      · decide
+      · exact openNow
+    obtain ⟨rest, sub, captured⟩ := next.2 _ busy out a (by rw [lim]; exact b)
+    rw [base, lim] at sub
+    obtain ⟨more, sub', eq⟩ := join rest sub
+    exact ⟨more, sub', by rw [eq]; exact captured⟩
+
+/-- The two reprocessing masks and the emit mask use disjoint cases.
+The unused byte classes are arbitrary here. -/
+private theorem no_repeat (state : Word) (skip capture capNow brace brack quote comma delim : Bool) :
+    let a := fun k : Word => (!skip) && decide (state = k)
+    let close12 := (a 1#64 && brace) || (a 2#64 && brack)
+    let s34 := a 3#64 || (a 4#64 && !delim)
+    let s5 := (a 5#64 && comma) || ((a 5#64 && brace) || (a 5#64 && brack))
+    let key := (a 1#64 || a 7#64) && quote
+    ((a 2#64 && !brack) || (a 4#64 && delim)) = true →
+      (((a 0#64 && capNow) ||
+        (capture && ((((close12 || s34) || s5) || a 6#64) || key))) ||
+        (capture && skip)) = false := by
+  simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq]
+  rintro (⟨⟨s, rfl⟩, b⟩ | ⟨⟨s, rfl⟩, b⟩) <;> simp [s, b]
+
+private theorem bitNot (w : Word) : (~~~w).getLsbD 0 = !w.getLsbD 0 := by simp
+
+private theorem adjacent_position {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
+    {gv : Bool} {n : Nat} {es : ESt} {callee a0 a1 : U} {cs : List U}
+    (live : gv = true) :
+    SemBWP mem sp CallOk V g gv n es (callNextW callee a0 a1 cs)
+      (fun _ _ _ => ∃ child, CallOk child ∧ child.region = es.v callee.id ∧
+        child.status = 0#64 ∧ child.arg0 = es.v a0.id ∧ child.arg1 = es.v a1.id ∧ child.carry = (cs.map W.id).map es.v ∧
+        ∀ i < n, es.v i = V i) := by
+  refine ⟨?_⟩
+  intro hlen hg hgv ag st log
+  let op := SOp.call g.id callee.id a0.id a1.id (cs.map W.id) true
+  let after := estep es op
+  change Agree V after at ag
+  change after.status = 0#64 at st
+  have look : ∀ i < n, es.v i = V i := fun i hi =>
+    ((Agree.of_extends (estep_vals_len_and_extends es op rfl).2 ag) i (hlen ▸ hi)).symm
+  have good := estep_status_zero es op st
+  have active : es.runs (es.v g.id) = true := by
+    simp only [ESt.runs, good, decide_true, Bool.true_and, look _ hg, hgv, live]
+  let q := Query.call (es.v callee.id) (es.v a0.id) (es.v a1.id) es.fuel ((cs.map W.id).map es.v)
+  have result : after = ({ es.ask q with
+      fuel := es.reply.getD 1 0#64, status := es.reply.getD 2 0#64 } : ESt).push (es.reply.getD 0 0#64) := by
+    simp only [after, op, estep, callOp, active, ite_true, q]
+  have memQ : (q, es.reply) ∈ after.log := by
+    rw [result]
+    exact List.mem_append_right _ List.mem_cons_self
+  have c := (log (q, es.reply) memQ).2 _ rfl
+  rw [result] at st
+  exact ⟨_, c, rfl, st, rfl, rfl, rfl, look⟩
+
+local macro "capSkip" : tactic => `(tactic| (
+  refine SemBWP.step (P := fun _ _ _ => True) ⟨fun _ _ _ _ _ _ => True.intro⟩ ?_
+  intro _ _ _ _ _))
+
+local macro "capAnd" w:ident h:ident : tactic => `(tactic| (
+  refine (SemBWP.of_semWP (wp_andW (by jsonIdx) (by jsonIdx))).step ?_
+  intro $w _ _ _ ⟨_, _, _, $h⟩))
+
+local macro "capOr" w:ident h:ident : tactic => `(tactic| (
+  refine (SemBWP.of_semWP (wp_orW (by jsonIdx) (by jsonIdx))).step ?_
+  intro $w _ _ _ ⟨_, _, _, $h⟩))
+
+local macro "capMux" w:ident h:ident : tactic => `(tactic| (
+  refine (SemBWP.of_semWP (wp_muxW (by jsonIdx) (by jsonIdx) (by jsonIdx))).step ?_
+  intro $w _ _ _ ⟨_, _, _, $h⟩))
+
+
+private theorem marker_bwp {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
+    {gv : Bool} {n : Nat} {es : ESt} {x y : W .mask} :
+    SemBWP mem sp CallOk V g gv n es (x &&w y) (fun out n' _ => out.id < n') :=
+  ⟨fun _ _ _ _ _ _ => Nat.lt_succ_self n⟩
+
+private theorem marker_or_bwp {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask}
+    {gv : Bool} {n : Nat} {es : ESt} {x y : W .mask} :
+    SemBWP mem sp CallOk V g gv n es (x ||w y) (fun out n' _ => out.id < n') :=
+  ⟨fun _ _ _ _ _ _ => Nat.lt_succ_self n⟩
+
+private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    {r : SRec} (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64) :
+    receipt mem H Q cell r := by
+  refine induct_run hb hd hr ok (receipt mem H Q cell) ?_
+  intro x run reg status V es v0 v1 vc
+  refine begin_receipt (closed_digest hb hs run reg status) ?_
+  intro pre busy pack small bound
+  by_cases eof : x.arg0 = x.arg1
+  · refine after_checks ⟨[], List.nil_sublist _, ?_⟩
+    rw [List.append_nil]
+    have check := eof_of_run hb hs run reg status eof
+    obtain ⟨st, active, len⟩ := (EndCheck.finished check).resolve_left busy
+    refine pack.finish len ?_
+    have query := EndCheck.digest check
+    simpa only [st, active, true_and, block] using query
+  have lt := Nat.lt_of_le_of_ne bound (fun h => eof (BitVec.eq_of_toNat_eq h))
+  have space : (x.carry.getD 12 0#64).toNat + 1 < 2^64 := by
+    rw [pack.cursor]
+    have := x.arg1.isLt
+    omega
+  jsonInputs
+  jsonLit zero vz 0
+  jsonLit one v1' 1
+  jsonLit two v2 2
+  jsonLit three v3 3
+  jsonLit four v4 4
+  jsonLit five v5 5
+  jsonLit six v6 6
+  jsonLit seven v7 7
+  mstep eq he
+  mstep ne hn
+  refine (checkEof_bwp hs (by omega) (by dsimp; omega) (by dsimp; omega)
+    (by dsimp; omega) (by dsimp; omega) (by dsimp; omega) (by dsimp; omega)
+    (by dsimp; omega) (by dsimp; omega) (by omega) (by omega) (by omega)
+    (by omega) (by omega) (by constructor <;> dsimp [dwAt] <;> omega)
+    (by dsimp; omega) vz v1' v2 v4 v5).step ?_
+  intro ⟨sk, st4, st5, found⟩ n₀ _ _ ⟨_, _, b4, b5, bf, _, s4, s5, _, _⟩
+  dsimp only at b4 b5 bf s4 s5 ⊢
+  have wires : 25 ≤ n₀ := by omega
+  have inputs (i : Nat) (small : i < 25) : i < n₀ := Nat.lt_of_lt_of_le small wires
+  have startD : (dwAt 19).Lt n₀ := by constructor <;> dsimp [dwAt] <;> omega
+  have live : (V ne.id).getLsbD 0 = true := by
+    change V eq.id = maskOf (decide (V 0 = V 1)) at he
+    simp [hn, he, v0, v1, eof]
+  refine bwp_withGuard_bind (by jsonIdx) fun _ _ _ _ _ => ?_
+  refine (readStreamByte_bwp (by dsimp; omega) (by dsimp; omega)).weaken ?_
+  intro b _ _ _ ⟨_, _, byte⟩
+  replace byte := byte (by rw [live]; rfl)
+  change (V b.id).toNat = streamByte mem (V (2+0)) (V 0).toNat at byte
+  rw [vc 0 (by decide), v0] at byte
+  mstep inc incV
+  refine (byteClass_bwp (by jsonIdx) (by jsonIdx) (by jsonIdx) v1' v5).step ?_
+  intro f _ _ _ ⟨_, cf⟩
+  obtain ⟨_, _⟩ := cf.isWS
+  obtain ⟨_, _⟩ := cf.isRBrace
+  obtain ⟨_, _⟩ := cf.isRBrack
+  obtain ⟨_, _⟩ := cf.isQuote
+  obtain ⟨_, _⟩ := cf.isComma
+  obtain ⟨_, _⟩ := cf.isDelim
+  mstep m0 h0
+  mstep m1 h1
+  mstep m2 h2
+  mstep m3 h3
+  mstep m6 h6
+  mstep m7 h7
+  iterate 13 capSkip
+  try dsimp only
+  iterate 5 capSkip
+  refine marker_bwp.step ?_
+  intro skip _ _ _ _
+  refine (SemBWP.of_semWP (wp_notW (by jsonIdx))).step ?_
+  intro notSkip _ _ _ ⟨_, _, _, hns⟩
+  capAnd active ha
+  capAnd a0 ha0
+  iterate 5 capSkip
+  refine marker_bwp.step ?_
+  intro start _ _ _ _
+  capOr capNow capV
+  iterate 13 capSkip
+  capAnd a1 ha1
+  capAnd a7 ha7
+  capOr a17 ha17
+  capAnd close1 hc1
+  capAnd keyQuote hk
+  iterate 7 capSkip
+  capAnd a2 ha2
+  capAnd close2 hc2
+  refine (SemBWP.of_semWP (wp_notW (by jsonIdx))).step ?_
+  intro notBracket _ _ _ ⟨_, _, _, nbr⟩
+  capAnd elem helem
+  iterate 8 capSkip
+  capAnd a3 ha3
+  iterate 50 capSkip
+  try dsimp only
+  capAnd a4 ha4
+  capAnd ending hend
+  refine (SemBWP.of_semWP (wp_notW (by jsonIdx))).step ?_
+  intro more _ _ _ ⟨_, _, _, hmore⟩
+  capAnd cont hcont
+  iterate 2 capSkip
+  capAnd a5 ha5
+  capSkip
+  capAnd comma hcomma
+  capAnd brace hbrace
+  capAnd brack hbrack
+  iterate 9 capSkip
+  capAnd a6 ha6
+  capSkip
+  try dsimp only
+  capAnd emit0 he0
+  capOr close12 hc12
+  capOr emit34 he34
+  capOr close5 hc5
+  capOr emit5 he5
+  capOr other1 ho1
+  capOr other2 ho2
+  capOr other3 ho3
+  capOr other4 ho4
+  capAnd emitOther heo
+  capAnd emitWS hew
+  capOr emitNonWS hen
+  capOr emit hem
+  have stall : ((V elem.id).getLsbD 0 || (V ending.id).getLsbD 0) = true →
+      (V emit.id).getLsbD 0 = false := by
+    simp only [hem, hen, hew, heo, ho4, ho3, ho2, ho1, he5, hc5, he34, hc12, he0, hk,
+      helem, hend, hbrace, hbrack, hcomma, hcont, hc1, hc2, ha17, ha0, ha1, ha2, ha3,
+      ha4, ha5, ha6, ha7, ha, hns, nbr, hmore, h0, h1, h2, h3, s4, s5, h6, h7,
+      vz, v1', v2, v3, v6, v7, BitVec.getLsbD_or, BitVec.getLsbD_and, bitNot,
+      maskOf_getLsbD_zero, live, Bool.true_and]
+    exact no_repeat _ _ _ _ _ _ _ _ _
+  have accEq : (dwAt 19).v V = dgAt x.carry 17 :=
+    Dg.ext (vc 17 (by decide)) (vc 18 (by decide)) (vc 19 (by decide)) (vc 20 (by decide))
+  rw [← vc 12 (by decide)] at space
+  rw [← vc 12 (by decide), ← vc 13 (by decide), ← vc 14 (by decide), ← vc 15 (by decide),
+    ← vc 16 (by decide), ← accEq] at pack
+  have range : (V b.id).toNat < 256 := by rw [byte]; exact streamByte_lt ..
+  refine emit_bwp hs (by jsonIdx) (by jsonIdx)
+    (Nat.lt_of_lt_of_le (inputs 14 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 15 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 16 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 17 (by decide)) (by jsonIdx))
+    (by jsonIdx) (by jsonIdx) (by jsonIdx) (startD.mono (by jsonIdx))
+    vz v1' v7 range (fun _ => space) pack _ ?_
+  intro acc word pos count n₁ _ _ ba _ _ _ packedAfter
+  iterate 11 capSkip
+  refine marker_or_bwp.step ?_
+  intro interim _ _ _ _
+  refine marker_or_bwp.step ?_
+  intro finish _ _ _ _
+  refine finish_bwp hs (by jsonIdx) (by jsonIdx) (by jsonIdx) (by jsonIdx)
+    (Nat.lt_of_lt_of_le (inputs 17 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 18 (by decide)) (by jsonIdx))
+    (by jsonIdx) (by jsonIdx) (ba.mono (by jsonIdx)) vz packedAfter _ ?_
+  intro out w c n₂ _ _ bo _ _ outV
+  refine (SemBWP.of_semWP (wp_muxW (by jsonIdx) (by jsonIdx)
+    (Nat.lt_of_lt_of_le (inputs 12 (by decide)) (by jsonIdx)))).step ?_
+  intro interimFound _ _ _ ⟨_, _, _, interimV⟩
+  capMux found' foundV
+  capSkip
+  try dsimp only
+  capOr wait waitV
+  refine (SemBWP.of_semWP (wp_muxW (by jsonIdx)
+    (Nat.lt_of_lt_of_le (inputs 0 (by decide)) (by jsonIdx)) (by jsonIdx))).step ?_
+  intro nextPos _ _ _ ⟨_, _, _, nextV⟩
+  repeat jsonBeforeSelf
+  jsonLit selfW selfV ridJsonExtract
+  refine bwp_withGuard_bind (by jsonIdx) fun _ n' es' _ _ => ?_
+  refine (adjacent_position (by rw [live]; rfl)).weaken ?_
+  intro _ _ _ _ ⟨child, ih, cr, cs, ca, cb, cc, look⟩
+  refine SemBWP.pure fun _ _ _ => ?_
+  rw [look selfW.id (by jsonIdx), selfV] at cr
+  have le : n₂ ≤ n' := by omega
+  have input (i : Nat) (small : i < 25) := look i
+    (Nat.lt_of_lt_of_le (inputs i small) (by jsonIdx))
+  have eqD : out.v es'.v = out.v V := by
+    have bnd := bo.mono le
+    simp only [DW.v, look _ bnd.a, look _ bnd.b, look _ bnd.c, look _ bnd.d]
+  refine join_receipt (start := (V start.id).getLsbD 0)
+    (finish := (V finish.id).getLsbD 0) (ih cr cs) lt busy small stall ?_ ?_ ?_ ?_ ?_ ?_ ?_
+  · rw [ca, look nextPos.id (by jsonIdx), nextV, waitV, BitVec.getLsbD_or, incV, v1']
+    change (if _ then V 0 else V 0 + 1#64) = _
+    rw [v0]
+  · rw [cb, input 1 (by decide), v1]
+  · rw [cc]
+    exact (input 2 (by decide)).trans (vc 0 (by decide))
+  · rw [cc]
+    change es'.v found'.id = _
+    rw [look found'.id (by jsonIdx), foundV, interimV, v2, v1', vc 10 (by decide)]
+  · rw [cc]
+    exact (input 17 (by decide)).trans (vc 15 (by decide))
+  · rw [cc]
+    exact (input 18 (by decide)).trans (vc 16 (by decide))
+  · rw [cc]
+    change (if (V finish.id).getLsbD 0 then Captured H Q (es'.v 18) (es'.v 17)
+        (out.v es'.v) _
+      else Packing H Q (es'.v 18) (es'.v 17) (es'.v pos.id) (es'.v w.id) (es'.v c.id)
+        (out.v es'.v) _)
+    rw [input 18 (by decide), input 17 (by decide), eqD, look pos.id (by jsonIdx),
+      look w.id (by jsonIdx), look c.id (by jsonIdx)]
+    rw [byte] at outV
+    exact outV
+
+/-- The actual accepted reader returns the digest of a sequence of
+body bytes in order. All words belong to this one sequence and the
+length is the full byte count, even if the word budget is zero. -/
+theorem captured_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    {r : SRec} (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64)
+    {base path segments count room len : Word} {acc : Dg}
+    (args : r.carry = initialCarry base path segments count room len acc)
+    (bound : r.arg0.toNat ≤ r.arg1.toNat)
+    (hc : count = if room = 0#64 then 0#64 else 1#64)
+    (ha : if room = 0#64 then acc = Dg.zero else
+      acc = H Dg.zero ⟨len, 0#64, 0#64, 0#64⟩ ∧ Q Dg.zero ⟨len, 0#64, 0#64, 0#64⟩) :
+    ∃ raw : Bytes, raw.Sublist (streamBytes mem base r.arg0.toNat (r.arg1.toNat - r.arg0.toNat)) ∧
+      Captured H Q len room (recAt mem (BitVec.ofNat 64 cell)) raw := by
+  have h := (receipt_of_run hb hs hd hr ok).2
+  rw [args] at h
+  exact h [] (by change (0#64 : Word) ≠ 2#64; decide) (Packing.start hc ha) (Nat.zero_le _) bound
+
+#assert_std_axioms captured_of_run
+#print axioms captured_of_run
+
+end PanZk.Zkvm.SolanaSquared.PublicHttps.Json
