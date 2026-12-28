@@ -78,6 +78,7 @@ function harness(t, opts = {}) {
       const { method } = JSON.parse(init.body);
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: method.startsWith("getMinimum") ? 890880 : { context: {}, value: 0 } }));
     }
+    if (pathname === "/status") return say({ settled_by: "proof", batches: net.batches.length });
     if (pathname === "/state") {
       return say({ batches: String(net.batches.length), slot: String(net.nextSlot), commitment: "s", light: "00", of: null, pool: null, window: [], ...net.state });
     }
@@ -286,11 +287,11 @@ test("a keeperless flow swap is refused before approval on a vault that requires
   assert.equal(net.approves, 0, "must refuse before asking the wallet to approve");
   assert.equal(net.sent.length, 0, "must submit nothing to the node");
 
-  // Positive control 1: setting useKeeper = true on a keeper-required vault reaches wallet approval (needsKeeper path skips flowReceipt).
+  // Positive control 1: one approval, then acknowledgement of just its local receipt.
   const withKeeper = harness(t, {
     network: flowNet,
     state: { of: { ...ofBase, exit: { legs: true } }, pool },
-    approveOverride: async () => ({
+    approveOverride: async req => req.flowReceipt ? {} : ({
       spend: h(160, "ab"),
       nullifier: h(32, "cd"),
       until: "99",
@@ -299,8 +300,13 @@ test("a keeperless flow swap is refused before approval on a vault that requires
   });
   const e1 = await withKeeper.ledger.swap(false, 1000n, 1n, undefined, true);
   assert.equal(e1.status, "done");
-  assert.equal(withKeeper.net.approves, 1);
-  assert.ok(withKeeper.net.approveReqs.some(r => r.submitFlowOrder && r.submitFlowOrder.useKeeper === true));
+  assert.equal(withKeeper.net.approves, 2);
+  const [submission, cleanup] = withKeeper.net.approveReqs;
+  assert.equal(submission.submitFlowOrder.useKeeper, true);
+  assert.equal(submission.submitFlowOrder.collectForMe, undefined);
+  assert.equal(submission.submitFlowOrder.receiptId, e1.id);
+  assert.deepEqual(cleanup, { flowReceipt: { id: e1.id, recorded: true, intent: e1.offer.intent } });
+  assert.equal(e1.draft, undefined);
 
   // Positive control 2: a vault with exit.legs === false permits a keeperless swap.
   const noLegs = harness(t, {

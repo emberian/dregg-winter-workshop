@@ -6,6 +6,7 @@ import { verifyDisclosure } from "../src/disclosure.ts";
 import { backupOf, openText, sealText, sealedIn, storeKey } from "../src/vault.ts";
 import { answered, moduleOf } from "../src/prover.ts";
 import { Wallet } from "../src/wallet.ts";
+import { Ledger } from "../src/ledger.ts";
 import { framed, hex } from "../src/wire.ts";
 
 const ISSUER = "ab".repeat(1312), VENUE = "5a".repeat(32), KEY = "07".repeat(32);
@@ -172,6 +173,195 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert.equal(paths[2], "/swap/keeper");
   assert.equal(JSON.parse(submissions[2]).keeperCap, "private-opening");
   assert(!JSON.stringify(keeperResult).includes("private-opening"));
+});
+
+// The signer and the page have distinct keys and lifetimes. Exercise both
+// journals with a played proof containing a real-sized escrow commitment.
+async function keeperOrder(t) {
+  const previous = globalThis.fetch;
+  const { wallet, kept, seen } = played();
+  const original = { ...network, flow: { epochKey: "464c4f574b45593100", keeper: network.sequencer, base: "1", step: "1", size: "1" } };
+  kept.set("network", original);
+  const pass = "keeper restart fixture";
+  await wallet.create(await backupOf(new Uint8Array(32)), pass);
+  const intent = "ca".repeat(32), nullifier = "db".repeat(32), secondNullifier = "bc".repeat(32);
+  const state = { slot: "1", batches: "1", light: "aa", commitment: "checked", window: [],
+    of: { account: VENUE, asset: "7", proofMode: "l1_proof", exit: { legs: true }, leaves: [], spent: [], records: [] } };
+  const core = wallet.core, call = core.call;
+  core.call = r => {
+    if (r.verifyLight) return { seq: "0", postState: "checked", signers: 3, soundnessBits: 80 };
+    if (r.accountAt) return VENUE;
+    if (r.places) return { vault: "1".repeat(32) };
+    const answer = call(r);
+    return r.authorize ? { ...answer, nullifier, secondNullifier, payout: { commitment: intent } } : answer;
+  };
+  const prove = async () => {
+    seen.jobs++;
+    return new Uint8Array([128, 0, 0, 0, ...Array(96).fill(0), ...Buffer.from(intent, "hex"), 1, 0, 0, 0, 7]);
+  };
+  wallet.prove = prove;
+  const page = new Map(), faults = {}, posts = [];
+  const lists = sealedIn({ get: async k => page.get(k), set: async (k, v) => {
+    if (faults.closed) throw new Error("page closed");
+    if (faults.skipDraft && page.has(k)) return; // The page changed sessions after writing the title.
+    page.set(k, v);
+  } }, storeKey(new Uint8Array(32).fill(19)));
+  const tab = signer => new Ledger({
+    core, account: signer.account, lists: () => lists, network: () => signer.network(), pins: () => signer.pins(),
+    oneTimeKey: async () => KEY, holdings: async () => [], approve: r => signer.approve(r),
+  }, {});
+  const reopen = async () => {
+    await wallet.lock();
+    const signer = new Wallet(core, wallet.store, wallet.ask, prove);
+    await signer.unlock(pass);
+    return { signer, ledger: tab(signer) };
+  };
+  t.after(() => { globalThis.fetch = previous; });
+  globalThis.fetch = async (url, init) => {
+    const { pathname, origin } = new URL(url);
+    if (pathname === "/relays") return Response.json({ ok: { relays: 0 } });
+    if (origin === network.rpc) return Response.json({ jsonrpc: "2.0", id: 1, result: { value: null } });
+    if (pathname === "/state") return Response.json({ ok: state });
+    if (pathname === "/status") return Response.json({ ok: { settled_by: "proof", batches: Number(state.batches) } });
+    if (pathname.startsWith("/light/account/")) return Response.json({ ok: null });
+    posts.push({ url, body: init.body });
+    if (faults.lost) throw new Error("lost HTTP reply");
+    faults.closed = faults.closeOnReply;
+    return Response.json({ ok: { waits: true, until: "99" } });
+  };
+  const swap = ledger => ledger.swap(false, 900001n, 120003n, "private-recipient", true);
+  return { ledger: tab(wallet), wallet, reopen, swap, kept, page, original, seen, posts, faults, state, intent, nullifier, secondNullifier };
+}
+
+test("required keeper disclosure needs approval and a durable draft before any payment", async t => {
+  const { ledger, swap, wallet, faults, kept, seen, posts } = await keeperOrder(t);
+  faults.skipDraft = true;
+  await assert.rejects(swap(ledger), /could not save the order/);
+  assert.equal(seen.asks.length, 0);
+  faults.skipDraft = false;
+  wallet.ask = async kind => { assert.equal(kind, "intent"); return undefined; };
+  await assert.rejects(swap(ledger), /declined/);
+  assert.equal(seen.jobs, 0);
+  assert.equal(posts.length, 0);
+  assert.equal([...kept.keys()].some(k => /^(pending-flow|flow-receipts)\//.test(k)), false);
+});
+
+test("required keeper accepts /swap before the page closes, then a new wallet tab recovers only that order", async t => {
+  const { ledger, reopen, swap, kept, page, original, seen, posts, faults, state, intent, nullifier, secondNullifier } = await keeperOrder(t);
+  faults.closeOnReply = true;
+  await assert.rejects(swap(ledger), /page closed/);
+  const [{ id, draft }] = await ledger.activity();
+  assert.equal(draft.useKeeper, true);
+  assert.equal(draft.delegated, undefined);
+  assert.equal(posts[0].url, network.sequencer + "/swap");
+  const packet = JSON.parse(posts[0].body);
+  assert.equal(packet.keeperCap, "private-opening");
+  for (const k of ["sell", "amount", "least", "to", "receiptId", "receiptPin", "retryIntent"]) assert(!(k in packet));
+  assert.equal(seen.asks.filter(([kind]) => kind === "intent").length, 1);
+  const review = seen.calls.find(r => r.review).review.request.submitFlowOrder;
+  assert.equal(review.useKeeper, true);
+  assert(!("receiptId" in review) && !("receiptPin" in review));
+  assert.doesNotMatch(JSON.stringify([...page, ...kept]), /private-opening|private-recipient|"900001"|"120003"/);
+  const { signer, ledger: fresh } = await reopen();
+  const receipt = () => signer.approve({ flowReceipt: { id } });
+  assert.deepEqual(await receipt(), { intent, nullifier, secondNullifier, until: "99" });
+  await assert.rejects(signer.approve({ flowReceipt: { id, recorded: true, intent: VENUE } }), /another order/);
+  await assert.rejects(fresh.overview(), /page closed/);
+  assert.equal((await receipt()).intent, intent, "a failed activity write cannot acknowledge the receipt");
+  faults.closed = false;
+  for (const change of [{ vault: KEY }, { anchor: "42".repeat(156) },
+    { flow: { ...original.flow, epochKey: "464c4f574b45593101" } },
+    { sequencer: "http://127.0.0.1:3", flow: { ...original.flow, keeper: "http://127.0.0.1:3" } }]) {
+    kept.set("network", { ...original, ...change });
+    assert.equal((await fresh.overview()).waiting.length, 0);
+    await assert.rejects(swap(fresh), /original network/);
+    assert((await fresh.activity())[0].draft);
+  }
+  kept.set("network", original);
+  state.window = [{ intent: VENUE, until: "99" }, { intent, until: "100" }];
+  state.pendingFlowSettles = [{ escrowCm: intent }];
+  const save = signer.store.set;
+  signer.store.set = async () => { throw new Error("signer unavailable during cleanup"); };
+  assert.equal(await fresh.collectOrders(), 0, "a required keeper cannot turn into owner collection");
+  assert.equal((await receipt()).intent, intent);
+  assert.equal((await fresh.activity())[0].offer.intent, intent);
+  signer.store.set = save;
+  const unknown = await fresh.overview();
+  assert.equal(unknown.waiting.length, 0);
+  assert.equal(unknown.activity[0].status, "unconfirmed");
+  assert.equal(unknown.activity[0].offer.secondNullifier, secondNullifier);
+  assert.equal(unknown.activity[0].offer.to, draft.to);
+  assert.equal(unknown.activity[0].draft, undefined);
+  assert.deepEqual(await receipt(), {});
+  await assert.rejects(swap(fresh), /no pending packet/);
+  assert.equal(posts.length, 1, "a lost activity write cannot authorize another packet");
+  state.commitment = "other";
+  state.window = [{ intent, until: "99" }];
+  assert.equal((await fresh.overview()).waiting.length, 0, "a different header cannot confirm an order");
+  state.commitment = "checked";
+  const listed = await fresh.overview();
+  assert.deepEqual(listed.waiting.map(w => w.id), [id]);
+  assert.equal(listed.activity[0].status, "done");
+  assert.equal((await swap(fresh)).id, id);
+  state.window = [];
+  state.of.spent.push(secondNullifier);
+  const spent = await fresh.overview();
+  assert.equal(spent.activity[0].status, "unconfirmed");
+  assert.match(spent.activity[0].detail, /payout is unconfirmed/);
+  assert.equal(spent.activity[0].offer.gone, undefined);
+  assert.equal(posts.length, 1);
+  assert.equal(seen.jobs, 1);
+});
+
+test("required keeper recognizes a lost reply by exact window without resending, even across tabs", async t => {
+  const { ledger, swap, reopen, kept, original, state, seen, posts, intent, faults } = await keeperOrder(t);
+  faults.lost = true;
+  const first = await swap(ledger);
+  const { signer, ledger: fresh } = await reopen();
+  const retry = { ...seen.calls.find(r => r.authorize).authorize.request.submitFlowOrder, retryIntent: intent };
+  state.window = [{ intent, until: "99" }];
+  for (const change of [{ flow: { ...original.flow, epochKey: "464c4f574b45593101" } },
+    { sequencer: "http://127.0.0.1:3", flow: { ...original.flow, keeper: "http://127.0.0.1:3" } },
+    { vault: KEY }]) {
+    kept.set("network", { ...original, ...change });
+    await assert.rejects(signer.approve({ submitFlowOrder: retry }), /changed|no pending packet/);
+  }
+  kept.set("network", original);
+  const found = await swap(fresh);
+  assert.equal(found.id, first.id);
+  assert.equal(found.status, "done");
+  assert.equal(found.offer.intent, intent);
+  assert.equal(seen.jobs, 1);
+  assert.equal(posts.length, 1);
+  assert.equal(await signer.lists().get([...kept.keys()].find(k => k.startsWith("pending-flow/"))), null);
+});
+
+test("lost required keeper reply keeps one encrypted packet, with no automatic replay or second signature", async t => {
+  const { ledger, swap, reopen, kept, state, seen, posts, intent, faults } = await keeperOrder(t);
+  faults.lost = true;
+  const first = await swap(ledger);
+  assert.equal(first.status, "unconfirmed");
+  assert.equal(first.offer.intent, intent);
+  const { signer, ledger: fresh } = await reopen();
+  const keys = [...kept.keys()].filter(k => k.startsWith("pending-flow/"));
+  assert.equal(keys.length, 1);
+  assert.equal((await signer.lists().get(keys[0])).body.keeperCap, "private-opening");
+  assert(!JSON.stringify(kept.get(keys[0])).includes("private-opening"));
+  assert.equal((await fresh.overview()).activity[0].status, "unconfirmed");
+  assert.equal(await fresh.collectOrders(), 0);
+  assert.equal(posts.length, 1);
+  faults.lost = false;
+  // The same explicit submission can use only the original packet.
+  const [retry] = await Promise.all([swap(fresh), assert.rejects(swap(fresh), /already in progress/)]);
+  assert.equal(retry.id, first.id);
+  assert.equal((await swap(fresh)).id, first.id);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[0], posts[1]);
+  assert.equal(await signer.lists().get(keys[0]), null);
+  assert.equal(seen.jobs, 1);
+  state.window = [{ intent, until: "99" }];
+  assert.deepEqual((await fresh.overview()).waiting.map(w => w.id), [first.id]);
+  assert.equal((await fresh.activity()).length, 1);
 });
 
 test("the worker copies answers before releasing shared memory, including errors", () => {

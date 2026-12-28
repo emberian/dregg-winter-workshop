@@ -14,7 +14,7 @@ import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
 import { decodeBucketsFromRows, syncShieldedBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
-import { type AdvertisedRelays, type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
+import { type AdvertisedRelays, type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, Unconfirmed, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
 import { base58, concat, encode, framed, hex, unhex } from "./wire.ts";
 
@@ -253,7 +253,15 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
-type SubmittedFlow = { keeper: string; delegated?: boolean; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
+type SubmittedFlow = { keeper: string; pin?: string; delegated?: boolean; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
+
+/** Bind local recovery to the wallet and market that can read this opening.
+ * Keep the (potentially large) epoch key out of activity. */
+export async function flowPin(n: Network, address: string): Promise<string> {
+  const f = n.flow;
+  const scope = [address, n.bridge, n.vault, n.chain, n.instance, n.anchor, f?.keeper, f?.epochKey, f?.base, f?.step, f?.size];
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(scope)))));
+}
 
 /** A metered exchange with a separately pinned committee. Independent
  * seats receive only the blinded request. Return concatenated seat shares. */
@@ -639,7 +647,7 @@ export class Wallet {
   // The page and the signing wallet have separate encrypted stores. Before
   // sending an order, leave just its identifiers here until the page has
   // durably recorded them beside the terms. This never submits a request.
-  async #flowReceipt(origin: string, id: unknown, change?: SubmittedFlow | null): Promise<Record<string, unknown>> {
+  async #flowReceipt(origin: string, id: unknown, change?: SubmittedFlow | null, intent?: unknown): Promise<Record<string, unknown>> {
     if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new Error("Invalid order receipt identifier.");
     const network = await this.network(), account = this.account;
     if (!network || !account) throw new Error("No open wallet and pinned network.");
@@ -647,9 +655,20 @@ export class Wallet {
     const store = this.lists(), key = "flow-receipts/" + hex(new Uint8Array(await crypto.subtle.digest("SHA-256", scope)));
     return navigator.locks.request(key, async () => {
       const entries = (await store.get(key) ?? {}) as Record<string, Record<string, unknown>>;
-      if (change === undefined) return entries[id] ?? {};
+      const saved = entries[id];
+      const pin = change?.pin ?? saved?.pin;
+      if (pin && pin !== await flowPin(network, account.address)) throw new Error("The pinned flow market changed.");
+      if (change === undefined) {
+        if (!saved) return {};
+        const { intent, nullifier, secondNullifier, until } = saved;
+        return { intent, nullifier, secondNullifier, until };
+      }
+      if (saved && pin && (saved.intent !== (change ? change.spend.slice(192, 256) : intent) || (change && saved.pin !== change.pin))) {
+        throw new Error("The receipt belongs to another order.");
+      }
+      if (!saved && change === null) return {};
       if (change === null) delete entries[id];
-      else entries[id] = { intent: change.spend.slice(192, 256), nullifier: change.nullifier, secondNullifier: change.secondNullifier, until: change.until };
+      else entries[id] = { intent: change.spend.slice(192, 256), nullifier: change.nullifier, secondNullifier: change.secondNullifier, until: change.until, pin: change.pin };
       await store.set(key, entries);
       return {};
     });
@@ -709,15 +728,28 @@ export class Wallet {
       request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
     }
     if (request.flowReceipt && Object.keys(request).length === 1) {
-      const { id, recorded } = request.flowReceipt as { id: unknown; recorded?: boolean };
-      return this.#flowReceipt(origin, id, recorded === true ? null : undefined);
+      const { id, recorded, intent } = request.flowReceipt as { id: unknown; recorded?: boolean; intent?: unknown };
+      return this.#flowReceipt(origin, id, recorded === true ? null : undefined, intent);
     }
     if (request.submitFlowOrder) {
       const flow = request.submitFlowOrder as Record<string, unknown>, network = await this.network(), account = this.account;
       if (!network?.flow || !account) throw new Error("No open wallet and pinned flow keeper.");
-      const receiptId = flow.receiptId;
-      delete flow.receiptId; // local bookkeeping, never part of the order or its proof
+      const { receiptId, receiptPin, retryIntent } = flow;
+      // Local bookkeeping, never part of the order or its proof.
+      delete flow.receiptId;
+      delete flow.receiptPin;
+      delete flow.retryIntent;
+      const pin = flow.useKeeper === true ? await flowPin(network, account.address) : undefined;
+      if (receiptPin !== undefined && receiptPin !== pin) throw new Error("The pinned flow market changed.");
       const remember = async (order: SubmittedFlow) => {
+        if (retryIntent !== undefined && retryIntent !== order.spend.slice(192, 256)) throw new Unconfirmed("A different order is pending.");
+        if (pin) {
+          const current = await this.network();
+          if (!current || !this.account || await flowPin(current, this.account.address) !== pin || (order.pin && order.pin !== pin)) {
+            throw new Unconfirmed("The wallet, network, keeper or epoch key changed.");
+          }
+          order.pin = pin;
+        }
         if (receiptId !== undefined) await this.#flowReceipt(origin, receiptId, order);
       };
       // A change of keeper or key must find the old spend before authorizing
@@ -733,6 +765,7 @@ export class Wallet {
         if (held) return this.#submitFlow(store, key, held, true, remember);
         const old = await address(network.flow), earlier = await store.get(old) as SubmittedFlow | null | undefined;
         if (earlier) return this.#submitFlow(store, old, earlier, true, remember);
+        if (retryIntent !== undefined) throw new Unconfirmed("The wallet has no pending packet for this order.");
         return this.#authorize(origin, request, chain, { store, key, remember });
       };
       return navigator.locks.request(key, submit);
@@ -779,31 +812,46 @@ export class Wallet {
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {
     const net = await this.network(), current = net?.flow;
     if (!net || !current) throw new Error("No pinned flow market.");
+    if (current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) {
+      throw new Error("The pinned flow keeper or epoch key changed. Check the original order after it expires.");
+    }
     await remember(order);
     const node = new Node(current.keeper === net.sequencer ? await privateNodeUrl(net) : current.keeper);
     const receipt = (settled: unknown) => ({
       spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled,
     });
     if (recovering) {
-      const state = await node.state();
+      const state = await node.state().catch(e => {
+        if (order.pin && e instanceof Unanswered) throw new Unconfirmed(e.message);
+        throw e;
+      });
       const escrowCm = order.spend.slice(192, 256);
+      if (order.pin) {
+        // The node's list can stop a retry. It cannot establish a payout.
+        if (!state.of || !state.light) return receipt({ unanswered: true });
+        const checked = this.core.call<{ seq: string; postState: string }>({ verifyLight: { anchor: net.anchor } }, unhex(state.light));
+        if (checked.postState !== state.commitment || BigInt(checked.seq) + 1n !== BigInt(state.batches) ||
+            state.pendingFlowSettles?.some(c => c.escrowCm === escrowCm) ||
+            [order.nullifier, order.secondNullifier].some(n => n && (state.of!.spent.includes(n) || state.openedNotes?.includes(n)))) {
+          return receipt({ unanswered: true });
+        }
+      }
       // A cleared order has already spent its inputs, but its owner can still collect both outputs.
-      if (state.pendingFlowSettles?.some(c => c.escrowCm === escrowCm)) {
+      if (!order.pin && state.pendingFlowSettles?.some(c => c.escrowCm === escrowCm)) {
         await store.set(key, null);
         return receipt({ pendingSelfSettle: true, escrowCm });
       }
       const waiting = state.window.find(w => w.intent === escrowCm);
       if (waiting) {
+        if (order.pin && waiting.until !== order.until) return receipt({ unanswered: true });
         await store.set(key, null);
         return receipt(waiting.shut ? { shut: true } : { waits: true });
       }
       if (state.of?.spent.includes(order.nullifier) || BigInt(state.slot) > BigInt(order.until)) {
+        if (order.pin) return receipt({ unanswered: true });
         await store.set(key, null);
         return receipt({ closed: true });
       }
-    }
-    if (current.keeper !== order.keeper || current.epochKey !== order.body.epochKey) {
-      throw new Error("The pinned flow keeper or epoch key changed. Check the original order after it expires.");
     }
     if (!recovering) await store.set(key, order);
     try {
@@ -1016,7 +1064,10 @@ export class Wallet {
         if (!journal) throw new Error("No flow submission journal.");
         const swap = request.submitFlowOrder as { useKeeper?: boolean; collectForMe?: boolean };
         const delegated = swap.collectForMe === true;
-        if (delegated && typeof signed.keeperCap !== "string") throw new Error("This wallet cannot delegate collection.");
+        if ((delegated || swap.useKeeper === true) && typeof signed.keeperCap !== "string") throw new Error("This wallet cannot delegate collection.");
+        if (swap.useKeeper === true && spend.slice(192, 256) !== (signed.payout as { commitment?: string } | undefined)?.commitment) {
+          throw new Error("The flow proof is for another escrow.");
+        }
         const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
           until: signed.until, spend, flowAdmit, epochKey: flow.epochKey,
           ...(typeof signed.crowd === "string" ? { crowd: signed.crowd } : {}),
