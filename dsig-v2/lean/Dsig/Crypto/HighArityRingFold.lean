@@ -85,6 +85,27 @@ def Valid (p : CyclotomicRingParams) (A : Key) (r b : Int)
     (x : RelaxedRingInstance) (w : Vec) : Prop :=
   x.r_pt = r ∧ Opens p A x w ∧ sq (p.cols * p.d) w ≤ b * b ∧ residual x % (p.q : Int) = 0
 
+/-- Compute the public input and relaxed error to supply to `RingKey::instance`
+from the same witness as the commitment and the three row evaluations. -/
+def honestRow (p : CyclotomicRingParams) (A : Key) (r u : Int) (w : Vec) :
+    RelaxedRingInstance :=
+  let v := fun k => ip (p.cols * p.d) (A.forms r k) w % (p.q : Int)
+  ⟨ajtaiCommit p A w, u, v 3, r, v, (v 0 * v 1 - u * v 2) % (p.q : Int)⟩
+
+theorem honest_row_valid (p : CyclotomicRingParams) (A : Key) (r u : Int) (w : Vec)
+    (hw : sq (p.cols * p.d) w ≤ p.B * p.B) :
+    Valid p A r p.B (honestRow p A r u w) w := by
+  refine ⟨rfl, ⟨?_, ?_⟩, hw, ?_⟩
+  · intro k _
+    exact (Int.emod_emod _ _).symm
+  · intro k _
+    by_cases hk : k = 3 <;> simp [evalClaim, honestRow, hk]
+  · exact Int.emod_eq_emod_iff_emod_sub_eq_zero.mp (Int.emod_emod _ _).symm
+
+def honestBatch (p : CyclotomicRingParams) (A : Key) (r : Int) (m : Nat)
+    (u : Vec) (w : Nat → Vec) : Batch :=
+  Array.ofFn fun i : Fin m => honestRow p A r (u i) (w i)
+
 def mix (m : Nat) (α f : Vec) : Int := sumR m (fun i => α i * f i)
 
 def combine (m : Nat) (α : Vec) (w : Nat → Vec) : Vec :=
@@ -379,6 +400,29 @@ theorem high_arity_fold_completeness {p : CyclotomicRingParams} {xs : Batch}
   · exact opens_mix p A xs r α w fun i hi => ⟨(h i hi).1, (h i hi).2.1⟩
   · simp [residual, foldHighArity]
 
+/-- For the honest private combination, the verifier accepts exactly the
+computed public rounds. Only the witnesses and external coins need bounds. -/
+theorem honest_batch_accept_iff {p : CyclotomicRingParams} {m : Nat} (hp : Allowed p m)
+    (A : Key) (r : Int) (u : Vec) (w : Nat → Vec)
+    (hw : ∀ i, i < m → sq (p.cols * p.d) (w i) ≤ p.B * p.B)
+    (α : Vec) (hc : Small p m α) (ts : List Int) (ht : ts.length = Nat.log2 (m - 1) + 1)
+    {ms : List (Fin 4 → Int)} :
+    let xs := honestBatch p A r m u w
+    Accept p A xs r α ts ms (combine m α w) ↔ ms = rounds p.q ts (points xs α m) := by
+  intro xs
+  have sz : xs.size = m := Array.size_ofFn
+  constructor
+  · intro h
+    simpa only [sz] using ((replay_exact ..).mp h.2.2.1).1
+  rintro rfl
+  have valid : ∀ i, i < xs.size → Valid p A r p.B (row xs i) (w i) := by
+    intro i hi
+    rw [row, Array.getElem?_eq_getElem hi, Option.getD_some]
+    simp only [xs, honestBatch, Array.getElem_ofFn]
+    exact honest_row_valid p A r (u i) (w i) (hw i (sz ▸ hi))
+  simpa only [sz] using (high_arity_fold_completeness (xs := xs) (p := p)
+    (sz.symm ▸ hp) A r w α (sz.symm ▸ hc) ts (sz.symm ▸ ht) valid).1
+
 /-- Coordinate forks have integral inverse differences. No matrix inversion
 over the quotient ring or division by a challenge is required. -/
 def bump (α : Vec) (j : Nat) : Vec := fun i => if i = j then α i + 1 else α i
@@ -589,6 +633,54 @@ theorem cubic_kat :
     (message Q1 xs 0, message Q1 xs 1, message Q1 xs 2, message Q1 xs 3,
       total (step 4 xs) % (Q1 : Int)) = (0,0,216,918,2376) := by decide +kernel
 
+/-- At the host minimum arity, use 64 distinct nonzero witnesses and
+coefficients. The six rounds and the computed opening work for any key. -/
+theorem pool5_honest_64 (A : Key) (r : Int) :
+    let w := fun (i _ : Nat) => 64 - (i : Int)
+    let α := fun i : Nat => (i : Int) + 1
+    let ts : List Int := [2, 3, 4, 5, 6, 7]
+    let xs := honestBatch pool5Params A r 64 (fun _ => 1) w
+    let z := combine 64 α w
+    xs.size = 64 ∧ Accept pool5Params A xs r α ts (rounds Q1 ts (points xs α 64)) z ∧
+      ∀ j, z j = 45760 := by
+  refine ⟨Array.size_ofFn, (honest_batch_accept_iff (pool5_allowed 64 (by decide) (by decide))
+    A r _ _ ?_ _ ?_ _ (by decide)).mpr rfl, ?_⟩
+  · intro i hi
+    rw [sq, sum_const]
+    have h : 64 - (i : Int) ≤ 64 := by omega
+    exact Int.le_trans (Int.mul_le_mul_of_nonneg_left
+      (Int.mul_le_mul h h (by omega) (by decide)) (Int.natCast_nonneg _)) (by decide)
+  · intro i hi
+    change ((i : Int) + 1) * (i + 1) ≤ 127 * 127
+    exact Int.mul_le_mul (by omega) (by omega) (by omega) (by decide)
+  · intro j
+    change sumR 64 (fun i => ((i : Int) + 1) * (64 - i)) = 45760
+    decide +kernel
+
+/-- Construct both points of `cubic_kat` from short openings. The third
+form scales coefficient two by five. The fourth reads the public input. -/
+theorem honest_fold_kat :
+    let A : Key := { katKey with forms := fun _ k j =>
+      if j = k then (if k = 2 then 5 else 1) else 0 }
+    let w : Nat → Vec := fun i j =>
+      if i = 0 then [3, 5, 3, 1][j]?.getD 0 else [11, 13, 14, 2][j]?.getD 0
+    let α : Vec := fun i => if i = 0 then 2 else 7
+    let xs := honestBatch katParams A 11 2 (fun i => i + 1) w
+    let ps := points xs α 2
+    let y := foldHighArity xs 11 α
+    Accept katParams A xs 11 α [4] (rounds Q1 [4] ps) (combine 2 α w) ∧
+      (message Q1 ps 0, message Q1 ps 1, message Q1 ps 2, message Q1 ps 3,
+        total (step 4 ps) % (Q1 : Int)) = (0,0,216,918,2376) ∧
+      (y.x_pub, y.error, y.cm 0 % (Q1 : Int)) = (16, 63, 2305843009213554552) := by
+  have hp : Allowed katParams 2 :=
+    ⟨Or.inl rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  refine ⟨(honest_batch_accept_iff hp _ _ _ _ ?_ _ ?_ _ (by decide)).mpr rfl, ?_⟩
+  · intro i _
+    by_cases h : i = 0 <;> simp only [h, ↓reduceIte] <;> decide +kernel
+  · intro i _
+    by_cases h : i = 0 <;> simp only [h, ↓reduceIte] <;> decide
+  · decide +kernel
+
 /- Removing the integer norm test makes a full-modulus lift
 indistinguishable from zero to the commitment congruence. -/
 set_option maxRecDepth 4096 in
@@ -618,6 +710,7 @@ set_option maxRecDepth 4096 in
     ¬ projection 1 y z ≤ pool5Params.B * pool5Params.B := by decide +kernel
 
 #assert_std_axioms high_arity_fold_completeness high_arity_fold_knowledge_soundness_or_msis
+  honest_row_valid honest_batch_accept_iff pool5_honest_64 honest_fold_kat
   honest_coordinate_forks individual_radii_do_not_shorten
   pool5_allowed no_recursive_hashes unprojected_difference
   cubic_eval round_degree_three replay_exact honest_projection norm_mix commitment_kat cubic_kat
