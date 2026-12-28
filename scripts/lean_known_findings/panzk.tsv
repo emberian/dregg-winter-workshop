@@ -208,6 +208,7 @@ premise never established	PanZk.Zkvm.CycleLanes.Lanes.Sat	run: the lane region's
 premise never established	PanZk.Zkvm.CycleSegment.StepRel	run: the registered Step relation: segStep satisfied around the lane
 premise never established	PanZk.Zkvm.CycleSound.Decision	run: kind and size the receiver reads, with the outer proof's shell holding
 premise never established	PanZk.Zkvm.CycleStep.carries	run: the statement words carry the registration's key digests (Cycle::public)
+premise never established	PanZk.Zkvm.CycleSqueezeCheck.SqCoeffs	run: the unified argument's squeeze identity (SqueezeCheckSpec, sqWeight) holds monomial by monomial on the trace
 premise never established	PanZk.Zkvm.CycleTape.Holds	run: the tape pieces, the Keccak calls and the transcript identity hold on the key's Keccak segment (CycleTranscriptCheck.holds gives it from Coeffs and the pieces)
 premise never established	PanZk.Zkvm.CycleTranscriptCheck.Coeffs	run: the unified argument's transcript identity (TranscriptCheckSpec, trWeight against trTarget) holds monomial by monomial on the trace
 premise never established	PanZk.Zkvm.CycleUnified.Registered	meant: the registration's key list is its keys' static maps at their taps

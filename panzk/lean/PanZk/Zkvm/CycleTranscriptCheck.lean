@@ -19,7 +19,10 @@ monomial:
 gives (as `Piece.Linked` is for links), not proved here. `wf` is what Rust's `compile_recorded` checks before it writes the
 spec, as a function a key can be evaluated on: each call is covered by one padding run, with at most 16 words, and every
 source sits in the first `k` words of its call's block. `absorbs`: with both, the key's tape satisfies `Tape.Absorbs` at
-the spec's call lengths and with the stream words as messages, and `CycleTape.Holds` follows from the pieces (`holds`). -/
+the spec's call lengths and with the stream words as messages, and `CycleTape.Holds` follows from the pieces (`holds`).
+`wf` also says that no two sources share a stream offset (the builder's "overlapping prefix absorb spans"), so the stream
+word at a source's offset is that source's word alone: a witness span's table word (`streamAt_span`), a constant run's
+constant (`streamAt_const`). -/
 namespace PanZk.Zkvm.CycleTranscriptCheck
 
 open PanZk.Zkvm.KeyWeight (Layout Transcript WitnessSpan ConstTable ConstEntry PadRun domainDuplex padTop)
@@ -100,12 +103,13 @@ def sourceOffsets (t : Transcript) : List Nat :=
     t.constRuns.flatMap fun (b, ws) => (List.range ws.length).map fun j => b + j
 
 /-- **A well-formed spec**, as `compile_recorded` builds one: every call has one block length, of at most 16 words, every
-padding run element of a call has at most 16, and every source of an offset of a call lies in the first `k` words of its
-block. -/
+padding run element of a call has at most 16, every source of an offset of a call lies in the first `k` words of its
+block, and no two sources share an offset. -/
 def wf (t : Transcript) : Bool :=
   ((List.range t.tCalls).all fun p => hits t p == [kOf t p] && kOf t p ≤ 16) &&
     ((t.padRuns.flatMap runCalls).all fun (c, k) => !(c < t.tCalls) || k ≤ 16) &&
-    (sourceOffsets t).all fun o => !(o < 16 * t.tCalls) || decide (o % 16 < kOf t (o / 16))
+    ((sourceOffsets t).all fun o => !(o < 16 * t.tCalls) || decide (o % 16 < kOf t (o / 16))) &&
+    decide (sourceOffsets t).Nodup
 
 /-! ## The tape -/
 
@@ -165,19 +169,23 @@ include hw
 
 theorem wf_hits {p : Nat} (hp : p < t.tCalls) : hits t p = [kOf t p] ∧ kOf t p ≤ 16 := by
   simp only [wf, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq, decide_eq_true_eq] at hw
-  exact hw.1.1 p hp
+  exact hw.1.1.1 p hp
 
 theorem wf_small {c k : Nat} (hm : (c, k) ∈ t.padRuns.flatMap runCalls) (hc : c < t.tCalls) : k ≤ 16 := by
   simp only [wf, Bool.and_eq_true, List.all_eq_true] at hw
-  have := hw.1.2 (c, k) hm
+  have := hw.1.1.2 (c, k) hm
   simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq] at this
   omega
 
 theorem wf_sources {o : Nat} (hm : o ∈ sourceOffsets t) (ho : o < 16 * t.tCalls) : o % 16 < kOf t (o / 16) := by
   simp only [wf, Bool.and_eq_true, List.all_eq_true] at hw
-  have := hw.2 o hm
+  have := hw.1.2 o hm
   simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq] at this
   omega
+
+theorem wf_nodup : (sourceOffsets t).Nodup := by
+  simp only [wf, Bool.and_eq_true, decide_eq_true_eq] at hw
+  exact hw.2
 
 omit hw in
 /-- The padding entries that match one call, against the call's own block length. -/
@@ -287,6 +295,184 @@ theorem holds {seg : Nat → Dsig.Sheetpan.Seg} {perm : List UInt64 → List UIn
   absorbs := by rw [hseg]; exact absorbs L t tbl hc hw
   short := short t hw
 
+/-! ## A source's word
+
+The sources as one list of words, each with its stream offset. Where the offsets are all different, the word a list
+puts at an offset of one of its entries is that entry's word. -/
+
+/-- The word an offset-tagged word puts at offset `o`: itself when it sits there. -/
+def pick (o : Nat) (p : Nat × UInt64) : Option UInt64 := if p.1 = o then some p.2 else none
+
+theorem xorAll_append (a b : List UInt64) : xorAll (a ++ b) = xorAll a ^^^ xorAll b := by
+  induction a with
+  | nil => exact UInt64.zero_xor.symm
+  | cons x a ih =>
+    show x ^^^ xorAll (a ++ b) = x ^^^ xorAll a ^^^ xorAll b
+    rw [ih, UInt64.xor_assoc]
+
+theorem flatMap_congr' {α β : Type} (l : List α) (f g : α → List β) (h : ∀ x ∈ l, f x = g x) :
+    l.flatMap f = l.flatMap g := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    simp only [List.flatMap_cons, h a (by simp), ih (fun x hx => h x (by simp [hx]))]
+
+/-- A list with no word at offset `o` puts nothing there. -/
+theorem pick_nil (l : List (Nat × UInt64)) (o : Nat) (h : o ∉ l.map Prod.fst) : l.filterMap (pick o) = [] := by
+  refine filterMap_nil _ _ fun p hp => ?_
+  obtain ⟨a, x⟩ := p
+  refine if_neg fun e => h (List.mem_map.2 ⟨(a, x), hp, e⟩)
+
+/-- A list whose offsets are all different puts one word at the offset of each of its entries. -/
+theorem pick_nodup (l : List (Nat × UInt64)) (hn : (l.map Prod.fst).Nodup) (o : Nat) (v : UInt64) (hm : (o, v) ∈ l) :
+    l.filterMap (pick o) = [v] := by
+  induction l with
+  | nil => cases hm
+  | cons p l ih =>
+    obtain ⟨a, w⟩ := p
+    rw [List.map_cons, List.nodup_cons] at hn
+    obtain ⟨hna, hn⟩ := hn
+    rcases List.mem_cons.1 hm with h | h
+    · obtain ⟨ha, hv⟩ := Prod.mk.inj h
+      subst ha hv
+      rw [List.filterMap_cons_some (show pick o (o, v) = some v from if_pos rfl), pick_nil l o hna]
+    · have hne : pick o (a, w) = none := by
+        refine if_neg fun e => hna ?_
+        rw [show (a, w).1 = o from e]
+        exact List.mem_map.2 ⟨(o, v), h, rfl⟩
+      rw [List.filterMap_cons_none hne]
+      exact ih hn h
+
+/-- **Where the offsets are all different, the xor of the words at an entry's offset is the entry's word.** -/
+theorem xorAll_pick (l : List (Nat × UInt64)) (hn : (l.map Prod.fst).Nodup) (o : Nat) (v : UInt64) (hm : (o, v) ∈ l) :
+    xorAll (l.filterMap (pick o)) = v := by
+  rw [pick_nodup l hn o v hm]
+  exact UInt64.xor_zero
+
+/-- The words of a witness span, each with its stream offset. -/
+def spanSources (L : Layout) (tbl : Nat → UInt64) (s : WitnessSpan) : List (Nat × UInt64) :=
+  (List.range s.count).flatMap fun i => (List.range s.words).map fun j =>
+    (s.offset + i * s.streamStride + j, tbl (spanWord L s i j))
+
+/-- The words of a constant table, each with its stream offset. -/
+def tableSources (L : Layout) (tbl : Nat → UInt64) (tab : ConstTable) : List (Nat × UInt64) :=
+  tab.entries.flatMap fun e => (List.range e.wordLen).flatMap fun j =>
+    e.occurrences.flatMap fun (start, stride, count) => (List.range count).map fun i =>
+      (start + i * stride + j, tbl (L.wordStart tab.seg + tab.base + e.wordOffset + j))
+
+/-- The words of the constant runs, each with its stream offset. -/
+def constSources (t : Transcript) : List (Nat × UInt64) :=
+  t.constRuns.flatMap fun (b, ws) => ws.zipIdx.map fun (x, j) => (b + j, x)
+
+/-- Every word the spec absorbs, with its stream offset, in `sourceOffsets`' order. -/
+def sources (L : Layout) (t : Transcript) (tbl : Nat → UInt64) : List (Nat × UInt64) :=
+  (t.spans.flatMap fun s => spanSources L tbl s) ++
+    (match t.table with | none => [] | some tab => tableSources L tbl tab) ++ constSources t
+
+theorem spanSources_at (L : Layout) (tbl : Nat → UInt64) (s : WitnessSpan) (o : Nat) :
+    (spanSources L tbl s).filterMap (pick o) = spanAt L tbl s o := by
+  simp only [spanSources, spanAt, List.filterMap_flatMap, List.filterMap_map, Function.comp_def, pick]
+
+theorem tableSources_at (L : Layout) (tbl : Nat → UInt64) (tab : ConstTable) (o : Nat) :
+    (tableSources L tbl tab).filterMap (pick o) = tableAt L tbl tab o := by
+  unfold tableSources tableAt
+  rw [List.filterMap_flatMap]
+  refine flatMap_congr' _ _ _ fun e _ => ?_
+  rw [List.filterMap_flatMap]
+  refine flatMap_congr' _ _ _ fun j _ => ?_
+  rw [List.filterMap_flatMap]
+  refine flatMap_congr' _ _ _ fun oc _ => ?_
+  obtain ⟨start, stride, count⟩ := oc
+  simp only [List.filterMap_map, Function.comp_def, pick]
+
+theorem constSources_at (t : Transcript) (o : Nat) : (constSources t).filterMap (pick o) = constAt t o := by
+  unfold constSources constAt
+  rw [List.filterMap_flatMap]
+  refine flatMap_congr' _ _ _ fun bw _ => ?_
+  obtain ⟨b, ws⟩ := bw
+  dsimp only
+  rw [List.filterMap_map]
+  refine filterMap_congr' _ _ _ fun xj _ => ?_
+  obtain ⟨x, j⟩ := xj
+  rfl
+
+theorem sources_at (L : Layout) (t : Transcript) (tbl : Nat → UInt64) (o : Nat) :
+    (sources L t tbl).filterMap (pick o) =
+      (t.spans.flatMap fun s => spanAt L tbl s o) ++
+        (match t.table with | none => [] | some tab => tableAt L tbl tab o) ++ constAt t o := by
+  unfold sources
+  simp only [List.filterMap_append, List.filterMap_flatMap, spanSources_at, constSources_at]
+  cases t.table with
+  | none => rfl
+  | some tab => simp only [tableSources_at]
+
+/-- The stream word at an offset is the xor of the sources' words there. -/
+theorem streamAt_sources (L : Layout) (t : Transcript) (tbl : Nat → UInt64) (o : Nat) :
+    streamAt L t tbl o = xorAll ((sources L t tbl).filterMap (pick o)) := by
+  unfold streamAt
+  rw [sources_at, xorAll_append, xorAll_append]
+
+theorem spanSources_fst (L : Layout) (tbl : Nat → UInt64) (s : WitnessSpan) :
+    (spanSources L tbl s).map Prod.fst =
+      (List.range s.count).flatMap fun i => (List.range s.words).map fun j => s.offset + i * s.streamStride + j := by
+  simp only [spanSources, List.map_flatMap, List.map_map, Function.comp_def]
+
+theorem tableSources_fst (L : Layout) (tbl : Nat → UInt64) (tab : ConstTable) :
+    (tableSources L tbl tab).map Prod.fst =
+      tab.entries.flatMap fun e => (List.range e.wordLen).flatMap fun j =>
+        e.occurrences.flatMap fun (start, stride, count) => (List.range count).map fun i => start + i * stride + j := by
+  unfold tableSources
+  rw [List.map_flatMap]
+  refine flatMap_congr' _ _ _ fun e _ => ?_
+  rw [List.map_flatMap]
+  refine flatMap_congr' _ _ _ fun j _ => ?_
+  rw [List.map_flatMap]
+  refine flatMap_congr' _ _ _ fun oc _ => ?_
+  obtain ⟨start, stride, count⟩ := oc
+  simp only [List.map_map, Function.comp_def]
+
+theorem constSources_fst (t : Transcript) :
+    (constSources t).map Prod.fst = t.constRuns.flatMap fun (b, ws) => (List.range ws.length).map fun j => b + j := by
+  unfold constSources
+  rw [List.map_flatMap]
+  refine flatMap_congr' _ _ _ fun bw _ => ?_
+  obtain ⟨b, ws⟩ := bw
+  dsimp only
+  have h : ws.zipIdx.map Prod.snd = List.range ws.length := by rw [List.zipIdx_map_snd, List.range_eq_range']
+  rw [← h, List.map_map, List.map_map]
+  refine List.map_congr_left fun xj _ => ?_
+  obtain ⟨x, j⟩ := xj
+  rfl
+
+/-- The sources' offsets are the offsets `wf` reads. -/
+theorem sources_fst (L : Layout) (t : Transcript) (tbl : Nat → UInt64) :
+    (sources L t tbl).map Prod.fst = sourceOffsets t := by
+  unfold sources sourceOffsets
+  simp only [List.map_append, List.map_flatMap, spanSources_fst, constSources_fst]
+  cases t.table with
+  | none => rfl
+  | some tab => simp only [tableSources_fst]
+
+/-- A witness span's word is what the stream holds at its offset. -/
+theorem streamAt_span (L : Layout) (t : Transcript) (tbl : Nat → UInt64) (hw : wf t = true)
+    (s : WitnessSpan) (hs : s ∈ t.spans) (i j : Nat) (hi : i < s.count) (hj : j < s.words) :
+    streamAt L t tbl (s.offset + i * s.streamStride + j) = tbl (spanWord L s i j) := by
+  rw [streamAt_sources]
+  refine xorAll_pick _ (by rw [sources_fst]; exact wf_nodup hw) _ _ ?_
+  refine List.mem_append_left _ (List.mem_append_left _ (List.mem_flatMap.2 ⟨s, hs, ?_⟩))
+  exact List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩⟩
+
+/-- A constant run's word is what the stream holds at its offset. -/
+theorem streamAt_const (L : Layout) (t : Transcript) (tbl : Nat → UInt64) (hw : wf t = true)
+    (b : Nat) (ws : List UInt64) (hb : (b, ws) ∈ t.constRuns) (j : Nat) (hj : j < ws.length) :
+    streamAt L t tbl (b + j) = ws.getD j 0 := by
+  rw [streamAt_sources]
+  refine xorAll_pick _ (by rw [sources_fst]; exact wf_nodup hw) _ _ ?_
+  refine List.mem_append_right _ (List.mem_flatMap.2 ⟨(b, ws), hb, ?_⟩)
+  refine List.mem_map.2 ⟨(ws.getD j 0, j), ?_, rfl⟩
+  rw [List.mk_mem_zipIdx_iff_getElem?, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj]
+  rfl
+
 /-! ## The premises have an instance
 
 One call that absorbs nothing: the spec is well formed and a table meets its identity, so `absorbs` and `holds` apply to
@@ -307,6 +493,6 @@ example : Coeffs emptyLayout emptySpec emptyTable := by
   unfold Coeffs
   decide
 
-#assert_std_axioms streamAt_zero padStream_at padEta_at absorbs short holds
+#assert_std_axioms streamAt_zero padStream_at padEta_at absorbs short holds streamAt_span streamAt_const
 
 end PanZk.Zkvm.CycleTranscriptCheck
