@@ -3504,6 +3504,8 @@ cmd_deploy() {
     step maker-stands wait_for_maker
     step visitor cmd_visitor
   fi
+  # The visitor took the bounty: the network goes public with the next one open.
+  step bounty-again cmd_bounty
   step acts cmd_acts
   note "staged and through its gates: $NET_DIR at http://$STAGE_BIND_ADDR. The public site is as it was. \`swap\` changes it, and \`teardown\` takes this away"
 }

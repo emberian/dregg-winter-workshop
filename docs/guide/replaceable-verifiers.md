@@ -128,6 +128,19 @@ The commands above are for a network whose committee checks each move. On a netw
 
 `book::tests::across_tests::a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof` exercises every move and L1 proof-vault settlement.
 
+### The bounty that every network begins with
+
+A network that settles by proof begins with one such treasury, funded (`seed-demo`, and so `localnet up --demo`; the step `bounty` of `scripts/stage-helius-devnet.sh deploy`). Its circuit is four passes of `w0 = 1,000,000 × 5; out = in + w0`: each payment is 0.02 SOL and checks 12 constraint rows. Its owner is the faucet's account in the ledger (`faucet --purse-key`): for every visitor that the faucet gives coins to, it draws one payment of the treasury, proved by the circuit in force, and takes it out to the key it pays visitors from. So a cheaper circuit is what pays for every visitor after it.
+
+The bounty is 9 times the reward per row saved: four rows folded to one save 9, and that is all the prizes can take. Run again once it is taken, the step opens the next treasury.
+
+How it is taken:
+
+* **On the page** (Apps, Optimization bounties, the treasury): the page offers one pass of `1,000,000 × 20`, shows in the browser that it pays the same 0.02 SOL in 3 rows, and sends it. The node builds the derivation of `Ratchets` for that fold, naming the visitor's account (`fold_ratchets`), proves the move, and the treasury pays the prize into the visitor's account (`/praod/prepare` with `next`). The page also offers half of the passes, which pays 0.01 SOL: the kernel's type check refuses its derivation, and the node says what each circuit pays.
+* **From a terminal**: `solana-squared praod-hunt --network net/network.toml --artifacts <dir> --key me.secret --once` finds the fold and proves it on your machine, or `treasury upgrade` with a theorem of your own for any other circuit.
+
+The improvement is the obvious one, and the sums are small: what this shows is a contract with no key whose circuit changes only by a proof that the payments stay the same, paid to whoever brings it.
+
 ### Word64 kernel bounties
 
 A kernel bounty pays for a cheaper implementation of the same public relation. The node calls this account a `KernelContract`. Its Lean model is `PanZk.ZkLean.SkewRatchetBounty`. Run the hunter with the network manifest and your **32-byte L1 payout address in hex**. The address is public. Keep the signing key private.

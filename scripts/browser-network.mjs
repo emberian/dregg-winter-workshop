@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Run a command from the built web directory on a fresh local proof network.
-//   node browser-network.mjs [--markets] [--faulty-l1] [--two-provers] [--no-maker] COMMAND...
+//   node browser-network.mjs [--markets] [--faulty-l1] [--two-provers] [--no-maker] [--bounty] COMMAND...
 // --two-provers lets a new batch make progress during a long L1 proof. --no-maker leaves the order book idle.
+// --bounty: with the bounty that a deployed network begins with (`seed-demo --bounty-only`), a treasury that pays the faucet, which draws on it (`--purse-key`).
 // --markets: with the public pool and order book. --faulty-l1: the sequencer reaches Solana through `l1-fault.mjs`, whose switch is at $DEMO_L1_FAULT.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
@@ -14,7 +15,7 @@ import { pathToFileURL } from "node:url";
 
 const { getJson, readyNode, localProofEnv } = await import(pathToFileURL(resolve("scripts/demo-checks.mjs")));
 const command = process.argv.slice(2), options = command.splice(0, Math.max(command.findIndex(a => !a.startsWith("--")), 0));
-for (const o of options) assert.ok(["--markets", "--faulty-l1", "--two-provers", "--no-maker"].includes(o), "unknown option " + o);
+for (const o of options) assert.ok(["--markets", "--faulty-l1", "--two-provers", "--no-maker", "--bounty"].includes(o), "unknown option " + o);
 const { SOLANA_SQUARED_BIN: bin, SOLANA_SQUARED_SBF_SO: program, SOURCE_COMMIT: commit } = process.env;
 assert.ok(bin && program && commit && command.length);
 assert.equal(execFileSync(bin, ["--version"], { encoding: "utf8" }).trim(), "solana-squared " + commit);
@@ -65,7 +66,8 @@ try {
   // and private-note journeys start with the public demo grant of 0.02 SOL.
   const faucetKey = existsSync(join(net, "keys/credential-faucet.key")) ? join(net, "keys/credential-faucet.key") : join(net, "keys/faucet.key");
   service("faucet", ["faucet", "--network", join(net, "network.toml"), "--key-file", faucetKey,
-    "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + (base + 87), "--here", "20000000", "--above", "0", "--daily", "100"]);
+    "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + (base + 87), "--here", "20000000", "--above", "0", "--daily", "100",
+    ...(options.includes("--bounty") ? ["--purse-key", join(net, "keys/user-faucet-purse.key")] : [])]);
   const config = join(dir, "front.toml");
   // One browser holds the connections of several visitors, more than the front lets one address have (32, `front::CONNECTIONS`), and
   // it closes the next unanswered. So it takes this machine for a proxy of its own; it lets that run only where Linux confines it.
@@ -86,6 +88,7 @@ ${process.platform === "linux" ? 'behind = ["127.0.0.1"]\n' : ""}limits = { look
   assert.equal(BigInt((await getJson(node + "/faucet")).lamports), 20_000_000n);
   assert.equal((await getJson(node + "/manifest")).execution.mode, "l1-zk-proof");
   console.log("Browser network", JSON.stringify({ commit, site, base, vault: network.vault, settledBy: network.settledBy, l1: status.l1_seq }));
+  if (options.includes("--bounty")) execFileSync(bin, ["seed-demo", "--bounty-only", "--dir", net, "--payer-key", join(net, "keys/payer.key")], { stdio: "inherit", timeout: 900_000 });
   if (!options.includes("--no-maker")) service("maker", ["seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--keep"]);
   service("onion", ["onion-gateway", "--network", join(net, "network.toml"), "--bind-addr", "127.0.0.1:" + (base + 89)]);
   const cmd = spawn(command[0], command.slice(1), { stdio: "inherit",

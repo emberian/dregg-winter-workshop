@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The test of what a visitor meets. One browser with nothing in it goes from the first page through everything that the overview offers, and then buys a name. A second one arrives at that moment:
-// a name is the longest proof there is, and nobody else may wait for it. Each act is timed from the press of its button to what it is for, and set beside the mark of 5 s.
+// a name is the longest proof there is, and nobody else may wait for it. Last, the first makes the bounty's treasury cheaper: a fold that pays less is refused with the reason, and one that
+// pays the same is paid. Each act is timed from the press of its button to what it is for, and set beside the mark of 5 s.
 //   node scripts/visitor.mjs --site http://localhost:4393 [--report FILE.json] [--shots DIR] [--limit SECONDS]
 // A gate runs it on a network of its own (`scripts/gates.d`, by `browser-gate.sh`), and a deployment against the network that it has staged. It ends by itself. Green: every act came to its end.
 // Red: the first that did not, by name, with what the page said. Slow is told and is not red, up to --limit (60): a shared machine is no clock.
@@ -142,6 +143,34 @@ const OVERVIEW = [
     return "@" + handle;
   }],
 ];
+/** The bounty that a network begins with: the treasury's page refuses a fold that pays half, and pays for one that pays the same. */
+const beats = async p => {
+  const open = (await getJson(NODE + "/state")).provenContracts?.find(c => c.treasury && BigInt(c.bounty) > 0n);
+  assert.ok(open, "the network has a treasury with a bounty");
+  const offer = title => p.page.getByRole("region", { name: "Try it", exact: true }).locator("li").filter({ has: p.page.getByRole("heading", { name: title, exact: true }) });
+  /** Press `button` of the offer `title` on a fresh page of the treasury, and what came of it: a refusal is an answer here, which `until` would take for the end. */
+  const send = async (title, button, most) => {
+    await p.go("you");
+    await p.go("apps/optimize/" + open.address);
+    const it = offer(title), out = it.locator(".outcome");
+    await press(it.getByRole("button", { name: button, exact: true }));
+    for (const end = Date.now() + 1_000 * most; ; await p.page.waitForTimeout(100)) {
+      const is = await out.getAttribute("data-is");
+      if (is === "done" || is === "failed") return { is, text: await out.innerText() };
+      if (Date.now() > end) throw new Error(`${title}: the page said nothing within ${most} s`);
+    }
+  };
+  const refused = await send("A mistake that is easy to miss", "Send it anyway", LIMIT);
+  assert.equal(refused.is, "failed", "the fold that pays half was taken");
+  assert.match(refused.text, /Lean's kernel takes no proof that the two circuits make the same payments/);
+  // The faucet draws on the same treasury for the coins of each visitor: if that moved it while the node proved, the page says so, and the visitor asks again.
+  let paid = await send("A cheaper circuit", "Send it to the network", SETTLES);
+  if (paid.is === "failed" && /changed/.test(paid.text)) paid = await send("A cheaper circuit", "Send it to the network", SETTLES);
+  assert.equal(paid.is, "done", "the cheaper fold: " + paid.text);
+  assert.match(paid.text, /The treasury paid [\d.]+ SOL into your account/);
+  assert.equal((await getJson(NODE + "/state")).provenContracts.find(c => c.address === open.address).rows, "1");
+  return "refused the fold that pays half; " + paid.text.split(". ")[1];
+};
 const finds = async p => {
   const lookup = p.page.getByRole("region", { name: "Look somebody up", exact: true });
   await p.go("apps/names");
@@ -173,6 +202,7 @@ try {
   await one.go("");
   await one.until("the overview shows every step as done", async () => await walk.locator('li[data-is="done"]').count() === all.length);
   await act("Solana has the proof of the name", one, async () => { pressed = bought; await waitForSettlement(NODE, batches, 1_000 * SETTLES); return "batch " + (batches - 1n); }, { settles: true });
+  await act("Make the bounty's treasury cheaper", one, beats, { settles: true });
   for (const p of people) assert.deepEqual(p.errors, [], p.who + ": the page said this on the console");
   const slow = acts.filter(a => a.slow).map(a => a.name);
   report({ green: true });
