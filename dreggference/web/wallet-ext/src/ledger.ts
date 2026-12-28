@@ -783,7 +783,8 @@ export class Ledger {
         await this.#recorded(done);
       }
     } catch (e) {
-      if ((resume || result?.keeperPin) && !unconfirmed(e)) e = new Unconfirmed(said(e));
+      // If saving the result fails after POST, keep the signed receipt for read-only recovery.
+      if ((resume || result?.keeperPin || result?.venuePayment) && !unconfirmed(e)) e = new Unconfirmed(said(e));
       await this.#note(id, unconfirmed(e) ? { status: "unconfirmed", detail: said(e) } :
         { status: "failed", detail: said(e), venuePayment: undefined }).catch(() => {});
       throw e;
@@ -2191,8 +2192,11 @@ export class Ledger {
         venue: book === null ? "clmm" : "book", address: venue, sell, amount: String(amount), asset: m.asset,
       };
       const action = { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: limit === undefined ? null : String(limit) };
-      let what: Record<string, unknown>;
       if (book && selected?.house === false) {
+        if (!selected.shared && ((reviewed?.sell !== undefined && reviewed.sell !== sell) ||
+            (reviewed?.give !== undefined && reviewed.give !== amount) ||
+            m.books.filter(b => b.address === book).length !== 1 || m.clmm?.address === book))
+          throw new Error("The book snapshot changed. Review the order again.");
         if (limit === undefined) throw new Error("Give a price limit for the offer.");
         const paid = comparison && reviewed ? reviewed.pays : selected.shared
           ? await sharedQuote(this.wallet.core, node, before, m, reviewed!, book, sell, amount, limit, reviewed!.pays)
@@ -2200,13 +2204,12 @@ export class Ledger {
         if (reviewed && paid !== reviewed.pays) throw new Error("The book quote changed. Review the order again.");
         if (paid < least) throw new Error("That offer does not pay your minimum.");
         const slip: BookSlip = [sell ? 3n : 2n, amount, least, paid, limit, 0n, 0n, 0n];
-        if (selected.shared) return this.#postBook(id, node, n, venue, m.asset, slip, action, before,
+        if (selected.shared) return this.#postBook(id, node, n, "shared", venue, m.asset, slip, action, before,
           comparison ? comparison.minimum + comparison.gain :
             " Minimum on a fill was " + least + (sell ? " lamports." : " units of asset " + m.asset + "."), publicOrder);
-        what = { listing: { market: venue, asset: m.asset, slip } };
-      } else {
-        what = { order: { market: venue, asset: m.asset, sell, amount, least, limit: limit === undefined ? null : [BigInt.asUintN(64, limit), limit >> 64n] } };
+        return this.#postBook(id, node, n, "personal", venue, m.asset, slip, action, before, comparison?.minimum, publicOrder);
       }
+      const what = { order: { market: venue, asset: m.asset, sell, amount, least, limit: limit === undefined ? null : [BigInt.asUintN(64, limit), limit >> 64n] } };
       const got = await this.#signedVenue<{ paid: string; filled?: boolean; proof?: VenueProof }>(node, n, what, action, {
         checkedAt, sending: () => this.#note(id, { publicOrder }),
       });
@@ -2236,7 +2239,7 @@ export class Ledger {
       if (opts.checkedAt) {
         const now = await node.state(), prior = opts.checkedAt;
         if (now.slot !== prior.slot || now.batches !== prior.batches || now.commitment !== prior.commitment)
-          throw new Error("The shared book snapshot changed. Review the order again.");
+          throw new Error("The book snapshot changed. Review the order again.");
       }
       if (!sameDeployment(n, await this.wallet.network())) throw new Error("Network changed during order review.");
       const signed = await this.wallet.approve({
@@ -2449,7 +2452,7 @@ export class Ledger {
     } catch {
       // The POST was acknowledged. A lost or inconsistent read cannot justify sending it again.
     }
-    return { status: "unconfirmed", detail: "Waiting for the signed transaction. Check Activity before placing another order." };
+    return { status: "unconfirmed", venuePayment: p, detail: "Waiting for the signed transaction. Check Activity before placing another order." };
   }
 
   async #portfolio(intent: PortfolioIntent, prior?: PortfolioReview) {
@@ -2506,10 +2509,11 @@ export class Ledger {
     });
   }
 
-  #postBook(id: string, node: Node, n: Network, venue: string, asset: string, slip: BookSlip, action: Record<string, unknown>, checkedAt: NodeState, comparison = "", publicOrder?: Entry["publicOrder"]) {
-    if (!n.oneTime || n.proved === false) throw new Error("Shared book settlement is unavailable.");
-    const { what, cost, movement, detail } = bookOrder(venue, asset, slip, FEE);
-    const issuer = " Shared book " + base58(venue) + " at slot " + checkedAt.slot + ".";
+  #postBook(id: string, node: Node, n: Network, kind: "personal" | "shared", venue: string, asset: string, slip: BookSlip,
+    action: Record<string, unknown>, checkedAt: NodeState, comparison = "", publicOrder?: Entry["publicOrder"]) {
+    if (!n.oneTime || n.proved === false) throw new Error("Order book settlement is unavailable.");
+    const { what, cost, movement, detail } = bookOrder(kind, venue, asset, slip, FEE);
+    const issuer = kind === "shared" ? " Shared book " + base58(venue) + " at slot " + checkedAt.slot + "." : "";
     return this.#postPayment(id, node, n, venue, cost, detail + issuer + comparison, async beforeOrder => {
       // A reply (even proof: true) cannot establish a fill or its batch.
       await this.#signedVenue(node, n, what, action, { beforeOrder, checkedAt });
@@ -2910,13 +2914,18 @@ export class Ledger {
           if ((ask && qty < BigInt(m.sharedMinimum!.base)) || price * qty < BigInt(m.sharedMinimum!.quote) * 1_000_000n)
             throw new Error("The deposit is below this shared book’s minimum.");
         }
-      } else if (qty > 0n) {
+      } else {
+        if (book && (book.house !== false || book.makers.length !== 1 || m.books.filter(b => b.address === address).length !== 1) ||
+            m.clmm?.address === address || m.openSharedBook?.address === address)
+          throw new Error("The personal book changed. Refresh your offers.");
         if (book) await this.#requireAction(n, node, before, "orderbook", address, book, m);
         else if (!canOpenBook(await this.#actionMethod(n, node, before), before, m, address, false))
           throw new Error("Cannot open a book without current proof support.");
       }
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");
       const was = book?.slots[at];
+      if (!shared && (!Number.isInteger(at) || at >= 8 || (!qty && was?.maker !== 1)))
+        throw new Error("This personal offer is no longer available.");
       if (shared && !qty) {
         if (!was || !was.maker || !shared.orderId || price !== 0n ||
             m.books.filter(b => b.address === shared.address).length !== 1 || m.clmm?.address === shared.address ||
@@ -2930,11 +2939,7 @@ export class Ledger {
       if ([cash, tokens].some(v => v <= -(1n << 62n) || v >= 1n << 62n)) throw new Error("Offer outside the ledger range.");
       const slip: BookSlip = [ask ? 7n : 6n, price, qty, shared ? 0n : BigInt(at), id, BigInt.asUintN(64, cash), BigInt.asUintN(64, tokens), 0n];
       const action = { act: "quote", book: words(address), slot: shared ? new U64(id) : at, ask, price: new U64(price), qty: new U64(qty) };
-      if (shared) return this.#postBook(entry, node, n, address, m.asset, slip, action, before);
-      const got = await this.#signedVenue<{ gained: [string, string]; proof?: VenueProof }>(node, n,
-        { listing: { market: address, asset: m.asset, slip } }, action);
-      const { seq } = await this.#at(node, n, before.slot);
-      return { seq, ...(got.proof && { proof: got.proof }), detail: `${qty ? "Offer posted" : "Offer cancelled"}. Account change before fees is ${got.gained[0]} lamports and ${got.gained[1]} units of asset ${m.asset}.` };
+      return this.#postBook(entry, node, n, shared ? "shared" : "personal", address, m.asset, slip, action, before);
     });
   }
 

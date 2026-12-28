@@ -2,7 +2,7 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
+import { Ledger, assertVenueProofMode, kept, latestOrder, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
 import { venueBatch } from "./venue-batch.mjs";
 import { journalBook } from "./shared-book.mjs";
 import { Wallet } from "../src/wallet.ts";
@@ -919,7 +919,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     wallet.approve = async req => {
       approved.push(req);
       return { auth: ["aa".repeat(16)], uses: [{ account: HERE, nonce: String(req.update.nonce), digest: h(32) }],
-        tx: h(32), from: HERE, to: req.update.what.sharedListing?.market, change: null, until: String(req.update.until) };
+        tx: h(32), from: HERE, to: (req.update.what.sharedListing ?? req.update.what.listing).market, change: null, until: String(req.update.until) };
     };
     const baseFetch = globalThis.fetch;
     const address = "99".repeat(32);
@@ -958,7 +958,8 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       await assert.rejects(ledger.rest(true, 1_000_000n, 100n), /taker-only/);
       assert.equal(approved.length, 0);
       enabled = true;
-      await ledger.rest(true, 1_000_000n, 100n);
+      const pending = await ledger.rest(true, 1_000_000n, 100n);
+      assert.deepEqual([pending.status, pending.seq, pending.venuePayment.venue], ["unconfirmed", undefined, address]);
       assert.equal(approved.length, 1);
       const listing = approved[0].update.what.listing;
       assert.equal(listing.market, address);
@@ -975,10 +976,12 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       // With a key change + leg use, `once` carries the leg's post-rotation nonce (`uses.at(-1)`).
       wallet.approve = async req => ({
         auth: ["aa".repeat(16)],
-        uses: [{ account: h(32), nonce: "1022", digest: h(32) }, { account: h(32), nonce: "1024", digest: h(32) }],
+        from: HERE, to: address, tx: "77".repeat(32),
+        uses: [{ account: HERE, nonce: "1022", digest: h(32) }, { account: HERE, nonce: "1024", digest: h(32) }],
         change: null, until: String(req.update.until),
       });
-      await ledger.rest(true, 1_000_000n, 100n);
+      const rotated = await ledger.rest(true, 1_000_000n, 100n);
+      assert.equal(rotated.venuePayment.nonce, "1024");
       assert.equal(submitted[1].once, 1024);
       wallet.approve = prevApprove;
       const shared = { address: sample.address, review: sample.review(network.anchor, net.state.slot) };
@@ -2660,7 +2663,8 @@ function venueHistory(t, bid, book) {
   const net = { batches: 3, bad: false, lost: false, skip: false, cash: 10_000n, nonce: 1n, final: false,
     wrong: false, wrongNetwork: false, signs: 0, posts: 0, has: true, checked: [] };
   const sample = book && journalBook(book.paid && !book.sell ? "purchase" : book.collect || book.paid ? "partial" : "unused");
-  const asset = "9007199254740993";
+  const asset = book?.asset ?? "9007199254740993", nonce = String(book?.nonce ?? 1n);
+  net.nonce = BigInt(nonce);
   if (book) Object.assign(net, { cash: book.cost, amount: book.amount, asset: BigInt(asset) });
   const { ledger, store, wallet } = played(net), delegated = globalThis.fetch, read = wallet.core.call;
   const market = "d1".repeat(32), venue = sample?.address ?? "d2".repeat(32), tx = "d3".repeat(32), digest = "d4".repeat(32);
@@ -2669,10 +2673,10 @@ function venueHistory(t, bid, book) {
   const leg = (account, amount) => {
     const w = Array(36).fill(word(0));
     const body = Buffer.from(w.join(""), "hex");
-    Buffer.from(account, "hex").copy(body);
     const mine = account === HERE;
+    Buffer.from(mine ? net.owner ?? account : account, "hex").copy(body);
     Buffer.from(mine ? net.key ?? h(32) : venue, "hex").copy(body, 32);
-    body.writeBigUInt64LE(net.nonce, 9 * 8);
+    body.writeBigUInt64LE(mine ? net.nonce : book?.position ?? net.nonce, 9 * 8);
     body.writeBigInt64LE(amount, 28 * 8);
     body.writeBigUInt64LE((mine ? net.mineAsset : net.bookAsset) ?? net.asset ?? 0n, 29 * 8);
     body.writeBigInt64LE(mine ? net.mineAmount ?? -(net.amount ?? 0n) : net.amount ?? 0n, 30 * 8);
@@ -2683,7 +2687,7 @@ function venueHistory(t, bid, book) {
   wallet.approve = async ({ update }) => {
     net.signs++;
     net.update = update;
-    return { auth: ["ab"], from: HERE, to: venue, change: null, tx, until: String(update.until), uses: [{ account: HERE, nonce: "1", digest }] };
+    return { auth: ["ab"], from: HERE, to: venue, change: null, tx, until: String(update.until), uses: [{ account: HERE, nonce, digest }] };
   };
   wallet.core.call = (r, blob) => {
     if (sample && r.verifyLight && blob[0] === 0x99) return { ...read(r), postState: net.bookState ?? "s" };
@@ -2691,7 +2695,7 @@ function venueHistory(t, bid, book) {
       assert.equal(blob[0], 0x99);
       return { ...sample.shown, seq: String(net.batches - 1), ...net.shown };
     }
-    if (r.verifyAccount) return { ...read(r), under: h(32) };
+    if (r.verifyAccount) return { ...read(r), nonce, under: h(32) };
     if (r.verifyBatch) {
       if (net.bad) throw new Error("unverified batch");
       const seq = blob[0];
@@ -2724,6 +2728,7 @@ function venueHistory(t, bid, book) {
       venueProofs: [{ venue: bid ? "hall" : "scoringDealer", address: venue, proofMode: mode }],
     });
     if (pathname === "/markets/quote") {
+      if (book && JSON.parse(init.body).venue === "own_book") return ok({ address: venue });
       if (book) return ok({ pays: String(net.quote ?? book.paid), crosses: 1, proofSteps: 1 });
       const { order } = JSON.parse(init.body);
       return ok({ holder: HERE, home: venue, tx, nonce: "1", until: String(order.until), message_hex: digest,
@@ -2734,7 +2739,7 @@ function venueHistory(t, bid, book) {
       net.post = JSON.parse(init.body);
       const [entry] = await wallet.lists().get("activity");
       assert.equal(entry.venuePayment.tx, tx, "persist the locally signed digest before POST");
-      assert.equal(entry.venuePayment.nonce, "1");
+      assert.equal(entry.venuePayment.nonce, nonce);
       net.beforePost = entry.venuePayment;
       net.batches = 6;
       if (net.lost) throw new TypeError("response lost");
@@ -3022,8 +3027,148 @@ test("shared book cannot expire across missing history or accept a cash-only ope
   assert.deepEqual([net.posts, net.signs], [1, 1]);
 });
 
-test("shared book survives a wallet lock and fresh unlock with only the sealed journal", async t => {
-  const { wallet, store, net, venue } = venueHistory(t, false, partial);
+// The personal book from the public walk. An ask for 2 tokens was partly
+// taken for 4,000,000 lamports. The maker is owed the price less the book
+// fee, and separately pays the network fee on collection.
+const opened = { open: true, cost: 0n, amount: 2_000_000n, nonce: 2n, position: 0n };
+const taken = { give: 4_000_000n, paid: 890_198n, sell: false, cost: 4_000_000n, amount: -890_198n, nonce: 0n, position: 1n };
+const collected = { collect: true, cost: -3_996_000n, amount: -1_109_802n, nonce: 3n, position: 2n };
+
+function personalHistory(t, order) {
+  const play = venueHistory(t, false, { ...order, asset: "7777" });
+  const { net, venue, asset, ledger } = play;
+  net.editBook = m => {
+    m.asset = asset;
+    m.openSharedBook = null;
+    m.ownBookProofMode = "l1_proof";
+    if (order.open) return;
+    const slots = Array.from({ length: 8 }, () => ({ maker: 0, ask: false, price: "0", qty: "0", owed: "0", seq: "0" }));
+    Object.assign(slots[2], { maker: 1, ask: !order.sell, price: order.sell ? "5000000" : "4488887",
+      qty: order.collect ? "1109802" : "2000000", owed: order.collect ? "3996000" : "0" });
+    m.books = [{ address: venue, proofMode: net.mode ?? "l1_proof", house: false, makers: [order.paid ? PAID : HERE], slots }];
+  };
+  const review = { anchor: network.anchor, commitment: "s", slot: "9", asset, feeParts: "10", address: venue,
+    kind: "personal", sell: order.sell, give: order.give, pays: order.paid };
+  const trade = (overrides = {}) => ledger.trade(venue, order.sell, order.give, 1n, 5000000n, { ...review, ...overrides });
+  return { ...play, trade };
+}
+
+test("personal book opens with a signed ask before the wallet sees the final digest", async t => {
+  const post = personalHistory(t, opened);
+  const entry = await post.ledger.rest(true, 4_488_887n, 2_000_000n);
+  assert.deepEqual(post.net.update.what.listing.slip, [7n, 4488887n, 2000000n, 0n, 1n, 0n, (1n << 64n) - 2000000n, 0n]);
+  assert.deepEqual([entry.seq, entry.moved, entry.proof, entry.venuePayment.settled], ["4", "-5000", undefined, false]);
+  assert.match(entry.detail, /0 lamports and -2000000 units of asset 7777/);
+  assert.equal(post.net.post.once, 2);
+  post.net.final = true;
+  assert.equal((await post.reopen().overview()).activity[0].venuePayment.settled, true);
+});
+
+test("personal book opening bid checks the asset even when only cash moves", async t => {
+  const { net, ledger, reopen } = personalHistory(t, { ...opened, cost: 8_977_779n, amount: 0n });
+  net.bookAsset = 0n;
+  const pending = await ledger.rest(false, 4_488_887n, 2_000_001n);
+  assert.equal(pending.status, "unconfirmed");
+  assert.deepEqual(net.update.what.listing.slip, [6n, 4488887n, 2000001n, 0n, 1n, (1n << 64n) - 8977779n, 0n, 0n]);
+  delete net.bookAsset;
+  net.final = true;
+  const [done] = (await reopen().overview()).activity;
+  assert.deepEqual([done.seq, done.moved, done.venuePayment.settled], ["4", "-8982779", true]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("personal book collects both remainders of a partly filled ask after reopening", async t => {
+  const { reopen, net } = personalHistory(t, collected);
+  const collect = () => reopen().rest(true, 0n, 0n, 2);
+  net.mode = "circuit_checked";
+  await assert.rejects(collect(), /Refusing to submit/);
+  delete net.mode;
+  await assert.rejects(reopen().rest(true, 0n, 0n, 1), /no longer available/);
+  assert.equal(net.signs, 0);
+  const receipt = await collect();
+  assert.deepEqual(net.update.what.listing.slip, [7n, 0n, 0n, 2n, 1n, 3996000n, 1109802n, 0n]);
+  assert.deepEqual([net.post.slot, net.post.once, receipt.seq, receipt.moved], [2, 3, "4", "3991000"]);
+  assert.match(receipt.detail, /3996000 lamports and 1109802 units of asset 7777. Fee of 5000 lamports/);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+for (const order of [taken, sale]) test("personal book " + (order.sell ? "sale" : "purchase") + " keeps the exact last order on reload", async t => {
+  const { trade, net, reopen, venue, asset } = personalHistory(t, order);
+  const e = await trade();
+  assert.deepEqual(net.update.what.listing.slip, [order.sell ? 3n : 2n, order.give, 1n, order.paid, 5000000n, 0n, 0n, 0n]);
+  assert.deepEqual(e.publicOrder, { venue: "book", address: venue, sell: order.sell, amount: String(order.give), asset });
+  assert.equal(e.detail, order.sell ? "Filled: 4995000 lamports." : "Filled: 890198 units of asset 7777.");
+  assert.deepEqual([e.seq, e.moved, e.proof, e.venuePayment.fee], ["4", String(-order.cost - 5000n), undefined, "5000"]);
+  net.final = true;
+  const saved = latestOrder((await reopen().overview()).activity);
+  assert.equal(saved.venuePayment.settled, true);
+  assert.equal(saved.detail, e.detail);
+  assert.deepEqual(latestOrder(await reopen().activity()), saved);
+  assert.equal(latestOrder(kept([...Array(31).fill({}), saved])), saved);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("personal book recovers a lost taker response without its old listing or a second signature", async t => {
+  const { trade, net, reopen } = personalHistory(t, taken);
+  net.lost = true;
+  await assert.rejects(trade(), /unconfirmed/);
+  net.editBook = m => { m.books = []; };
+  net.final = true;
+  const saved = latestOrder((await reopen().overview()).activity);
+  assert.deepEqual([saved.seq, saved.detail, saved.venuePayment.settled], ["4", "Filled: 890198 units of asset 7777.", true]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("personal book ignores a reported fill, unrelated progress and substituted owner or book legs", async t => {
+  const { trade, net, reopen } = personalHistory(t, taken);
+  await assert.rejects(trade({ sell: true }), /snapshot changed/);
+  await assert.rejects(trade({ kind: "house" }), /snapshot changed/);
+  await assert.rejects(trade({ pays: 890197n }), /quote changed/);
+  assert.equal(net.signs, 0);
+  net.has = false;
+  const pending = await trade();
+  assert.deepEqual([pending.status, pending.seq, pending.moved], ["unconfirmed", undefined, undefined]);
+  assert.doesNotMatch(pending.detail, /Filled/);
+  // Leave a hole in finalized history so a later correct reading may replace these replies.
+  net.gap = "3";
+  net.final = net.has = true;
+  const last = async () => latestOrder((await reopen().overview()).activity);
+  for (const [field, wrong] of Object.entries({
+    nonce: 1n, owner: PAID, home: PAID, how: 1n, key: PAID, bookAsset: 0n, mineAsset: 0n, cash: 3996000n,
+    mineCash: -4000000n, amount: -890197n, mineAmount: 890199n, fee: 4999n, extra: true, bad: true, wrongNetwork: true,
+  })) {
+    const prior = net[field];
+    net[field] = wrong;
+    const a = await last();
+    assert.deepEqual([a.status, a.seq, a.moved], ["unconfirmed", undefined, undefined], field);
+    net[field] = prior;
+  }
+  delete net.gap;
+  assert.equal((await last()).venuePayment.settled, true);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+for (const found of [true, false]) test("personal book preserves the signed order after a late write failure with " + (found ? "a match" : "no match"), async t => {
+  const { wallet, trade, reopen, net } = personalHistory(t, taken);
+  const lists = wallet.lists();
+  let fail = true;
+  net.has = found;
+  wallet.lists = () => ({ ...lists, async set(k, v) {
+    if (fail && k === "activity" && net.posts) { fail = false; throw Error("journal full"); }
+    await lists.set(k, v);
+  } });
+  await assert.rejects(trade(), /unconfirmed.*journal full/);
+  const pending = latestOrder(await reopen().activity());
+  assert.deepEqual([pending.status, pending.seq, pending.venuePayment], ["unconfirmed", undefined, net.beforePost]);
+  net.final = net.has = true;
+  const e = latestOrder((await reopen().overview()).activity);
+  assert.deepEqual([e.seq, e.detail, e.venuePayment.settled], ["4", "Filled: 890198 units of asset 7777.", true]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+for (const kind of ["shared", "personal"]) test(kind + " book survives a wallet lock and fresh unlock with only the sealed journal", async t => {
+  const personal = kind === "personal";
+  const { wallet, store, net, venue } = personal ? personalHistory(t, collected) : venueHistory(t, false, partial);
   const disk = wallet.lists();
   // Use the production wallet vault and encrypted Activity store, with the
   // same test key and played network as the plain journal cases above.
@@ -3044,14 +3189,17 @@ test("shared book survives a wallet lock and fresh unlock with only the sealed j
   await first.create(await backupOf(new Uint8Array(32).fill(7)), password);
   wallet.lists = () => first.lists();
   net.lost = true;
-  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, review: journalBook().review(network.anchor), orderId: "3", collect: collection3 }), /unconfirmed/);
+  const ledger = new Ledger(first, {});
+  await assert.rejects(personal ? ledger.rest(true, 0n, 0n, 2)
+    : ledger.rest(true, 0n, 0n, undefined, { address: venue, review: journalBook().review(network.anchor), orderId: "3", collect: collection3 }), /unconfirmed/);
   await first.lock();
   assert.deepEqual(Object.keys(store.get("activity")).sort(), ["ciphertext", "iv"]);
   net.final = true;
   const second = fresh();
   await second.unlock(password);
   const [a] = (await new Ledger(second, {}).overview()).activity;
-  assert.deepEqual([a.seq, a.venuePayment.settled, a.moved, a.venuePayment.amount], ["4", true, "62494995", "-12500001"]);
+  assert.deepEqual([a.seq, a.venuePayment.settled, a.moved, a.venuePayment.amount],
+    personal ? ["4", true, "3991000", "-1109802"] : ["4", true, "62494995", "-12500001"]);
   assert.deepEqual([net.posts, net.signs], [1, 1]);
   await second.lock();
 });

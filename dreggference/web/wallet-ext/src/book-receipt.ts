@@ -18,24 +18,29 @@ export type VenuePayment = {
 
 /** Read the exact slip handed to wallet-wasm's listing(). Maker returns are
  *  signed words, and a partial fill can return both cash and tokens. */
-export function bookOrder(market: string, asset: string, slip: BookSlip, fee: bigint) {
+export function bookOrder(kind: "shared" | "personal", market: string, asset: string, slip: BookSlip, fee: bigint) {
   if (!/^[1-9][0-9]{0,19}$/.test(asset) || BigInt(asset) >= 1n << 64n)
-    throw new Error("The shared book needs a non-native asset.");
+    throw new Error("The order book needs a non-native asset.");
   const [tag, amount, qty, paid, id, x, y] = slip;
   const maker = tag === 6n || tag === 7n;
-  if (!maker && tag !== 2n && tag !== 3n) throw new Error("Unknown shared order.");
+  if (!maker && tag !== 2n && tag !== 3n) throw new Error("Unknown book order.");
+  if (!maker && (paid <= 0n || paid < qty)) throw new Error("The book does not pay the signed minimum.");
   const cash = maker ? BigInt.asIntN(64, x) : tag === 3n ? paid : -amount;
   const tokens = maker ? BigInt.asIntN(64, y) : tag === 3n ? -amount : paid;
-  const action = maker ? (qty ? "Offer posted" : "Offer cancelled and collected") + " #" + id : "Filled";
+  // A personal quote signs the slot and maker 1. Only shared quotes have a stable order ID.
+  const shared = kind === "shared";
+  const action = maker ? (qty ? "Offer posted" : "Offer cancelled and collected") + (shared ? " #" + id : "") : "Filled";
   const listing = { market, asset, slip };
   return {
-    what: maker ? { sharedListing: listing } : { listing },
+    what: shared && maker ? { sharedListing: listing } : { listing },
     cost: -cash, movement: { asset, amount: String(-tokens) },
-    detail: `${action}. Account change before fees is ${cash} lamports and ${tokens} units of asset ${asset}. Fee of ${fee} lamports.`,
+    // Keep the last personal order's exact payout text across reloads.
+    detail: !shared && !maker ? `Filled: ${paid} ${tag === 3n ? "lamports" : "units of asset " + asset}.`
+      : `${action}. Account change before fees is ${cash} lamports and ${tokens} units of asset ${asset}. Fee of ${fee} lamports.`,
   };
 }
 
-/** Only called on the tape authenticated by verifyBatch. Shared books use
+/** Only called on the tape authenticated by verifyBatch. Both books use
  *  a claimed venue leg followed by the owner's signed leg, even at creation.
  *  Dealer rights can have additional legs and prove the signature separately. */
 export function paymentDelta(batch: Step[], p: VenuePayment, fee: bigint): bigint {
@@ -52,7 +57,7 @@ export function paymentDelta(batch: Step[], p: VenuePayment, fee: bigint): bigin
     throw new Error("The batch does not show the signed venue payment.");
   if (p.asset !== undefined && (asset === "0" || items.length !== 3 || book.signed ||
       !mine.signed || mine.key !== p.key || mine.until !== BigInt(p.until)))
-    throw new Error("The batch does not show the signed shared order.");
+    throw new Error("The batch does not show the signed book order.");
   if (p.asset === undefined) {
     // An ordinary bid carries a signature and its absolute expiry on the holder leg.
     // SignedRights checks the dealer signature outside the tape. The claimed holder
