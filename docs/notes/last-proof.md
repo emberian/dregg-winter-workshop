@@ -541,6 +541,154 @@ verifier was 319,320 bytes, used 27,824 bytes of heap and took 1,311.67 s
 to compute its fixed commitment once. That setup time is separate from
 the time to prove a batch.
 
+### Single custody room with shared claim coordinates
+
+The full room at `16ed21191a` includes one account creation and one fee
+draw. Both measurements use the same recorded shape, with 311 pieces,
+2,122 duplex calls and 1,253 sponges. They cover one batch at a time.
+
+| Rows from `ssq-lastproof-emit` | Previous layout | Shared layout |
+| --- | ---: | ---: |
+| Program gates | 156,711 | 142,932 |
+| Alignment to 64 | 25 | 44 |
+| Transcript, hashes and columns | 94,633 | 94,633 |
+| Remaining stream words | 1,767 | 922 |
+| Total | 253,136 | 238,531 |
+| Rows above 131,072 | 122,064 | 107,459 |
+
+Sharing saves 14,605 rows and leaves 23,613 free in the 262,144-row
+table. Both layouts use `k = 18`. With the same hash and stream rows,
+`k = 17` would leave at most 35,517 rows for gates and alignment.
+The shared layout uses 103,733 product gates alone.
+
+Many checks equate a claim coordinate to zero, one or the same draw.
+`LastProofSteps.exportSources` assigns those coordinates a common address
+before numbering products and sums. A coordinate occupies three words
+at a multiple of four. The fourth word stays independent, including when
+a read overlaps two coordinates. The compiler also reuses two-factor
+products in longer chains and orders operands of commutative arithmetic
+rows. Copy and comparison operands keep their roles.
+
+Only the `custody` emitter opts into this layout. The `custody-span`
+recording still produces the same 364,433 rows and plan 19 verifier.
+The emitter runs `Circuit.check` on the original programs. The 32 public
+comparisons, the 34 wiring comparisons and the fixed words stay in the
+circuit. Rust permits duplicate export addresses only beyond the last hash
+row and checks every supplied occurrence against the word there.
+
+### Shorter openings in plans 17 and 18
+
+The verifier now holds 8,192 fixed digests (256 KiB), up from 256 (8 KiB).
+This removes five levels from each fixed path. Only two levels of those
+paths are merged below the cap. The prover trees still merge 12 levels in
+the first round and 11 thereafter. The check pauses after round two.
+
+The schedules use 21 grinding bits and 54, 36, 27, 20 and 16 queries.
+The last two codes have rates 2⁻¹¹ and 2⁻¹⁴. `plans_sound` checks the
+128-bit query, fold and next-list separation bounds. The list parameters
+are 39, 26, 20, 5 and 3 for both plans. These are per-round arithmetic
+checks. The opening argument in `OpeningRbr` still assumes `DktLineMca`.
+
+For plan 18, the fixed portion of the proof shrinks from 169,489 to
+161,577 bytes before the extra 24 bytes for lane columns, the shared
+siblings and the 312-byte statement. The state between verifier calls
+shrinks from 19,128 to 18,936 bytes. The installed verifier grows from
+320,880 to 573,272 bytes. The larger fixed cap is paid for at deployment.
+
+#### Cost of changing the layout and plan together
+
+On dregg-burst-2 the same optimized test binary at `16ed21191a` settled
+the same two-entry fixture with each layout twice, in the order below.
+Each run used six Rayon threads and constructed its own vault. Both
+layouts use the Rust prover that rebuilds low Merkle levels on demand.
+The times cover the last proof after table fill. RSS covers the test
+process. The two CU columns count verifier instructions only.
+
+| Layout | Last proof | Peak RSS (KiB) | Staged bytes | Writes | Call 1 CU | Call 2 CU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 47.3 s | 11,565,160 | 206,465 | 58 | 1,134,419 | 1,310,950 |
+| Shared | 57.1 s | 11,566,360 | 192,249 | 54 | 1,077,970 | 1,252,647 |
+| Shared | 63.3 s | 11,562,900 | 193,369 | 54 | 1,078,698 | 1,258,164 |
+| Previous | 49.3 s | 11,566,096 | 205,921 | 58 | 1,132,727 | 1,310,479 |
+
+On average the new plan saved 13,384 staged bytes and 110,548 verifier
+CU. Four fewer writes saved 20,000 lamports per batch. The tradeoff on
+this shared host was a **24.6% longer last proof**, 60.2 s on average
+against 48.3 s. Peak RSS barely changed. The two samples per layout
+include variation from machine load and the proof draws.
+
+#### Full settlement costs on LiteSVM
+
+The direct settlement test on dregg-burst-1 used the Rust prover at
+`878f6db51` with six Rayon threads and this circuit. It rejected a one-bit
+change to the final proof byte, changed public words and altered inner
+witnesses. The vault stayed put on failed settlement. The valid batch
+settled two inbox entries and the exit paid once.
+
+| Measurement | Direct test | Nine-process network |
+| --- | ---: | ---: |
+| Proof without statement | 192,129 B | 192,033 B |
+| Staged with 312-byte statement | 192,441 B | 192,345 B |
+| Writes of at most 3,600 bytes | 54 | 54 |
+| Verifier program CU, first call | 1,077,012 | 1,079,567 |
+| Verifier program CU, second call | 1,255,174 | 1,255,567 |
+| Vault settlement transaction CU | 16,650 | 5,800 |
+| All settlement transactions | 60 | 60 |
+| Serialized transactions | 206,651 B | 206,547 B |
+| Total transaction CU | 2,358,423 | 2,350,520 |
+| Transaction fees | 300,000 lamports | 300,000 lamports |
+
+The direct test spent 58.9 s in the last prover after filling the table.
+The whole test process peaked at 11,564,716 KiB RSS. See [the Vulkan measurements](last-proof-vulkan.md) for
+different circuits and runs.
+
+The network ran `live_multiprocess_custody_batch_settles_with_last_proof`
+with the settled inbox and state checks from `c9c411b724`. Its batch had
+a deposit, a signed payment and a withdrawal. The two verifier transactions
+used 1,080,167 and 1,255,717 CU. The vault program itself used 5,650 CU.
+Settlement took 57.15 s from certification through both closes. The 60
+transactions count one stage open, 54 writes, two verifier calls, stage
+close, vault settlement and receipt close. They exclude the deposit and
+exit claim. The fees exclude rent. Shared sibling counts vary with the
+draws, so another proof can have a different length.
+
+Both tests used the circuit named
+`bee83a163bc153e9e9c87fb33743453a32bb4f0709e3c4b7fa1c0ba325d97491`.
+
+Regenerate `solift/last-proof-custody` with `scripts/emit-all` before
+proving. Keep the recorded room, `last_proof.rows`, `wired-18.plan`,
+`last_proof.so` and `last_proof.name` together. The row format stays
+`LPROWS04`. The name commits to the plan description and the installed
+cap. An existing vault that names an earlier circuit needs its matching
+artifacts. A different recording can fail as early as the first draw of
+stream 1, even if the old cap and old plan agree with each other.
+
+### Why these changes still need a 262,144-row table
+
+On the earlier fee-draw room at `16edd465a8`, before account creation,
+sharing reduced the table from 249,489 to 235,748 rows. Running the Rust
+`semvm::graph::shrink` passes on that room's distinct inputs and zero
+checks, including the opening, left the following nonconstant products.
+
+| Pass | Original exports | Shared exports |
+| --- | ---: | ---: |
+| Before shrinking | 104,871 | 102,493 |
+| Flatten | 104,581 | 102,203 |
+| Interpolate and flatten | 100,440 | 98,062 |
+| Factor and flatten twice | 91,049 | 88,906 |
+| Pair | 85,995 | 83,354 |
+
+Even at one row per product, 83,354 products plus the earlier room's
+`27 × 2,100 − 1 = 56,699` transcript rows take 140,053 rows. This
+excludes sums, copies, all tree paths, leaf hashes, lanes and alignment.
+It rules out a fit by this compilation strategy alone.
+
+For a tree with 29 queries, at most `min(29, 2^d)` internal nodes are
+occupied at depth `d`. The maxima can coincide at every depth. The
+five-level canopy already meets that worst case. Sharing paths according
+to the drawn positions could reduce the average work, but the fixed table
+must accommodate the worst case.
+
 ### What an outer proof has to check
 
 The burst-7 custody proof has 312 bytes of statement, 169,489 bytes

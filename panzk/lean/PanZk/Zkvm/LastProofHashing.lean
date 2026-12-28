@@ -403,7 +403,7 @@ open PanZk.Zkvm.SolanaSquared.L1 (u8 u32 u64) in
 programs' rows; of each stream how many words are read and the address of each word; what the rows after the programs' hash, from
 which row on; the statement's places; the lanes' rows; and of each word of stream 5 the word of stream 3 it is, or `2^32 - 1` for the zero
 word. `said` says which of the statement's words are the table's public ones, and what holds the others. -/
-def emit (dir : String) (said : Option Shown := none) : IO Unit := do
+def emit (dir : String) (said : Option Shown := none) (compact : Bool := false) : IO Unit := do
   let { verifier, places, words, .. } ← Fold.shape bin192 dir
   let shown := said.getD (.all words)
   unless shown.order.length ≤ 39 do throw (IO.userError s!"{shown.order.length} words are more than the public rows hold")
@@ -425,7 +425,7 @@ def emit (dir : String) (said : Option Shown := none) : IO Unit := do
     throw (IO.userError "the grinding word is not the first drawn after the rounds")
   let progs := runs ++ [op.prog] ++ (if shown.fixed.isEmpty then [] else [shown.prog places.header])
   let H ← hashing dir sh
-  let (C, count) := compile progs places.header words shown.order places.wiring H.layout H.rows (some start.cur.apos)
+  let (C, count) := compile progs places.header words shown.order places.wiring H.layout H.rows (some start.cur.apos) compact
   unless C.header == places.header && C.stmt == shown.order.map (places.header + ·) do
     throw (IO.userError "the public words are not those that are to be shown")
   unless C.check progs do throw (IO.userError "the rows do not say what the programs check")
@@ -465,7 +465,7 @@ def emit (dir : String) (said : Option Shown := none) : IO Unit := do
 def main (args : List String) : IO Unit :=
   match args with
   | [dir] => emit dir
-  | [dir, "custody"] => emit dir (some .custody)
+  | [dir, "custody"] => emit dir (some .custody) (compact := true)
   | [dir, "custody-span"] => emit dir (some .custodySpan)
   | _ => throw (IO.userError "usage: ssq-lastproof-emit <dir> [custody|custody-span]")
 

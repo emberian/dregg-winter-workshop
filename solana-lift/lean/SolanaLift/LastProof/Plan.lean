@@ -199,11 +199,16 @@ Transmit only the prover tree's root. The fixed cap is in the program, so it
 can keep 256 nodes without adding a single digest to the proof. -/
 def plan16 : Plan :=
   ⟨16, [⟨6, 25, 55, 0, 12⟩, ⟨4, 23, 37, 0, 11⟩, ⟨4, 21, 28, 0, 11⟩, ⟨4, 19, 22, 0, 11⟩, ⟨3, 17, 20, 0, 11⟩], 6, 20, ⟨8, 5⟩, [.rows 1], none⟩
+/-- The fixed tree lives in the installed program. Its 8,192 digests remove
+five levels from every first-round fixed path. Most paths are already distinct
+there, so merge just two levels below the cap. The prover trees share their
+top 12 or 11 levels. The first three codes keep their rates. One more grinding
+bit and wider final codes let the same kernel checks certify fewer draws. -/
 def plan17 : Plan :=
-  ⟨17, [⟨6, 26, 55, 0, 12⟩, ⟨4, 24, 37, 0, 11⟩, ⟨4, 22, 28, 0, 11⟩, ⟨4, 20, 22, 0, 11⟩, ⟨4, 18, 19, 0, 11⟩], 6, 20, ⟨8, 5⟩, [.rows 1], none⟩
+  ⟨17, [⟨6, 26, 54, 0, 12⟩, ⟨4, 24, 36, 0, 11⟩, ⟨4, 22, 27, 0, 11⟩, ⟨4, 21, 20, 0, 11⟩, ⟨4, 20, 16, 0, 11⟩], 6, 21, ⟨13, 2⟩, [.rows 1], none⟩
 def plan18 : Plan :=
-  ⟨18, [⟨6, 27, 55, 0, 12⟩, ⟨4, 25, 37, 0, 11⟩, ⟨4, 23, 28, 0, 11⟩, ⟨4, 21, 22, 0, 11⟩, ⟨4, 19, 19, 0, 11⟩], 7, 20, ⟨8, 5⟩, [.rows 1], none⟩
-/-- The custody span schedule keeps the code domains of plan18. Its first
+  ⟨18, [⟨6, 27, 54, 0, 12⟩, ⟨4, 25, 36, 0, 11⟩, ⟨4, 23, 27, 0, 11⟩, ⟨4, 22, 20, 0, 11⟩, ⟨4, 21, 16, 0, 11⟩], 7, 21, ⟨13, 2⟩, [.rows 1], none⟩
+/-- The custody span schedule shares the first three code domains of plan18. Its first
 round has rate `2^-3`, its second folds five variables, and the two cuts after
 rounds 0 and 1 divide the verification into three calls. -/
 def plan19 : Plan :=
