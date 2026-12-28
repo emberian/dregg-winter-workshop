@@ -586,7 +586,7 @@ def plan(tree, base, paths):
             jobs.append(Job('lb', (f, '--self-test')))
         elif Path(f).name == '.gitignore':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
-        elif f.startswith('dreggference/web/') and f.endswith('.txt') and (readers := tree.includers(f)):
+        elif (f.startswith('dreggference/web/') and f.endswith('.txt') or f.endswith('.tsv')) and (readers := tree.includers(f)):
             # The Rust tests that hold these words in them say whether they are right.
             for r in readers:
                 crates[next(str(p) for p in Path(r).parents if str(p / 'Cargo.toml') in tree.files)].add(r)

@@ -226,8 +226,9 @@ mod tests {
         use crate::solana_squared::step::closed::custody_span::ENTRY;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm");
         let keys = FoldKeys::read(&path.join("verifier")).unwrap();
-        let bytes = include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_custody_span_answered.semstate");
-        let book = SemVmProgram::from_lean_state_book_bytes(bytes).unwrap();
+        // Read and not built in: it is emitted from recorded proofs, and the ledger's tests build without a recorder.
+        let bytes = std::fs::read(path.join("solana_squared_custody_span_answered.semstate")).unwrap();
+        let book = SemVmProgram::from_lean_state_book_bytes(&bytes).unwrap();
         assert_eq!(book.state_abi(), Some(StateAbi { nargs: 4, nouts: 20 }));
         let vault = [0x6c; 32];
         let prev = [0; 32];

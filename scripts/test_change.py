@@ -1000,6 +1000,11 @@ class Candidate(unittest.TestCase):
         ran = [' '.join(j.args) for j in plan(tree, self.base, {fixture})[0]]
         self.assertTrue(any('reads' in a for a in ran), ran)
         self.assertFalse(any('other' in a for a in ran), ran)
+        table = 'c/tests/sim/kept.tsv'
+        tree, _ = self.make({table: 'a\tb\n', 'c/Cargo.toml': '[package]\nname = "c"\n', 'c/src/lib.rs': '',
+                             'c/tests/sim.rs': 'const K: &str = include_str!("sim/kept.tsv");\n#[test]\nfn keeps() {}\n'})
+        ran = [' '.join(j.args) for j in plan(tree, self.base, {table})[0]]
+        self.assertTrue(any('sim' in a for a in ran), ran)
         with self.assertRaisesRegex(ValueError, 'no web gate'):
             tree, _ = self.make({fixture: 'a\n'})
             plan(tree, self.base, {fixture})
