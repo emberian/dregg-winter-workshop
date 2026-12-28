@@ -1059,9 +1059,14 @@ impl EscrowCommittee {
     fn seal(&self, s: &Statements, t: &Terms, offer: Move) -> Vec<u8> {
         let finder = bob().verifying_key().to_bytes();
         let offer = offer.paying(Payee { finder, salt: [22; 4], payout: KernelPayout::Above });
+        self.seal_at(s, t, &solana_key(&[3; 32]), &offer)
+    }
+
+    fn seal_at(&self, s: &Statements, t: &Terms, account: &Digest, offer: &Move) -> Vec<u8> {
+        let finder = bob().verifying_key().to_bytes();
         let signatures = seats().into_iter().take(3).enumerate().map(|(i, sk)| (i as u32, sk.sign(&SLOT.lease_word(&finder)).to_bytes())).collect();
         let lease = TicketLease { owner: finder, signatures };
-        s.seal_deferral(t, &solana_key(&[3; 32]), &offer, self.ticket(), lease, &bob()).unwrap().to_bytes()
+        s.seal_deferral(t, account, offer, self.ticket(), lease, &bob()).unwrap().to_bytes()
     }
 
     fn releases(setup: &Setup, masters: &mut [GgmTicketMaster]) -> Vec<Release> {
@@ -1104,6 +1109,31 @@ fn peak_kib() -> String {
     }).unwrap_or_else(|| "unavailable".into())
 }
 
+fn check_layout(t: &Terms, private: &PrivateWallet) {
+    let old = private.wallet.laid(&chain()).unwrap();
+    let moved = chain_to_tree().there.state(&Production, &old).unwrap();
+    assert_eq!(moved, [old[2], old[0], old[1]]);
+    assert_eq!(moved, private.wallet.laid(&tree()).unwrap());
+    assert_eq!(readings(t, &chain(), &old).unwrap(), readings(t, &tree(), &moved).unwrap());
+}
+
+fn open_offer(s: &mut Statements, envelope: &[u8]) -> OpenedDeferral {
+    use std::time::Instant;
+    let mut committee = EscrowCommittee::new();
+    let mut masters = std::mem::take(&mut committee.masters);
+    let start = Instant::now();
+    let locked = s.lock_deferral(envelope, committee.ticket()).unwrap();
+    assert_eq!(locked.name(), SLOT);
+    let lock_us = start.elapsed().as_micros();
+    let shares = EscrowCommittee::releases(&committee.setup, &mut masters);
+    let start = Instant::now();
+    let opened = locked.open(&shares).unwrap();
+    let open_us = start.elapsed().as_micros();
+    assert!(s.lock_deferral(envelope, committee.ticket()).is_err());
+    eprintln!("ESCROW_TICKET bytes={} lock_us={lock_us} open_us={open_us} threshold=3 members=4 prize=400", envelope.len());
+    opened
+}
+
 /// A two-asset guarded escrow. The old commitment is H(a,H(b,H(key,0))),
 /// the new one H(H(a,b),key). The tree pairs the balances and moves the
 /// steward to slot zero. Both layouts have three words.
@@ -1143,27 +1173,12 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     let plan = empty.prepare(&initial, [1_991, 77], [0; 2], [0; 2]).unwrap();
     let (opened, private, _, _, _) = submit(&initial, plan, 21);
     let before = opened.held;
-    let old = private.wallet.laid(&chain()).unwrap();
-    let moved = chain_to_tree().there.state(&Production, &old).unwrap();
-    assert_eq!(moved, [old[2], old[0], old[1]]);
-    assert_eq!(moved, private.wallet.laid(&tree()).unwrap());
-    assert_eq!(readings(t, &chain(), &old).unwrap(), readings(t, &tree(), &moved).unwrap());
+    check_layout(t, &private);
 
     let certified = upgrade.is_some();
-    let mut slbc = false;
     let mut shards = 0;
     let deferred = if let Some((s, envelope)) = upgrade {
-        let mut committee = EscrowCommittee::new();
-        let mut masters = std::mem::take(&mut committee.masters);
-        let start = Instant::now();
-        let locked = s.lock_deferral(&envelope, committee.ticket()).unwrap();
-        assert_eq!(locked.name(), SLOT);
-        let lock_us = start.elapsed().as_micros();
-        let shares = EscrowCommittee::releases(&committee.setup, &mut masters);
-        let start = Instant::now();
-        let opened = locked.open(&shares).unwrap();
-        let open_us = start.elapsed().as_micros();
-        assert!(s.lock_deferral(&envelope, committee.ticket()).is_err());
+        let opened = open_offer(s, &envelope);
         let finder = bob().verifying_key().to_bytes();
         let (plain, st) = leg_for(t, &before, None, opened.action().clone(), 22, finder);
         assert_eq!(plain.action, *opened.action());
@@ -1179,81 +1194,14 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
         let verify_us = start.elapsed().as_micros();
         assert_eq!(parsed.check(Some(s), &|d| *d, &st, &st.digest()).unwrap_err(), "a sealed deferral is required");
         assert_eq!(before.prize(t, &tree()), 400);
-        eprintln!("ESCROW_TICKET bytes={} lock_us={lock_us} open_us={open_us} threshold=3 members=4 prize=400", envelope.len());
         let a = before.after(t, None, &parsed.action).unwrap();
         assert!(a.needs.is_empty() && a.state.is_none());
         assert_eq!(a.held.bounty, before.bounty - before.prize(t, &tree()));
         assert!(a.held.bounty < before.bounty);
         let Move::Defer { admits, same, carries, .. } = &parsed.action else { unreachable!() };
-        slbc = admits.starts_with(b"SLBC");
-        if slbc {
-            assert!(admits.starts_with(b"SLBC") && carries.starts_with(b"SLRN"));
-            let (rewrite, cert) = escrow::split_proof(same, &finder).unwrap();
-            shards = escrow_shards(cert);
-            assert_eq!(shards, 1);
-            eprintln!("SLBC_SHARD proof_bytes={} rewrite_bytes={}", cert.len(), rewrite.len());
-            // The very same bytes must earn the same amount under the
-            // existing KernelFloor checker, independently of Agile.
-            use super::super::bounty::{KernelContract, KernelTerms};
-            use super::super::slbc_upgrade::FloorTerms;
-            let (old, old_order) = escrow::bytes(true);
-            let previous = KernelContract {
-                slbc: old.to_vec(), slrn: old_order.to_vec(), principal: 1991, bounty: before.bounty,
-            };
-            let floor = FloorTerms {
-                kernel: KernelTerms {
-                    owner: owner().verifying_key().to_bytes(), sponsor: [2; 32], reward: t.reward, given: 4,
-                    weights: Default::default(), max_steps: 2, max_nodes: 52, number: t.number,
-                },
-                ident: escrow::exit_identity(),
-            };
-            let (new, prize) = floor.improved(&previous, admits, carries, cert, &finder).unwrap();
-            assert_eq!((prize, new.bounty, new.principal), (400, a.held.bounty, previous.principal));
-            assert!(floor.improved(&previous, admits, carries, cert, &[0x98; 32]).is_err());
-            let capped = KernelContract { bounty: 17, ..previous };
-            let (new, prize) = floor.improved(&capped, admits, carries, cert, &finder).unwrap();
-            assert_eq!((new.bounty, prize), (0, 17));
-            // Give the alternate finder its own valid rewrite. The proof
-            // must still name it independently of the public explanation.
-            let mut switched = parsed.clone();
-            let Move::Defer { same: joint, to, .. } = &mut switched.action else { unreachable!() };
-            to.finder = [0x98; 32];
-            *joint = escrow::explanation(&to.finder).unwrap().1;
-            joint.extend_from_slice(cert);
-            assert!(escrow::verify(&switched).unwrap_err().contains("escrow SlbcAdmits"));
-
-            // A complete closed .zolean must consume the entire suffix.
-            use crate::zolean::{BusPortDir, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert};
-            let mut with_port = ZoleanCert::from_bytes(cert).unwrap();
-            with_port.bus_port_commits.push(ZoleanBusPort {
-                direction: BusPortDir::Export, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: [0; 48],
-            });
-            let reject = |parts: &[&[u8]]| {
-                let mut changed = parsed.clone();
-                let Move::Defer { same, .. } = &mut changed.action else { unreachable!() };
-                *same = parts.concat();
-                escrow::verify(&changed).unwrap_err()
-            };
-            assert!(reject(&[rewrite, cert, cert]).contains("single SlbcAdmits"));
-            assert!(reject(&[rewrite, cert, &[0]]).contains("single SlbcAdmits"));
-            assert!(reject(&[rewrite, &with_port.to_bytes()]).contains("must be closed"));
-            // Independently damage a row, the proof, the schedule and the explanation.
-            for field in 0..4 {
-                let mut bad = parsed.clone();
-                let Move::Defer { admits, same, carries, .. } = &mut bad.action else { unreachable!() };
-                match field {
-                    0 => *admits.last_mut().unwrap() ^= 1,
-                    1 => *same.last_mut().unwrap() ^= 1,
-                    2 => *carries.last_mut().unwrap() ^= 1,
-                    _ => same[0] ^= 1,
-                }
-                assert!(escrow::verify(&bad).is_err());
-            }
-        } else {
-            let counts = [admits.as_slice(), same.as_slice(), carries.as_slice()].map(escrow_shards);
-            assert_eq!(counts, [2, 5, 1]);
-            shards = counts.iter().sum::<usize>();
-        }
+        let counts = [admits.as_slice(), same.as_slice(), carries.as_slice()].map(escrow_shards);
+        assert_eq!(counts, [2, 5, 1]);
+        shards = counts.iter().sum::<usize>();
         let proof_bytes = admits.len() + same.len() + carries.len();
         eprintln!("ESCROW_DEFER shards={shards} proof_bytes={proof_bytes} leg_bytes={} verify_us={verify_us}", wire.len());
         // The certificate is of its finder. The same leg for another payee has a goal that nobody proved.
@@ -1279,11 +1227,7 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     check(&deposit, &ds).unwrap();
     let pending = deferred.after(t, None, &deposit.action).unwrap().held;
     // Keep the original ten-proof benchmark's private step as a control.
-    let plan = if slbc {
-        private.sweep_exit(&pending).unwrap()
-    } else {
-        private.prepare(&pending, [7, 2], [1_998, 79], [7, 2]).unwrap()
-    };
+    let plan = private.prepare(&pending, [7, 2], [1_998, 79], [7, 2]).unwrap();
     let (paid, empty, mut l, st, metrics) = submit(&pending, plan, 24);
     assert_eq!(paid.gains, [(NATIVE, -1_998), (9, -79)]);
     assert_eq!(empty.wallet.balances, [0; 2]);
@@ -1293,23 +1237,12 @@ fn packed_escrow(first: First, upgrade: Option<(&mut Statements, Vec<u8>)>) {
     assert_eq!(paid.held.bounty, pending.bounty);
     assert_ne!(paid.held.root, pending.root);
     assert!(pending.takes(&l.action, paid.held.root, CTX).is_err());
-    if slbc {
-        let mut short = l.action.clone();
-        let Move::Step { swept, .. } = &mut short else { unreachable!() };
-        swept[0] -= 1;
-        assert!(pending.takes(&short, paid.held.root, context(&st.digest())).unwrap_err().contains("complete inbox"));
-        let mut retagged = l.action.clone();
-        let Move::Step { proof, .. } = &mut retagged else { unreachable!() };
-        proof[0][0] = Cell::from(u64::from_le_bytes(*b"SSQHIDE1"));
-        assert!(pending.takes(&retagged, paid.held.root, context(&st.digest())).is_err());
-    }
     let Move::Step { proof, .. } = &mut l.action else { unreachable!() };
     assert_eq!(proof[0][1], Cell::ONE); // the prior opening was already blinded
     proof[1][3].0[0] ^= 1;
     assert!(pending.takes(&l.action, paid.held.root, context(&st.digest())).is_err());
     assert!(check(&l, &st).is_err());
-    let tag = if slbc { "SLBC_EXIT" } else { "ESCROW_RESULT" };
-    eprintln!("{tag} certified={certified} shards={shards} vmhwm_kib={} {metrics} old_steps={} new_steps={}",
+    eprintln!("ESCROW_RESULT certified={certified} shards={shards} vmhwm_kib={} {metrics} old_steps={} new_steps={}",
         peak_kib(), steps(&chain().code), steps(&tree().code));
 }
 
@@ -1463,50 +1396,82 @@ fn escrow_shard_census() {
 }
 
 
-/// Start from an existing chain wallet. Exercise delivery, replay, payment,
-/// pending migration and the hidden SLBC exit, excluding genesis admission.
-#[test]
-#[ignore = "proves the closed SLBC exit statement and a hidden step"]
-fn sealed_slbc_escrow_upgrade() {
-    use std::time::Instant;
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    const CHILD: &str = "SSQ_SLBC_RECEIVER";
-    let dir = std::env::var_os("PRAOD_EXPORT").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts"),
-        std::path::PathBuf::from,
-    );
-    // The offer is delivered sealed: a receiver of plaintext offers makes none.
-    assert!(Statements::read(&dir).unwrap().escrow_offer(&dir, Payee::default()).is_err());
-    let mut s = sealed_statements(&dir);
-    let state = Wallet { balances: [0; 2], ..rich() }.laid(&chain()).unwrap();
-    let terms = Terms::new(wallet(), vec![NATIVE, 9], Store::Committed, REWARD, s.digest(), [0; 50], 0)
-        .unwrap().beginning(chain(), &state).unwrap().0;
-    let first = First { terms, by: chain(), state, admits: vec![] };
-    if std::env::var_os(CHILD).is_some() {
-        let mut envelope = Vec::new();
-        std::io::stdin().read_to_end(&mut envelope).unwrap();
-        packed_escrow(first, Some((&mut s, envelope)));
-        println!("SLBC_CHECKED");
-        return;
+fn check_slbc_certificate(parsed: &AgileLeg, a: &After) {
+    let (t, before) = (&parsed.terms, &parsed.before);
+    let finder = bob().verifying_key().to_bytes();
+    let Move::Defer { admits, same, carries, .. } = &parsed.action else { unreachable!() };
+    assert!(admits.starts_with(b"SLBC") && carries.starts_with(b"SLRN"));
+    let (rewrite, cert) = escrow::split_proof(same, &finder).unwrap();
+    let shards = escrow_shards(cert);
+    assert_eq!(shards, 1);
+    eprintln!("SLBC_SHARD proof_bytes={} rewrite_bytes={}", cert.len(), rewrite.len());
+    // The very same bytes must earn the same amount under the
+    // existing KernelFloor checker, independently of Agile.
+    use super::super::bounty::{KernelContract, KernelTerms};
+    use super::super::slbc_upgrade::FloorTerms;
+    let (old, old_order) = escrow::bytes(true);
+    let previous = KernelContract {
+        slbc: old.to_vec(), slrn: old_order.to_vec(), principal: 1991, bounty: before.bounty,
+    };
+    let floor = FloorTerms {
+        kernel: KernelTerms {
+            owner: before.stewards[0].to_be_bytes(), sponsor: [2; 32], reward: t.reward, given: 4,
+            weights: Default::default(), max_steps: 2, max_nodes: 52, number: t.number,
+        },
+        ident: escrow::exit_identity(),
+    };
+    let (new, prize) = floor.improved(&previous, admits, carries, cert, &finder).unwrap();
+    assert_eq!((prize, new.bounty, new.principal), (400, a.held.bounty, previous.principal));
+    assert!(floor.improved(&previous, admits, carries, cert, &[0x98; 32]).is_err());
+    let capped = KernelContract { bounty: 17, ..previous };
+    let (new, prize) = floor.improved(&capped, admits, carries, cert, &finder).unwrap();
+    assert_eq!((new.bounty, prize), (0, 17));
+    // Give the alternate finder its own valid rewrite. The proof
+    // must still name it independently of the public explanation.
+    let mut switched = parsed.clone();
+    let Move::Defer { same: joint, to, .. } = &mut switched.action else { unreachable!() };
+    to.finder = [0x98; 32];
+    *joint = escrow::explanation(&to.finder).unwrap().1;
+    joint.extend_from_slice(cert);
+    assert!(escrow::verify(&switched).unwrap_err().contains("escrow SlbcAdmits"));
+
+    // A complete closed .zolean must consume the entire suffix.
+    use crate::zolean::{BusPortDir, ZOLEAN_PROP_BUS_SCHEMA, ZoleanBusPort, ZoleanCert};
+    let mut with_port = ZoleanCert::from_bytes(cert).unwrap();
+    with_port.bus_port_commits.push(ZoleanBusPort {
+        direction: BusPortDir::Export, schema: ZOLEAN_PROP_BUS_SCHEMA, commit: [0; 48],
+    });
+    let reject = |parts: &[&[u8]]| {
+        let mut changed = parsed.clone();
+        let Move::Defer { same, .. } = &mut changed.action else { unreachable!() };
+        *same = parts.concat();
+        escrow::verify(&changed).unwrap_err()
+    };
+    assert!(reject(&[rewrite, cert, cert]).contains("single SlbcAdmits"));
+    assert!(reject(&[rewrite, cert, &[0]]).contains("single SlbcAdmits"));
+    assert!(reject(&[rewrite, &with_port.to_bytes()]).contains("must be closed"));
+    // Independently damage a row, the proof, the schedule and the explanation.
+    for field in 0..4 {
+        let mut bad = parsed.clone();
+        let Move::Defer { admits, same, carries, .. } = &mut bad.action else { unreachable!() };
+        match field {
+            0 => *admits.last_mut().unwrap() ^= 1,
+            1 => *same.last_mut().unwrap() ^= 1,
+            2 => *carries.last_mut().unwrap() ^= 1,
+            _ => same[0] ^= 1,
+        }
+        assert!(escrow::verify(&bad).is_err());
     }
-    let start = Instant::now();
-    let offer = s.escrow_offer(&dir, Payee { finder: bob().verifying_key().to_bytes(), salt: [22; 4], payout: KernelPayout::Above }).unwrap();
-    let offer_us = start.elapsed().as_micros();
-    let committee = EscrowCommittee::new();
-    let start = Instant::now();
-    let envelope = committee.seal(&s, &first.terms, offer);
-    eprintln!("SLBC_ESCROW offer_us={offer_us} seal_us={} old_weight=48 new_weight=44 vmhwm_kib={}",
-        start.elapsed().as_micros(), peak_kib());
-    // The receiver has no access to the factory's process-local verdicts.
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "solana_squared::agile::tests::sealed_slbc_escrow_upgrade", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(&envelope).unwrap();
-    let result = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(result.status.success() && stdout.contains("SLBC_CHECKED"), "{stdout}");
+}
+
+mod offline;
+
+/// Start from an existing committed chain wallet, excluding genesis admission.
+/// Run the step book and discharge its claims locally. No live or frozen vault.
+#[test]
+#[ignore = "proves the closed SLBC exit statement and two hidden steps"]
+fn sealed_slbc_escrow_upgrade() {
+    offline::run();
 }
 
 #[test]
