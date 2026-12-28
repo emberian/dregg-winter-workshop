@@ -59,7 +59,7 @@ fn a_contract_goes_from_its_first_circuit_to_the_cheapest_by_proof() {
         println!("{}: {:?}", format!("{action:?}").chars().take(60).collect::<String>(), SemTileCounts::of(&exec));
         (after, gain)
     };
-    let (c, gain) = step(&terms.fresh(), Move::Fund { principal: 60_000_000, bounty: 1_000 }, 0, None);
+    let (c, gain) = step(&terms.fresh(), Move::Fund { principal: 60_000_000, bounty: 1_000, payment: 20_000_000 }, 0, None);
     assert_eq!((gain, c.principal, c.bounty), (60_001_000, 60_000_000, 1_000));
     let w = 20_000_000;
     let (c, gain) = step(&c, Move::Pay { lamports: w, first: false }, 1, Some(PAID));
@@ -178,9 +178,87 @@ fn a_payment_is_the_owners_and_one_that_a_circuit_accepts() {
     assert!(Leg::execute(Terms { reward: 101, ..terms.clone() }.hash(), c.commitment(), heap).is_err(), "other terms");
 }
 
+/// Nothing is paid in that could never leave: whoever writes the heap, the program takes a principal that is a whole number of payments and a bounty that the rows there are can earn, and Rust's mirror says the same.
+#[test]
+fn money_that_nobody_could_take_out_is_not_taken_in() {
+    let (terms, w) = (terms(), 20_000_000);
+    // Four rows of three constraint rows, at the terms' reward for each.
+    let all = terms.reward * u64::try_from(Measure::of(&terms.first).cost).unwrap();
+    assert_eq!(all, 1_200);
+    let step = |c: &Contract, principal: u64, bounty: u64, payment: u64| {
+        let action = Move::Fund { principal, bounty, payment };
+        let place = at(&terms, c, &action, 5, None);
+        let leg = Leg { terms: &terms, before: c, action: &action, finding: None, place: &place, vk: VK, with: None };
+        // The heap is there for each amount that has a payment's wires, so what refuses it below is the program.
+        (c.after(&terms, &action).is_ok(), leg.heap().is_ok_and(|h| Leg::execute(terms.hash(), c.commitment(), h).is_ok()))
+    };
+    let new = terms.fresh();
+    let paid = Contract { released: w, principal: 2 * w, bounty: 700, ..new.clone() };
+    let better = Contract { circuit: pays(10, 2), ..paid.clone() };
+    for (what, c, (principal, bounty, payment), taken) in [
+        ("three payments and a bounty for all rows", &new, (3 * w, all, w), true),
+        ("a payment more, and no bounty", &paid, (w, 0, w), true),
+        ("a bounty up to all rows, and no principal", &paid, (0, 500, 0), true),
+        ("what the better circuit's rows still earn", &Contract { bounty: 0, ..better.clone() }, (w, 600, w), true),
+        ("a lamport more than a payment", &new, (w + 1, 0, w), false),
+        ("a lamport less", &new, (w - 1, 0, w), false),
+        ("a lamport beside whole payments", &paid, (1, 0, w), false),
+        ("payments of a size that no circuit has", &new, (w / 2, 0, w / 2), false),
+        ("payments of nothing", &new, (w, 0, 0), false),
+        ("a lamport of bounty beyond all rows", &new, (0, all + 1, 0), false),
+        ("the same beside whole payments", &new, (w, all + 1, w), false),
+        ("beyond them with what is there", &paid, (0, 501, 0), false),
+        ("beyond what the better circuit's rows earn", &better, (0, 1, 0), false),
+    ] {
+        assert_eq!(step(c, principal, bounty, payment), (taken, taken), "{what}");
+    }
+    // A reward whose prizes are more than a word has room for any bounty.
+    let rich = Terms { reward: u64::MAX, ..terms.clone() };
+    let action = Move::Fund { principal: 0, bounty: LIMIT - 1, payment: 0 };
+    let c = rich.fresh();
+    let (_, _, exec) = Leg { terms: &rich, before: &c, action: &action, finding: None, place: &at(&rich, &c, &action, 0, None), vk: VK, with: None }.run().unwrap();
+    assert!(SemTileCounts::of(&exec).fits(&room(PLAIN).0));
+
+    // What the program is told of the payment and of the circuit in force, it checks.
+    let action = Move::Fund { principal: w, bounty: 100, payment: w };
+    let place = at(&terms, &paid, &action, 5, None);
+    let heap = Leg { terms: &terms, before: &paid, action: &action, finding: None, place: &place, vk: VK, with: None }.heap().unwrap();
+    let run = |h: Vec<u64>| Leg::execute(terms.hash(), paid.commitment(), h).is_ok();
+    assert!(run(heap.clone()));
+    let block = |i: usize| 4 + 4 * i;
+    let (gate, rows, force) = (2 * heap[block(13) + 1] as usize, 2 * heap[block(13) + 2] as usize, 2 * heap[block(15) + 1] as usize);
+    for (what, i, x) in [
+        ("how many payments", block(13) + 3, 1),
+        ("the size of a payment", block(17) + 2, 1),
+        ("the rows of its circuit", block(13), 1),
+        ("a gate of it", gate, 1),
+        ("the count after a row", rows + 1, 1),
+        ("the rows of the circuit in force", block(15), 1),
+        ("a gate of that", force, 1),
+        ("the hash of its gates", block(16), 1),
+        ("the reward", block(4), 1),
+    ] {
+        let mut h = heap.clone();
+        h[i] ^= x;
+        assert!(!run(h), "taken: {what}");
+    }
+}
+
+/// The largest treasury that a node opens is funded in the room of a payment's proof, and the proof is one.
+#[test]
+fn money_in_is_proved() {
+    let terms = Terms { first: pays(5, 64), ..terms() };
+    let c = terms.fresh();
+    let action = Move::Fund { principal: 2 * 320_000_000, bounty: 1_000, payment: 320_000_000 };
+    let place = at(&terms, &c, &action, 0, None);
+    let leg = Leg { terms: &terms, before: &c, action: &action, finding: None, place: &place, vk: VK, with: None };
+    println!("fund: {:?}", SemTileCounts::of(&leg.run().unwrap().2));
+    leg.prove([1; 32]).unwrap().2.verify().unwrap();
+}
+
 #[test]
 fn an_opening_is_read_back_and_nothing_else_is() {
-    for action in [Move::Fund { principal: 1, bounty: 2 }, Move::Pay { lamports: 3, first: true }, Move::Improve { next: pays(10, 2) }] {
+    for action in [Move::Fund { principal: 1, bounty: 2, payment: 1 }, Move::Pay { lamports: 3, first: true }, Move::Improve { next: pays(10, 2) }] {
         let o = Opening { terms: terms(), before: held(), action };
         let b = o.to_bytes();
         assert_eq!(Opening::from_bytes(&b), Some(o));
@@ -279,7 +357,7 @@ fn a_run_from_region_26_is_refused_by_both_contract_descriptors() {
     use super::super::closing::descriptor;
     let terms = terms();
     let c = held();
-    let action = Move::Fund { principal: 1_000, bounty: 0 };
+    let action = Move::Fund { principal: 20_000_000, bounty: 0, payment: 20_000_000 };
     let place = at(&terms, &c, &action, 0, None);
     let leg = Leg { terms: &terms, before: &c, action: &action, finding: None, place: &place, vk: VK, with: None };
     let heap = leg.heap().unwrap();

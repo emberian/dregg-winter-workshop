@@ -404,24 +404,18 @@ def PaidBy (H : Sponge64) (Q : Block64 → Prop) (c : Dg) (before after : Word) 
   ∃ (rows : Nat) (d : Dg) (l : Gates), rows ≠ 0 ∧ Nm H Q c (circuitE (.mk rows l)) ∧ Nm H Q d (gatesE l) ∧ Rows H Q d rows before.toNat after.toNat
 
 set_option maxHeartbeats 1000000 in
-theorem payM_bwp (hs : IsComp (comp H) (asked Q) sponge) {x y before after : W .u64} {circuit first owner other new newGates : DW} (h1 : x.id < n) (h2 : y.id < n)
-    (h4 : before.id < n) (h5 : after.id < n) (h6 : circuit.Lt n) (h7 : first.Lt n) (h8 : owner.Lt n) (h9 : other.Lt n) (h11 : new.Lt n) (h12 : newGates.Lt n) :
-    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (payM x y before after circuit first owner other new newGates) (fun _ n' _ => n ≤ n' ∧ True ∧
-      (gVal = true → Dict H Q mem → V x.id ≠ 0#64 ∧ other.v V = owner.v V ∧
-        PaidBy H Q (if V y.id = 0#64 then circuit.v V else first.v V) (V before.id) (V after.id))) := by
+theorem acceptM_bwp (hs : IsComp (comp H) (asked Q) sponge) {y before after : W .u64} {circuit first new newGates : DW} (h2 : y.id < n)
+    (h4 : before.id < n) (h5 : after.id < n) (h6 : circuit.Lt n) (h7 : first.Lt n) (h11 : new.Lt n) (h12 : newGates.Lt n) :
+    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (acceptM y before after circuit first new newGates) (fun _ n' _ => n ≤ n' ∧ True ∧
+      (gVal = true → Dict H Q mem → PaidBy H Q (if V y.id = 0#64 then circuit.v V else first.v V) (V before.id) (V after.id))) := by
   have ⟨_, _, _, _⟩ := h11
   have ⟨_, _, _, _⟩ := h12
-  unfold payM
-  bstep nz e1
-  refine SemBWP.step (SemBWP.of_semWP (wp_requireW (by wlt))) ?_
-  intro _ _ _ _ ⟨_, _, e2⟩
+  unfold acceptM
   bfrag circuitM_bwp hs (by wlt) (by dlt) with c e3
   bstep byFirst e4
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with c' e5
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, e6⟩
-  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
-  intro _ _ _ _ ⟨_, e7⟩
   bstep some_ e11
   refine SemBWP.step (SemBWP.of_semWP (wp_requireW (by wlt))) ?_
   intro _ _ _ _ ⟨_, _, e12⟩
@@ -432,14 +426,12 @@ theorem payM_bwp (hs : IsComp (comp H) (asked Q) sponge) {x y before after : W .
   refine SemBWP.step (call_bwp evalId (by decide) e13 (by wlt) (by wlt) (by wlt) (by wall)) ?_
   intro r _ _ _ ⟨_, _, e15⟩
   refine .pure fun _ _ _ => ⟨by omega, trivial, fun t d => ?_⟩
-  have e2 := e2 t
-  rw [e1, bit_mask] at e2
   have e12 := e12 t
   rw [e11, bit_mask] at e12
   have nr : V new.a.id ≠ 0#64 := by simpa using e12
   obtain ⟨l, hash, sat, rest⟩ := e15 t d nr
   have hash : Nm H Q (newGates.v V) (gatesE l) := hash
-  refine ⟨by simpa using e2, e7 t, (V new.a.id).toNat, newGates.v V, l, fun h => nr (BitVec.eq_of_toNat_eq h), ?_, hash, ?_⟩
+  refine ⟨(V new.a.id).toNat, newGates.v V, l, fun h => nr (BitVec.eq_of_toNat_eq h), ?_, hash, ?_⟩
   · have := e3 t d l hash
     rw [e6 t, e5, e4, bit_mask] at this
     by_cases y0 : V y.id = 0#64
@@ -450,6 +442,97 @@ theorem payM_bwp (hs : IsComp (comp H) (asked Q) sponge) {x y before after : W .
       omega
     rw [pos]
     exact .row l _ hash sat rest
+
+theorem payM_bwp (hs : IsComp (comp H) (asked Q) sponge) {x y before after : W .u64} {circuit first owner other new newGates : DW} (h1 : x.id < n) (h2 : y.id < n)
+    (h4 : before.id < n) (h5 : after.id < n) (h6 : circuit.Lt n) (h7 : first.Lt n) (h8 : owner.Lt n) (h9 : other.Lt n) (h11 : new.Lt n) (h12 : newGates.Lt n) :
+    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (payM x y before after circuit first owner other new newGates) (fun _ n' _ => n ≤ n' ∧ True ∧
+      (gVal = true → Dict H Q mem → V x.id ≠ 0#64 ∧ other.v V = owner.v V ∧
+        PaidBy H Q (if V y.id = 0#64 then circuit.v V else first.v V) (V before.id) (V after.id))) := by
+  unfold payM
+  bstep nz e1
+  refine SemBWP.step (SemBWP.of_semWP (wp_requireW (by wlt))) ?_
+  intro _ _ _ _ ⟨_, _, e2⟩
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e3⟩
+  refine (acceptM_bwp hs (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
+  intro _ _ _ _ ⟨_, _, e4⟩
+  refine ⟨by omega, trivial, fun t d => ?_⟩
+  have e2 := e2 t
+  rw [e1, bit_mask] at e2
+  exact ⟨by simpa using e2, e3 t, e4 t d⟩
+
+/-! ## Money that comes in -/
+
+/-- The principal is a whole number of payments of some size, and the circuit with the hash `c` or the one with the hash `first` accepts one of them after `released`. -/
+def Whole (H : Sponge64) (Q : Block64 → Prop) (c first : Dg) (released principal : Word) : Prop :=
+  ∃ (q y : Word) (k : Nat), k * q.toNat = principal.toNat ∧ q.toNat < lim ∧ PaidBy H Q (if y = 0#64 then c else first) released (released + q)
+
+/-- The bounty is no more than what all rows of the circuit with the hash `c` earn. -/
+def Earned (H : Sponge64) (Q : Block64 → Prop) (c : Dg) (reward bounty : Word) : Prop :=
+  ∃ a : CircuitDesc, Nm H Q c (circuitE a) ∧ bounty.toNat ≤ reward.toNat * cost a
+
+theorem wholeM_bwp (hs : IsComp (comp H) (asked Q) sponge) {q k y released principal : W .u64} {circuit first new newGates : DW} (h1 : q.id < n) (h2 : k.id < n) (h3 : y.id < n) (h4 : released.id < n)
+    (h5 : principal.id < n) (h6 : circuit.Lt n) (h7 : first.Lt n) (h8 : new.Lt n) (h9 : newGates.Lt n) :
+    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (wholeM q k y released principal circuit first new newGates) (fun _ n' _ => n ≤ n' ∧ True ∧
+      (gVal = true → Dict H Q mem → Whole H Q (circuit.v V) (first.v V) (V released.id) (V principal.id))) := by
+  unfold wholeM
+  bstep zero e1
+  refine SemBWP.step (mulW_bwp (by wlt) (by wlt)) ?_
+  intro m _ _ _ ⟨_, ⟨_, _⟩, e2⟩
+  refine SemBWP.step (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))) ?_
+  intro _ _ _ _ ⟨_, _, e3⟩
+  refine SemBWP.step (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))) ?_
+  intro _ _ _ _ ⟨_, _, e4⟩
+  refine SemBWP.step (amountM_bwp (by wlt)) ?_
+  intro _ _ _ _ ⟨_, e5⟩
+  bstep after e6
+  refine (acceptM_bwp hs (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
+  intro _ _ _ _ ⟨_, _, e7⟩
+  refine ⟨by omega, trivial, fun t d => ⟨V q.id, V y.id, (V k.id).toNat, ?_, e5 t, ?_⟩⟩
+  · rw [ite_eq_left ((e3 t).trans e1)] at e2
+    rw [← e4 t]; exact e2.symm
+  · have e7 := e7 t d
+    rwa [e6] at e7
+
+theorem earnedM_bwp (hs : IsComp (comp H) (asked Q) sponge) {reward bounty : W .u64} {circuit old oldGates : DW} (h1 : reward.id < n) (h2 : bounty.id < n) (h3 : circuit.Lt n) (h4 : old.Lt n)
+    (h5 : oldGates.Lt n) :
+    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (earnedM reward bounty circuit old oldGates) (fun _ n' _ => n ≤ n' ∧ True ∧
+      (gVal = true → Dict H Q mem → Earned H Q (circuit.v V) (V reward.id) (V bounty.id))) := by
+  have ⟨_, _, _, _⟩ := h4
+  unfold earnedM
+  bfrag circuitM_bwp hs (by wlt) (by dlt) with c e1
+  refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, e2⟩
+  bfrag costM_bwp (by wlt) (by wlt) (by dlt) with rows e3
+  bfrag prizeM_bwp (by wlt) (by wlt) (by wlt) with most e4
+  refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).weaken ?_
+  intro _ _ _ _ ⟨_, _, e5⟩
+  refine ⟨by omega, trivial, fun t d => ?_⟩
+  obtain ⟨l, hl, el⟩ := e3 t d
+  refine ⟨.mk (V old.a.id).toNat l, by rw [e2 t]; exact e1 t d l hl, ?_⟩
+  rw [e5 t, el] at e4
+  rw [e4]; exact Nat.min_le_right _ _
+
+theorem fundM_bwp (hs : IsComp (comp H) (asked Q) sponge) {reward p b q k y released principal bounty : W .u64} {circuit first new newGates old oldGates : DW} (h1 : reward.id < n) (h2 : p.id < n)
+    (h3 : b.id < n) (h4 : q.id < n) (h5 : k.id < n) (h6 : y.id < n) (h7 : released.id < n) (h8 : principal.id < n) (h9 : bounty.id < n) (h10 : circuit.Lt n) (h11 : first.Lt n) (h12 : new.Lt n)
+    (h13 : newGates.Lt n) (h14 : old.Lt n) (h15 : oldGates.Lt n) :
+    SemBWP mem sponge (Known H Q sponge mem) V g gVal n es (fundM reward p b q k y released principal bounty circuit first new newGates old oldGates) (fun _ n' _ => n ≤ n' ∧ True ∧
+      (gVal = true → Dict H Q mem → (V p.id ≠ 0#64 → Whole H Q (circuit.v V) (first.v V) (V released.id) (V principal.id + V p.id)) ∧
+        (V b.id ≠ 0#64 → Earned H Q (circuit.v V) (V reward.id) (V bounty.id + V b.id)))) := by
+  unfold fundM
+  bstep principal' e1
+  bstep bounty' e2
+  bstep someP e3
+  refine SemBWP.step (withG_bwp (fun _ _ => True) (fun _ => Dict H Q mem → Whole H Q (circuit.v V) (first.v V) (V released.id) (V principal'.id)) (by wlt)
+    fun _ _ _ _ _ _ => wholeM_bwp hs (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, _, e4⟩
+  bstep someB e5
+  refine (withG_bwp (fun _ _ => True) (fun _ => Dict H Q mem → Earned H Q (circuit.v V) (V reward.id) (V bounty'.id)) (by wlt)
+    fun _ _ _ _ _ _ => earnedM_bwp hs (by wlt) (by wlt) (by dlt) (by dlt) (by dlt)).weaken ?_
+  intro _ _ _ _ ⟨_, _, e6⟩
+  refine ⟨by omega, trivial, fun t d => ⟨fun h => ?_, fun h => ?_⟩⟩
+  · rw [← e1]; exact e4 t (by rw [e3, bit_mask]; simpa using h) d
+  · rw [← e2]; exact e6 t (by rw [e5, bit_mask]; simpa using h) d
 
 /-! ## The list of outputs -/
 
@@ -480,7 +563,7 @@ theorem listM_bwp {t : W .u64} : ∀ (l : List (W .u64)) {n : Nat} {es : ESt}, t
       show (mem (spinePtr mem (V c.id) (j + 1))).1 = _
       rw [spine_succ, e2]; exact this
 
-#assert_std_axioms dictM_bwp betterM_bwp payM_bwp listM_bwp
+#assert_std_axioms dictM_bwp betterM_bwp payM_bwp fundM_bwp listM_bwp
 
 end Rules
 

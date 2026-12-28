@@ -37,6 +37,8 @@ structure Took (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (cs : List Wor
   terms : dgAt cs 4 = chain (comp H) [B mem 2, B mem 3, B mem 4, B mem 5, B mem 6] ∧ ChainIn (comp H) (asked Q) Dg.zero [B mem 2, B mem 3, B mem 4, B mem 5, B mem 6]
   small : (B mem 1).a.toNat < lim ∧ (B mem 1).b.toNat < lim ∧ (B mem 1).c.toNat < lim ∧ (B mem 8).c.toNat < lim ∧ (B mem 8).d.toNat < lim
   kind : (B mem 1).d.toNat ≤ 2
+  funded : (B mem 1).d = 0#64 → ((B mem 8).c ≠ 0#64 → Whole H Q (B mem 0) (B mem 3) (B mem 1).a ((B mem 1).b + (B mem 8).c)) ∧
+    ((B mem 8).d ≠ 0#64 → Earned H Q (B mem 0) (B mem 4).a ((B mem 1).c + (B mem 8).d))
   moved : ∃ (c' : Dg) (toP toB paid prize : Word),
     (toP = if (B mem 1).d = 0#64 then (B mem 8).c else 0#64) ∧ (toB = if (B mem 1).d = 0#64 then (B mem 8).d else 0#64) ∧ (paid = if (B mem 1).d = 1#64 then (B mem 8).c else 0#64) ∧
     paid.toNat ≤ (B mem 1).b.toNat ∧ ((B mem 1).a + paid).toNat < lim ∧ ((B mem 1).b + toP - paid).toNat < lim ∧ ((B mem 1).c + toB - prize).toNat < lim ∧
@@ -205,6 +207,10 @@ theorem entry_bwp (hQ : ∀ x ∈ blocks, Q x) {cs : List Word} (hv : ∀ i < 8,
       PaidBy H Q (if V at_.d.id = 0#64 then circuit.v V else first.v V) (V s.a.id) (V released.id)) (by wlt)
     fun _ _ _ _ _ _ => payM_bwp hs (by wlt) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, _, m6⟩
+  refine SemBWP.step (withG_bwp (fun _ _ => True) (fun _ => Dict H Q mem → (V at_.c.id ≠ 0#64 → Whole H Q (circuit.v V) (first.v V) (V s.a.id) (V s.b.id + V at_.c.id)) ∧
+      (V at_.d.id ≠ 0#64 → Earned H Q (circuit.v V) (V t.a.id) (V s.c.id + V at_.d.id))) (by wlt)
+    fun _ _ _ _ _ _ => fundM_bwp hs (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)) ?_
+  intro _ _ _ _ ⟨_, _, m9⟩
   refine SemBWP.step (withG_bwp (fun o n' => o.1.Lt n' ∧ o.2.id < n') (fun o => Dict H Q mem → EnvIs H Q (er.v V) (V t.c.id) (V t.d.id) (V depth.a.id) →
       Bettered H Q (circuit.v V) (o.1.v V) (V t.a.id) (V s.c.id) (V o.2.id)) (by wlt)
     fun _ _ _ _ _ _ => betterM_bwp hQ (by wlt) (by wlt) (by wlt) (by dlt) (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)) ?_
@@ -239,13 +245,15 @@ theorem entry_bwp (hQ : ∀ x ∈ blocks, Q x) {cs : List Word} (hv : ∀ i < 8,
   have trm : (dwAt 6).v V = dgAt cs 4 := dw_cs hv 4 (by decide)
   have m6 := m6 rfl
   have m7 := m7 rfl
+  have m9 := m9 rfl
+  rw [k0, bit_mask] at m9
   rw [k0, bit_mask] at m1 m2
   rw [k1, z1, bit_mask] at m3 m6
   rw [k2, z2, bit_mask] at m7 m8 p1
   rw [o4, k0, mask_not, bit_mask] at o5
   rw [z0] at m1 m2 m3 m8
   rw [z2] at k3
-  refine ⟨?_, ?_, ?_, ?_, circuit'.v V, V toP.id, V toB.id, V paid.id, V prize.id, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, circuit'.v V, V toP.id, V toB.id, V paid.id, V prize.id, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [c1.1, c1.2.1, c1.2.2.1, ← b0, ← pre]
     exact h1
   · rw [← trm, ← b2, ← b3, ← b4, ← b5, ← b6]
@@ -253,6 +261,8 @@ theorem entry_bwp (hQ : ∀ x ∈ blocks, Q x) {cs : List Word} (hv : ∀ i < 8,
   · rw [c1.1, c1.2.1, c1.2.2.1, c8.2.2.1, c8.2.2.2]
     exact small
   · rw [c1.2.2.2]; exact k3
+  · rw [c1.2.2.2, c1.1, c1.2.1, c1.2.2.1, c8.2.2.1, c8.2.2.2, c4.1, ← b0, ← b3]
+    exact fun e => m9 (by simp [e]) dict
   · rw [m1, c1.2.2.2, c8.2.2.1]; simp only [decide_eq_true_eq]
   · rw [m2, c1.2.2.2, c8.2.2.2]; simp only [decide_eq_true_eq]
   · rw [m3, c1.2.2.2, c8.2.2.1]; simp only [decide_eq_true_eq]

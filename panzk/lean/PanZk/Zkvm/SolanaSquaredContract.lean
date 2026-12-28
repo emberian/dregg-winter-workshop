@@ -12,7 +12,8 @@ the book here and the hash of its terms, so a closing (`SolanaSquaredClosing`) s
 
 The book is the kernel's (`zkLeanSemBook`, regions `0` to `24`) with six regions after it. One run makes one move:
 
-* `fund`: anybody adds to the principal or the bounty;
+* `fund`: anybody adds to the principal or the bounty, and neither more than somebody can take out again. The principal comes to a whole number of payments of a size that the circuit in force, or the first one, accepts next. The
+  bounty comes to no more than the prizes for all of the rows that the circuit in force costs;
 * `pay`: the owner takes lamports out of the principal. The gates of the circuit in force, or of the first circuit, are evaluated on the
   wires that the heap has. The two accept the same payments, so an owner who cannot find the wires of a stranger's circuit pays by the first;
 * `improve`: the kernel's regions check a derivation of `Ratchets (Step.mk old new) ∧ f = f`, where `f` are the bits of the account that found it. The book counts the rows of
@@ -346,15 +347,12 @@ def derivedM (hdr : W .u64) (er : DW) (e4 e5 depth : W .u64) (goal : DW) : SemM 
 /-- The first word of the salt that the other account of a move signs: `SSQPORT1`. -/
 def portTag : Word := 0x3154524f50515353#64
 
-/-- A payment of `x` lamports by the circuit in force, or by the first one if `y` is not zero: the owner's account is the other one of the transaction; and the gates accept the counts `before` and `after`, on the wires in the heap. -/
-def payM (x y before after : W .u64) (circuit first owner other new newGates : DW) : SemM Unit := do
-  let nz ← neZeroW x
-  requireW nz
+/-- The gates of the circuit in force, or of the first one if `y` is not zero, accept the counts `before` and `after`, on the wires in the heap. -/
+def acceptM (y before after : W .u64) (circuit first new newGates : DW) : SemM Unit := do
   let c ← circuitM new.a newGates
   let byFirst ← neZeroW y
   let c' ← muxD byFirst first circuit
   sameD c c'
-  sameD other owner
   let some_ ← neZeroW new.a
   requireW some_
   let row ← consReadW new.c.toConsPtr
@@ -363,6 +361,13 @@ def payM (x y before after : W .u64) (circuit first owner other new newGates : D
   let _ ← callW k new.b q (newGates.wires ++ newGates.wires ++ [before, row.2, row.1, new.b, new.a, after])
   pure ()
 
+/-- A payment of `x` lamports by the circuit in force, or by the first one if `y` is not zero: the owner's account is the other one of the transaction, and the circuit accepts the counts `before` and `after`. -/
+def payM (x y before after : W .u64) (circuit first owner other new newGates : DW) : SemM Unit := do
+  let nz ← neZeroW x
+  requireW nz
+  sameD other owner
+  acceptM y before after circuit first new newGates
+
 /-- What `saved` rows earn at `reward` lamports a row, out of `bounty`. -/
 def prizeM (reward saved bounty : W .u64) : SemM (W .u64) := do
   let m ← ProofFission.Book.mulW reward saved
@@ -370,6 +375,33 @@ def prizeM (reward saved bounty : W .u64) : SemM (W .u64) := do
   let less ← m.1 <w bounty
   let all ← small &&w less
   muxW all m.1 bounty
+
+/-- The principal is `k` payments of `q` lamports, and the circuit in force, or the first one if `y` is not zero, accepts such a payment next. -/
+def wholeM (q k y released principal : W .u64) (circuit first new newGates : DW) : SemM Unit := do
+  let zero ← constW 0#64
+  let m ← ProofFission.Book.mulW k q
+  requireEqW m.2 zero
+  requireEqW m.1 principal
+  amountM q
+  let after ← released +w q
+  acceptM y released after circuit first new newGates
+
+/-- The bounty is no more than what all rows of the circuit in force earn. -/
+def earnedM (reward bounty : W .u64) (circuit old oldGates : DW) : SemM Unit := do
+  let c ← circuitM old.a oldGates
+  sameD circuit c
+  let rows ← costM old.b old.a oldGates
+  let most ← prizeM reward rows bounty
+  requireEqW most bounty
+
+/-- Money that comes in, `p` for the principal and `b` for the bounty. -/
+def fundM (reward p b q k y released principal bounty : W .u64) (circuit first new newGates old oldGates : DW) : SemM Unit := do
+  let principal' ← principal +w p
+  let bounty' ← bounty +w b
+  let someP ← neZeroW p
+  withGuard someP (wholeM q k y released principal' circuit first new newGates)
+  let someB ← neZeroW b
+  withGuard someB (earnedM reward bounty' circuit old oldGates)
 
 /-- `Ratchets (Step.mk circuit c') ∧ f = f`, with `f` the bits of the account `other`. -/
 def goalM (circuit c' other : DW) : SemM DW := do
@@ -451,8 +483,8 @@ def resultM (zero gain : W .u64) (after tx at_ me inst : DW) : SemM (W .u64) := 
 
 /-- `25`: one move. Carried are the commitment before and the hash of the terms. In the heap from cell `2` on (the kernel's tables have nothing at `0` and `1`), two cells each: the circuit in force; `(released, principal, bounty, move)`; the terms, which are the owner's account, the
 first circuit, `(reward, number, e4, e5)`, the root of the environment and `(its depth, 0, 0, 0)`; the transaction; `(count, slot, x, y)`; this account; the instance; the account that the move is with; the
-transaction's salt; the circuit that is evaluated or put in force, by `(rows, gates' cell, rows' cell, _)` and the hash of its gates; the same of the circuit in force, for an improvement; and
-`(the derivation's header, 1 if the other account comes first in the transaction, _, _)`; and the account's key, which the salt has. -/
+transaction's salt; the circuit that is evaluated or put in force, by `(rows, gates' cell, rows' cell, how many payments the principal comes to)` and the hash of its gates; the same of the circuit in force, for an improvement and for
+money into the bounty; and `(the derivation's header, 1 if the other account comes first in the transaction, a payment of which the principal has a whole number, 1 if the first circuit accepts it)`; and the account's key, which the salt has. -/
 def entryProg : SemM (W .u64) := do
   let zero ← constW 0#64
   let one ← constW 1#64
@@ -489,6 +521,7 @@ def entryProg : SemM (W .u64) := do
   requireLeW paid s.b
   let released ← s.a +w paid
   withGuard isPay (payM at_.c at_.d s.a released circuit first owner other new newGates)
+  withGuard isFund (fundM t.a at_.c at_.d hdr.c new.d hdr.d s.a s.b s.c circuit first new newGates old oldGates)
   let b ← withGuard isBetter (betterM t.a s.c hdr.a er t.c t.d depth.a circuit other new newGates old oldGates)
   let prize ← muxW isBetter b.2 zero
   let circuit' ← muxD isBetter b.1 circuit

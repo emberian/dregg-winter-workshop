@@ -260,7 +260,7 @@ theorem prizes_bounded (h : Run reward s ms n s') : n + reward * cost s'.circuit
       have : prize reward s next ≤ reward * (cost s.circuit - cost next) := Nat.min_le_right _ _
       simp only [Move.won] at *; omega
 
-/-- **What a bounty has beyond the rows there are stays for good**, whatever anybody does: no move but a prize takes from it. So the ledger refuses to take it in (Rust `bounty::may_fund`). -/
+/-- **What a bounty has beyond the rows there are stays for good**, whatever anybody does: no move but a prize takes from it. So a contract's book refuses to take it in (`PanZk.Zkvm.SolanaSquared.Contract.bounty_is_earned`). -/
 theorem surplus_stays (h : Run reward s ms n s') : s.bounty + sumOf Move.toBounty ms ≤ s'.bounty + reward * cost s.circuit := by
   have := prizes_bounded h
   have := (books h).2.2

@@ -295,7 +295,7 @@ impl Prepare {
             if self.principal == 0 || self.bounty == 0 || u128::from(self.bounty) > max || c.held != c.terms.fresh() {
                 return Err("fund a fresh floor with whole payments and a collectible bounty".into());
             }
-            Move::Fund { principal: self.principal, bounty: self.bounty }
+            policy.fund(self.principal, self.bounty)?
         } else if self.principal == 0 && self.bounty == 0 {
             Move::Pay { lamports: self.pay, first: self.first }
         } else {

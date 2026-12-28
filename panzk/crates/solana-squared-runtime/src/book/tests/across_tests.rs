@@ -940,10 +940,10 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
     };
     // Each contract move fits within `MOST_ITEMS` (16 MiB) and `/improve` (16 MiB) on its own batch:
     // batch 1 (`slot0`): open + fund; batch 2 (`slot0 + 1`): improve (4->2 rows); batch 3 (`slot0 + 2`): owner pay.
-    let (funded, fund) = act(&terms.fresh(), Move::Fund { principal: 30_000_000, bounty: 1_000 }, 0, &owner, mine, 0, slot0);
+    let (funded, fund) = act(&terms.fresh(), Move::Fund { principal: 40_000_000, bounty: 1_000, payment: 20_000_000 }, 0, &owner, mine, 0, slot0);
     let (better, improve) = act(&funded, Move::Improve { next: pays(10, 2) }, 1, &finder, theirs, 0, slot0 + 1);
     let (last, pay) = act(&better, Move::Pay { lamports: 20_000_000, first: false }, 2, &owner, mine, 1, slot0 + 2);
-    assert_eq!((better.bounty, last.principal, last.released), (400, 10_000_000, 20_000_000));
+    assert_eq!((better.bounty, last.principal, last.released), (400, 20_000_000, 20_000_000));
 
     // Negative controls on node admission: bad commitment, bad lamports, swapped proof, mutated proof
     // transcript byte, out-of-order improve, and bare `AcrossProof::Proven` on a contract account.
@@ -971,7 +971,7 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
             l[0].shown = AcrossProof::Proven(proof_hex.clone());
         }
     });
-    let deposit = [(address_of(&mine), 30_001_000)];
+    let deposit = [(address_of(&mine), 40_001_000)];
     for (label, bad, want_err) in [
         ("bad commitment", without(&fund, &|l| l[0].commitment[0] ^= 1), "does not move what the contract does"),
         ("bad lamports", without(&fund, &|l| (l[0].lamports, l[1].lamports) = (l[0].lamports - 1, l[1].lamports + 1)), "does not move what the contract does"),
@@ -992,7 +992,7 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
     {
         let next_owner = owner.next(0, 0).unwrap();
         let change = owner.changes(&mine, &next_owner.vk(), 0, &inst).unwrap();
-        let (_, fund_rotated) = act(&terms.fresh(), Move::Fund { principal: 30_000_000, bounty: 1_000 }, 0, &next_owner, mine, next_owner.first_nonce(), slot0);
+        let (_, fund_rotated) = act(&terms.fresh(), Move::Fund { principal: 40_000_000, bounty: 1_000, payment: 20_000_000 }, 0, &next_owner, mine, next_owner.first_nonce(), slot0);
         let wrapped_ok = MempoolAction::ChangeKey {
             account: mine, next: next_owner.vk(), auth_hex: hex::encode(change.to_bytes()), then: Some(Box::new(fund_rotated)),
         };
@@ -1012,14 +1012,14 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
 
     // Second-move control: fund by Contract in batch 1, then attempt to fund again by bare Proven in batch 2 -> refused with AcrossProof::Contract, and snapshot reads back cleanly.
     {
-        let (_, fund2) = act(&funded, Move::Fund { principal: 1, bounty: 0 }, 1, &owner, mine, 1, slot0 + 1);
+        let (_, fund2) = act(&funded, Move::Fund { principal: 20_000_000, bounty: 0, payment: 20_000_000 }, 1, &owner, mine, 1, slot0 + 1);
         let bare_proven_fund2 = without(&fund2, &|l| {
             if let AcrossProof::Contract { proof_hex, .. } = &l[0].shown {
                 l[0].shown = AcrossProof::Proven(proof_hex.clone());
             }
         });
         let mut probe = Two::new(env(7), env(8), DeskState::genesis(&env(9), &m).unwrap());
-        let a1 = probe.batch(&[(address_of(&mine), 30_001_001)], vec![create.clone(), fund.clone()], &[]);
+        let a1 = probe.batch(&[(address_of(&mine), 60_001_000)], vec![create.clone(), fund.clone()], &[]);
         assert_eq!(ok(&a1), [true, true], "first fund must succeed: {:?}", a1.results);
         let a2 = probe.batch(&[], vec![bare_proven_fund2], &[]);
         assert_eq!(ok(&a2), [false], "second fund as bare Proven must fail: {:?}", a2.results);
@@ -1043,7 +1043,7 @@ fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
         assert!(a.tape.claims.iter().all(|c| matches!(c, Claim::Leg { vk: k, .. } if *k == vk)));
     }
     let holds = |k| net(&a3.after.ledger.get(&k).unwrap().holds(), NATIVE);
-    assert_eq!((holds(at), holds(theirs), holds(mine)), (10_000_400, 600, 20_000_000));
+    assert_eq!((holds(at), holds(theirs), holds(mine)), (20_000_400, 600, 20_000_000));
     // Venue proofs truthfully report the proven contract as L1Proof.
     let vps = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
     assert!(vps.iter().any(|r| r["venue"] == "provenContract" && r["address"] == hex::encode(address_of(&at)) && r["proofMode"] == "l1_proof"), "{vps:?}");
@@ -1164,7 +1164,7 @@ fn praod_live_floor() {
         assert!(size <= crate::net::MAX_BODY);
         action
     };
-    let fund = act(&empty, 0, Move::Fund { principal: amount * 2, bounty: prize }, None, &owner, mine, 0);
+    let fund = act(&empty, 0, Move::Fund { principal: amount * 2, bounty: prize, payment: amount }, None, &owner, mine, 0);
     let a = t.batch(&[(address_of(&mine), amount * 2 + prize)], vec![MempoolAction::TreasuryOpen(policy), fund], &[]);
     assert_eq!(ok(&a), [true, true], "{:?}", a.results);
     let funded = &t.state.proven_contracts[&key];

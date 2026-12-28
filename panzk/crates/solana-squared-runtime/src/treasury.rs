@@ -59,6 +59,12 @@ impl Policy {
             .filter(|n| (1..LIMIT).contains(n)).ok_or_else(|| "payment cap must be positive and below the ledger limit".into())
     }
 
+    /// Money that goes into a treasury under this policy, with the payment that its principal is a whole number of: the exact one, or a lamport where any amount can be paid.
+    fn fund(&self, principal: u64, bounty: u64) -> Result<Move, String> {
+        let payment = if principal == 0 { 0 } else if self.flexible { 1 } else { self.cap()? };
+        Ok(Move::Fund { principal, bounty, payment })
+    }
+
     fn first(&self) -> Result<CircuitDesc, String> {
         self.cap()?;
         let w = Wire::Wit;
@@ -223,14 +229,15 @@ fn bundled(c: &CircuitDesc) -> Result<(Move, String), String> {
     }
 }
 
-fn spend(a: Spend, requested: Option<Move>, theorem: Option<String>) -> Result<serde_json::Value, String> {
+/// The move that `requested` makes of the treasury as it is, or the bundled improvement.
+fn spend(a: Spend, requested: Option<impl FnOnce(&ProvenContract) -> Result<Move, String>>, theorem: Option<String>) -> Result<serde_json::Value, String> {
     let (d, pinned) = a.access.desk()?;
     let who = Holder::load(&a.key, &d.inst)?;
     let dir = &a.access.artifacts;
     let key = key_of(&decode_hex_exact("treasury", &a.treasury)?);
     let (c, nonce) = current(&d, &pinned, key)?;
     let (action, theorem) = match requested {
-        Some(action) => (action, theorem),
+        Some(action) => (action(&c)?, theorem),
         None => {
             let (action, name) = bundled(&c.held.circuit)?;
             (action, Some(name))
@@ -245,7 +252,7 @@ fn spend(a: Spend, requested: Option<Move>, theorem: Option<String>) -> Result<s
 fn check_move(c: &ProvenContract, other: Root, action: &Move) -> Result<(), String> {
     let policy = Policy::recover(&c.terms)?;
     match action {
-        Move::Fund { principal, bounty } => {
+        Move::Fund { principal, bounty, .. } => {
             if *principal == 0 && *bounty == 0 { return Err("nothing to fund".into()); }
             if !policy.flexible && !principal.is_multiple_of(policy.cap()?) { return Err("fund whole payments for an exact treasury".into()); }
             let max = panzk_zkvm::ratchet_floor::Measure::of(&c.held.circuit).cost.saturating_sub(1).saturating_mul(c.terms.reward.into());
@@ -281,9 +288,12 @@ pub fn run(cmd: TreasuryCmd) -> Result<(), String> {
             let receipt = d.act("/submit", |_| Ok(MempoolAction::TreasuryOpen(policy.clone())))?;
             serde_json::json!({ "address": hex::encode(address_of(&address(&c))), "cap": policy.cap()?.to_string(), "receipt": receipt })
         }
-        TreasuryCmd::Fund { spend: a, principal, bounty } => spend(a, Some(Move::Fund { principal, bounty }), None)?,
-        TreasuryCmd::Pay { spend: a, lamports, first } => spend(a, Some(Move::Pay { lamports, first }), None)?,
-        TreasuryCmd::Upgrade { spend: a, next, theorem } => spend(a, next.map(|s| circuit("next", &s).map(|next| Move::Improve { next })).transpose()?, theorem)?,
+        TreasuryCmd::Fund { spend: a, principal, bounty } => spend(a, Some(|c: &ProvenContract| Policy::recover(&c.terms)?.fund(principal, bounty)), None)?,
+        TreasuryCmd::Pay { spend: a, lamports, first } => spend(a, Some(|_: &ProvenContract| Ok(Move::Pay { lamports, first })), None)?,
+        TreasuryCmd::Upgrade { spend: a, next, theorem } => {
+            let next = next.map(|s| circuit("next", &s)).transpose()?;
+            spend(a, next.map(|next| |_: &ProvenContract| Ok(Move::Improve { next })), theorem)?
+        }
     };
     println!("{out}");
     Ok(())
@@ -324,6 +334,13 @@ mod tests {
         let c = flexible.first().unwrap();
         assert!(c.solve(41, 42).is_ok() && c.solve(41, 5_000_041).is_ok());
         assert!(c.solve(41, 5_000_042).is_err());
+        // Either is funded by a payment that its circuit accepts.
+        for (p, principal, payment) in [(&p, 40_000_000, 20_000_000), (&flexible, 7, 1), (&p, 0, 0)] {
+            let action = p.fund(principal, 5).unwrap();
+            assert_eq!(action, Move::Fund { principal, bounty: 5, payment });
+            let terms = Terms { owner: key_of(&[1; 32]), first: p.first().unwrap(), reward: p.reward, number: 0, statement: contract::Statement { root: [0; 6], depth: 1 } };
+            assert!(terms.fresh().after(&terms, &action).is_ok());
+        }
         for bad in [
             Policy { unit: 0, ..p.clone() }, Policy { rows: 0, ..p.clone() },
             Policy { unit: u64::MAX, ..p.clone() }, Policy { rows: 65, ..p.clone() },

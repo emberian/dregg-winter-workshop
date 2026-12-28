@@ -5,7 +5,8 @@
 //! its [`Terms`]. A closing ([`super::closing`], `Shown::Bound`) takes a proof of a move in, and compares the transaction, the count, the slot, the account and the ledger that it states with the leg's. Nobody else looks at the move:
 //! no committee, no receiver of the batch.
 //!
-//! * [`Move::Fund`]: anybody adds to the principal or the bounty.
+//! * [`Move::Fund`]: anybody adds to the principal or the bounty, and nothing that stays for good: the principal comes to a whole number of payments that the circuit accepts, and the bounty to no more than the prizes for all
+//!   rows of the circuit in force (Lean `principal_comes_out`, `bounty_is_earned`).
 //! * [`Move::Pay`]: the owner takes lamports out of the principal. The program evaluates every gate of the circuit in force, or of the first one, which accepts the same payments. The transaction is of this account and the
 //!   owner's alone, so the owner's signature on its own leg is the one under the payment.
 //! * [`Move::Improve`]: the program runs the `.zolean` kernel on a derivation of `Ratchets (Step.mk old new) ∧ f = f`, where `f` are the bits of the other account of the transaction. So a derivation that is
@@ -210,7 +211,8 @@ pub const EXPORT: &str = "zklean_ratchet_proofs.export";
 /// One move, as everybody can say it. What shows an improvement is a [`Finding`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Move {
-    Fund { principal: u64, bounty: u64 },
+    /// `payment`: the size of a payment that the circuit in force or the first one accepts next, of which the principal is then a whole number. It is zero where nothing goes to the principal.
+    Fund { principal: u64, bounty: u64, payment: u64 },
     /// `first`: by the first circuit, and not by the one in force.
     Pay { lamports: u64, first: bool },
     Improve { next: CircuitDesc },
@@ -235,12 +237,39 @@ impl Contract {
         h(circuit_hash(&self.circuit), [self.released, self.principal, self.bounty, 0])
     }
 
-    /// The contract after a move, and the lamports that its account gains (Lean `Step`, `Move.gain`). What only the program can say is not looked at.
+    /// The contract after a move, and the lamports that its account gains (Lean `Step`, `Move.gain`). That a payment's circuit accepts it and that an improvement is one, the program says alone.
     pub fn after(&self, terms: &Terms, m: &Move) -> Result<(Contract, i64), StepError> {
+        let (next, gain) = self.moved(terms, m)?;
+        if let Move::Fund { principal, bounty, payment } = m {
+            if *principal == 0 && *payment != 0 {
+                return Err(StepError::Shape("a size of payment without a principal"));
+            }
+            if *principal != 0 && (*payment == 0 || !next.principal.is_multiple_of(*payment)) {
+                return Err(StepError::Shape("the principal is no whole number of payments, and the rest could never leave"));
+            }
+            if *principal != 0 {
+                self.wires(terms, *payment)?;
+            }
+            if *bounty != 0 && u128::from(next.bounty) > u128::from(terms.reward).saturating_mul(Measure::of(&self.circuit).cost) {
+                return Err(StepError::Shape("a bounty beyond the prizes for all rows, and nobody could ever take the rest out"));
+            }
+        }
+        Ok((next, gain))
+    }
+
+    /// Whether the first circuit accepts a payment of `lamports` next, or else the one in force does, with the wires that show it.
+    fn wires(&self, terms: &Terms, lamports: u64) -> Result<(bool, Vec<u8>), StepError> {
+        let after = self.released.checked_add(lamports).filter(|n| *n < LIMIT).ok_or(StepError::Shape("more lamports than there are"))?;
+        let by = |c: &CircuitDesc| c.solve(self.released, after).and_then(|w| c.wires_of(&w)).ok();
+        by(&terms.first).map(|w| (true, w)).or_else(|| by(&self.circuit).map(|w| (false, w))).ok_or(StepError::Shape("the circuit has no payment of so much"))
+    }
+
+    /// The amounts of [`Self::after`], whether or not the move is one that is taken.
+    fn moved(&self, terms: &Terms, m: &Move) -> Result<(Contract, i64), StepError> {
         let few = |n: Option<u64>| n.filter(|n| *n < LIMIT).ok_or(StepError::Shape("an amount the ledger does not take"));
         let c = self.clone();
         Ok(match m {
-            Move::Fund { principal, bounty } => {
+            Move::Fund { principal, bounty, .. } => {
                 let next = Contract { principal: few(c.principal.checked_add(*principal))?, bounty: few(c.bounty.checked_add(*bounty))?, ..c };
                 (next, few(principal.checked_add(*bounty))? as i64)
             }
@@ -284,6 +313,16 @@ fn put_gates(heap: &mut Vec<u64>, gates: &[Gate]) -> u64 {
     put(heap, words)
 }
 
+/// The gates of `by` and the wires `w` of one payment by it (`CircuitDesc::wires_of`), for Lean `acceptM`: `(rows, gates' cell, rows' cell)` and the hash of the gates.
+fn put_payment(heap: &mut Vec<u64>, by: &CircuitDesc, w: &[u8]) -> ([u64; 3], Root) {
+    // How many wires a row has, then row by row those and the count after it.
+    let (each, words) = (usize::from(w[0]), w[1..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes"))).collect::<Vec<_>>());
+    let gates = put_gates(heap, &by.gates);
+    let rows: Vec<_> = words.chunks_exact(each + 1).map(|r| (put(heap, r[..each].iter().flat_map(|w| [*w, 0])), r[each])).collect();
+    let rows_at = put(heap, rows.into_iter().flat_map(|(at, n)| [at, n]));
+    ([by.rows, gates, rows_at], gate_hashes(&by.gates)[0])
+}
+
 /// The blocks and the constants that every run's heap begins with (Lean `entryProg`, `dictM`).
 fn front(blocks: &[Root; 19]) -> Vec<u64> {
     let mut a = vec![0; 4];
@@ -323,27 +362,36 @@ impl Leg<'_> {
     pub fn heap(&self) -> Result<Vec<u64>, StepError> {
         let (t, c, p) = (self.terms.blocks(), self.before, self.place);
         let with = self.with.unwrap_or(With { other: ZERO, first: false });
-        let (after, gain) = c.after(self.terms, self.action)?;
+        let (after, gain) = c.moved(self.terms, self.action)?;
         let mut blocks = [
             circuit_hash(&c.circuit), [c.released, c.principal, c.bounty, 0], t[0], t[1], t[2], t[3], t[4], p.tx, [p.nonce, p.slot, 0, 0], p.key, p.inst, with.other,
             port_salt(p.key, self.vk, c.commitment(), after.commitment(), p.nonce, Moves::lamports(gain)), ZERO, ZERO, ZERO, ZERO, [0, u64::from(with.first), 0, 0], self.vk,
         ];
         let mut data = front(&blocks);
         match self.action {
-            Move::Fund { principal, bounty } => blocks[8][2..].copy_from_slice(&[*principal, *bounty]),
+            &Move::Fund { principal, bounty, payment } => {
+                blocks[8][2..].copy_from_slice(&[principal, bounty]);
+                if principal != 0 {
+                    let (first, w) = c.wires(self.terms, payment)?;
+                    let ([rows, gates, rows_at], hash) = put_payment(&mut data, if first { &self.terms.first } else { &c.circuit }, &w);
+                    blocks[13] = [rows, gates, rows_at, after.principal.checked_div(payment).ok_or(StepError::Shape("payments of nothing"))?];
+                    blocks[14] = hash;
+                    blocks[17][2..].copy_from_slice(&[payment, u64::from(first)]);
+                }
+                if bounty != 0 {
+                    blocks[15] = [c.circuit.rows, put_gates(&mut data, &c.circuit.gates), 0, 0];
+                    blocks[16] = gate_hashes(&c.circuit.gates)[0];
+                }
+            }
             &Move::Pay { lamports, first } => {
                 let by = if first { &self.terms.first } else { &c.circuit };
                 let after = c.released.checked_add(lamports).ok_or(StepError::Shape("more lamports than there are"))?;
                 let w = by.solve(c.released, after).and_then(|w| by.wires_of(&w)).map_err(|_| StepError::Shape("the circuit has no payment of so much"))?;
-                // How many wires a row has, then row by row those and the count after it.
-                let (each, words) = (usize::from(w[0]), w[1..].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes"))).collect::<Vec<_>>());
-                let gates = put_gates(&mut data, &by.gates);
-                let rows: Vec<_> = words.chunks_exact(each + 1).map(|r| (put(&mut data, r[..each].iter().flat_map(|w| [*w, 0])), r[each])).collect();
-                let rows_at = put(&mut data, rows.into_iter().flat_map(|(at, n)| [at, n]));
+                let ([rows, gates, rows_at], hash) = put_payment(&mut data, by, &w);
                 blocks[1][3] = 1;
                 blocks[8][2..].copy_from_slice(&[lamports, u64::from(first)]);
-                blocks[13] = [by.rows, gates, rows_at, 0];
-                blocks[14] = gate_hashes(&by.gates)[0];
+                blocks[13] = [rows, gates, rows_at, 0];
+                blocks[14] = hash;
             }
             Move::Improve { next } => {
                 let finding = self.finding.ok_or(StepError::Shape("an improvement without its derivation"))?;
@@ -450,7 +498,7 @@ impl Opening {
         write_terms(&mut b, t);
         write_contract(&mut b, c);
         match &self.action {
-            Move::Fund { principal, bounty } => words(&mut b, &[0, *principal, *bounty]),
+            Move::Fund { principal, bounty, payment } => words(&mut b, &[0, *principal, *bounty, *payment]),
             Move::Pay { lamports, first } => words(&mut b, &[1, *lamports, u64::from(*first)]),
             Move::Improve { next } => {
                 words(&mut b, &[2]);
@@ -465,7 +513,7 @@ impl Opening {
         let r = &mut r;
         let (terms, before) = (read_terms(r)?, read_contract(r)?);
         let action = match read_word(r)? {
-            0 => Move::Fund { principal: read_word(r)?, bounty: read_word(r)? },
+            0 => Move::Fund { principal: read_word(r)?, bounty: read_word(r)?, payment: read_word(r)? },
             1 => Move::Pay { lamports: read_word(r)?, first: match read_word(r)? { 0 => false, 1 => true, _ => return None } },
             2 => Move::Improve { next: read_circuit(r)? },
             _ => return None,
@@ -555,7 +603,7 @@ pub fn room(shape: &str) -> (SemTileCounts, LastOpening) {
         activations = vec![1, 1 << 11, 1 << 8, 0, 1 << 15, 1 << 8, 1 << 9, 1 << 14, 1 << 13, 1 << 13, 1 << 15, 1 << 13, 1 << 17, 1 << 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1 << 11, 1 << 8, 1 << 6, 0, 257];
         return (SemTileCounts { activations, arena_words: 1 << 21, hash_ops: 1 << 16 }, FOLD_OPENING);
     }
-    activations[25..].copy_from_slice(&[1, 1 << 11, 1 << 8, 0, 1 << 7, 0]);
+    activations[25..].copy_from_slice(&[1, 1 << 11, 1 << 8, 1 << 6, 1 << 7, 0]);
     (SemTileCounts { activations, arena_words: 1 << 13, hash_ops: 1 << 13 }, LastOpening::ROOM)
 }
 

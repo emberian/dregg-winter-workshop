@@ -75,6 +75,48 @@ theorem treasury_books (hist : Run (termsOf p owner reward number) (fresh p) ms 
     s.bounty ≤ total Move.toBounty ms := by
   simpa [fresh] using books hist
 
+/-- The gates of a row that pays `u * s`. -/
+private def exactGs (u s : Nat) : PanZk.ZkLean.VkRefinement.Gates := .cons (.mul (.lit u) (.lit s) (.wit 0)) (.cons (.add .inp (.wit 0) .out) .nil)
+
+private theorem exact_rows {u s i : Nat} {w : Nat → Nat → Nat} : ∀ {n o : Nat}, PanZk.ZkLean.VkRefinement.rowsSat (exactGs u s) w n i o → o = i + u * s * n
+  | 0, o, h => by have h : i = o := h; rw [Nat.mul_zero]; omega
+  | n + 1, o, ⟨m, h, h1, h2, _⟩ => by
+    have before := exact_rows h
+    have h1 : PanZk.ZkLean.VkRefinement.mul u s = w n 0 := h1
+    have h2 : PanZk.ZkLean.VkRefinement.add m (w n 0) = o := h2
+    rw [PanZk.ZkLean.VaultFloor.mul_eq] at h1
+    rw [PanZk.ZkLean.VaultFloor.add_eq] at h2
+    rw [Nat.mul_succ]; omega
+
+private theorem rows_exact (u s i : Nat) : ∀ n : Nat, PanZk.ZkLean.VkRefinement.rowsSat (exactGs u s) (fun _ _ => u * s) n i (i + u * s * n)
+  | 0 => rfl
+  | n + 1 => by
+    have sum : PanZk.ZkLean.VkRefinement.add (i + u * s * n) (u * s) = i + u * s * (n + 1) := by
+      rw [PanZk.ZkLean.VaultFloor.add_eq, Nat.mul_succ]; omega
+    exact ⟨i + u * s * n, rows_exact u s i n, PanZk.ZkLean.VaultFloor.mul_eq u s, sum, trivial⟩
+
+/-- An exact policy has one payment, of the cap. -/
+theorem exact_pays (exact_ : p.flexible = false) (i o : Nat) : Accepts p.first i o ↔ o = i + capOf p.floor := by
+  have e : p.first = .mk p.rows (exactGs p.unit p.share) := by simp [PanZk.ZkLean.TreasuryPolicy.Policy.first, exactGs, exact_]
+  rw [PanZk.ZkLean.TreasuryPolicy.cap, e, ← Nat.mul_assoc]
+  constructor
+  · rintro ⟨_, a⟩; exact exact_rows a
+  · rintro rfl
+    have rows := rows_exact p.unit p.share i p.rows
+    exact ⟨fun _ _ => p.unit * p.share, rows⟩
+
+/-- **What was paid in for the owner of an exact treasury comes out by payments of the cap, all of it**, after any moves by anybody. -/
+theorem treasury_principal_comes_out (hist : Run (termsOf p owner reward number) (fresh p) ms s) (exact_ : p.flexible = false) :
+    ∃ ms' s', Run (termsOf p owner reward number) (fresh p) (ms ++ ms') s' ∧ (∀ m ∈ ms', m = .pay (capOf p.floor)) ∧ s'.principal = 0 := by
+  have pos : 0 < capOf p.floor := by
+    rw [PanZk.ZkLean.TreasuryPolicy.cap]
+    exact Nat.mul_pos (Nat.succ_pos _) (Nat.mul_pos (Nat.succ_pos _) (Nat.succ_pos _))
+  exact principal_comes_out hist rfl pos (fun i n _ a => Nat.add_left_cancel ((exact_pays exact_ i (i + n)).1 a)) (fun i => (exact_pays exact_ i _).2 rfl) (Nat.dvd_zero _)
+
+/-- **A treasury has no bounty that nobody could earn.** -/
+theorem treasury_bounty_is_earned (hist : Run (termsOf p owner reward number) (fresh p) ms s) : s.bounty ≤ reward.toNat * cost s.circuit :=
+  bounty_is_earned hist (Nat.zero_le _)
+
 private theorem grow_fixed {gs : PanZk.ZkLean.VkRefinement.Gates} {st : PanZk.ZkLean.DirectCircuit.Found}
     (h : PanZk.ZkLean.DirectCircuit.pass gs st = some st) :
     ∀ n, PanZk.ZkLean.DirectCircuit.grow gs n st = some st
@@ -332,6 +374,6 @@ theorem treasury_moves {H : Sponge64} {mem : Heap} {rec : SRec}
 
 end
 
-#assert_std_axioms effect_of_step treasury_books direct_first treasury_owner_can_pay treasury_moves
+#assert_std_axioms effect_of_step treasury_books exact_pays treasury_principal_comes_out treasury_bounty_is_earned direct_first treasury_owner_can_pay treasury_moves
 
 end PanZk.Zkvm.SolanaSquared.Treasury

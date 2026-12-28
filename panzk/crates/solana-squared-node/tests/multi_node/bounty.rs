@@ -336,9 +336,21 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     // Negative controls on live /improve & /submit before funding.
     let (principal, bounty) = (3 * PAYS, 8 * REWARD);
     let (_, slot0) = n.still();
+    let fund = Move::Fund { principal, bounty, payment: PAYS };
+    // Neither what no payment of the circuit takes out again, nor a bounty beyond the prizes for all of its rows, has a proof. A maker that leaves its own check out is refused by the program.
+    let all = REWARD * u64::try_from(Measure::of(&c.now.circuit).cost).unwrap();
+    for (principal, bounty, payment, why) in [(PAYS + 1, 0, PAYS, "whole number of payments"), (0, all + 1, 0, "beyond the prizes for all rows")] {
+        let action = Move::Fund { principal, bounty, payment };
+        let refused = format!("{:?}", c.now.after(&c.terms, &action).unwrap_err());
+        assert!(refused.contains(why), "{refused}");
+        let place = panzk_zkvm::solana_squared::step::closing::Place { tx: [9; 4], nonce: 0, slot: slot0, key: c.key, inst: n.inst };
+        let leg = Leg { terms: &c.terms, before: &c.now, action: &action, finding: None, place: &place, vk: c.vk(), with: None };
+        let run = contract::contract_book().execute_with_args(25, 0, 0, &c.terms.hash(), 1 << 32, c.now.commitment(), leg.heap().unwrap());
+        assert!(run.is_err() || run.is_ok_and(|r| r.statement.outcome != panzk_zkvm::sem_vm::SemOutcome::Ok), "{why}");
+    }
     let (funded_after, _, fund_tx) = c.move_action(
         &n,
-        Move::Fund { principal, bounty },
+        fund.clone(),
         &payer,
         funder,
         None,
@@ -379,7 +391,7 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
         if slot == slot0 {
             fund_tx.clone()
         } else {
-            c.move_action(&n, Move::Fund { principal, bounty }, &payer, funder, None, slot, [1; 32]).2
+            c.move_action(&n, fund.clone(), &payer, funder, None, slot, [1; 32]).2
         }
     });
     c.now = funded_after;
