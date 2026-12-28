@@ -40,6 +40,8 @@ use crate::l1::{L1Adapter as _, SolanaRpcL1Client, associated_token_address, sea
 
 #[path = "flow_ceremony.rs"]
 mod flow_ceremony;
+#[cfg(test)]
+pub(crate) use flow_ceremony::CheckedReshare;
 
 #[derive(Debug, Parser)]
 #[command(name = "solana-squared", version = crate::BUILD, about = "Makes, runs and looks after a SolanaSquared network")]

@@ -12,6 +12,7 @@ use panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd;
 
 pub(super) struct Held {
     transition: Authorized,
+    commitment: super::Hash,
     orders: Vec<MempoolAction>,
 }
 
@@ -20,7 +21,7 @@ impl Held {
         if !pending.waits_at(c, head) {
             return Err("no checked Flow transition at this boundary".into());
         }
-        Ok(Self { transition: pending.grant.clone(), orders: Vec::new() })
+        Ok(Self { transition: pending.grant.clone(), commitment: pending.commitment, orders: Vec::new() })
     }
 
     /// False for a byte-identical retry. A different request with the same
@@ -28,7 +29,7 @@ impl Held {
     pub(super) fn offer(
         &mut self, pending: &Pending, c: &Common, head: &DeskState, action: MempoolAction,
     ) -> Result<bool, String> {
-        if self.transition != pending.grant || !pending.waits_at(c, head) {
+        if self.transition != pending.grant || self.commitment != pending.commitment || !pending.waits_at(c, head) {
             return Err("Flow transition changed while waiting".into());
         }
         insert(&mut self.orders, action)
@@ -40,7 +41,7 @@ impl Held {
     pub(super) fn release(
         &mut self, pending: &Pending, c: &Common, head: &DeskState,
     ) -> Result<Vec<MempoolAction>, String> {
-        if self.transition != pending.grant || pending.status(c, head) != SuccessorStatus::Active {
+        if self.transition != pending.grant || self.commitment != pending.commitment || pending.status(c, head) != SuccessorStatus::Active {
             return Err("Flow transition is not installed at this boundary".into());
         }
         c.flow_at(head.seq, false)?;

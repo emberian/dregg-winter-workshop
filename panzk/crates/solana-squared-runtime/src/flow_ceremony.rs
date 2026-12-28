@@ -27,6 +27,8 @@ use crate::wire::{HexBytes, WireMsg};
 
 #[path = "flow_prepare.rs"]
 mod prepare;
+#[cfg(test)]
+pub(crate) use prepare::CheckedReshare;
 
 type Hash = [u8; 32];
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -739,7 +741,7 @@ impl Action {
                     first, slots, seating,
                     previous: parent.as_ref().map(|p| (p, quorum)),
                 };
-                if let Some((public, owner, shares)) = session.join(relay, role)? {
+                if let Some(Received { public, owner, shares, .. }) = session.join(relay, role)? {
                     let dir = out_dir.ok_or("missing output directory")?;
                     publish(&dir, |stage| {
                         store(&stage.join("keys"), owner, &session.seating, &shares)?;
@@ -831,8 +833,24 @@ struct Session<'a> {
     previous: Option<(&'a Public, Vec<u16>)>,
 }
 
+struct Received {
+    public: Public,
+    owner: usize,
+    shares: Vec<FlowSeatSecret>,
+    evidence: Evidence,
+}
+
+/// Only commitments leave the TCP verification path. FLOWPUB1 includes
+/// collect's transcript over the plan and all old packets in dealer order.
+#[cfg_attr(not(test), allow(dead_code, reason = "Only the grant fixture reads the ceremony commitments"))]
+struct Evidence {
+    plan: Hash,
+    registrations: Vec<Hash>,
+    receipts: Vec<Hash>,
+}
+
 impl Session<'_> {
-    fn join(&self, addr: SocketAddr, role: Role) -> Result<Option<(Public, usize, Vec<FlowSeatSecret>)>, String> {
+    fn join(&self, addr: SocketAddr, role: Role) -> Result<Option<Received>, String> {
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(30)).map_err(io)?;
         let mut stream = Peer::new(stream, Instant::now() + TIMEOUT)?;
         match &role {
@@ -855,8 +873,12 @@ impl Session<'_> {
                 }
             }
         }
+        let mut registrations = Vec::with_capacity(self.ids.len());
         let roster = self.ids.iter().map(|&id| {
-            Member::verify(id, &read(&mut stream, 2048)?).map_err(fault)
+            let wire = read(&mut stream, 2048)?;
+            let member = Member::verify(id, &wire).map_err(fault)?;
+            registrations.push(*blake3::hash(&wire).as_bytes());
+            Ok(member)
         }).collect::<Result<Vec<_>, String>>()?;
         // Only our checked manifest determines the expansion. The signed plan
         // binds each repeated identity and transport key in virtual seat order.
@@ -882,11 +904,20 @@ impl Session<'_> {
                 let pending = seats.map(|seat| transcript.receive(seat as u16, &op))
                     .collect::<Result<Vec<_>, _>>().map_err(fault)?;
                 for p in &pending { send(&mut stream, p.receipt())?; }
-                let receipts = receive(&mut stream, plan.recipients(), MAX_RECEIPT)?;
+                let mut receipts = receive(&mut stream, plan.recipients(), MAX_RECEIPT)?;
                 let public = transcript.finish(&receipts).map_err(fault)?;
                 let shares = pending.into_iter().map(|p| p.activate(&public))
                     .collect::<Result<Vec<_>, _>>().map_err(fault)?;
-                Ok(Some((public, owner, shares)))
+                // finish authenticated every supplied FLOWOK01 with the
+                // physical identity at its virtual seat. TCP received exactly
+                // N distinct receipts. Reorder by signed seat, never by socket.
+                receipts.sort_unstable_by_key(|r| u16::from_le_bytes([r[8], r[9]]));
+                let evidence = Evidence {
+                    plan: plan.id(),
+                    registrations,
+                    receipts: receipts.iter().map(|r| *blake3::hash(r).as_bytes()).collect(),
+                };
+                Ok(Some(Received { public, owner, shares, evidence }))
             }
         }
     }
@@ -1357,9 +1388,9 @@ mod tests {
     // selected old dealer and changes to a one-seat-per-producer table.
     fn prepare_round(
         made: &GeneratedCluster, network: &Path, previous: &Path, old: &Public, seating: &Seating,
-        replacement: Option<(PathBuf, PathBuf)>,
-    ) -> (PathBuf, Public) {
-        let next = previous.parent().unwrap().join(format!("window-{}", old.epoch() + 1));
+        attempt: &str, replacement: Option<(PathBuf, PathBuf)>,
+    ) -> (PathBuf, Public, CheckedReshare) {
+        let next = previous.parent().unwrap().join(attempt);
         fs::create_dir(&next).unwrap();
         let n = made.manifest.members.len();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1369,7 +1400,7 @@ mod tests {
         let dealers = (0..n).filter(|&i| selected(i)).count();
         assert!(dealers < n && dealers < quorum.len());
         let args = |i: usize| prepare::Prepare {
-            network: network.to_owned(), relay, attempt: format!("prepare-{}", old.epoch() + 1),
+            network: network.to_owned(), relay, attempt: attempt.to_owned(),
             previous: previous.join("0/flow.public"), pin: hex::encode(old.digest()), quorum: quorum.clone(),
             identity: made.keys_dir.join(format!("committee-{i}.ed25519.key")),
             old_share: selected(i).then(|| bundle(previous, i)),
@@ -1402,14 +1433,15 @@ mod tests {
             actions[0].out_dir = None;
             actions.push(arriving);
         }
-        std::thread::scope(|scope| {
+        let events = std::thread::scope(|scope| {
             let server = scope.spawn(move || relay_once(listener, n, dealers));
             let clients = actions.into_iter().map(|args| {
                 std::thread::Builder::new().stack_size(16 << 20)
-                    .spawn_scoped(scope, move || Action::Prepare(args).run()).unwrap()
+                    .spawn_scoped(scope, move || args.run_checked()).unwrap()
             }).collect::<Vec<_>>();
-            for client in clients { client.join().unwrap().unwrap(); }
+            let events = clients.into_iter().filter_map(|client| client.join().unwrap().unwrap()).collect::<Vec<_>>();
             server.join().unwrap().unwrap();
+            events
         });
         let read_file = |i: usize, name: &str| fs::read(next.join(i.to_string()).join(name)).unwrap();
         let descriptor: serde_json::Value = serde_json::from_slice(&read_file(0, "flow.next.json")).unwrap();
@@ -1435,11 +1467,22 @@ mod tests {
             assert_eq!(fs::read_dir(next.join(format!("{i}/keys"))).unwrap().count(), 1);
             assert!(!next.join(format!("{i}/network.toml")).exists());
         }
-        (next, public)
+        assert_eq!(events.len(), n);
+        let manifest = NetworkManifest::load(network).unwrap();
+        if replacement.is_none() {
+            let binding = events[0].check(&manifest, old, &public).unwrap();
+            assert_ne!(binding, [0; 32]);
+            for event in &events {
+                assert_eq!(event.check(&manifest, old, &public).unwrap(), binding);
+            }
+        } else {
+            assert!(events.iter().all(|event| event.check(&manifest, old, &public).is_err()));
+        }
+        (next, public, events.into_iter().next().unwrap())
     }
 
     impl GeneratedCluster {
-        pub(crate) fn weighted_flow_fixture(dir: &Path) -> (Self, NetworkManifest, Public, Public, PathBuf) {
+        pub(crate) fn weighted_flow_fixture(dir: &Path) -> (Self, NetworkManifest, Public, Public, PathBuf, CheckedReshare) {
             let options = KeygenOptions {
                 producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 0,
                 max_seqs: 16_384, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
@@ -1453,8 +1496,8 @@ mod tests {
             let manifest = NetworkManifest::load(&network).unwrap();
             let seating = seating_for(5, &manifest.stakes()).unwrap();
             assert!(deal_window(&seating, manifest.max_seqs_per_epoch, true).is_err());
-            let (new_dir, new) = prepare_round(&made, &network, &first, &old, &seating, None);
-            (made, manifest, old, new, new_dir)
+            let (new_dir, new, checked) = prepare_round(&made, &network, &first, &old, &seating, "prepare-1", None);
+            (made, manifest, old, new, new_dir, checked)
         }
     }
 
@@ -1466,13 +1509,47 @@ mod tests {
         std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
-            let (made, manifest, old, new, new_dir) = GeneratedCluster::weighted_flow_fixture(dir);
+            let (made, manifest, old, new, new_dir, checked) = GeneratedCluster::weighted_flow_fixture(dir);
             let first = dir.join("first");
             let network = first.join("0/network.toml");
             let seating = seating_for(5, &manifest.stakes()).unwrap();
             crate::core::NodeCore::check_flow_successor_fixture(
-                &manifest, &old, &new, 0, &new_dir.join("0"), &made, &first.join("0"),
+                &manifest, &old, &new, 0, &new_dir.join("0"), &made, &first.join("0"), &checked,
             ).unwrap();
+
+            // Another complete exchange can have the same interval, owners,
+            // stake, old quorum and encryption key. Only its own witness fits.
+            let (_, retry, again) = prepare_round(&made, &network, &first, &old, &seating, "retry-1", None);
+            assert_eq!(retry.checks().first, new.checks().first);
+            assert_eq!(retry.key().b_agg, new.key().b_agg);
+            let binding = checked.check(&manifest, &old, &new).unwrap();
+            assert_ne!(binding, again.check(&manifest, &old, &retry).unwrap());
+            assert!(checked.check(&manifest, &old, &retry).is_err());
+            assert!(again.check(&manifest, &old, &new).is_err());
+            assert!(checked.check(&manifest, &new, &new).is_err());
+
+            // Keep the declared member root consistent with each changed
+            // table and show that the same allocation still doesn't suffice.
+            for change_stakes in [true, false] {
+                let mut other = manifest.clone();
+                let producers = &mut other.producers.as_mut().unwrap().list;
+                if change_stakes {
+                    for p in producers { p.stake *= 2; }
+                } else {
+                    other.members.swap(0, 1);
+                    producers.swap(0, 1);
+                    for i in 0..2 {
+                        other.members[i].index = i as u32;
+                        producers[i].stake = manifest.stakes()[i];
+                    }
+                }
+                let mut h = other.handoff().unwrap();
+                h.members_root = roster_root(&other.member_pubkeys().unwrap(), &other.stakes());
+                other.handoff_hex = hex::encode(h.to_bytes());
+                let (ids, stakes) = checked_roster(&other).unwrap();
+                assert_eq!(seating_for(ids.len(), &stakes).unwrap(), seating);
+                assert!(checked.check(&other, &old, &new).unwrap_err().contains("unchanged"));
+            }
 
             let entrant = SigningKey::from_bytes(&[38; 32]);
             let identity = dir.join("entrant.key");
@@ -1483,7 +1560,7 @@ mod tests {
             let stake = manifest.stakes()[2];
             let owners: Vec<_> = ids.iter().map(|id| serde_json::json!({"identity": hex::encode(id), "stake": stake})).collect();
             fs::write(&table, serde_json::to_vec(&owners).unwrap()).unwrap();
-            let (changed_dir, changed) = prepare_round(&made, &network, &new_dir, &new, &seating, Some((table, identity)));
+            let (changed_dir, changed, _) = prepare_round(&made, &network, &new_dir, &new, &seating, "prepare-2", Some((table, identity)));
             assert_eq!(NetworkManifest::load(&network).unwrap(), manifest);
             let actual: serde_json::Value = serde_json::from_slice(&fs::read(changed_dir.join("0/flow.roster.json")).unwrap()).unwrap();
             assert_eq!(actual, serde_json::Value::Array(owners));

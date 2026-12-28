@@ -113,8 +113,88 @@ pub(super) fn successor(epoch: u64, first: u64, width: u64) -> Result<(u64, u64,
     Ok((epoch, first, end))
 }
 
+/// An operator's in-memory observation of a completed exact reshare.
+/// Only run_checked can produce one. A restart must supply it independently
+/// of the staged files. Grant and finalized installation are separate.
+#[cfg_attr(not(test), allow(dead_code, reason = "The standalone CLI drops the checked reshare"))]
+pub(crate) struct CheckedReshare {
+    step: Hash,
+    from: Hash,
+    to: Hash,
+    parent: Hash,
+    next: Hash,
+    attempt: Hash,
+    quorum: Vec<u16>,
+    evidence: Evidence,
+}
+
+impl CheckedReshare {
+    /// Reconnect the verified event to the consumer's own ledger and public
+    /// records. The consumer separately authenticates the installed parent,
+    /// execution history, grant and finalized inclusion.
+    #[cfg_attr(not(test), allow(dead_code, reason = "Only the grant fixture checks the reshare"))]
+    pub(crate) fn check(&self, m: &NetworkManifest, parent: &Public, successor: &Public) -> Result<Hash, String> {
+        crate::config::profile_named(&m.profile)?;
+        let (ids, stakes) = checked_roster(m)?;
+        let roster = Roster { ids, stakes };
+        let root = roster.root();
+        let pool = m.genesis_pool.as_ref().ok_or("missing pool")?;
+        if m.producers.is_none() || m.custody.is_some() || m.forced_windows.is_some()
+            || m.execution.custody_room() || pool.zero_leak_clearing || m.handoff()?.epoch != 0
+            || roster.stakes.contains(&0) || self.from != root || self.to != root
+            || self.step != decode_hex_exact::<32>("step instance", &m.step_instance_hex)?
+        {
+            return Err("expected unchanged independent Flow owners, stakes and step".into());
+        }
+        panzk_zkvm::solana_squared::blind_seq::Committee::staked(
+            m.handoff()?, &roster.ids, &roster.stakes, m.ticket_bits, &m.member_registrations()?,
+        ).map_err(crate::book::why)?;
+        let instance = m.vault_address()?;
+        check_quorum(instance, parent, &self.quorum)?;
+        let genesis = m.genesis_flow(pool)?.ok_or("missing genesis Flow key")?;
+        let checks = genesis.checks.ok_or("missing genesis Flow checks")?;
+        let width = m.vault_shares().first;
+        let schedule = Shares { first: width, each: width };
+        let old = roster.check(schedule, parent)?;
+        let new = roster.check(schedule, successor)?;
+        if old.seating.seats.iter().all(|&n| n == 1) || new.seating != old.seating
+            || self.evidence.registrations.len() != roster.ids.len()
+            || self.evidence.receipts.len() != successor.key().num_seats()
+            || parent.key().matrix_seed != genesis.key.matrix_seed || parent.key().b_agg != genesis.key.b_agg
+            || (parent.epoch() == 0 && (parent.key() != &genesis.key || parent.checks() != &checks))
+            || successor.instance() != instance || parent.epoch().checked_add(1) != Some(successor.epoch())
+            || parent.checks().first.checked_add(width) != Some(successor.checks().first)
+            || self.parent != parent.digest() || self.next != successor.digest()
+        {
+            return Err("different weighted Flow reshare or interval".into());
+        }
+        // The native plan binds the expanded registrations and the ordered
+        // old quorum. The successor digest covers the exact FLOWPUB1 bytes,
+        // including collect's commitment to the admitted old seat packets.
+        // Include the signed FLOWREG1 and FLOWOK01 commitments in their
+        // respective physical and virtual orders. No transport key survives.
+        let mut h = blake3::Hasher::new_derive_key("solana-squared/flow-checked-reshare/v1");
+        for field in [instance, self.step, root, self.parent, self.next, self.attempt, self.evidence.plan] {
+            h.update(&field);
+        }
+        h.update(&(self.quorum.len() as u64).to_le_bytes());
+        for seat in &self.quorum {
+            h.update(&seat.to_le_bytes());
+        }
+        for rows in [&self.evidence.registrations, &self.evidence.receipts] {
+            h.update(&(rows.len() as u64).to_le_bytes());
+            h.update(rows.as_flattened());
+        }
+        Ok(*h.finalize().as_bytes())
+    }
+}
+
 impl Prepare {
     pub(super) fn run(self) -> Result<(), String> {
+        self.run_checked().map(drop)
+    }
+
+    pub(super) fn run_checked(self) -> Result<Option<CheckedReshare>, String> {
         if self.attempt.trim().is_empty() || !self.network.is_file() {
             return Err("provide a fresh attempt name and a pinned local network.toml".into());
         }
@@ -217,7 +297,7 @@ impl Prepare {
             }
             result
         })?;
-        let Some((public, owner, shares)) = received else { return Ok(()) };
+        let Some(Received { public, owner, shares, evidence }) = received else { return Ok(None) };
         let candidate = next.check(schedule, &public)?;
         if public.epoch() != epoch
             || public.instance() != instance
@@ -228,6 +308,7 @@ impl Prepare {
             return Err("wrong successor for this Flow deal".into());
         }
 
+        let digest = public.digest();
         // This is an operator comparison aid, never an installation record.
         let description = serde_json::json!({
             "vault": hex::encode(instance), "stepInstance": hex::encode(step),
@@ -238,7 +319,7 @@ impl Prepare {
                 "owners": current.rows(), "quorum": self.quorum,
             },
             "successor": {
-                "epoch": epoch.to_string(), "digest": hex::encode(public.digest()),
+                "epoch": epoch.to_string(), "digest": hex::encode(digest),
                 "epochRef": hex::encode(candidate.epoch_ref), "first": first.to_string(),
                 "endExclusive": end.to_string(), "rosterRoot": hex::encode(next.root()),
                 "owners": next.rows(), "seating": session.seating,
@@ -257,9 +338,18 @@ impl Prepare {
         report_seats(&session.seating);
         println!(
             "Staged only. Flow epoch {epoch}, logical headers {first}..{end} (end exclusive), member {owner}. Compare and pin digest {} and roster {}. Activation requires separate ledger authorization.",
-            hex::encode(public.digest()),
+            hex::encode(digest),
             hex::encode(next.root())
         );
-        Ok(())
+        Ok(Some(CheckedReshare {
+            step,
+            from: current.root(),
+            to: next.root(),
+            parent: old.digest(),
+            next: digest,
+            attempt: session.attempt,
+            quorum: self.quorum,
+            evidence,
+        }))
     }
 }

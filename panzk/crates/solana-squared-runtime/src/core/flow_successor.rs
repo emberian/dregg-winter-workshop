@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Test-only consumer of a proved, independent Flow transition. No decoder or
-//! live constructor for Authorized or Finalized exists. The producer vault's
+//! Test-only checks of the inputs to an independent Flow transition.
+//! No live constructor for Authorized or Finalized exists. The producer vault's
 //! header trail can locate a cut. Neither the trail, a producer certificate,
 //! SSQROT01, a ceremony transcript nor a hash supplied with it installs keys.
 //!
-//! The missing producer must bind the installed policy and both pins, including
-//! the parent used by the agreed reshare, ordered physical owners and exact
-//! voting snapshot, to the same contiguous execution and its final settlement.
-//! Require the checked attempt, selected old quorum and owner receipts for that
-//! roster. Public::from_bytes alone cannot establish who received the seats.
-//! Retain those authenticated inputs across restart, including empty batches.
+//! The candidate binds both pins, the ceremony and each full execution.
+//! The bridge can separately confirm the settled interval. Its settlement
+//! carries no grant commitment. The fixture supplies the two missing
+//! acceptance witnesses and rechecks the retained ceremony after restart.
+//! Original checked inputs remain necessary, including empty batches.
 
 use super::{Common, Deal, Holding, PoolEnv, compatible, read_flow};
 use crate::book::DeskState;
@@ -27,6 +26,14 @@ use panzk_zkvm::solana_squared::{
     step::Root,
 };
 use std::path::Path;
+
+#[path = "flow_successor/authorization.rs"]
+mod authorization;
+use authorization::CheckedGrantCandidate;
+
+#[cfg(feature = "litesvm-backend")]
+#[path = "flow_successor/finality.rs"]
+mod finality;
 
 type Hash = [u8; 32];
 
@@ -212,7 +219,10 @@ struct Authorized {
 
 /// The same proved installation observed at finality. A locally validated
 /// proposal may justify waiting but can never supply this witness.
-struct Finalized(Authorized);
+// These two values must be supplied independently of the checked candidate.
+// The test harness simulates that acceptance. The bridge's current settlement
+// does not record a grant commitment.
+struct Finalized(Authorized, Hash);
 
 /// Public material only. An old receipt needs neither a fresh release nor
 /// a surviving secret. A restarted observer rechecks every archived step.
@@ -235,7 +245,8 @@ impl History {
         Ok(Self { start: policy.genesis, policy, current, previous: vec![] })
     }
 
-    fn prepare(&self, grant: Option<&Authorized>, headers: &[Header], public: &Public) -> Result<Pending, String> {
+    fn prepare(&self, grant: Option<&Authorized>, checked: &CheckedGrantCandidate,
+        headers: &[Header], public: &Public) -> Result<Pending, String> {
         let g = grant.ok_or("no independent Flow authorization")?;
         let old = self.current.pin;
         if g.policy != self.policy || g.parent != old || g.start != self.start
@@ -253,16 +264,19 @@ impl History {
         if key.matrix_seed != public.key().matrix_seed || key.b_agg != public.key().b_agg {
             return Err("Flow reshare changed the encryption key".into());
         }
+        if checked.claim() != g || checked.headers() != headers {
+            return Err("Flow grant does not describe this checked handover".into());
+        }
         let window = Window::checked(&self.policy, g.successor, public, self.current.pool.clone())?;
         let digests = headers.iter().map(|h| h.digest(&HostKeccak256)).collect();
-        Ok(Pending { grant: g.clone(), window, cuts, digests, installed: false })
+        Ok(Pending { grant: g.clone(), commitment: checked.commitment(), window, cuts, digests, installed: false })
     }
 
     fn install(&mut self, pending: &mut Pending, finality: Option<&Finalized>, c: &mut Common,
         head: &DeskState) -> Result<(), String>
     {
         let g = &pending.grant;
-        if finality.map(|f| &f.0) != Some(g) || g.policy != self.policy
+        if !finality.is_some_and(|f| &f.0 == g && f.1 == pending.commitment) || g.policy != self.policy
             || self.current.pin != g.parent || self.start != g.start
             || !pending.waits_at(c, head) || !pending.settled(c)
         {
@@ -304,6 +318,7 @@ impl History {
 /// the request nor admits it. Repeat normal admission after installation.
 pub(in crate::core) struct Pending {
     grant: Authorized,
+    commitment: Hash,
     window: Window,
     cuts: Vec<Cut>,
     digests: Vec<Hash>,

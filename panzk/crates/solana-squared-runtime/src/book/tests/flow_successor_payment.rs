@@ -80,7 +80,7 @@ fn open_pair(
 fn weighted_pair_paid_after_successor() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let (made, m, old, new, out) = GeneratedCluster::weighted_flow_fixture(dir);
+    let (made, m, old, new, out, checked) = GeneratedCluster::weighted_flow_fixture(dir);
     let env = |name: &str| Env::new(&m, None, &dir.join(name)).unwrap();
     let mut sequencer = env("sequencer");
     assert!(sequencer.keeps_caps() && sequencer.venues);
@@ -137,6 +137,8 @@ fn weighted_pair_paid_after_successor() {
         &new,
         &out.join("0"),
         requests.clone(),
+        &[genesis.script, funded.script],
+        &checked,
     )
     .unwrap();
     assert!(serde_json::to_vec(&queued).unwrap() == serde_json::to_vec(&requests).unwrap());

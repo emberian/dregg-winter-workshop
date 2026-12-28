@@ -1,1 +1,2 @@
-flow-successor	solana-squared-runtime	lib	-	core::flow::successor::	light	RUST_MIN_STACK=16777216	--test-threads=1
+flow-successor	solana-squared-runtime	lib	-	core::flow::successor::	light	RUST_MIN_STACK=16777216	--test-threads=1 --skip core::flow::successor::finality::
+flow-successor-settlement	solana-squared-runtime	lib	-	core::flow::successor::finality::tests::settled_restart	heavy	GATE_GB=16 RUST_MIN_STACK=67108864 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture --test-threads=1

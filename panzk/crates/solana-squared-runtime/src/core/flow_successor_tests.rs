@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::book::{PublicPart, assemble};
-use crate::cli::GeneratedCluster;
+use crate::cli::{CheckedReshare, GeneratedCluster};
 use crate::again::Script;
 use crate::core::{Certified, Named, NodeCore, flow, wish};
 use crate::l1::{BridgeHandoffWire, CertifiedWire};
@@ -59,7 +59,7 @@ fn advertised(m: &NetworkManifest, next: &Window) -> Result<serde_json::Value, S
 
 // Only the fixture can nominate pins. In particular flow.digest beside a
 // downloaded flow.public can never be used as the pin in an installation.
-fn pin(p: &Public) -> Pin {
+pub(super) fn pin(p: &Public) -> Pin {
     let k = p.checks();
     Pin {
         generation: p.epoch(), first: k.first, end: k.first.checked_add(k.slots.into()).unwrap(),
@@ -67,7 +67,7 @@ fn pin(p: &Public) -> Pin {
     }
 }
 
-fn staged(dir: &Path, grant: &Authorized) -> Result<Public, String> {
+pub(super) fn staged(dir: &Path, grant: &Authorized) -> Result<Public, String> {
     use std::io::Read;
     use panzk_zkvm::solana_squared::flow_handover::ceremony::MAX_FRAME;
     let read = |name: &str, limit: usize| -> Result<Vec<u8>, String> {
@@ -139,8 +139,20 @@ fn certify(c: &mut Common, made: &GeneratedCluster, policy: &Policy, headers: &[
     Ok(())
 }
 
-fn refusals(history: &History, g: &Authorized, headers: &[Header], next: &Public) {
-    assert!(history.prepare(None, headers, next).is_err());
+// Reassemble from the original data in a separate verifier. The local
+// observer and its cache cannot establish the validity of their own inputs.
+fn check_candidate(
+    m: &NetworkManifest, history: &History, old: &Public, next: &Public, event: &CheckedReshare,
+    start: &DeskState, headers: &[Header], scripts: &[Script],
+) -> Result<CheckedGrantCandidate, String> {
+    let dir = tempfile::tempdir().map_err(crate::book::why)?;
+    let mut verifier = crate::book::Env::new(m, None, dir.path())?;
+    verifier.pool = Some(history.current.pool.clone());
+    CheckedGrantCandidate::check(m, history, old, next, event, &mut verifier, start, headers, scripts)
+}
+
+fn refusals(history: &History, g: &Authorized, checked: &CheckedGrantCandidate, headers: &[Header], next: &Public) {
+    assert!(history.prepare(None, checked, headers, next).is_err());
     for change in [
         (|g: &mut Authorized| g.parent.epoch_ref[0] ^= 1) as fn(&mut Authorized),
         |g| g.parent.public[0] ^= 1,
@@ -162,16 +174,16 @@ fn refusals(history: &History, g: &Authorized, headers: &[Header], next: &Public
     ] {
         let mut changed = g.clone();
         change(&mut changed);
-        assert!(history.prepare(Some(&changed), headers, next).is_err());
+        assert!(history.prepare(Some(&changed), checked, headers, next).is_err());
     }
-    assert!(history.prepare(Some(g), &headers[1..], next).is_err());
+    assert!(history.prepare(Some(g), checked, &headers[1..], next).is_err());
     let mut repeated = headers.to_vec();
     repeated[1] = repeated[0];
-    assert!(history.prepare(Some(g), &repeated, next).is_err());
+    assert!(history.prepare(Some(g), checked, &repeated, next).is_err());
     let mut other = headers.to_vec();
     other[0].zoda[0] ^= 1;
     other[1].trail = other[0].leaves(&HostKeccak256);
-    assert!(history.prepare(Some(g), &other, next).is_err());
+    assert!(history.prepare(Some(g), checked, &other, next).is_err());
 }
 
 fn settled_fixture(c: &Common, cut: Cut, headers: &[Header]) -> L1VaultSnapshot {
@@ -190,7 +202,7 @@ fn settled_fixture(c: &Common, cut: Cut, headers: &[Header]) -> L1VaultSnapshot 
 impl NodeCore {
     pub(crate) fn check_flow_successor_fixture(
         m: &NetworkManifest, old: &Public, new: &Public, owner: u32, dir: &Path,
-        made: &GeneratedCluster, old_dir: &Path,
+        made: &GeneratedCluster, old_dir: &Path, event: &CheckedReshare,
     ) -> Result<(), String> {
         let policy = Policy::of(m, &PoolEnv::of(m)?.unwrap())?;
         let cfg = RoleConfig::load(&made.light_client)?;
@@ -200,12 +212,14 @@ impl NodeCore {
         let archive = tempfile::tempdir().unwrap();
         let mut head = (*c.genesis).clone();
         let mut headers = vec![];
+        let mut scripts = vec![];
         for slot in 1..=policy.windows.first {
             let public = PublicPart { slot, inbox: head.ledger.inbox, prices: [1, 1, 1_000], ..Default::default() };
             let batch = assemble(&mut c.env, &head, &public, &[], false)?;
             fs::write(archive.path().join(format!("header-{}", head.seq)), batch.header.to_bytes()).unwrap();
             fs::write(archive.path().join(format!("script-{}", head.seq)), batch.script.to_bytes()).unwrap();
             headers.push(batch.header);
+            scripts.push(batch.script);
             head = batch.after;
         }
         certify(c, made, &policy, &headers)?;
@@ -234,11 +248,19 @@ impl NodeCore {
         history.verify_receipt(before, owner, &earlier, &rows, proof.as_deref())?;
         assert!(proof.is_some() && c.flow_at(seq, false).is_err() && history.live(seq, &weights).is_err());
         let candidate = staged(dir, &g)?;
-        refusals(&history, &g, &headers, &candidate);
+        let checked = check_candidate(m, &history, old, &candidate, event, &c.genesis, &headers, &scripts)?;
+        assert!(checked.claim() == &g);
+        {
+            let temp = tempfile::tempdir().map_err(crate::book::why)?;
+            let mut verifier = crate::book::Env::new(m, None, temp.path())?;
+            verifier.pool = Some(history.current.pool.clone());
+            authorization::exercise(m, &history, old, &candidate, event, &mut verifier, &c.genesis, &headers, &scripts)?;
+        }
+        refusals(&history, &g, &checked, &headers, &candidate);
         let mut wrong = g.clone();
         wrong.policy.owners.swap(0, 1);
         assert!(staged(dir, &wrong).is_err());
-        let prepare = |h: &History| h.prepare(Some(&g), &headers, &candidate);
+        let prepare = |h: &History| h.prepare(Some(&g), &checked, &headers, &candidate);
         let mut pending: flow::Pending = prepare(&history)?;
         assert_eq!(pending.status(c, &c.genesis), Staged);
         assert_eq!(pending.status(c, &head), Waiting);
@@ -279,7 +301,9 @@ impl NodeCore {
         let spoof = RoleConfig { member_index: Some(other as u32), ..role.clone() };
         assert!(pending.window.local(&policy, &spoof, &other_file).is_err());
         let arriving = pending.window.local(&policy, &role, &dir.join(&name))?;
-        let finality = Finalized(g.clone());
+        // Simulate only the two missing proof outputs. None of the local
+        // files, candidate or ledger position can grant this permission.
+        let finality = Finalized(g.clone(), checked.commitment());
         // Even the right grant cannot stand in for the settled cut.
         assert!(history.install(&mut pending, Some(&finality), c, &head).is_err());
         let vault = settled_fixture(c, cut, &headers);
@@ -311,7 +335,11 @@ impl NodeCore {
         }
         c.l1 = Some(vault.clone());
         assert!(history.install(&mut pending, None, c, &head).is_err());
-        assert!(history.install(&mut pending, Some(&Finalized(wrong)), c, &head).is_err());
+        assert!(history.install(&mut pending, Some(&Finalized(wrong, checked.commitment())), c, &head).is_err());
+        let mut other_commitment = checked.commitment();
+        other_commitment[0] ^= 1;
+        assert!(history.install(&mut pending, Some(&Finalized(g.clone(), other_commitment)), c, &head).is_err());
+        assert!(held.release(&pending, c, &head).is_err());
         // Isolate the intermediate certificate comparison. The last
         // certificate and all boundary state still agree.
         pending.digests[0][0] ^= 1;
@@ -335,6 +363,11 @@ impl NodeCore {
         crate::journey::fresh_flow_offer(selected, g.successor.end - 1)?;
         assert!(crate::journey::fresh_flow_offer(selected, g.successor.end).is_err());
         assert!(!pending.waits_at(c, &head));
+        // A later installation with the same endpoints cannot drain the
+        // original queue if it commits to a different ceremony or history.
+        pending.commitment = other_commitment;
+        assert!(held.release(&pending, c, &head).is_err());
+        pending.commitment = checked.commitment();
         assert_eq!(held.release(&pending, c, &head)?, vec![request]);
         assert!(held.release(&pending, c, &head)?.is_empty());
         assert!(prepare(&history).is_err());
@@ -360,11 +393,11 @@ impl NodeCore {
         fs::write(archive.path().join("earlier"), earlier.to_bytes()).unwrap();
         fs::write(archive.path().join("proof"), proof.as_ref().unwrap()).unwrap();
         drop((history, node, wal, prior, arriving, said, candidate, pending, proof, earlier, vault));
-        let (old_rows, repeated) = reopen(archive.path(), made, old_dir, dir, owner, &g, &finality)?;
+        let (old_rows, repeated) = reopen(archive.path(), made, old_dir, dir, owner, &g, &finality, event)?;
         assert_eq!(old_rows, rows);
         assert_eq!(repeated, answer);
         let requests = vec![queue::order(1), queue::order(2)];
-        let (pool, back) = Self::with_flow_successor_fixture(m, made, &head, &headers, old, new, dir, requests.clone())?;
+        let (pool, back) = Self::with_flow_successor_fixture(m, made, &head, &headers, old, new, dir, requests.clone(), &scripts, event)?;
         assert_eq!(requests, back);
         assert_eq!(pool.flow_checks.as_ref(), Some(new.checks()));
         Ok(())
@@ -376,7 +409,7 @@ impl NodeCore {
 // recheck, including the script of each empty batch and the old receipt proof.
 fn reopen(
     archive: &Path, made: &GeneratedCluster, old_dir: &Path, dir: &Path, owner: u32,
-    g: &Authorized, finality: &Finalized,
+    g: &Authorized, finality: &Finalized, event: &CheckedReshare,
 ) -> Result<(Vec<u8>, (Vec<u8>, Option<Vec<u8>>)), String> {
     let load = |name: &str| fs::read(archive.join(name)).map_err(crate::book::why);
     let cfg = RoleConfig::load(&made.light_client)?;
@@ -392,14 +425,18 @@ fn reopen(
     let mut recovered = History::genesis(&m, policy.clone(), g.parent, &old)?;
     let mut head = (*c.genesis).clone();
     let mut headers = vec![];
+    let mut scripts = vec![];
     for n in 0..seq {
         let bytes = load(&format!("header-{n}"))?;
         let h = Header::from_bytes(bytes.as_slice().try_into().map_err(|_| "header length")?);
         let script = Script::from_bytes(&load(&format!("script-{n}"))?).ok_or("missing script")?;
         head = crate::book::again(&mut c.env, &head, &script, &h)?;
         headers.push(h);
+        scripts.push(script);
     }
-    let mut pending = recovered.prepare(Some(g), &headers, &staged(dir, g)?)?;
+    let next = staged(dir, g)?;
+    let checked = check_candidate(&m, &recovered, &old, &next, event, &c.genesis, &headers, &scripts)?;
+    let mut pending = recovered.prepare(Some(g), &checked, &headers, &next)?;
     assert!(recovered.install(&mut pending, Some(finality), c, &head).is_err());
     c.l1 = Some(serde_json::from_slice(&load("snapshot")?).map_err(crate::book::why)?);
     assert!(recovered.install(&mut pending, None, c, &head).is_err());
@@ -479,6 +516,7 @@ impl NodeCore {
     pub(crate) fn with_flow_successor_fixture(
         m: &NetworkManifest, made: &GeneratedCluster, head: &DeskState, headers: &[Header],
         parent: &Public, next: &Public, dir: &Path, orders: Vec<MempoolAction>,
+        scripts: &[Script], event: &CheckedReshare,
     ) -> Result<(PoolEnv, Vec<MempoolAction>), String> {
         let tmp = tempfile::tempdir().map_err(crate::book::why)?;
         let cfg = RoleConfig { wal_dir: tmp.path().join("observer"), ..RoleConfig::load(&made.light_client)? };
@@ -486,7 +524,7 @@ impl NodeCore {
         let g = Authorized {
             start: policy.genesis, policy, parent: pin(parent), successor: pin(next), boundary: Cut::at(head), made: head.made,
         };
-        let confirmed = Finalized(g.clone());
+        let mut confirmed = None;
         let mut held = None;
         let mut settled = None;
         for restart in [false, true] {
@@ -498,7 +536,9 @@ impl NodeCore {
                 certify(c, made, &g.policy, headers)?;
             }
             let mut history = History::genesis(m, g.policy.clone(), g.parent, parent)?;
-            let mut pending = history.prepare(Some(&g), headers, &staged(dir, &g)?)?;
+            let staged = staged(dir, &g)?;
+            let checked = check_candidate(m, &history, parent, &staged, event, &c.genesis, headers, scripts)?;
+            let mut pending = history.prepare(Some(&g), &checked, headers, &staged)?;
             if !restart {
                 let mut q = queue::Held::new(&pending, c, head)?;
                 for a in &orders {
@@ -508,8 +548,16 @@ impl NodeCore {
                 assert!(q.release(&pending, c, head).is_err());
                 held = Some(q);
                 c.l1 = Some(settled_fixture(c, g.boundary, headers));
+                // Supply simulated acceptance once. A restarted observer
+                // has to reconstruct the same candidate to use it again.
+                confirmed = Some(Finalized(g.clone(), checked.commitment()));
             }
-            history.install(&mut pending, Some(&confirmed), c, head)?;
+            // A verifier restart does not reconstruct a volatile order
+            // queue. Only the still-running caller has the original offers.
+            let mut empty = queue::Held::new(&pending, c, head)?;
+            assert!(history.install(&mut pending, None, c, head).is_err());
+            history.install(&mut pending, confirmed.as_ref(), c, head)?;
+            assert!(empty.release(&pending, c, head)?.is_empty());
             if restart {
                 let mut q = held.unwrap();
                 let released = q.release(&pending, c, head)?;
