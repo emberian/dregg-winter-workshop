@@ -754,6 +754,7 @@ structure EntryValid (H : Comp) (Q : Asked) (P : Permutation) (C : SRec → Prop
   sentinel : (mem 9#64).2 = 0#64
   smallNeZero : recAt mem 14#64 ≠ Dg.zero
   wideNeZero : recAt mem 30#64 ≠ Dg.zero
+  narrowRoom : recAt mem 30#64 = d12Only → (mem 16#64).1.toNat ≤ 4 ^ initialDepth - 4
   termsCommit : MaspTerms.commit H ⟨recAt mem 28#64, recAt mem 14#64, recAt mem 30#64⟩ = args
   termsChain : ChainIn H Q Dg.zero [⟨tagMaspLeg, 0#64, 16, 40⟩, recAt mem 28#64, recAt mem 14#64, recAt mem 30#64]
   presentBound : (mem 18#64).2.toNat ≤ 1
@@ -1205,6 +1206,12 @@ theorem transitionM_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
   intro _ _ _ _ ⟨_, hsmallNz⟩
   refine (neZeroD_bwp (by dlt) (hzlt.mono (by wlt)) hzz).step ?_
   intro _ _ _ _ ⟨_, hwideNz⟩
+  bstep marker emarker
+  bfrag eqDM'_bwp (by dlt) (by dlt) with narrow enarrow
+  bstep knarrow eknarrow
+  refine bwp_whenW_bind (by omega) fun _ _ _ _ _ => ?_
+  refine (SemBWP.of_semWP (wp_requireLeW (by omega) (by omega))).weaken ?_
+  intro _ _ _ _ ⟨_, _, hnarrow⟩
   bstep ktag hktag; bstep ksd hksd; bstep kmd hkmd
   bfrag chainM_bwp hs _ (hzlt.mono (by wlt)) (by dall) with terms hterms
   refine (sameD_bwp (by dlt) (by dlt)).step ?_
@@ -1313,6 +1320,15 @@ theorem transitionM_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
     sentinel := by simpa [hzero, hc9_2] using hassetPos
     smallNeZero := by rwa [← hsd14]
     wideNeZero := by rwa [← hwd30]
+    narrowRoom := fun disabled => by
+      have tag : DW.v V ⟨marker, zero, zero, zero⟩ = d12Only := by
+        simp only [DW.v, emarker, hzero, d12Only]
+      have on : (V narrow.id).getLsbD 0 = true := by
+        rw [enarrow, maskOf_getLsbD_zero]
+        exact decide_eq_true (hwd30.trans (disabled.trans tag.symm))
+      have lim : (BitVec.ofNat 64 (4 ^ initialDepth - 4)).toNat = 4 ^ initialDepth - 4 := by
+        unfold initialDepth; decide
+      simpa [eknarrow, hn16_1, lim] using hnarrow (by simp [on])
     termsCommit := by
       have h := hterms.1.symm.trans (htermsEq rfl)
       simp only [List.map_cons, List.map_nil, hzz', htagv, hvk28, hsd14, hwd30] at h
@@ -1483,6 +1499,46 @@ theorem machine_entry_sound {dom : UInt8} {r : SRec} (hs : IsComp H Q (realSpong
     Published mem 0 0 [] r.ret ∧
       EntryValid H Q (keccakPerm 12) (BookSem book mem (realSponge 12 dom)) mem (dgAt r.carry 4) (dgAt r.carry 0) :=
   book_entry_sound hs (isPerm_real 12 dom) emptyTable_valid run id ok
+
+/-- With the D12 registration the wide descriptor cannot be selected and
+three pushes leave the count strictly inside the narrow representation. -/
+theorem EntryValid.d12 {args pre : Dg} (v : EntryValid H Q P C mem args pre)
+    (disabled : recAt mem 30#64 = d12Only) :
+    dgS (heapStream mem ((mem 9#64).1 + (mem ((mem 9#64).1 + 4#64)).2)) 0 = recAt mem 14#64 ∧
+      (mem 16#64).1.toNat + 3 < 4 ^ initialDepth := by
+  have room := v.narrowRoom disabled
+  have enough : 4 ≤ 4 ^ initialDepth := by unfold initialDepth; decide
+  exact ⟨v.childDescOk.resolve_right (fun h => by have := h.2; omega), by omega⟩
+
+#tooth tooth_d12_last_carry :
+    ∀ {args pre : Dg}, EntryValid H Q P C mem args pre → recAt mem 30#64 = d12Only →
+      (mem 16#64).1.toNat ≠ 4 ^ initialDepth - 3 := by
+  intro _ _ v disabled
+  have := (v.d12 disabled).2
+  omega
+
+#assert_std_axioms EntryValid.d12 tooth_d12_last_carry
+
+/-- A registration by the D12 terms, with a concrete alternative if a
+different terms opening produced the same digest. The descriptor name
+alone imposes no bound on how many leaves the frontier may contain. -/
+theorem registered_d12 {r : SRec} {vk desc : Dg} {dom : UInt8}
+    (hs : IsComp H Q (realSponge 12 dom)) (run : BookSem book mem (realSponge 12 dom) r)
+    (id : r.region = 9#64) (ok : r.status = 0#64)
+    (pin : dgAt r.carry 4 = MaspTerms.commit H ⟨vk, desc, d12Only⟩) :
+    let actual : MaspTerms := ⟨recAt mem 28#64, recAt mem 14#64, recAt mem 30#64⟩
+    (actual ≠ ⟨vk, desc, d12Only⟩ ∧ actual.commit H = MaspTerms.commit H ⟨vk, desc, d12Only⟩) ∨
+    (dgS (heapStream mem ((mem 9#64).1 + (mem ((mem 9#64).1 + 4#64)).2)) 0 = desc ∧
+     (mem 16#64).1.toNat + 3 < 4 ^ initialDepth) := by
+  intro actual
+  obtain ⟨_, v⟩ := machine_entry_sound hs run id ok
+  by_cases e : actual = ⟨vk, desc, d12Only⟩
+  · have d : recAt mem 14#64 = desc := congrArg MaspTerms.pool5Desc e
+    have marker : recAt mem 30#64 = d12Only := congrArg MaspTerms.wideDesc e
+    exact .inr ⟨(v.d12 marker).1.trans d, (v.d12 marker).2⟩
+  · exact .inl ⟨e, v.termsCommit.trans pin⟩
+
+#assert_std_axioms registered_d12
 
 end Entry
 

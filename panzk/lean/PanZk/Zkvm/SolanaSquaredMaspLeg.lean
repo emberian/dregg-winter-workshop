@@ -40,6 +40,9 @@ def pool5Depth : Nat := 20
 def frontierRows : Nat := pool5Depth + 1
 def pool5Cap : Nat := 4 ^ pool5Depth
 def amountLimit : Nat := 2 ^ 62
+/-- The reserved wide-descriptor word of Rust `MaspTerms::small`, little endian. -/
+def d12Marker : Word := 0x594c4e4f5f323144#64
+def d12Only : Dg := ⟨d12Marker, 0#64, 0#64, 0#64⟩
 def maxRightsOwners : Nat := 4
 def maxRightsNames : Nat := 37 -- 4 owners + 32 cells + 1 rightsHome
 
@@ -242,6 +245,11 @@ def transitionM (tx account inst post : DW) (opKind amt0 fee outExit pubOut : Wi
   requireEqW sentinel zero
   neZeroD smallDesc z
   neZeroD wideDesc z
+  -- The D12 archive cannot encode the row-12 carry or the eight-byte
+  -- count of a wide frontier. The small child itself checks neither.
+  let marker ← constW d12Marker
+  let narrow ← eqDM' wideDesc ⟨marker, zero, zero, zero⟩
+  whenW narrow (requireLeW next (← k (4 ^ initialDepth - 4)))
   let terms ← chainM z [⟨← constW tagMaspLeg, zero, ← k startDepth, ← k maxDepth⟩, maspVk, smallDesc, wideDesc]
   sameD terms (dwAt 6)
   requireLeW present one
