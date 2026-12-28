@@ -10,7 +10,7 @@ use solana_squared_node::markets::{MarketAct, MarketsEnv, holding};
 use solana_squared_node::outcomes::{Asks, Reads, Watch};
 
 const FEE: u64 = 5_000;
-const NO_MARKET_PROOF: &str = "the batch proof cannot settle this action";
+const NOT_BASE: &str = "a single canonical Base WETH/USDC observation is required";
 
 /// Proof genesis has no spendable demo purse. Exercise refusal on the
 /// live network and check that no batch moved the ledger.
@@ -85,9 +85,15 @@ fn spline_dealer_quote_and_bearer_inventory_only_with_proved_writes() {
         let markets = claims["claims"].as_array().unwrap();
         assert!(markets.iter().all(|c| c["dealer"].is_null()));
         let p = n.m().genesis_pool.as_ref().unwrap();
-        let mut of = ClaimsConfig::standard([p.pool_lamports, p.pool_tokens]).into_iter().find(|c| c.dealer.is_some()).unwrap();
+        let mut of = ClaimsConfig::standard([p.pool_lamports, p.pool_tokens]).into_iter()
+            .find(|c| c.dealer.is_some() && matches!(c.shape, Shape::Ranges { .. })).unwrap();
+        // Neither the display name nor adding a dealer changes the market key.
         of.name = "A new dealer".into();
-        n.reject(MarketAct::Claims { of: Act::Open { of } }, NO_MARKET_PROOF);
+        n.reject(MarketAct::Claims { of: Act::Open { of: of.clone() } }, "is open on the same terms");
+        // A different observation really is a new market. A proved dealer fill
+        // does not authorize creating a new local price feed.
+        of.watch.from += 1;
+        n.reject(MarketAct::Claims { of: Act::Open { of } }, NOT_BASE);
         return;
     }
     let c = claims["claims"].as_array().unwrap().iter()
@@ -205,7 +211,9 @@ fn two_market_margin_pays_claimant_and_refunds_owner_only_with_proved_writes() {
             given: None, rule_hex: None, dealer: None, deadline: from + 8,
     } };
     if takers_only(&n) {
-        n.reject(MarketAct::Claims { of: opening(1) }, NO_MARKET_PROOF);
+        for cut in [1, 2] {
+            n.reject(MarketAct::Claims { of: opening(cut) }, NOT_BASE);
+        }
         return;
     }
     let markets: Vec<_> = [1, 2].into_iter().map(|cut| root(&n.claim(opening(cut))["address_hex"])).collect();

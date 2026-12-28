@@ -891,15 +891,33 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     // Reverse sweep (-1 base lot) returns quote lamports under the same bound proof path,
     // and replaying the spent forward sweep fails closed.
     let mid_has = s.has(1);
+    let quote = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::DarkLadder { delta_lots: -1 }).unwrap();
+    let payout = -quote["netQuoteIntoVault"].as_str().unwrap().parse::<i128>().unwrap();
+    assert!(payout > 0);
     let reverse = sign_sweep(&s, 1, -1, [0x42; 4]);
-    let b = s.t.batch(&[], vec![reverse], &[]);
+    let sell = |floor: i128| {
+        let mut order = reverse.clone();
+        let MempoolAction::Market { act: MarketAct::DarkLadderSweep { min_quote, .. } } = &mut order else { unreachable!() };
+        *min_quote = Some(u64::try_from(floor).unwrap());
+        order
+    };
+    // Same signed transfer and slot. Raising the minimum by one lamport
+    // must refuse the order before it can move the cursor or spend the key.
+    {
+        let mut draft = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
+        let err = draft.offer(&mut s.t.sequencer, sell(payout + 1).into()).unwrap_err();
+        assert_eq!(err, "dark ladder sweep payout below min_quote");
+        assert!(draft.items().is_empty());
+        draft.offer(&mut s.t.sequencer, sell(payout).into()).unwrap();
+    }
+    let b = s.t.batch(&[], vec![sell(payout)], &[]);
     assert!(b.results[0].is_ok(), "{:?}", b.results);
     let b_res = b.results[0].as_ref().unwrap();
     assert_eq!(b_res["proofMode"], "l1_proof");
     assert_eq!(b_res["cursorBefore"], 2);
     assert_eq!(b_res["cursorAfter"], 1);
     let rev_quote: i128 = b_res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
-    assert!(rev_quote < 0);
+    assert_eq!(rev_quote, -payout);
     assert_eq!(s.has(1), [mid_has[0] - rev_quote - i128::from(FEE), mid_has[1] - i128::from(e.dark_ladder_key.lot_size)]);
     all_shown(&mut s.t.member, b.batch.claims(), &b.proofs).unwrap();
     assert!(OnL1::of(&s.t.member, b.batch.claims(), &b.proofs).unwrap().is_none());

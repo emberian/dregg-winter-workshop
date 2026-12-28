@@ -316,7 +316,10 @@ fn dlv2_cursor_and_full_lp_key_survive_only_their_own_opening() {
         owner_key: u.at(0), signer_pubkey_hex: u.hex(), delta_lots: -1, max_quote: None, min_quote: Some(1),
         salt: [94; 4], fee: 0, signature_hex: String::new(),
     };
-    assert!(n.refused(sell).contains("payout below min_quote"));
+    // This local-step fixture has no bound ladder. The signed payout
+    // boundary is exercised by dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering.
+    assert!(n.e().ladder_shape.is_none());
+    assert!(n.refused(sell).contains("the batch proof cannot settle this action"));
 }
 
 #[test]
