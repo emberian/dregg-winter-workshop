@@ -186,8 +186,8 @@ def cSig : Word := 16#64
 /-- The carried words from the `i`th on, `n` of them. -/
 def carried (i n : Nat) : List (W .u64) := (List.range n).map fun j => ⟨2 + i + j⟩
 
-/-- `1`: `arg1` permutations. Carried: the state; whether the block starts at the second word of the cell `arg0`; whether there are blocks; where the outputs are. A block is 17 words. -/
-def spongeProg : SemM (W .u64) := do
+/-- `arg1` permutations, continuing at the supplied region number. Carried: the state; whether the block starts at the second word of the cell `arg0`; whether there are blocks; where the outputs are. A block is 17 words. -/
+def spongeProgAt (self : Word) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let half ← carryInW 25 .mask
@@ -208,7 +208,9 @@ def spongeProg : SemM (W .u64) := do
   let o' ← addKW o 11#64
   let n' ← n -w one
   let more ← neZeroW n'
-  loopW cSponge more p' n' (y ++ [(⟨half'.id⟩ : W .u64), ⟨has.id⟩, o']) zero
+  loopW self more p' n' (y ++ [(⟨half'.id⟩ : W .u64), ⟨has.id⟩, o']) zero
+
+def spongeProg : SemM (W .u64) := spongeProgAt cSponge
 
 /-- The factor that takes the roots below `h` to those from `h` on: `1753 ^ (128 / h)`. It is told by the bits of `h`. -/
 def factorW (h : W .u64) : List (Nat × Word) → W .u64 → SemM (W .u64)
@@ -882,7 +884,12 @@ where
     let b ← shlW y 32
     a ^w b
 
-def spongeSrc : SemSrc := SemM.regionC 1 "mldsa_sponge" 1 28 spongeProg
+def spongeSrcAt (id : Nat) (name : String) : SemSrc :=
+  SemM.regionC id name 1 28 (spongeProgAt (BitVec.ofNat 64 id))
+
+def spongeSrc : SemSrc := spongeSrcAt 1 "mldsa_sponge"
+
+example : spongeSrc = SemM.regionC 1 "mldsa_sponge" 1 28 spongeProg := rfl
 def zetaSrc : SemSrc := SemM.regionC 2 "mldsa_zeta" 1 1 zetaProg
 def nttSrc : SemSrc := SemM.regionC 3 "mldsa_ntt" 1 3 nttProg
 def nttsSrc : SemSrc := SemM.regionC 4 "mldsa_ntts" 1 1 nttsProg

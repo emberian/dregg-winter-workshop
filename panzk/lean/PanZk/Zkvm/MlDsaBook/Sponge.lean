@@ -84,11 +84,13 @@ theorem getD_append_r {l r : List Word} {i : Nat} (h : l.length ≤ i) : (l ++ r
 
 theorem vs_append (V : Nat → Word) (l r : List (W .u64)) : vs V (l ++ r) = vs V l ++ vs V r := List.map_append
 
-theorem sponge_region {book : SemBook} {sponge : SpongeRel} (hp : IsPerm sponge) (K : BookContracts book) (h₁ : K 1 = spongeC) : RegionSatisfiesContract book sponge K spongeSrc := by
+theorem sponge_regionAt {book : SemBook} {sponge : SpongeRel} (hp : IsPerm sponge) (K : BookContracts book)
+    {id : Nat} (fits : id < 2^64) (name : String) (h₁ : K id = spongeC) :
+    RegionSatisfiesContract book sponge K (spongeSrcAt id name) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₁]
-  unfold spongeProg
+  unfold spongeProgAt
   mstep p hp0
   mstep n hn
   mstep half hh
@@ -163,7 +165,7 @@ theorem sponge_region {book : SemBook} {sponge : SpongeRel} (hp : IsPerm sponge)
         rw [hmore, maskOf_getLsbD_zero, decide_eq_true_eq]; exact h0'
       obtain ⟨_, _, hcall⟩ := hnext hmT
       have hsr := hcall rfl
-      have hr1 : (cSponge).toNat = 1 := rfl
+      have hr1 : (BitVec.ofNat 64 id).toNat = id := by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
       rw [hr1, h₁] at hsr
       have hsr := hsr h0'
       have hp'eq : V p'.id = a0 + w64 (8 + if (cs.getD 25 0#64).getLsbD 0 then 1 else 0) := by
@@ -184,6 +186,9 @@ theorem sponge_region {book : SemBook} {sponge : SpongeRel} (hp : IsPerm sponge)
       dsimp only
       rw [vs_append, getD_append_l (by rw [vs_length, ly]; exact hi)]
 
-#assert_std_axioms blockAt_next SpongeRuns.cons lanes_left sponge_region
+theorem sponge_region {book : SemBook} {sponge : SpongeRel} (hp : IsPerm sponge) (K : BookContracts book) (h₁ : K 1 = spongeC) : RegionSatisfiesContract book sponge K spongeSrc := by
+  exact sponge_regionAt hp K (id := 1) (by decide) "mldsa_sponge" h₁
+
+#assert_std_axioms sponge_regionAt blockAt_next SpongeRuns.cons lanes_left sponge_region
 
 end PanZk.Zkvm.MlDsaBook
