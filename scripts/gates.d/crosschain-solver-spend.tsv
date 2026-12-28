@@ -1,0 +1,1 @@
+order-fill	solana-squared-node	test:crosschain_solver	-	solver_spends_match_the_installed_notes_account	light	-	--exact

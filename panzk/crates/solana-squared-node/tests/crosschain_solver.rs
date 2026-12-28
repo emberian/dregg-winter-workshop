@@ -25,6 +25,7 @@ use panzk_zkvm::solana_squared::step::claims::key_of;
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 use solana_squared_node::book::{PoolEnv, address_of};
+use solana_squared_node::config::NetworkManifest;
 use solana_squared_node::chain_heads::{COMMITTEE, HEADER, PERIOD, committee_root, leaf, pair, signing_root, tree};
 use solana_squared_node::markets::NotePays;
 use solana_squared_node::cli::{LocalnetHandle, LocalnetOptions, localnet_up_with_directory_limit};
@@ -214,6 +215,45 @@ fn a_named_order_becomes_sol_and_pays_back_on_base() { round_trip(false); }
 #[ignore = "needs Anvil, the emitted Solana program and evm-crosschain-deploy"]
 fn a_named_token_order_becomes_sol_and_pays_back_on_base() { round_trip(true); }
 
+// Both the cashout and the reverse-order funding spend native lamports.
+// Their proof form is selected by the installed notes account, just as
+// the receiver selects it in book::fresh_of.
+fn order_spend(m: &NetworkManifest, pool: &PoolEnv, spending: &Spending, seed: [u8; 32]) -> amm::Spend {
+    let l1 = pool.shielded.on_l1();
+    let spend = spending.prove_for(m.bin_profile(), seed, l1).unwrap();
+    spend.check_for(&spending.scope, spending.out, &spending.binding, m.bin_profile(), l1)
+        .expect("the generated spend must verify for the installed notes account before submission");
+    spend
+}
+
+#[test]
+fn solver_spends_match_the_installed_notes_account() {
+    use solana_squared_node::cli::{KeygenOptions, generate_cluster_configs};
+    let dir = tempfile::tempdir().unwrap();
+    let generated = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 1, ticket_bits: 0, no_lattice_tibe: true, ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &generated.manifest;
+    let pool = PoolEnv::of(m).unwrap().unwrap();
+    assert!(pool.shielded.on_l1());
+    let scope = amm::scope(&m.step_chain().unwrap().instance(), &pool.notes);
+    let sk = [4; 32];
+    let wallet = Wallet::from_seed(&[3; 32], &pool5_pk_prf(&sk));
+    let destination = wallet.address(&wallet.index(&[7; 8]));
+    let (note, record) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, 30_000_000, &[9; 32]).unwrap();
+    let owned = record.open(&wallet, &sk).unwrap();
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (at, _) = tree.insert(note.commitment()).unwrap();
+    let out = 20_050_000;
+    let (change, _) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, owned.note.amount - out, &[21; 32]).unwrap();
+    let made = exit_notes(&owned, out, (change.owner_root, change.salt)).unwrap();
+    let binding = exit_binding(&scope, &key_of(&[0x51; 32]), 20_000_000, 50_000);
+    let spending = Spending::new(scope, binding, &owned, at, &tree, made, out).unwrap();
+    let spend = order_spend(m, &pool, &spending, [22; 32]);
+    assert!(spend.check_for(&scope, out, &binding, m.bin_profile(), false).is_err());
+    assert!(spend.check_for(&scope, out - 1, &binding, m.bin_profile(), true).is_err());
+}
+
 fn round_trip(token_order: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -256,7 +296,8 @@ fn round_trip(token_order: bool) {
     let m = &net.0.manifest;
     let l1 = SolanaRpcL1Client::from_manifest(m, None, None).unwrap();
     let (program, genesis, vault) = (m.program_id().unwrap(), m.namespace().unwrap(), m.vault_address().unwrap());
-    let notes = PoolEnv::of(m).unwrap().unwrap().notes;
+    let pool = PoolEnv::of(m).unwrap().unwrap();
+    let notes = pool.notes;
     // The certificate is of a slot of Solana's mainnet, by the voters of its epoch. This ledger is a private one, so the bank hash is of another
     // chain than the record: that the two belong together is what the gate leaves to its authority.
     let deploy = std::env::var_os("EVM_CROSSCHAIN_DEPLOY").unwrap();
@@ -420,7 +461,8 @@ fn round_trip(token_order: bool) {
         let index = leaves.iter().position(|l| l == &cm).unwrap() as u32;
         let (change, memo) = amm::pay_to(&destination, panzk_zkvm::solana_squared::NATIVE, owned.note.amount - out, &[seed; 32]).unwrap();
         let made = exit_notes(owned, out, (change.owner_root, change.salt)).unwrap();
-        let x = Spending::new(scope, binding, owned, index, &tree, made, out).unwrap().prove_for(m.bin_profile(), [seed + 1; 32], false).unwrap();
+        let spending = Spending::new(scope, binding, owned, index, &tree, made, out).unwrap();
+        let x = order_spend(m, &pool, &spending, [seed + 1; 32]);
         (x.to_bytes(), record(&memo), memo.open(&wallet, &sk).unwrap())
     };
     let owned = bill.record.open(&wallet, &sk).unwrap();
