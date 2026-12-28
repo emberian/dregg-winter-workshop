@@ -38,10 +38,8 @@ name=solana-squared-${rev:0:9}-linux-x86_64
 rm -rf "${WORK:?}/$name" && mkdir -p "$WORK/$name/rooms"
 cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
 cp -r "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
-# What folds are made with is beside the rooms (`fold::files`).
-( cd "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm" && cp --parents verifier/*/verifier.desc solana_squared_root.semstate "$WORK/$name/" )
-# The statements that certificates and contracts are checked against (`book::STATEMENTS`).
-cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/"zklean_{vaultfloor,agile,ratchet}.{zlface,zlnames} "$WORK/src/panzk/crates/panzk-zkvm/artifacts/"zklean_agile_{migrates,pareto}.zlface "$WORK/$name/"
+# What it reads besides, by its own list (`deploy::write_artifacts`): the statements that certificates and contracts are checked against, and beside the rooms what folds, finality and bounties are made with.
+docker run --rm --user "$(id -u):$(id -g)" -v "$WORK:$WORK" debian:12 "$WORK/$name/solana-squared" artifacts --out-dir "$WORK/$name"
 # Finder-named payment folds specialize a lemma in the existing export.
 cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/zklean_ratchet_proofs.export" "$WORK/$name/"
 cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
@@ -51,9 +49,11 @@ solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-works
 Follow the public Devnet network:  ./solana-squared follow --manifest devnet.toml --url https://solsqrd.dregg.pro/node --dir follower
 What that is, and the rest:        docs/guide/following.md there, or https://solsqrd.dregg.pro/#/docs/following
 A prover or a sequencer that settles by proof looks for the rooms' verifiers where SSQ_L1_DIR says:  export SSQ_L1_DIR=\$PWD/rooms
-What it folds the proofs of waiting batches with is in verifier/ and solana_squared_root.semstate: keep both beside rooms/.
+What it folds the proofs of waiting batches with is beside rooms/ (verifier/, finality/, kernel_bounty/ and the .semstate files): keep all of it there.
 E
 docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared follow --help > /dev/null
+# Where the checkout is not, everything on that list is found in the archive.
+docker run --rm -e SSQ_L1_DIR=/here/rooms -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared artifacts --out-dir /all
 tar -C "$WORK" -czf "$out/$name.tar.gz" "$name"
 ( cd "$out" && sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256" )
 [ -z "$tag" ] || gh release create "$tag" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256" --target "$rev" --title "solana-squared $tag" \
