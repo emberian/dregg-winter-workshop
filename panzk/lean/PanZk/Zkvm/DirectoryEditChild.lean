@@ -413,6 +413,17 @@ abbrev editBookContracts := editContractsFor false
 section
 variable (web : Bool)
 
+/-! What the regions 20 to 22 have to give is what the book's contracts say of a call. -/
+
+theorem editClimbs (H : Comp) (Q : Asked) (mem : Heap) : Climbs keccakP12Perm mem (ContractCallOk (editContractsFor web H Q) mem) :=
+  fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cClimb] using this
+
+theorem editSpends (H : Comp) (Q : Asked) (mem : Heap) : Spends H Q mem (ContractCallOk (editContractsFor web H Q) mem) :=
+  fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cSpend] using this
+
+theorem editEmpties (H : Comp) (Q : Asked) (mem : Heap) : Empties keccakP12Perm mem (ContractCallOk (editContractsFor web H Q) mem) :=
+  fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cEmpty] using this
+
 set_option maxHeartbeats 4000000 in
 theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     {g : W .mask} {n : Nat} {es : ESt} {H : Comp} {Q : Asked}
@@ -611,9 +622,9 @@ theorem editEntryM_bwp {mem : Heap} {sponge : SpongeRel} {V : Nat → Word}
     (hMetaLt nN (by omega) 0) (hMetaLt nN (by omega) 32)
     (hActLt nN (by omega)) (hQwLt nN (by omega))
     216#64 328#64 440#64 552#64 664#64 776#64
-    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cClimb] using this)
-    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cSpend] using this)
-    (fun r hC hreg hst => by have := hC hst; rw [hreg] at this; simpa [editContractsFor, editEntryId, cEmpty] using this)
+    (editClimbs web H Q mem)
+    (editSpends web H Q mem)
+    (editEmpties web H Q mem)
     (by omega) (by omega) hzero hone
     hf0g hf0r hf0q hf0t hf0nf hf0rc hf0w hf1g hf1r hf1q hf1nf hf1rc).step ?_
   intro stmt _ _ _ ⟨_, bstmt, nfPath, hTrees⟩

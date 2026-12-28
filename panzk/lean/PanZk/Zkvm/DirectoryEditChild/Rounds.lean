@@ -291,7 +291,7 @@ def keccakCallM (st : List (W .u64)) : SemM (List (W .u64)) := do
 
 theorem keccakCallM_bwp (hp : IsPerm sponge)
     (hC : ∀ r, C r → r.region = cRounds → r.status = 0#64 → roundsC mem r.arg0 r.arg1 r.carry r.ret)
-    {st : List (W .u64)} (hs : Below st n) (len : st.length = 25) :
+    {st : List (W .u64)} (hs : Below st n) :
     SemBWP mem sponge C V g true n es (keccakCallM st) (fun o m _ => n ≤ m ∧ Below o m ∧ o.length = 25 ∧
       ∀ i, i < 25 → (vs V o).getD i 0#64 = keccakF (fun j => (vs V st).getD j 0#64) i) := by
   unfold keccakCallM
@@ -359,7 +359,7 @@ theorem dirSponge_region {book : SemBook} (hp : IsPerm sponge) (K : BookContract
   intro w _ _ _ ⟨_, bw, lw, hw⟩
   refine (bwp_xorL w (carried 0 25) bw (below_carried (by omega)) (by simp [lw, carried])).step ?_
   intro x _ _ _ ⟨_, bx, lx, hx⟩
-  refine (keccakCallM_bwp hp (fun r hC reg st => by have := hC st; rw [reg] at this; exact h₂₃ ▸ this) bx lx).step ?_
+  refine (keccakCallM_bwp hp (fun r hC reg st => by have := hC st; rw [reg] at this; exact h₂₃ ▸ this) bx).step ?_
   intro y _ _ _ ⟨_, by_, ly, hy⟩
   refine (bwp_cellsW (by widx) 11 0 (Nat.le_refl _)).step ?_
   intro out _ _ _ ⟨_, bout, lout, hout⟩
