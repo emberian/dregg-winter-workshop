@@ -116,6 +116,25 @@ fn configure_on_its_own() {
     assert_eq!(actual.hash_ops, counts.hash_ops);
     assert!(actual.arena_words <= counts.arena_words);
     println!("actual={} words, reserved={} words", actual.arena_words, counts.arena_words);
+    // The producer now supplies DirectoryWork. Its installed descriptor,
+    // binding and actual claim position must reproduce the draft prediction.
+    let proved = assemble(&mut env, &state, &public, &[], true).unwrap();
+    assert!(proved.results[0].is_ok());
+    assert!(matches!(&proved.proofs[..], [Proof::Directory(_)]));
+    let shown: Vec<_> = crate::core::taken_in(&proved.proofs).collect();
+    let keys = crate::core::tree_keys().unwrap();
+    let check = |inst: &Root| {
+        let steps = crate::core::inside(&shown).unwrap();
+        crate::core::plan::preflight(steps, inst, &proved.tape.claims, crate::core::SPAN_ROOM, &keys)
+            .map(|plan| plan.programs)
+    };
+    let closed = check(&env.inst).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!((closed[0].at, closed[0].left), (0, 0));
+    assert_eq!(closed[0].demand, report.programs[0].demand);
+    let mut other = env.inst;
+    other[0] ^= 1;
+    assert!(check(&other).is_err(), "a descriptor alone cannot bind another ledger");
     // Pin the actual measured boundary. One more deposit crowds out
     // exactly the same signed setup that fits an otherwise empty draft.
     assert!(counts.arena_words <= limit.arena_words);
