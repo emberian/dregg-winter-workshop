@@ -480,12 +480,16 @@ def signatureAt44 (mem : Heap) (b : Word) : DecSig44 where
   z := fun s j => ((polyVal mem (b + w64 aPoly44 + w64 (1152 * s)) j).toNat : Int) - (q : Nat)
   h := fun r j => (polyVal mem (b + w64 aHints44 + w64 (128 * r)) j).getLsbD 0
 
+/-- The computed challenge bytes, checked by the SHAKE and row regions. -/
+def computed44 (mem : Heap) (b : Word) : List UInt8 :=
+  arrBytes mem (b + w64 (aOut44 + 198)) 32
+
 /-- Region 16 contract (`sig44C`):
 when `RootsOk mem roots` holds, `nMu = cs.getD 0 0#64 ∈ {1, 2}`, and for any message `mPrime`
 whose padded SHAKE256 input `shakePad 136 (shake256 pk 64 ++ mPrime)` sits at `b + aMu44`
 in `nMu` rate blocks, `mldsa44Decoded pk mPrime (signatureAt44 mem b)` holds for
 `pk = arrBytes mem b 1312`. -/
-def sig44C : RegionContract := fun mem b roots cs _ =>
+def sig44Result (strict : Bool) : RegionContract := fun mem b roots cs _ =>
   RootsOk mem roots →
     let nMu := (cs.getD 0 0#64).toNat
     let pk := arrBytes mem b 1312
@@ -496,17 +500,34 @@ def sig44C : RegionContract := fun mem b roots cs _ =>
       (∀ i, i < 136 * nMu →
         (shakePad 136 (shake256 pk 64 ++ mPrime)).getD i 0 =
           wordByte (wd mem (b + w64 aMu44) (i / 8)) (i % 8)) →
-      mldsa44Decoded pk mPrime (signatureAt44 mem b)
+      if strict then mldsa44Decoded pk mPrime (signatureAt44 mem b)
+      else (mldsa44Decoded pk mPrime (signatureAt44 mem b) ↔ computed44 mem b = (signatureAt44 mem b).ctilde)
 
-set_option maxHeartbeats 6400000 in
-theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+/-- As in the original signature contract, the caller need not know
+the return word. All of the evidence is in the authenticated cells. -/
+def sig44C : RegionContract := fun mem b roots cs _ => sig44Result true mem b roots cs 0#64
+
+private theorem compare_bwp {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+    (strict : Bool) (xs ys : List (W .u64)) (hx : Below xs n) (hy : Below ys n) :
+    SemBWP mem sponge CallOk V g true n es (if strict then sameL xs ys else pure ())
+      (fun _ n' _ => n ≤ n' ∧ (strict = true → ∀ i, i < xs.length → i < ys.length →
+        (vs V xs).getD i 0#64 = (vs V ys).getD i 0#64)) := by
+  cases strict with
+  | false => exact .pure fun _ _ _ => ⟨Nat.le_refl _, by simp⟩
+  | true =>
+    refine (bwp_sameL rfl xs ys hx hy).weaken ?_
+    exact fun _ _ _ _ h => ⟨h.1, fun _ => h.2⟩
+
+set_option maxHeartbeats 7200000 in
+theorem sig44_region_for (strict : Bool) {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
     (h₁ : K 1 = spongeC) (h₄ : K 4 = ntts44C) (h₆ : K 6 = chalC) (h₉ : K 9 = expand44C)
-    (h₁₂ : K 12 = ballC) (h₁₄ : K 14 = row44C) (h₁₆ : K 16 = sig44C) :
-    RegionSatisfiesContract book sponge K sig44Src := by
+    (h₁₂ : K 12 = ballC) (h₁₄ : K 14 = row44C) (h₁₆ : K 16 = sig44Result strict) :
+    RegionSatisfiesContract book sponge K (sig44SrcFor strict) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
   rw [h₁₆]
-  unfold sig44Prog
+  unfold sig44ProgFor
   mstep b hb; mstep roots hroots; mstep nMu hnMu
   mstep zero h0; mstep one h1; mstep two h2; mstep yes hyes; mstep pad hpad; mstep stop hstop; mstep ks hks
   mstep is1 his1; mstep is2 his2; mstep muOk hmuOk
@@ -561,7 +582,7 @@ theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
   intro hW _ _ _ ⟨_, bhW, lhW, hhW⟩
   refine (bwp_cellsW (by widx) 2 aHash44 (Nat.le_refl _)).step ?_
   intro ct _ _ _ ⟨_, bct, lct, hct⟩
-  refine (bwp_sameL rfl hW ct (Below.mono' bhW (by omega)) bct).step ?_
+  refine (compare_bwp strict hW ct (Below.mono' bhW (by omega)) bct).step ?_
   intro _ _ _ _ ⟨_, hsameCt⟩
   -- 4. SampleInBall44 & chal
   mstep o₃ ho₃
@@ -1104,7 +1125,7 @@ theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
     exact hEqPoly
   -- 7. c_tilde = shake256 (mu ++ w1Encode44 w1) 32
   have hctildeEq : shake256 (shake256 (shake256 pk 64 ++ mPrime) 64 ++
-      w1Encode44 fun r j => ((w1Of44 aHat (pkT1_44 pk) cPoly z h).getD r #[]).getD j 0) ctildeBytes44 = ctilde := by
+      w1Encode44 fun r j => ((w1Of44 aHat (pkT1_44 pk) cPoly z h).getD r #[]).getD j 0) ctildeBytes44 = computed44 mem a0 := by
     have hcs2 := hcallS2 rfl rfl
     have hr1 : (cSponge).toNat = 1 := rfl
     rw [hks, hr1, h₁, hwPtr, eb, hc7] at hcs2
@@ -1190,15 +1211,19 @@ theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
         hmuLen hmuAtW1 hw1AtW1 hwTail.1 hwTail.2.1 hwTail.2.2)).2
       ctildeBytes44 (by decide)
     rw [BitVec.add_assoc, ← w64_add] at hres
-    rw [hres]
+    rw [hres, show aOut44 + 132 + 11 * (7 - 1) = aOut44 + 198 by decide]
+    rfl
+  have equal : strict = true → computed44 mem a0 = ctilde := by
+    intro required
+    unfold computed44
     apply List.ext_getElem (by simp [ctilde, arrBytes_length, ctildeBytes44])
     intro i hi1 hi2
     have hi32 : i < 32 := by simpa [arrBytes_length, ctildeBytes44] using hi1
     simp only [ctilde, arrBytes, List.getElem_map, List.getElem_range]
-    have hs := hsameCt (i / 8) (by rw [lhW]; omega) (by rw [lct]; omega)
+    have hs := hsameCt required (i / 8) (by rw [lhW]; omega) (by rw [lct]; omega)
     rw [hhW (i / 8) (by omega), hct (i / 8) (by omega), eb] at hs
     simp only [ite_true, wd_shift] at hs ⊢
-    rw [show aOut44 + 132 + 11 * (7 - 1) = aOut44 + 198 by decide, hs]
+    rw [hs]
   -- 8. Conclude mldsa44Decoded
   have hball : sampleInBall44 2 (signatureAt44 mem a0).ctilde = some cPoly := hBallRes.2
   have hzN : zNormOk44 (signatureAt44 mem a0).z = true := hzNorm
@@ -1206,12 +1231,46 @@ theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts bo
   have hct : shake256 (shake256 (shake256 (arrBytes mem a0 1312) 64 ++ mPrime) 64 ++
       w1Encode44 fun r j => ((w1Of44 aHat (pkT1_44 (arrBytes mem a0 1312)) cPoly
         (signatureAt44 mem a0).z (signatureAt44 mem a0).h).getD r #[]).getD j 0) ctildeBytes44 =
-      (signatureAt44 mem a0).ctilde := hctildeEq
-  refine ⟨arrBytes_length mem a0 1312, aHat, hExpandA, ?_⟩
-  unfold verifyDecoded44
-  rw [hball]
-  simp only [hzN, hHW, decide_true, Bool.true_and, Bool.and_eq_true, beq_iff_eq]
-  exact ⟨arrBytes_length mem (a0 + w64 aHash44) 32, hct⟩
+      computed44 mem a0 := hctildeEq
+  have valid : mldsa44Decoded (arrBytes mem a0 1312) mPrime (signatureAt44 mem a0) ↔
+      computed44 mem a0 = (signatureAt44 mem a0).ctilde := by
+    constructor
+    · rintro ⟨_, other, hother, verified⟩
+      have e : aHat = other := Option.some.inj (hExpandA.symm.trans hother)
+      subst other
+      unfold verifyDecoded44 at verified
+      rw [hball] at verified
+      simp only [hzN, hHW, decide_true, Bool.true_and, Bool.and_eq_true, beq_iff_eq] at verified
+      exact hct.symm.trans verified.2
+    · intro eq
+      refine ⟨arrBytes_length mem a0 1312, aHat, hExpandA, ?_⟩
+      unfold verifyDecoded44
+      rw [hball]
+      simp only [hzN, hHW, decide_true, Bool.true_and, Bool.and_eq_true, beq_iff_eq]
+      exact ⟨arrBytes_length mem (a0 + w64 aHash44) 32, hct.trans eq⟩
+  split
+  · exact valid.mpr (equal (by assumption))
+  · exact valid
+
+theorem sig44_region {book : SemBook} {sponge : SpongeRel} (K : BookContracts book)
+    (h₁ : K 1 = spongeC) (h₄ : K 4 = ntts44C) (h₆ : K 6 = chalC) (h₉ : K 9 = expand44C)
+    (h₁₂ : K 12 = ballC) (h₁₄ : K 14 = row44C) (h₁₆ : K 16 = sig44C) :
+    RegionSatisfiesContract book sponge K sig44Src :=
+  sig44_region_for true K h₁ h₄ h₆ h₉ h₁₂ h₁₄ h₁₆
+
+/-- A refusal by challenge mismatch is evidence against the *same*
+decoded signature, key and formatted message that the region checked. -/
+theorem challenge_mismatch {mem : Heap} {b roots ret : Word} {cs : List Word}
+    (ran : sig44Result false mem b roots cs ret) (table : RootsOk mem roots) (mPrime : List UInt8)
+    (size : (64 + mPrime.length) / 136 + 1 = (cs.getD 0 0#64).toNat)
+    (pad : ∀ i, i < 136 * (cs.getD 0 0#64).toNat →
+      (shakePad 136 (shake256 (arrBytes mem b 1312) 64 ++ mPrime)).getD i 0 =
+        wordByte (wd mem (b + w64 aMu44) (i / 8)) (i % 8))
+    (bad : computed44 mem b ≠ (signatureAt44 mem b).ctilde) :
+    ¬ mldsa44Decoded (arrBytes mem b 1312) mPrime (signatureAt44 mem b) := by
+  have iff' : mldsa44Decoded (arrBytes mem b 1312) mPrime (signatureAt44 mem b) ↔
+      computed44 mem b = (signatureAt44 mem b).ctilde := (ran table).2.2 mPrime size pad
+  exact mt iff'.mp bad
 
 /-! ## All 16 ML-DSA-44 regions for any host `SemBook` -/
 
@@ -1285,6 +1344,6 @@ theorem mldsa44Regions_satisfy {book : SemBook} {sponge : SpongeRel} (hp : IsPer
   intro _ h
   exact False.elim (List.not_mem_nil h)
 
-#assert_std_axioms unpack_pkT1_44 ballC_to_sampleInBall44 sig44_region mldsa44Regions_satisfy
+#assert_std_axioms unpack_pkT1_44 ballC_to_sampleInBall44 sig44_region_for challenge_mismatch sig44_region mldsa44Regions_satisfy
 
 end PanZk.Zkvm.MlDsa44Book

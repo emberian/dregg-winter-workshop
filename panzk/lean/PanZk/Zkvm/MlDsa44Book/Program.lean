@@ -349,7 +349,7 @@ def sig44Cells : Nat := 19040
 Carried (`1` word): `nMuBlocks ∈ {1, 2}` (number of 136-byte SHAKE256 blocks at `b + aMu44`).
 Caller checks the exact formatted `M'` bytes and SHAKE256 padding in `b + aMu44 + 4 ..` and ties
 `pk` at `b + aKey44` (`1312` B) to the required key/principal commitment. -/
-def sig44Prog : SemM (W .u64) := do
+def sig44ProgFor (strict : Bool) : SemM (W .u64) := do
   let b ← arg0W
   let roots ← arg1W
   let nMu ← carryInW 0
@@ -396,7 +396,9 @@ def sig44Prog : SemM (W .u64) := do
   let _ ← callW ks w c7 (z25 ++ [zero, yes, o₂])
   let h ← cellsW b (aOut44 + 198) 2
   let ct ← cellsW b aHash44 2
-  sameL h ct
+  -- Strict callers require equality here. The comparison region exposes
+  -- the computed challenge at b + aOut44 + 198 to the refusal checker.
+  (if strict then sameL h ct else pure ())
   -- 4. `c = SampleInBall44(c_tilde)` (`tau = 39`, `from = 217 = 3 * 64 + 25`, `hot = 2^25 = 0x2000000`).
   let o₃ ← ptr (aOut44 + 209)
   let _ ← callW ks zero two (ct ++ [pad] ++ List.replicate 11 zero ++ [stop] ++ List.replicate 8 zero ++ [zero, zero, o₃])
@@ -438,13 +440,19 @@ def sig44Prog : SemM (W .u64) := do
   requireLtW n most
   pure zero
 
+/-- Every existing signature consumer still requires a valid signature. -/
+def sig44Prog : SemM (W .u64) := sig44ProgFor true
+
 def ntts44Src : SemSrc := SemM.regionC 4 "mldsa44_ntts" 1 1 (nttsProg (nonZ := 9#64))
 def range44Src : SemSrc := SemM.regionC 5 "mldsa44_range" 1 0 (rangeProg (minZ := 8249424#64) (spanZ := 261987#64))
 def expand44Src : SemSrc := SemM.regionC 9 "mldsa44_expand" 1 7 (expandProg (ell := 4#64))
 def hint44Src : SemSrc := SemM.regionC 13 "mldsa44_hint" 1 10 hint44Prog
 def row44Src : SemSrc := SemM.regionC 14 "mldsa44_row" 1 7 row44Prog
 def mult44Src : SemSrc := SemM.regionC 15 "mldsa44_mult" 1 5 (multProg (ell := 4#64) (wOffset := 4608#64))
-def sig44Src : SemSrc := SemM.regionC 16 "mldsa44_sig" 1 1 sig44Prog
+def sig44SrcFor (strict : Bool) : SemSrc :=
+  SemM.regionC 16 (if strict then "mldsa44_sig" else "mldsa44_challenge") 1 1 (sig44ProgFor strict)
+
+def sig44Src : SemSrc := sig44SrcFor true
 
 /-- All 16 regions (`1..16`) of a book that verifies FIPS 204 ML-DSA-44 signatures:
 9 reused verbatim from `PanZk.Zkvm.MlDsaBook`, 7 specialized to ML-DSA-44. -/
