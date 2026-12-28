@@ -1,0 +1,1 @@
+sbpf-posted-pair	panzk-ledger	test:sbpf_posted_pair	-	paid_pair_and_ledger refusal_is_atomic authenticated_entry	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--show-output --test-threads=1

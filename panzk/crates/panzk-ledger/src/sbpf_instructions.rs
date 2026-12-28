@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Independent composition of sparse sBPF proofs for one signed, legacy message.
+//! Independent composition of sparse sBPF proofs for one legacy message.
 //! The ledger walk charges once, supplies the instruction's exact account indices
 //! and privileges, and carries the raw intermediate images until finalization.
 //! Each invocation starts with INSTRUCTION_UNITS, as in SolanaProof::run.
 //!
-//! This host check uses the direct signature domain (claims::message_salt).
-//! A vault post instead needs the authenticated V3 payload hash and Posted
-//! item. This module never produces a PostedRun or a joined evidence proof.
+//! [SignedMessage] authenticates a direct Ed25519 signature. [posted] checks a
+//! V3 queue link and the ledger's credit. Only the invocation logic is shared.
+
+pub mod posted;
 
 use crate::solana_squared::{
     evidence::{self, Aside, Chain, INSTRUCTION_UNITS, Walked},
     operator::signed_by,
     step::{
-        Transaction,
+        Root, Transaction,
         claims::{Claim, EvItem, message_salt},
         sbpf_evidence_book::{legacy_stack_len, opening},
     },
@@ -28,7 +29,7 @@ use crate::{
 };
 use dsig_solana_wire::claim_run::dg;
 
-/// Offsets in the signed bytes. Add eight for the book's SSQPLD01 prefix.
+/// Offsets in the bare message bytes. Add eight for the book's SSQPLD01 prefix.
 /// The program byte of the next instruction is exactly at `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
@@ -57,11 +58,50 @@ pub struct SignedMessage<'a> {
     pub aside: &'a Aside,
 }
 
-impl SignedMessage<'_> {
+impl<'a> SignedMessage<'a> {
+    fn input(&self) -> Message<'a> {
+        Message { chain: self.chain, message: self.message, before: self.before, aside: self.aside }
+    }
+
+    pub fn cursors(&self) -> Result<Vec<Cursor>, String> {
+        let cursors = self.input().cursors()?;
+        let payer = self.message[4..36].try_into().expect("parsed payer");
+        if !signed_by(&payer, self.message, self.signature) {
+            return Err("expected a signed message of this chain".into());
+        }
+        Ok(cursors)
+    }
+
+    /// Produce separate sparse proofs. A failed suffix drops the entire vector.
+    pub fn prove(&self, seed: [u8; 32]) -> Result<Vec<InstructionProof>, String> {
+        self.input().prove(&self.cursors()?, seed)
+    }
+
+    /// Verify from the signed bytes and prestate, without re-executing the guest.
+    pub fn verify(&self, runs: &[InstructionProof]) -> Result<CheckedMessage, String> {
+        let input = self.input();
+        let walked = input.verify(&self.cursors()?, runs)?;
+        let mut items = Vec::with_capacity(self.before.len());
+        let transaction = input.project(&walked, message_salt(self.message), &mut items)?;
+        Ok(CheckedMessage { transaction, items, after: walked.after, units: walked.units })
+    }
+}
+
+// No public constructor or output: this is only the shared invocation walk.
+// Each authorization path provides its own transaction salt and claim prefix.
+#[derive(Clone, Copy)]
+struct Message<'a> {
+    chain: &'a Chain,
+    message: &'a [u8],
+    before: &'a [Image],
+    aside: &'a Aside,
+}
+
+impl Message<'_> {
     /// Use the ledger parser, additionally enforcing the book's short lengths.
     /// The parser alone accepts overlong short_vecs. Check the original encoding
     /// at each cursor, including a nonzero high byte for lengths >= 128.
-    pub fn cursors(&self) -> Result<Vec<Cursor>, String> {
+    fn cursors(&self) -> Result<Vec<Cursor>, String> {
         let m = self.message;
         let Some(&[1, 0, ro, n]) = m.first_chunk::<4>() else {
             return Err("expected one writable signer".into());
@@ -108,8 +148,8 @@ impl SignedMessage<'_> {
             out.push(Cursor { program: at, accounts, data, end });
             at = end;
         }
-        if at != m.len() || !self.chain.names(m) || !signed_by(&msg.static_keys[0], m, self.signature) {
-            return Err("expected a signed message of this chain".into());
+        if at != m.len() || !self.chain.names(m) {
+            return Err("expected a message of this chain".into());
         }
         Ok(out)
     }
@@ -161,11 +201,9 @@ impl SignedMessage<'_> {
         Ok(walked)
     }
 
-    /// Produce separate sparse proofs. A failed suffix drops the entire vector.
-    pub fn prove(&self, seed: [u8; 32]) -> Result<Vec<InstructionProof>, String> {
-        let cursors = self.cursors()?;
+    fn prove(&self, cursors: &[Cursor], seed: [u8; 32]) -> Result<Vec<InstructionProof>, String> {
         let mut runs = Vec::with_capacity(cursors.len());
-        self.walk(&cursors, |i, input, image| {
+        self.walk(cursors, |i, input, image| {
             let entropy = digest50(b"solana-squared.instructions/v1", &[&seed, self.message, &(i as u64).to_le_bytes()]);
             let (proof, trace) = sbpf::prove_sparse_run(input, image, self.chain.profile, *entropy.first_chunk().unwrap())
                 .map_err(|e| format!("{e:?}"))?;
@@ -178,14 +216,12 @@ impl SignedMessage<'_> {
         Ok(runs)
     }
 
-    /// Verify from the signed bytes and prestate, without re-executing the guest.
-    pub fn verify(&self, runs: &[InstructionProof]) -> Result<CheckedMessage, String> {
-        let cursors = self.cursors()?;
+    fn verify(&self, cursors: &[Cursor], runs: &[InstructionProof]) -> Result<Walked, String> {
         if !runs.iter().map(|r| r.cursor).eq(cursors.iter().copied()) {
             return Err("wrong instruction count or byte order".into());
         }
         let mut units = 0;
-        let walked = self.walk(&cursors, |i, input, image| {
+        let walked = self.walk(cursors, |i, input, image| {
             let r = &runs[i];
             let used = r.proof.public_io.cu_used;
             if used > INSTRUCTION_UNITS || !r.slots.windows(2).all(|p| p[0].addr < p[1].addr)
@@ -208,14 +244,15 @@ impl SignedMessage<'_> {
             units += used;
             Ok(r.slots.clone())
         })?;
-        // Only the original and final images enter the ledger. The intermediate
-        // states have already been consumed by the next invocation.
-        let mut transaction = Transaction {
-            salt: message_salt(self.message),
-            fee: walked.fee,
-            ..Default::default()
-        };
-        let mut items = Vec::with_capacity(self.before.len());
+        Ok(Walked { units, ..walked })
+    }
+
+    // Only the initial and final images enter the ledger.
+    fn project(&self, walked: &Walked, salt: Root, items: &mut Vec<EvItem>) -> Result<Transaction, String> {
+        let mut transaction = Transaction { salt, fee: walked.fee, ..Default::default() };
+        if !self.before.iter().map(|a| a.pubkey).eq(walked.after.iter().map(|a| a.pubkey)) {
+            return Err("account order changed".into());
+        }
         for (a, b) in self.before.iter().zip(&walked.after) {
             let key = dg(&a.pubkey);
             let old = Some(evidence::step_account_of(a, &self.aside.marks)?);
@@ -223,7 +260,7 @@ impl SignedMessage<'_> {
             transaction.writes.push((key, new.clone()));
             items.push(EvItem::Write { key, old, new });
         }
-        Ok(CheckedMessage { transaction, items, after: walked.after, units })
+        Ok(transaction)
     }
 }
 
