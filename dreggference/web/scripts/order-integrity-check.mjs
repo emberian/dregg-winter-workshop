@@ -157,6 +157,12 @@ try {
       btn("Review Shared book").click();
       check("local review preserves amount and limit without contacting the node", !requests.length && !trades.length &&
         give().value === "0.000000501" && bound().value === "0.009" && el('[aria-label="Estimated receipt"]').textContent === "0.000066");
+      btn("Use Concentrated pool").click();
+      check("an alternative stays local until submission", !requests.length && root.innerText.includes("Both quotes pay the same amount."));
+      input(give(), "0.0000005");
+      check("changing the amount cannot silently drop a reference", btn("Place the order").disabled && !!btn("Remove comparison"));
+      input(give(), "0.000000501");
+      btn("Remove comparison").click();
       btn("Place the order").click();
       input(bound(), "0.008");
       resolveQuote("66"); await tick();
@@ -175,14 +181,24 @@ try {
         requests.every(q => q.venue === "book" && q.address === book && q.amount === "501" && !q.sell) &&
         trades.length === 1 && venue === book && !sale && amountIn === 501n && least === 66n && priceLimit === 8000000n &&
         pin.slot === "8" && pin.commitment === "state8" && pin.address === book && pin.asset === "1" && pin.anchor === network.anchor);
+      input(bound(), "0.009");
+      input(el(".slack label:first-of-type input"), "3");
+      btn("Use Concentrated pool").click();
+      btn("Place the order").click(); resolveQuote("66"); await tick();
+      check("the better minimum reaches the wallet with both addresses", trades.length === 2 &&
+        trades[1][3] === 66n && trades[1][5].floor.address === pool && trades[1][5].floor.tolerance === 300n &&
+        trades[1][5].floor.pays === 66n && trades[1][5].kind === "shared" && requests.length === 5);
       nextSlot("9"); await tick();
+      check("an old comparison cannot follow a refresh", btn("Place the order").disabled && !!btn("Remove comparison"));
+      btn("Remove comparison").click();
+      input(bound(), "0.008");
       check("a missing book leaves the order and price limit in place", btn("Place the order").disabled &&
         bound().value === "0.008" && root.innerText.includes("No full fill within your limit.") && !btn("Review Concentrated pool"));
       input(bound(), "0.009");
       check("an eligible pool never replaces a missing book", btn("Place the order").disabled && !!btn("Review Concentrated pool"));
       btn("Review Concentrated pool").click();
-      check("explicit pool review keeps the draft local", !btn("Place the order").disabled && requests.length === 4 &&
-        trades.length === 1 && give().value === "0.000000501" && bound().value === "0.009");
+      check("explicit pool review keeps the draft local", !btn("Place the order").disabled && requests.length === 5 &&
+        trades.length === 2 && give().value === "0.000000501" && bound().value === "0.009");
       dispose();
     }
 

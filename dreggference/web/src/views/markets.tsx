@@ -6,7 +6,7 @@ import { inWorker, type Prove } from "../../wallet-ext/src/prover";
 import { TOKEN, base58, count, decimal, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, priceOf, quoteCombinatorialHallLocal } from "../quoting";
-import { ORDER_FEE, publicQuotes, type PublicQuote } from "../lib/public_quotes";
+import { ORDER_FEE, captureFloor, priceWithFloor, publicQuotes, type PublicQuote, type QuoteFloor } from "../lib/public_quotes";
 import { canOpenBook, publicHallReady } from "../../wallet-ext/src/readiness";
 import { actionMethod, marketReady } from "../lib/settlement";
 import type { Session } from "../session";
@@ -477,6 +477,17 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boole
   const selected = (r: PublicQuote) => r.address === (review()?.address ?? initial) &&
     r.venue === (review()?.venue ?? (p.book === null ? "clmm" : "book"));
   const row = createMemo(() => quotes().find(selected));
+  const [comparison, setComparison] = createSignal<{ floor: QuoteFloor; snapshot: All; name: string }>();
+  const current = createMemo(() => {
+    const saved = comparison();
+    if (!saved) return true;
+    const f = saved.floor, d = draft();
+    return saved.snapshot === p.all && f.give === d.give && f.sell === d.sell && f.limit === d.limit &&
+      f.tolerance === d.tolerance && f.address !== row()?.address &&
+      quotes().some(r => r.address === f.address && r.kind === f.kind && r.fill?.pays === f.pays);
+  });
+  const terms = createMemo(() => current() ? priceWithFloor(row(), comparison()?.floor) : undefined);
+  const blocked = () => !terms() || terms()!.short;
   const expired = () => !!review() && review()!.snapshot !== p.all;
   const q = createMemo(() => {
     const fill = row()?.fill;
@@ -502,20 +513,22 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boole
   onCleanup(() => { mounted = false; });
   const go = doing(async () => {
     const r = row(), input = draft(), m = p.all, network = p.chain.network(), state = p.chain.state();
-    if (!r?.fill || !network || !state || expired() || funds()) throw new Error(funds() ?? "Review a current quote first.");
+    const saved = comparison(), price = terms();
+    if (!price || price.short || !r?.fill || !network || !state || expired() || funds()) throw new Error(funds() ?? "Review a current quote first.");
     const { address, fill } = r, ledger = p.session.ledger(), choice = review();
     const book = r.venue === "book" ? address : null;
     const venue = book === null ? { venue: "clmm" } : { venue: "book", address: book };
-    // Only the chosen order reaches the node. It checks fee balances and proof room omitted from the snapshot.
+    // The wallet separately checks any comparison before signing the chosen order.
     const answer = await p.chain.node().marketQuote<{ pays: string; crosses: number; proofSteps: number | null }>(
       { ...venue, sell: input.sell, amount: String(input.give) });
     if (!mounted || ledger !== p.session.ledger() || network !== p.chain.network() || state.commitment !== p.chain.state()?.commitment ||
-        m !== p.all || input !== draft() || choice !== review() || !row()?.fill || funds() ||
+        m !== p.all || input !== draft() || choice !== review() || saved !== comparison() || blocked() || !row()?.fill || funds() ||
         answer.pays !== String(fill.pays) || answer.crosses !== fill.crosses ||
         (answer.proofSteps !== null && answer.proofSteps !== fill.steps)) {
       throw new Error("The order or quote changed. Review it again.");
     }
-    return p.session.act(x => x.trade(book, input.sell, input.give, fill.least, fill.bound, {
+    return p.session.act(x => x.trade(book, input.sell, input.give, price.least, fill.bound, {
+      kind: r.kind, ...(saved && { floor: saved.floor }),
       anchor: network.anchor, commitment: state.commitment, slot: m.slot, asset, feeParts: m.feeParts, address, pays: fill.pays,
     }));
   });
@@ -523,6 +536,12 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boole
     if (!r.fill || !quotes().includes(r) || go.state().is === "busy") return;
     go.clear();
     setReview({ address: r.address, venue: r.venue, snapshot: p.all });
+  };
+  const compare = (r: PublicQuote) => {
+    if (!r.fill || selected(r) || !quotes().includes(r) || go.state().is === "busy") return;
+    go.clear();
+    const floor = captureFloor(r, { ...draft(), slot: p.all.slot, asset });
+    setComparison({ floor, snapshot: p.all, name: label(r) });
   };
   const gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const rate = () => {
@@ -542,7 +561,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boole
       <Lines of={[
         ["Venue", row() ? label(row()!) : "Unavailable"],
         rate() !== undefined && ["Price", `1 SOL = ${rate()!.toFixed(2)} ${TOKEN}`],
-        ["You get at least", <>{q() ? out(q()!.least) : "–"} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
+        ["You get at least", <>{terms() ? out(terms()!.least) : "–"} <button type="button" class="text" aria-expanded={setting()} onClick={() => setSetting(!setting())}>{slack() || "0"}% less</button></>],
         !!q() && ["Goes through", some(q()!.steps, row()?.venue === "clmm" ? "range" : "offer")],
         !!q()?.bound && [sell() ? "Price floor" : "Price ceiling", sol(draft().limit ?? q()!.bound!) + "/" + TOKEN],
         !!q() && ["Trading fee", `${sol(q()!.fee)} (${decimal(BigInt(p.all.feeParts), 2)}%, included)`],
@@ -559,13 +578,27 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; fresh: boole
             <Show when={!selected(r) || expired()} fallback={<small>Selected</small>}>
               <button type="button" class="text" disabled={go.state().is === "busy"} onClick={() => choose(r)}>Review {label(r)}</button>
             </Show>
+            <Show when={!selected(r) && (comparison()?.floor.address !== r.address || !current())}>
+              {" "}<button type="button" class="text" disabled={go.state().is === "busy"} onClick={() => compare(r)}>Use {label(r)} as minimum</button>
+            </Show>
           </>}</Show>
         </li>}</For></ul>
       </details>
+      <Show when={comparison()}>{saved => <div class="fine" role="status">
+        <p>{saved().name} quoted {saved().floor.sell ? sol(saved().floor.pays) : token(saved().floor.pays)} at slot {saved().floor.slot}.</p>
+        <Show when={current()} fallback={<p>Compare again or remove this minimum before placing the order.</p>}>
+          <Show when={terms()}>{price => <p>{price().short
+            ? "This order falls short by " + out(-price().difference!) + ". Choose another venue or change the minimum."
+            : price().difference === 0n ? "Both quotes pay the same amount."
+              : "Estimated extra receipt of " + out(price().difference!) + "."}</p>}</Show>
+          <p>Your limit uses the higher of this quote and your usual minimum. Only the selected order will be sent.</p>
+        </Show>
+        <button type="button" class="text" disabled={go.state().is === "busy"} onClick={() => { go.clear(); setComparison(undefined); }}>Remove comparison</button>
+      </div>}</Show>
       <Show when={expired() && q()}><p role="status">The snapshot changed. <button type="button" class="text" onClick={() => choose(row()!)}>Review current quote</button></p></Show>
       <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}>
         <Show when={q() && funds()}><p class="fine" role="status">{funds()}</p></Show>
-        <Go of={go} disabled={!q() || expired() || !!funds()} name="Place the order" busy="Waiting for the batch…" />
+        <Go of={go} disabled={blocked() || expired() || !!funds()} name="Place the order" busy="Waiting for the batch…" />
       </Show>
       <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
     </div>

@@ -2778,3 +2778,70 @@ test("shared book survives a wallet lock and fresh unlock with only the sealed j
   assert.deepEqual([net.posts, net.signs], [1, 1]);
   await second.lock();
 });
+
+test("shared book protects the alternative price, then records the excess only on the signed fill", async t => {
+  const { net, reopen, asset, venue } = venueHistory(t, false, sale);
+  const house = "a5".repeat(32), mode = "l1_proof", floor = {
+    address: house, kind: "house", give: sale.give, sell: true, tolerance: 300n, slot: "9", asset,
+    fee: 5000n, pays: 4_895_100n,
+  };
+  const quote = { anchor: network.anchor, commitment: "s", slot: "9", asset, address: venue, kind: "shared",
+    feeParts: "10", pays: sale.paid, floor };
+  const call = (least = floor.pays, pin = quote) => reopen().trade(venue, true, sale.give, least, 5_000_000n, pin);
+  const delegated = globalThis.fetch;
+  let contradicted = false, unproved = false, advanced = false, duplicate = false, seen = 0;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/markets/quote") {
+      const ask = JSON.parse(init.body);
+      assert.equal(ask.amount, "1000000");
+      assert.equal(ask.sell, true);
+      assert.equal(ask.venue, "book");
+      seen++;
+      return Response.json({ ok: { pays: ask.address === venue ? String(sale.paid) : contradicted ? "4895101" : "4895100",
+        proofSteps: 1, crosses: 1 } });
+    }
+    if (path === "/state" && advanced && seen) {
+      const { ok } = await (await delegated(url, init)).json();
+      return Response.json({ ok: { ...ok, commitment: "after" } });
+    }
+    if (path !== "/markets") return delegated(url, init);
+    const { ok: m } = await (await delegated(url, init)).json();
+    m.clmm = { address: "a6".repeat(32), proofMode: "unproved" };
+    const bid = price => ({ maker: 1, ask: false, price, qty: "5000000", seq: "0", owed: "0" });
+    m.books[0].slots = [bid("5000000")];
+    m.books.push({ address: house, house: true, proofMode: unproved ? "unproved" : mode, slots: [bid("4900000")] });
+    m.venueProofs.push({ address: house, venue: "orderbook", proofMode: mode });
+    if (duplicate) m.books.push({ ...m.books[0], shared: false });
+    return Response.json({ ok: m });
+  };
+  await assert.rejects(call(floor.pays - 1n), /comparison changed/);
+  await assert.rejects(call(undefined, { ...quote, kind: "personal" }), /snapshot changed/);
+  for (const change of [{ address: venue }, { sell: false }, { give: 1n }, { fee: 0n }, { asset: "1" }, { slot: "8" },
+    { kind: "shared" }, { pays: floor.pays - 1n }, { tolerance: 0n }])
+    await assert.rejects(call(undefined, { ...quote, floor: { ...floor, ...change } }), /comparison changed/);
+  duplicate = true;
+  await assert.rejects(call(), /snapshot changed/);
+  duplicate = false;
+  unproved = true;
+  await assert.rejects(call(), /comparison changed/);
+  unproved = false;
+  assert.equal(seen, 0);
+  contradicted = true;
+  await assert.rejects(call(), /comparison changed/);
+  contradicted = false;
+  advanced = true; seen = 0;
+  await assert.rejects(call(), /comparison changed/);
+  advanced = false;
+  assert.deepEqual([net.signs, net.posts], [0, 0]);
+  net.lost = true;
+  await assert.rejects(call(), /unconfirmed/);
+  assert.equal(net.update.what.listing.slip[2], floor.pays);
+  assert.equal(net.post.least, Number(floor.pays));
+  net.final = true;
+  const [receipt] = (await reopen().overview()).activity;
+  assert.equal(receipt.venuePayment.settled, true);
+  assert.match(receipt.detail, /quoted 4895100 lamports at slot 9/);
+  assert.match(receipt.detail, /Received 99900 lamports more than that quote/);
+  assert.deepEqual([net.signs, net.posts], [1, 1]);
+});

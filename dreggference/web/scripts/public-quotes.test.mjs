@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ORDER_FEE, publicQuotes } from "../src/lib/public_quotes.ts";
+import { ORDER_FEE, captureFloor, priceWithFloor, publicQuotes } from "../src/lib/public_quotes.ts";
 
 const unit = 1n << 64n;
 const pool = {
@@ -69,4 +69,17 @@ test("stale, unsupported, different asset and invalid drafts do not yield select
   assert.match(rows[2].reason, /asset/);
   assert.ok(compare({ books: [book, book] }).slice(1).every(r => !r.fill));
   assert.match(compare({ books: [{ ...book, slots: [{ ...ask, price: "unknown" }] }] })[1].reason, /data/);
+});
+
+test("compare post-fee output without weakening the trader's own floor", () => {
+  const [poolRow, same] = compare({}, { tolerance: 300n });
+  const floor = captureFloor(poolRow, { ...draft, tolerance: 300n });
+  assert.equal(same.fill.least, 65n);
+  assert.deepEqual(priceWithFloor(same, floor), { least: 66n, difference: 0n, short: false });
+  const bid = price => compare({ books: [{ ...book, slots: [{ ...ask, price }] }] })[1];
+  assert.deepEqual(priceWithFloor(bid("7000000"), floor), { least: 71n, difference: 5n, short: false });
+  assert.deepEqual(priceWithFloor(bid("7600000"), floor), { least: 66n, difference: -1n, short: true });
+  const unavailable = compare({}, { give: 0n })[0];
+  assert.throws(() => captureFloor(unavailable, draft));
+  assert.equal(priceWithFloor(unavailable, floor), undefined);
 });

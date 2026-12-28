@@ -6,6 +6,8 @@ import { quoteClmmSwapLocal, quoteOrderbookLocal, rootOf } from "../quoting.ts";
 export const ORDER_FEE = 5_000n;
 
 type Venue = Markets["clmm"] | Markets["books"][number];
+export const quoteKind = (v: Venue) => !("slots" in v) ? "clmm" : v.shared ? "shared" : v.house ? "house" : "personal";
+export type QuoteKind = ReturnType<typeof quoteKind>;
 type Draft = {
   asset: string;
   slot: string | undefined; // absent while the node or its markets are refreshing
@@ -27,6 +29,7 @@ export type PublicQuote = {
   address: string;
   venue: "clmm" | "book";
   name: string;
+  kind: QuoteKind;
   takersOnly: boolean;
 } & ({ fill: Fill; reason?: never } | { reason: string; fill?: never });
 
@@ -51,7 +54,7 @@ export function publicQuotes(
   return venues.map((v): PublicQuote => {
     const book = "slots" in v;
     const row = {
-      address: v.address, venue: book ? "book" as const : "clmm" as const, takersOnly: v.takersOnly === true,
+      address: v.address, kind: quoteKind(v), venue: book ? "book" as const : "clmm" as const, takersOnly: v.takersOnly === true,
       name: !book ? "Concentrated pool" : v.shared ? "Shared book" : v.house ? "House book" : "Maker book",
     };
     const skip = (reason: string) => ({ ...row, reason });
@@ -59,6 +62,7 @@ export function publicQuotes(
     if (!/^[1-9]\d*$/.test(asset) || asset !== m.asset || ("asset" in v && v.asset !== asset)) return skip("Different or unknown asset.");
     if (!/^[0-9a-f]{64}$/.test(v.address) || repeated.has(v.address)) return skip("Missing or ambiguous venue address.");
     if (!ready(book ? "orderbook" : "clmm", v)) return skip("Unavailable on this network.");
+    if (book && (typeof v.house !== "boolean" || (v.shared && v.house))) return skip("Unknown book type.");
     if (give <= 0n || give >= 1n << 62n) return skip("Enter a valid amount above zero.");
     if (tolerance < 0n || tolerance >= 10_000n) return skip("Enter a tolerance below 100%.");
     if (limit !== undefined && limit <= 0n) return skip("Enter a valid price limit.");
@@ -96,4 +100,21 @@ export function publicQuotes(
       return skip("Incomplete market data.");
     }
   });
+}
+
+// Both trades spend the same input and the same separate SOL fee. Compare
+// post-trading-fee receipts in the output asset, never a SOL/token sum.
+export type QuoteFloor = Draft & { slot: string; address: string; kind: QuoteKind; pays: bigint; fee: bigint };
+
+export function captureFloor(row: PublicQuote, draft: Draft): QuoteFloor {
+  if (!row.fill || !draft.slot) throw new Error("Select a current quote first.");
+  return { ...draft, slot: draft.slot, address: row.address, kind: row.kind, pays: row.fill.pays, fee: ORDER_FEE };
+}
+
+export function priceWithFloor(selected: PublicQuote | undefined, reference: QuoteFloor | undefined) {
+  const fill = selected?.fill;
+  if (!fill) return;
+  if (!reference) return { least: fill.least, short: false };
+  const least = fill.least > reference.pays ? fill.least : reference.pays;
+  return { least, short: fill.pays < least, difference: fill.pays - reference.pays };
 }
