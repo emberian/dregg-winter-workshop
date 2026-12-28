@@ -8,11 +8,15 @@
 //! by the verifier room. The credential action exceeds a half-room and
 //! carries only its stream words under SSQVC001. That decoder reconstructs
 //! registers exclusively from the installed credential descriptor.
+//! The shapes of a contract with a bounty and of an agile verifier's account are carried
+//! in the same way under SSQSTR01, with the place of the shape in the account's key
+//! before the streams ([`streamed`]).
 //! The receiver never loads the caller's VM code or interprets its descriptor as a
 //! host allocation plan. The same verifier reads the same relative block alone at
 //! admission and again inside the closing proof.
 //!
-//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, SSQPRG03 or SSQVC001
+//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, SSQPRG03, SSQVC001
+//! or SSQSTR01
 //! block with a count and the ordered descriptor names. The checked output selects a
 //! member. The ledger authenticates the whole list via bound_vk.
 //!
@@ -37,6 +41,7 @@ const MAGIC: &[u8; 8] = b"SSQPRG01";
 const PACKED: &[u8; 8] = b"SSQPRG02";
 const PLANES: &[u8; 8] = b"SSQPRG03";
 const CREDENTIAL: &[u8; 8] = b"SSQVC001";
+const STREAMS: &[u8; 8] = b"SSQSTR01";
 const SHARED: &[u8; 8] = b"SSQREG01";
 const MAX_SHAPES: usize = 6; // seal, edit, scoped, trade, mint, move
 const OUTS_AT: usize = 19;
@@ -47,11 +52,33 @@ const BOUND_OUTS: usize = 17;
 pub struct ProgramCall {
     block: Arc<[u64]>,
     shapes: Arc<[Root]>,
-    // Set only by the installed credential decoder.
-    credential: bool,
+    // Set only by the decoder of an installed descriptor.
+    pinned: Option<Pinned>,
     wire_bytes: usize,
     // Only immutable proof data is cached. Always check the actual claim and instance.
     verified: Arc<OnceLock<Result<[usize; 9], String>>>,
+}
+
+/// A program whose proof is carried by its streams alone, since this machine has its verifier and makes the rest itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pinned {
+    Action,
+    /// The place of its shape in the account's key, and whether it closes directly over the batch ([`ProgramCall::requires_first`]).
+    Streamed { at: usize, first: bool },
+}
+
+impl Pinned {
+    /// The program with the shape at `at` of the key `shapes`, if it is one that is [`streamed`].
+    fn at(shapes: &[Root], at: usize) -> Option<Self> {
+        streamed(shapes).filter(|k| at < k.names.len()).map(|k| Pinned::Streamed { at, first: k.first })
+    }
+
+    fn descriptor(self, shapes: &[Root]) -> Result<&'static Descriptor, String> {
+        match self {
+            Pinned::Action => registered_action(shapes),
+            Pinned::Streamed { at, .. } => streamed(shapes).and_then(|k| k.all.get(at)).ok_or_else(|| "unregistered program".into()),
+        }
+    }
 }
 
 impl ProvenLeg {
@@ -70,14 +97,15 @@ impl ProvenLeg {
             return Err(StepError::Shape("program registration"));
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
-        if block.len() > root_room().arena_words {
-            let desc = registered_action(shapes).map_err(|_| StepError::Shape("unregistered large program"))?;
+        let known = shapes.iter().position(|s| *s == name).and_then(|at| Pinned::at(shapes, at));
+        if let Some(pinned) = known.or((block.len() > root_room().arena_words).then_some(Pinned::Action)) {
+            let desc = pinned.descriptor(shapes).map_err(|_| StepError::Shape("unregistered large program"))?;
             if self.shape.words() != desc.words() {
-                return Err(StepError::Shape("credential action descriptor"));
+                return Err(StepError::Shape("installed program descriptor"));
             }
-            let bytes = wrap(encode_action(&block), shapes);
+            let bytes = wrap(encode_pinned(pinned, &block), shapes);
             if bytes.len() > ProgramCall::MAX_BYTES {
-                return Err(StepError::Shape("credential action too large"));
+                return Err(StepError::Shape("installed program too large"));
             }
             return Ok(bytes);
         }
@@ -176,29 +204,61 @@ pub(super) fn registered_action(shapes: &[Root]) -> Result<&'static Descriptor, 
     Ok(desc)
 }
 
+/// The key of a kind of account whose programs this machine has the verifiers of: their names in its order, and those.
+struct Installed {
+    names: Vec<Root>,
+    all: Vec<Descriptor>,
+    /// Whether one of them is over half a closing's room, so that its kind closes directly over the batch.
+    first: bool,
+}
+
+/// The programs of the key `shapes` whose proofs travel by their streams: a contract's with a bounty ([`super::super::contract`]) and an agile verifier's ([`super::super::agile_book`]). Their
+/// verifiers fit beside a batch's proof in every room, or this machine has none of the kind.
+fn streamed(shapes: &[Root]) -> Option<&'static Installed> {
+    use super::super::{agile_book::{STEP_SHAPE, UPGRADE_SHAPE}, contract::{BETTER, PLAIN}};
+    static KINDS: OnceLock<Vec<Installed>> = OnceLock::new();
+    let read = |kind: [&str; 2]| -> Result<Installed, String> {
+        let rooms = std::env::var_os("SSQ_L1_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/sem_vm/solana_squared_l1"));
+        let dir = rooms.parent().ok_or("missing verifier directory")?.join("verifier");
+        let all = kind.into_iter().map(|name| descriptor(&dir, name)).collect::<Result<Vec<_>, _>>()?;
+        for name in ROOMS {
+            let beside = descriptor(&dir, name)?;
+            if !all.iter().all(|d| action_fits(d, &beside)) {
+                return Err(format!("{kind:?} does not fit beside {name}"));
+            }
+        }
+        let first = !all.iter().all(|d| FixedDemand::of(d).is_some_and(|d| d.excess(&root_room()).is_none()));
+        Ok(Installed { names: all.iter().map(Descriptor::digest).collect(), all, first })
+    };
+    KINDS.get_or_init(|| [[PLAIN, BETTER], [STEP_SHAPE, UPGRADE_SHAPE]].into_iter().filter_map(|k| read(k).ok()).collect()).iter().find(|k| k.names == shapes)
+}
+
 // Words ABSORBED..COLUMNS contain the four streams in order. The
 // transposed columns, packs, outputs and registers are all derived.
-fn encode_action(block: &[u64]) -> Vec<u8> {
-    let mut out = CREDENTIAL.to_vec();
+fn encode_pinned(pinned: Pinned, block: &[u64]) -> Vec<u8> {
+    let mut out = match pinned {
+        Pinned::Action => CREDENTIAL.to_vec(),
+        Pinned::Streamed { at, .. } => [*STREAMS, (at as u64).to_le_bytes()].concat(),
+    };
     for w in &block[block[4] as usize..block[15] as usize] {
         out.extend(w.to_le_bytes());
     }
     out
 }
 
-fn decode_action(raw: &[u8], shapes: &[Root]) -> Result<Arc<[u64]>, String> {
-    let desc = registered_action(shapes)?;
+fn decode_pinned(raw: &[u8], desc: &Descriptor) -> Result<Arc<[u64]>, String> {
     let [a, d, e, t, end] = [4, 5, 10, 13, 15].map(|i| desc.words()[i] as usize);
     if !(a == desc.words().len() && a <= d && d <= e && e <= t && t <= end && end <= desc.block_words())
         || raw.len() != (end - a) * 8
     {
-        return Err("credential stream length".into());
+        return Err("installed program stream length".into());
     }
     let streams = [(a, d), (d, e), (e, t), (t, end)].map(|(first, last)| {
         raw[8 * (first - a)..8 * (last - a)].chunks_exact(8)
             .map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect()
     });
-    desc.main_block(&streams).map(Into::into).map_err(|e| format!("credential verifier block: {e:?}"))
+    desc.main_block(&streams).map(Into::into).map_err(|e| format!("installed program verifier block: {e:?}"))
 }
 
 // Only fixed offsets FILE and STOP are consulted. Bound the expansion
@@ -333,7 +393,7 @@ impl ProgramCall {
     /// This program needs to close directly against the original batch.
     /// The assembler must reserve that position before certifying the batch.
     pub fn requires_first(&self) -> bool {
-        self.credential
+        matches!(self.pinned, Some(Pinned::Action | Pinned::Streamed { first: true, .. }))
     }
 
     // Leave space in a 16 MiB hex request for the other legs and framing.
@@ -380,9 +440,17 @@ impl ProgramCall {
             return Err("program proof length".into());
         }
         let mut words = raw.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-        let credential = tag == CREDENTIAL;
-        let block: Arc<[u64]> = if credential {
-            decode_action(raw, &shapes)?
+        let (pinned, streams) = if tag == CREDENTIAL {
+            (Some(Pinned::Action), raw)
+        } else if tag == STREAMS {
+            let (at, streams) = raw.split_first_chunk::<8>().ok_or("program proof length")?;
+            let at = usize::try_from(u64::from_le_bytes(*at)).map_err(|_| "program shape")?;
+            (Some(Pinned::at(&shapes, at).ok_or("unregistered program shape")?), streams)
+        } else {
+            (None, raw)
+        };
+        let block: Arc<[u64]> = if let Some(p) = pinned {
+            decode_pinned(streams, p.descriptor(&shapes)?)?
         } else if tag == PACKED || tag == PLANES {
             let head: [u64; 32] = std::array::from_fn(|_| words.next().unwrap());
             let n = usize::try_from(head[17]).ok().and_then(|v| v.checked_mul(2)).ok_or("program proof length")?;
@@ -423,7 +491,7 @@ impl ProgramCall {
         if block[17] != (block.len() / 2) as u64 {
             return Err("program proof block length".into());
         }
-        let call = Self { block, shapes, credential, wire_bytes, verified: Default::default() };
+        let call = Self { block, shapes, pinned, wire_bytes, verified: Default::default() };
         let out = call.record()?;
         // 4 name words + 15 statement words + 4 terms + 17 outputs = 40 words.
         // This extent is already register aligned. The pinned descriptor
@@ -437,7 +505,7 @@ impl ProgramCall {
     }
 
     pub fn node_bytes(&self) -> Vec<u8> {
-        wrap(if self.credential { encode_action(&self.block) } else { encode(&self.block) }, &self.shapes)
+        wrap(self.pinned.map_or_else(|| encode(&self.block), |p| encode_pinned(p, &self.block)), &self.shapes)
     }
 
     /// The shapes named by the account's key (`ProvenKey::shapes`).

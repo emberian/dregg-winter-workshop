@@ -370,6 +370,14 @@ fn closes(terms: &Terms, c: &Contract, action: &Move, finding: Option<&Finding>,
     let bytes = shown.node_bytes().unwrap();
     let call = ProgramCall::from_node_bytes(&bytes).unwrap();
     println!("{}: {} bytes to the node", leg.shape(), bytes.len());
+    // By its streams alone, whose place among other programs is any.
+    assert!(call.node_bytes() == bytes && !call.requires_first() && bytes.len() < ProgramCall::MAX_BYTES / 4);
+    let last = bytes.len() - 1;
+    for (what, at) in [("the shape's place", 16 + 64 + 8), ("an absorbed word", 16 + 64 + 16 + 800), ("the last word", last)] {
+        let mut other = bytes.clone();
+        other[at] ^= 1;
+        assert!(ProgramCall::from_node_bytes(&other).and_then(|c| c.check_node(&INST, &claim)).is_err(), "taken: {what}");
+    }
     call.check_node(&INST, &claim).unwrap();
     let batch = b.prove_child("small", [9; 32]).unwrap().0;
     let keys = Keys::read(&shapes).unwrap();

@@ -1728,4 +1728,78 @@ mod tests {
             call.check_node(&inst, &claim).expect("ClosingBook lane-18 check_node on Replace");
         }
     }
+
+    /// A batch whose only claim is the account's leg, closed with the proof that shows it, in the room of a closing, by its maker and as the bytes that somebody sent. Proofs of one shape
+    /// are of one size, so a beginning with its one certificate costs a closing what an improvement with six does.
+    #[test]
+    fn a_closing_takes_either_shape_in() {
+        use super::super::closing::{ProgramCall, Shown, closing_book, descriptor, room as closing_room};
+        use super::super::fold::Keys as FoldKeys;
+        use super::super::{Auth, Batch, Keys, Ledger, StepLeg, Transaction, account, tx_of};
+
+        let (dir, inst, me, other, salt) = (artifacts(), [0xAA; 4], [0xBB; 4], [0xCC; 4], [0xDD; 4]);
+        let vdir = dir.join("sem_vm/verifier");
+        let of = |name| descriptor(&vdir, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (shapes, zdesc) = ([of(STEP_SHAPE), of(UPGRADE_SHAPE)], of(ZOLEAN_SHARD_SHAPE));
+        let (env, wits) = compile_agile_shard_witnesses(&dir, "direct", &[0; 32]).unwrap();
+        let (zr, zo) = zolean_shard_room();
+        let admits = ZoleanShardDag::prove(&env, &wits, &zr, zo, [1; 32]).unwrap();
+        let (holder, payer) = (Keys::new([0x61; 32]), Keys::new([0x62; 32]));
+        let terms = AgileTerms {
+            identity: wallet(), asset1: 1, committed: false, reward: 1_000_000, number: 0, statement: Statement::of(&env), zolean_shard_shape: zdesc.digest(),
+        };
+        let vk = terms.key([shapes[0].digest(), shapes[1].digest()]).unwrap().bound_vk();
+        let state = vec![ZERO, ZERO, holder.vk()];
+        let begun = AgileHeld { by: chain(), root: eval_pure_tm(&state, &chain().com).unwrap(), bounty: 0, inbox: [0; 2], steward: holder.vk() };
+        let keys = FoldKeys::read(&vdir).unwrap();
+        for (before, action, bounty) in [
+            (Some(&begun), AgileMove::Fund { bounty: 5_000 }, 5_000u64),
+            (None, AgileMove::Init { first: chain(), state, steward: holder.vk(), admits }, 0),
+        ] {
+            let held = before.map_or(ZERO, |b| b.commitment().unwrap());
+            let from = Ledger::genesis(vec![(me, account(&vk, &held)), (other, account(&payer.vk(), &ZERO))], &[]).unwrap();
+            let mut funded = Batch::new(inst, &from);
+            funded.deposit(other, 10_000).unwrap();
+            let mut b = Batch::new(inst, funded.ledger());
+            let parties: &[Root] = if bounty == 0 { &[me] } else { &[me, other] };
+            let place = Place { tx: tx_of(&salt, &[], parties.iter().copied()), nonce: 0, slot: b.ledger().slot, key: me, inst };
+            let leg = AgileLeg { terms: &terms, before, action: &action, place: &place, vk, with: None, zolean_desc: Some(&zdesc) };
+            let (after, gains, shown) = leg.show(&shapes, [7; 32]).unwrap();
+            assert_eq!(gains, [bounty as i64, 0]);
+            let mut legs = vec![StepLeg {
+                key: me, commitment: after.commitment().unwrap(), auth: Auth::Claimed,
+                moves: Moves { lamports: gains[0], asset: terms.asset1, amount: gains[1] },
+            }];
+            if bounty != 0 {
+                let theirs = Moves::lamports(-gains[0]);
+                let signature = payer.sign(0, &b.leg_digest(&place.tx, &other, &ZERO, &theirs).unwrap()).unwrap();
+                legs.push(StepLeg { key: other, commitment: ZERO, moves: theirs, auth: Auth::Signed(signature) });
+            }
+            b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
+            let [claim] = b.claims() else { panic!("one claim") };
+            let claim = claim.clone();
+            let bytes = shown.node_bytes().unwrap();
+            println!("{}: {} bytes to the node", leg.shape(), bytes.len());
+            let call = ProgramCall::from_node_bytes(&bytes).unwrap();
+            assert!(call.node_bytes() == bytes && call.requires_first());
+            call.check_node(&inst, &claim).unwrap();
+            // The names of both shapes, the tag, the place of this one, and then its streams and nothing more.
+            let front = 16 + 64;
+            let refused = |b: &[u8]| ProgramCall::from_node_bytes(b).and_then(|c| c.check_node(&inst, &claim)).is_err();
+            for (what, at) in [("the shape's place", front + 8), ("a shape's name", 16), ("an absorbed word", front + 16 + 800), ("the last word", bytes.len() - 1)] {
+                let mut other = bytes.clone();
+                other[at] ^= 1;
+                assert!(refused(&other), "taken: {what}");
+            }
+            assert!(refused(&bytes[..bytes.len() - 8]) && refused(&[&bytes[..], &[0; 8]].concat()));
+            let batch = b.prove_child("small", [9; 32]).unwrap().0;
+            for by in [Shown::Bound(&claim, &shown), Shown::Transmitted(&claim, &call)] {
+                let exec = closing_book().run(&inst, &keys, &batch, &[by]).unwrap();
+                assert_eq!(exec.statement.outs[1..5], ZERO, "a claim is left");
+                let counts = SemTileCounts::of(&exec);
+                println!("closing: {counts:?}\n   room: {:?}", closing_room());
+                assert!(counts.fits(&closing_room()), "the closing's room does not hold it");
+            }
+        }
+    }
 }
