@@ -211,8 +211,9 @@ impl Kind {
             // `DRGCER04` receiver, `EDIT_OPENING`): fits all descriptor blocks, duplex calls,
             // loads, gates, and arena words cleanly while keeping the outer `directory_edit`
             // verifier descriptor well inside `root_room()` and `ProgramCall::MAX_BYTES`.
+            // Each is a power of two, which is what the table pads it to in any case.
             return SemTileCounts {
-                activations: vec![1, 45_056, 2_816, 4_608, 32, 28_672, 327_680, 2_048, 3, 1],
+                activations: vec![1, 1 << 16, 1 << 12, 1 << 13, 32, 1 << 15, 1 << 19, 2_048, 4, 1],
                 arena_words: 4 << 20,
                 hash_ops: 2_048,
             };

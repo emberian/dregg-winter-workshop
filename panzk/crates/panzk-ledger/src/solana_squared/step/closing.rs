@@ -95,6 +95,7 @@ pub fn room() -> SemTileCounts {
     room.activations[0] = 4;
     room.activations[8] = 12;
     room.activations[4] = 64;
+    room.activations[7] = 5_120;
     // A later stretch replays the previous closing and the sparse evidence together (2,378 + 2,923 at b29cd8fc9), and the parent
     // batch and two child ledgers each need 1,564 word checks in the open room: more than a fold ever has of the two.
     room.activations.iter_mut().for_each(|n| *n = n.next_power_of_two());
