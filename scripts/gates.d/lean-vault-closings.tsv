@@ -7,3 +7,4 @@ lean-vault-closings	solana-squared-runtime	lib	-	core::settlement_tests::closing
 lean-vault-closings	solana-squared-runtime	lib	-	core::settlement_tests::closings_tests::takers_orders_reach_the_prover_of_the_lean_vault	light	-	--exact --nocapture
 lean-vault-closings	solana-squared-runtime	lib	-	core::settlement_tests::closings_tests::takers_orders_settle_on_the_lean_vault	heavy	GATE_GB=40 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --exact --nocapture
 lean-vault-closings	solana-squared-runtime	lib	-	core::settlement_tests::closings_tests::an_agents_move_reaches_the_prover_of_the_lean_vault	light	-	--exact --nocapture
+lean-vault-closings	solana-squared-runtime	lib	-	core::settlement_tests::closings_tests::an_agents_move_settles_on_the_lean_vault	heavy	GATE_GB=40 DSIG_PIN=0 RAYON_NUM_THREADS=8	--ignored --exact --nocapture
