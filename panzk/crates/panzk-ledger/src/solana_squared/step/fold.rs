@@ -105,7 +105,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
-        autopoietic::SHAPE, hall::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
+        autopoietic::SHAPE, hall::SHAPE, margin_plan::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, AGENT_FULFIL_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
         "pool5", "payword", "payword_leg", "masp_leg", "masp_wrap",

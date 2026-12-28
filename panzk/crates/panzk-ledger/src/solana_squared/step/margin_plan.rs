@@ -33,8 +33,8 @@ pub fn book() -> &'static SemVmProgram {
 }
 
 pub fn partition_book() -> &'static SemVmProgram {
-    static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
-    BOOK.get_or_init(|| load(include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/general_partition.semstate"), 17))
+    // Run::key recognizes this issuer by identity and appends RIGHTS_MARK.
+    super::partition_feed::issuer()
 }
 
 fn price_digest(prices: &[u64]) -> Root {
@@ -42,7 +42,7 @@ fn price_digest(prices: &[u64]) -> Root {
 }
 
 pub fn partition_terms(key: &MarketKey) -> Root {
-    let name = super::words(&key.digest()[..32].try_into().unwrap());
+    let name = super::partition_feed::market_name(key);
     h([PARTITION_TAG, key.basis.legs() as u64, key.q, key.deadline], name)
 }
 
@@ -148,6 +148,9 @@ impl<'a> Escrow<'a> {
         Ok(Self { markets, position, recipients, posted, system: funding.terms, scope, funding })
     }
 
+    /// The Farkas matrix commitment. A signer can recompute the account
+    /// from this root and its own ordered position, including both payees.
+    pub fn system(&self) -> Root { self.system }
     pub fn terms(&self) -> Root { h(self.system, self.scope) }
     pub fn initial(&self) -> Root { h(self.terms(), ZERO) }
     pub fn funded(&self) -> Root { h(self.terms(), [self.posted, 1, 0, 0]) }
@@ -352,7 +355,7 @@ impl Plan {
         if digest != self.common[4 + 2 * index] {
             return Err("release plan does not expect failure settlement for this partition".into());
         }
-        let name = super::words(&key.digest()[..32].try_into().unwrap());
+        let name = super::partition_feed::market_name(key);
         let terms = h([PARTITION_TAG, legs as u64, key.q, key.deadline], name);
         let before = h(h(terms, [sets, 0, 0, 0]), ZERO);
         let after = h(h(terms, [sets, 1, 0, 0]), digest);
@@ -468,6 +471,43 @@ pub fn shape_files() -> Result<Vec<(&'static str, String)>, String> {
 pub fn partition_shape_files() -> Result<Vec<(&'static str, String)>, String> {
     let (_, _, obs) = example()?;
     obs.prove(partition_room(), [75; 32])?.files().map_err(|e| format!("partition descriptor: {e:?}"))
+}
+
+#[test]
+fn feed_observation_and_expiry_use_the_live_issuer_key() {
+    use super::{partition, partition_feed::Anchor};
+    use crate::solana_squared::partition_key::Basis;
+    let anchor = Anchor { time: 22, reporters: [[7; 4], [8; 4], [9; 4]] };
+    let key = MarketKey {
+        basis: Basis::Ranges { cuts: vec![100] }, q: 100, opens: 20, deadline: 30, epoch_slots: 1_000,
+        hall: None, rule: anchor.rule(),
+    };
+    let markets = [([2; 4], key.clone())];
+    let position = Position {
+        salt: [88; 4], coef: vec![vec![0, -3]], prompt: false,
+        destinations: Some([Destination::Account([8; 4]), Destination::Account([9; 4])]),
+    };
+    let terms = vec![Terms::of(&key).unwrap()];
+    let (posted, cert) = Book::new(terms, position.coef.clone(), false).unwrap().solve().unwrap();
+    let escrow = Escrow::new(&markets, &position, posted, &cert).unwrap();
+    let plan = escrow.release([5; 4], &[Outcome::Failure]).unwrap();
+    let place = Place { tx: plan.tx(), nonce: 0, slot: 30, key: markets[0].0, inst: [6; 4] };
+    let shape = [21; 4];
+    let registered = partition::registration(&key, shape).unwrap();
+    assert_eq!(partition_terms(&key), registered.terms);
+    let expire = plan.expire_observe(partition_book(), &key, 0, 0, place).unwrap();
+    assert_eq!(expire.before_root(), partition::State::default().commitment(&key).unwrap());
+    let read = plan.observe(partition_book(), registered.terms, 0, 0, place).unwrap();
+    assert_eq!(read.before_root(), expire.after_root());
+    for run in [expire, read] {
+        assert_eq!(run.key(shape), registered);
+        let claim = Claim::Leg { tx: place.tx, key: place.key, before: run.before_root(),
+            commitment: run.after_root(), moves: Moves::default(), vk: registered.bound_vk(),
+            nonce: place.nonce, slot: place.slot };
+        run.check_leg(&place.inst, &claim, shape).unwrap();
+        assert!(run.check_leg(&place.inst, &claim, [22; 4]).is_err());
+        assert!(SemTileCounts::of(&run.execute().unwrap()).fits(partition_room()));
+    }
 }
 
 #[cfg(test)]
