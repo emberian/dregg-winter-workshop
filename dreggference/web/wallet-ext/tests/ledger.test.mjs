@@ -516,6 +516,39 @@ test("what another producer may have is signed again at the nonce that it was si
   for (const e of [new Unanswered("The node does not answer."), may("more than the account has")]) { const { n, got } = await run(() => { throw e; }); assert.equal(got, e); assert.equal(n.signed.length, 1); }
 });
 
+test("Activity checks an old keeper approval through rotation and refuses stale or mismatched outcomes", async () => {
+  const order = { sell: false, amount: "9000", least: "512", until: "2", useKeeper: true, tradeNow: false, collectForMe: false };
+  const offer = { ...order, intent: HERE, nullifier: ME, secondNullifier: PAID };
+  const keeperPin = h(32);
+  const { wallet, ledger } = played({ batches: 42, exits: {} }, [{ id: "old", keeperPin, status: "unconfirmed", offer }]);
+  const outcome = { intent: HERE, settlements: "6", certifiedNext: "42", consumed: "3", root: h(50), asset: "7",
+    state: "credited", debit: "9012", fee: "10", change: { amount: "12" }, money: { amount: "0" }, goods: { amount: "512" } };
+  const answer = { order, keeperPin, nullifier: ME, secondNullifier: PAID, outcome };
+  let reply = answer;
+  wallet.approve = async request => {
+    assert.deepEqual(request, { flowReceipt: { id: "old", inspect: true } });
+    return reply;
+  };
+  for (const bad of [{ keeperPin: PAID }, { secondNullifier: ME }, { order: { ...order, tradeNow: true } },
+    { order: { ...order, amount: "8999" } }, { outcome: { ...outcome, intent: PAID } }]) {
+    reply = { ...answer, ...bad };
+    await assert.rejects(ledger.checkOrder("old"), /mismatched/);
+  }
+  assert.equal((await ledger.activity())[0].status, "unconfirmed");
+  reply = answer;
+  const view = await ledger.overview();
+  assert.deepEqual(view.waiting, []);
+  assert.match(view.activity[0].detail, /Credited 0 lamports and 512/);
+  assert.equal(view.activity[0].seq, undefined);
+  for (const bad of [{ root: "33".repeat(50) }, { settlements: "5" }, { state: "ambiguous" }]) {
+    reply = { ...answer, outcome: { ...outcome, ...bad } };
+    await assert.rejects(ledger.checkOrder("old"), /stale/);
+  }
+  reply = {};
+  await assert.rejects(ledger.checkOrder("old"), /Missing/);
+  assert.deepEqual((await ledger.activity())[0].flowOutcome, outcome);
+});
+
 test("a cleared escrow outlives expiry and both spent inputs, and can be collected from sealed activity", async () => {
   const escrowCm = h(32), nullifier = ME, secondNullifier = HERE, money = PAID, goods = "ab".repeat(32);
   const clear = { escrowCm, tick: 4, price: "14", size: "1", kBuy: "256", kSell: "256" };
@@ -535,7 +568,9 @@ test("a cleared escrow outlives expiry and both spent inputs, and can be collect
     of.leaves.push(money, goods);
     return { money, goods };
   };
-  assert.equal((await ledger.settleFlow("order")).seq, "3");
+  const ack = await ledger.settleFlow("order");
+  assert.equal(ack.seq, undefined, "both commitments in the tip do not identify the collecting batch");
+  assert.match(ack.detail, /Collection submitted/);
   assert.deepEqual((await ledger.overview()).waiting, []);
   await assert.rejects(ledger.settleFlow("order"), /no pending payout/);
   assert.equal(await ledger.collectOrders(), 0);
@@ -571,7 +606,7 @@ test("an offer whose sum was opened and paid nobody stays listed until its note 
   const { ledger } = played({ batches: 2, exits: {}, state }, [{ id: "order", status: "done", offer }, { id: "other", status: "done", offer: other }]);
   const view = await ledger.overview();
   assert.deepEqual(view.waiting.map(w => [w.id, w.over, w.opened]), [["order", true, true]]);
-  assert.match(view.activity.find(a => a.id === "order").detail, /^The sum was opened and nobody was paid. Take the note back/);
+  assert.match(view.activity.find(a => a.id === "order").detail, /^The node reports this sum opened. Check your notes/);
   state.of.spent = ["n"];
   state.openedNotes = [];
   assert.deepEqual((await ledger.overview()).waiting, []);
@@ -585,7 +620,7 @@ test("a shut window ends an offer without a new batch, but an escrow still pays"
   state.window[0].shut = "no batch pays this one";
   const view = await ledger.overview();
   assert.equal(view.waiting[0].over, true);
-  assert.match(view.activity[0].detail, /^Window closed without a trade/);
+  assert.match(view.activity[0].detail, /^The window has closed. Check the settled notes/);
   state.pendingFlowSettles = [{ escrowCm: "a" }];
   assert.equal((await ledger.overview()).waiting[0].cleared, true);
 });

@@ -9,6 +9,9 @@ const PROGRAM: Hash = [69; 32];
 const PAYER: Hash = [9; 32];
 const ZERO: Hash = [0; 32];
 
+#[path = "flow_receipt.rs"]
+mod flow_receipt;
+
 fn pda(seeds: &[&[u8]]) -> (Hash, u8) {
     for bump in (0..=255).rev() {
         let key = Sha256::new().chain_update(seeds.concat()).chain_update([bump])

@@ -175,6 +175,37 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert(!JSON.stringify(keeperResult).includes("private-opening"));
 });
 
+test("an advertised relay list allows a direct receipt read but a private transport never leaks one", async t => {
+  const { readFlow } = await import("../src/flow-receipt.ts");
+  const direct = { ...network, sequencer: "http://127.0.0.1:6411", relays: { hops: 2 } };
+  const gateway = "http://127.0.0.1:6412";
+  const saved = { pins: network, account: VENUE, statement: "00".repeat(192), shown: "00".repeat(50), before: 0 };
+  const previous = globalThis.fetch;
+  t.after(() => { globalThis.fetch = previous; });
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    const { origin, pathname } = new URL(url);
+    seen.push([origin, pathname]);
+    if (pathname === "/relays") return Response.json({ ok: { relays: origin === gateway ? 2 : 0 } });
+    if (pathname === "/state") return Response.json({ ok: { light: "aa", flowPendingBase: KEY, pendingFlowSettles: [],
+      of: { account: VENUE, leaves: [], spent: [], records: [] }, commitment: KEY, batches: "1" } });
+    if (pathname === "/pool/buckets") return Response.json({ ok: { account: { escape: { self: "bb" }, package_hex: "aa" } } });
+    assert.equal(origin, network.rpc);
+    const rpc = JSON.parse(init.body);
+    assert.equal(rpc.method, "getAccountInfo");
+    assert.deepEqual(rpc.params, ["1".repeat(32), { encoding: "base64", commitment: "finalized" }]);
+    return Response.json({ result: { value: null } });
+  };
+  const core = { call(r) { assert.ok(r.verifyLight); return { seq: "0", postState: KEY, digest: KEY }; } };
+  for (const mode of [{ onionGateway: gateway }, { relays: { hops: 2, gateway } },
+      { syncMirrors: [gateway] }, { rpc: direct.sequencer + "/solana" }, { sequencer: gateway }]) {
+    await assert.rejects(readFlow(core, { ...direct, ...mode }, saved), /independent Solana RPC/);
+  }
+  assert.deepEqual(seen, [[gateway, "/relays"]]);
+  await assert.rejects(readFlow(core, direct, saved), /pinned vault/);
+  assert.deepEqual(seen.filter(([origin]) => origin === network.rpc), [[network.rpc, "/"]]);
+});
+
 // The signer and the page have distinct keys and lifetimes. Exercise both
 // journals with a played proof containing a real-sized escrow commitment.
 async function keeperOrder(t) {
@@ -351,13 +382,12 @@ test("lost required keeper reply keeps one encrypted packet, with no automatic r
   assert.equal(await fresh.collectOrders(), 0);
   assert.equal(posts.length, 1);
   faults.lost = false;
-  // The same explicit submission can use only the original packet.
+  // Even explicitly checking the same terms must leave the one packet alone.
   const [retry] = await Promise.all([swap(fresh), assert.rejects(swap(fresh), /already in progress/)]);
   assert.equal(retry.id, first.id);
   assert.equal((await swap(fresh)).id, first.id);
-  assert.equal(posts.length, 2);
-  assert.deepEqual(posts[0], posts[1]);
-  assert.equal(await signer.lists().get(keys[0]), null);
+  assert.equal(posts.length, 1);
+  assert.equal((await signer.lists().get(keys[0])).body.keeperCap, "private-opening");
   assert.equal(seen.jobs, 1);
   state.window = [{ intent, until: "99" }];
   assert.deepEqual((await fresh.overview()).waiting.map(w => w.id), [first.id]);

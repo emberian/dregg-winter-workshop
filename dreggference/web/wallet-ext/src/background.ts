@@ -92,6 +92,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "quote": return l.quote(m.sell === true, amount("amount"), m.privateFlow !== false);
     case "faucet": return l.faucet();
     case "swap": return l.swap(m.sell === true, amount("amount"), amount("least"), undefined, m.useKeeper === true);
+    case "checkOrder": return l.checkOrder(String(m.id));
     case "settleFlow": return l.settleFlow(String(m.id));
     case "waitOnFlow": return l.waitOnFlow(String(m.id));
     case "tradeNowFlow": return l.tradeNowFlow(String(m.id));

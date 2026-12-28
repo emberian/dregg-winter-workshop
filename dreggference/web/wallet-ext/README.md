@@ -128,8 +128,41 @@ Keep the returned `inboxSeq`, `inbox` and `signature` until the ledger processes
 A confirmed enqueue alone says nothing about the action's execution.
 
 Private `/swap` orders carry a FlowCurve ciphertext, spend proof and admission. The ledger
-excludes these orders from forced L1 window tickets. Retry the same terms to reconcile the saved
-packet with the keeper. The wallet never turns a private swap into a public trade.
+excludes these orders from forced L1 window tickets.
+
+## Check a private swap after losing the reply
+
+Reopen the same wallet on the original site and vault. Keep the encrypted browser storage.
+Under **Activity**, find the order and choose **Check settled notes**. The corresponding
+call is `await ledger.checkOrder(entry.id)`. Neither action signs or submits an order.
+A seed alone cannot recover the original approval, crowd choice and spend statement.
+
+Use an independently chosen Solana RPC in the pinned network's `rpc` field. The wallet
+asks it directly for the finalized vault, checks its owner, and verifies the node's signed
+header and notes account against that vault. This requires trusting the RPC for finality
+and the pinned committee anchor for signed headers. The reader refuses the front's own
+origin and does not bypass a private transport. A lagging header or incomplete history
+can prevent a fresh check. Try the read again when the node catches up.
+
+* **Unspent** leaves acceptance unknown. A window listing is the keeper's report.
+* **Waiting for collection** means the authenticated escrow specifies the payouts due.
+* **Credited** means both matching payout commitments, including a zero amount, were in
+  the settled notes alongside the expected change and both spend nullifiers. A later
+  spend of your note does not identify a withdrawal.
+* **Ambiguous** means the evidence does not establish the complete outcome. Do not
+  place the order again to find out.
+
+The count dates a vault observation. The next certified logical batch and consumed inbox
+position can both differ from it. A matching root cannot identify the historical order
+or prove the clearing price. The original step instance and market stay in the wallet.
+
+For the loopback exercise, use the web build prerequisites below and point
+`SOLANA_SQUARED_SBF_SO` and `DSIG_SOLANA_SBF_SO` at the emitted programs. From
+`dreggference/web`, run `FLOW_RECEIPT_TEST=1 node --test scripts/check-build.mjs`.
+This uses two synthetic wallets and the four-operator LiteSVM fixture. It drops a reply
+after acceptance and restarts the producer with the bid still waiting. The second
+wallet crosses it. After another producer restart the wallets verify both credits.
+A final check follows the original receipt beyond the proof window and handover.
 
 ## Build and check
 
@@ -197,7 +230,7 @@ from `pqtr-sched`.
   first makes the account at an address. The wallet pays nothing into one that is not under its key.
 * In a page of ours the proof is made on the browser's cores, with a GPU for jobs on numbers that the proof's verifier has as well: a GPU's driver sees nothing of the note
   ([which](../webgpu-prover/README.md#what-the-gpu-sees)). The extension has one thread and no GPU.
-* A spend takes one note. The wallet does not join two notes to make an amount.
+* A Flow order spends up to two input notes. The receipt check never merges or spends notes.
 * The ledger chooses the proof's parameters, and the approval names them.
 * In the extension the prover holds the background's one thread until the proof is made, about a second, and the approval window stays in
   sight for it. Without a window in sight Chrome runs an extension at the system's lowest priority: on a busy machine a proof then took half

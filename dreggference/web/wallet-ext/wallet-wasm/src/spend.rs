@@ -844,6 +844,9 @@ fn spends(asset: u64, p: &Pick, gone: u64) -> Effect {
     }
 }
 
+#[path = "flow_receipt.rs"]
+pub mod receipt;
+
 impl Swap {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         let (give, want) = if self.sell { (self.of.asset.0, 0) } else { (0, self.of.asset.0) };
@@ -965,6 +968,11 @@ impl<'a> FlowOrder<'a> {
 
 impl Swap {
     pub fn flow(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        self.plan_order(pins, me, keys, None)
+    }
+
+    // A receipt supplies its original inputs, even after those notes have been spent.
+    fn plan_order(&self, pins: &Pins, me: &Account, keys: &NoteKeys, inputs: Option<Pick>) -> Result<Plan, String> {
         let (amount, least) = (self.amount.0, self.least.0);
         let order = FlowOrder::new(pins, &self.of, self.sell, amount, least, self.until.0, self.to.as_ref())?;
         let FlowOrder { market, scope, venue, ladder, give, goods, spec, collateral, intent, .. } = order;
@@ -986,8 +994,12 @@ impl Swap {
             || committee.is_some_and(|c| seats < c.committee_size as usize) {
             return Err("The flow key does not cover the committee, or half of it could open an order.".into());
         }
-        let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]))?;
+        let picked = match inputs {
+            None => self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]))?,
+            Some(original) => original,
+        };
         let total = picked.total()?;
+        if total < amount { return Err("The original notes do not cover the order.".into()); }
         let fresh = Fresh::for_pick(keys, &picked, &intent, &scope);
         let (cap, mut record) = order.payout(&fresh, self.to.as_ref())?;
         let (money_asset, goods_asset) = (note_asset(0), note_asset(self.of.asset.0));

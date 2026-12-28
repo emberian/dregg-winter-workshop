@@ -8,6 +8,7 @@ import type { Chain } from "../chain";
 import { actionMethod, flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
+import type { Entry } from "../../wallet-ext/src/ledger";
 import type { Cleared, ClearedFlow } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
@@ -184,11 +185,11 @@ function Waits(p: { session: Session }) {
       const np = w.windowNonPublic ?? 0, pm = w.windowPublicMaker ?? 0;
       const crowd = `${np} of 3 non-public ${np === 1 ? "order" : "orders"} in the window${pm > 0 ? ` (+ ${pm} public standing maker, not counted)` : ""}.`;
       return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.cleared ? "cleared" : w.opened ? "Nobody was paid" : w.waited ? "Wait ran out" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span>
+      <span>{w.cleared ? "Listed for collection" : w.opened ? "Sum opened" : w.waited ? "Wait ran out" : w.over ? "Window closed" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span>
       <p>{w.cleared ? "Prove the payout to release both notes."
-        : w.opened ? "The sum was opened, and the note is still yours. Take it back before you offer it again: no note goes into two sums."
+        : w.opened ? "Check the settled notes in Activity before taking back this offer."
         : w.waited ? `${crowd} Wait on, trade now though the others in the batch may work out your order, or take it back. Your choice goes into the signed order.`
-        : w.over ? "The note is still in your wallet. You can take it back."
+        : w.over ? "Check the settled notes in Activity before taking back this offer."
         : w.unknown ? "The node has not shown this order in the current window."
         : `${crowd} Your note is unspent until the order clears.`}</p>
       <div class="actions">
@@ -237,10 +238,34 @@ function LastClearing(p: { of: Cleared }) {
     : "The batch totals are public. Anyone who knows all the other orders can work out the remaining one."}><Facts of={facts()} /></Panel>;
 }
 
+export function CheckOrder(p: { session: Session; entry: Entry }) {
+  const check = doing(async () => {
+    try { await p.session.ledger().checkOrder(p.entry.id); }
+    catch (e) { throw new Error("No fresh receipt. " + said(e)); }
+    await p.session.refresh(true);
+  });
+  return <Show when={(p.entry.offer || p.entry.draft) && p.entry.status !== "working"}>
+      <Show when={p.entry.flowOutcome}>{out => <details>
+        <summary>Finalized vault evidence</summary>
+        <p>At settlement count {out().settlements}, the certified header put the next batch at {out().certifiedNext}. Inbox entries consumed {out().consumed}.</p>
+        <Copy text={out().root} what="the state root" />
+        <Show when={out().change}>{c => <p>Change commitment <Copy text={c().commitment} what="the change commitment" /></p>}</Show>
+        <Show when={out().state === "credited"}>
+          <p>SOL commitment <Copy text={out().money!.commitment} what="the SOL commitment" /></p>
+          <p>Asset commitment <Copy text={out().goods!.commitment} what="the asset commitment" /></p>
+        </Show>
+        <p>This check shows the notes at that root. It cannot identify the clearing batch or prove a withdrawal.</p>
+      </details>}</Show>
+    <Go of={check} name="Check settled notes" busy="Checking the vault…" quiet />
+  </Show>;
+}
+
 export function Activity(p: { session: Session }) {
   return <Show when={p.session.view()?.activity.length}><Panel title="Activity">
-    <ul class="log"><For each={p.session.view()!.activity.slice(0, 10)}>{e => <li data-is={e.status}>
-      <strong>{e.title}</strong><span>{e.status === "working" ? "under way" : <>{e.seq !== undefined && <a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>} {ago(e.at)}</>}</span><p>{plainly(e.detail, p.session.asset())}</p></li>}</For></ul>
+    <ul class="log"><For each={p.session.view()!.activity.filter((e, i) => i < 10 || e.offer || e.draft)}>{e => <li data-is={e.status}>
+      <strong>{e.title}</strong><span>{e.status === "working" ? "under way" : <>{e.seq !== undefined && <a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>} {ago(e.at)}</>}</span><p>{plainly(e.detail, p.session.asset())}</p>
+      <CheckOrder session={p.session} entry={e} />
+    </li>}</For></ul>
   </Panel></Show>;
 }
 

@@ -80,12 +80,11 @@ fn operators(dir: &Path) -> Public {
     agreed
 }
 
-#[test]
-fn independent_flow_operators_clear_with_one_member_away() {
+fn operator_network(extra: &[&str]) -> (Net, Value) {
     let dir = tempfile::tempdir().unwrap();
     let status = Command::new(NODE)
         .args(["keygen", "--defer-flow", "--provers", "1", "--base-port", &free_ports().to_string()])
-        .arg("--out-dir").arg(dir.path()).status().unwrap();
+        .args(extra).arg("--out-dir").arg(dir.path()).status().unwrap();
     assert!(status.success());
     let agreed = operators(dir.path());
     let options = LocalnetOptions { binary: Some(NODE.into()), ..LocalnetOptions::new(dir.path()) };
@@ -95,6 +94,12 @@ fn independent_flow_operators_clear_with_one_member_away() {
     assert!(unhex(&network["flow"]["epochKey"]) == agreed.key().to_bytes());
     n.still();
     n.of.stop("committee-3").unwrap();
+    (n, network)
+}
+
+#[test]
+fn independent_flow_operators_clear_with_one_member_away() {
+    let (n, network) = operator_network(&[]);
     let sk = [0x41; 32];
     let buyer = Notes { sk, wallet: Wallet::from_seed(&[0x92; 32], &pool5_pk_prf(&sk)) };
     n.post("/faucet", &json!({ "address": hex::encode(buyer.payee(1).0) })).unwrap();
@@ -141,4 +146,88 @@ pub(super) fn check_clearing(cleared: &Value, orders: &[&FlowOrderSpec]) {
         assert_eq!(demand(t + 1) > supply(t), t < tick, "gap at {t}, gateway tick {tick}");
         assert!(demand(t).min(supply(t)) <= matched, "more lots could trade at {t}");
     }
+}
+
+/// The staged web gate supplies the production wallet and local prover. Both
+/// wallets explicitly choose trade-now. Losing a response must never cause a
+/// third order, even after a process restart or a committee handover.
+#[test]
+#[ignore = "FLOW_RECEIPT_TEST=1 node --test scripts/check-build.mjs from dreggference/web"]
+fn lost_keeper_reply_recovers_against_solanas_vault() {
+    let stage = PathBuf::from(std::env::var_os("FLOW_RECEIPT_STAGE").expect("use the staged web gate"));
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../dreggference/web/scripts/flow-receipt-e2e.mjs");
+    let (n, network) = operator_network(&["--relays", "0", "--first-epoch", "10"]);
+    let end = num(&network["flow"]["proofWindow"]["endExclusive"]);
+    assert_eq!(end, 10);
+    let restart = || {
+        let (next, _) = n.still();
+        until("producer recorded settlement", || (n.status()["unsettled"] == 0).then_some(()));
+        n.of.stop("sequencer").unwrap();
+        n.of.start("sequencer").unwrap();
+        assert_eq!(n.still().0, next);
+        let window = &n.status()["flow_window"];
+        assert_eq!(num(&window["next_seq"]), next);
+        assert_eq!(num(&window["end_exclusive"]), end);
+        assert_eq!(window["covered"], next < end);
+        next
+    };
+    let run = |phase: &str| {
+        let status = Command::new("node").arg(&script).arg(&stage).arg(&n.gateway)
+            .arg(&n.m().l1_rpc_url).arg(hex::encode(n.vault())).arg(phase).status().unwrap();
+        assert!(status.success(), "wallet phase {phase} failed: {status}");
+    };
+    run("fund");
+    n.still();
+    run("submit");
+    // Recover the resting bid and keeper material from the producer WAL.
+    // No client resubmission, even to ask for an idempotent answer.
+    let resting = restart();
+    assert!(resting < end);
+    run("cross");
+    until("both orders to clear", || {
+        let s = ask("GET", &format!("{}/state", n.gateway), None).ok()?;
+        (s["cleared"]["filled"] == 2).then_some(())
+    });
+    // Recover the opened sum too. The wallet relies only on the L1 read
+    // and account opening, regardless of the producer's reply cache.
+    let after = restart();
+    run("recover");
+    let read = |name: &str| -> Value { serde_json::from_slice(&fs::read(stage.join(name)).unwrap()).unwrap() };
+    let receipt = read("credit.json");
+    let c = &receipt["cleared"];
+    let buy = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 1000, limit_tick: 80 };
+    let sell = FlowOrderSpec { side: FlowSide::Sell, lot_qty: 1000, limit_tick: 50 };
+    check_clearing(c, &[&buy, &sell]);
+    let seq = num(&c["seq"]);
+    assert!(resting <= seq && seq < end && seq < after);
+    let check = |result: &Value| {
+        let settled = n.see();
+        assert!(!settled.frozen && settled.seq > seq);
+        assert_eq!(settled.seq, num(&result["settlements"]));
+        assert_eq!(settled.state[..], unhex(&result["root"]));
+        let header = n.served(0, settled.seq - 1).header;
+        assert_eq!(header.post_state[..], settled.state[..]);
+        for i in 1..3 {
+            assert_eq!(n.served(i, settled.seq - 1).header, header);
+        }
+    };
+    check(&receipt);
+    assert_eq!(n.see().roster.to_handoff().unwrap().epoch, 0);
+    n.of.start("committee-3").unwrap();
+    assert_eq!(n.served(3, seq).header, n.served(0, seq).header);
+    run("renew");
+    n.still();
+    let sk = [0x51; 32];
+    let filler = Notes { sk, wallet: Wallet::from_seed(&[0x82; 32], &pool5_pk_prf(&sk)) };
+    for i in 1..=10 {
+        if n.see().seq > 10 { break; }
+        n.post("/faucet", &json!({ "address": hex::encode(filler.payee(i).0) })).unwrap();
+        n.still();
+    }
+    assert!(n.see().roster.to_handoff().unwrap().epoch > 0);
+    assert_eq!(n.status()["flow_window"]["covered"], false);
+    run("handover");
+    check(&read("after.json"));
+    fs::write(stage.join("receipt.ok"), b"verified").unwrap();
 }

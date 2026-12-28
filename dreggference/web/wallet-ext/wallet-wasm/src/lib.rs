@@ -226,6 +226,7 @@ choice! {
         /// The payments to this wallet among `records`.
         Scan { records: Vec<notes::Record>, scope: Hex<32> },
         /// The notes of this wallet in a shielded account.
+        ReadFlow { receipt: Box<spend::receipt::Receipt>, pins: intent::Pins },
         BucketCursor { anchor: Hex<{ light::ANCHOR_BYTES }>, address: Hex<32> },
         SyncBuckets { batch: spend::BucketBatch, holdings: Vec<spend::Holding>, scope: Hex<32> },
         NoteScope { of: spend::Shielded, pins: intent::Pins },
@@ -352,6 +353,7 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         }),
         Call::Address { nonce } => with_keys(|k| out(k.notes().address(nonce.0))),
         Call::Scan { records, scope } => with_keys(|k| out(k.notes().scan(&records, &scope.0))),
+        Call::ReadFlow { receipt, pins } => with_keys(|k| out(receipt.check(&pins, &k.account(), k.notes(), blob)?)),
         Call::BucketCursor { anchor, address } => out(spend::bucket_cursor(&anchor, &address)),
         Call::SyncBuckets { batch, holdings, scope } => with_keys(|k| out(batch.checked_holdings(blob, holdings, &scope, k.notes())?)),
         Call::NoteScope { of, pins } => out(Hex(of.scope(&pins)?)),

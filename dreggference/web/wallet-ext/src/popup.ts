@@ -146,7 +146,21 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
           el("div", "row", button("Take it back", "", async () => { try { await send({ do: "renew", id: w.id }); } catch (e) { problem.textContent = said(e); } await refresh(); })));
       }));
     }
-    list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
+    list.replaceChildren(...o.activity.filter((e, i) => i < 8 || !!e.offer || !!e.draft).map(e => {
+      const status = e.status === "working" ? "under way" : e.status === "failed" ? "not done" :
+        e.status === "unconfirmed" ? "unconfirmed" : e.offer && e.flowOutcome?.state !== "credited" ? "submitted" : "done";
+      const row = el("li", e.status, el("strong", "", e.title),
+        el("span", "quiet", " " + status + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail));
+      if ((e.offer || e.draft) && e.status !== "working") {
+        const check = button("Check settled notes", "", async () => {
+          check.disabled = true;
+          try { await send({ do: "checkOrder", id: e.id }); await refresh(); }
+          catch (err) { check.disabled = false; problem.textContent = "No fresh receipt. " + said(err); }
+        });
+        row.append(check);
+      }
+      return row;
+    }));
     const none = a === null;
     for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [withdraw, !none], [give, !none]] as const) e.hidden = !on;
     if (!pool) swap.hidden = true;

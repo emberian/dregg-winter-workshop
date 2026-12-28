@@ -17,7 +17,7 @@ import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Who, addressed } from "./names";
 import { kept } from "./name-tree";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
-import { Discovery } from "./cash";
+import { CheckOrder, Discovery } from "./cash";
 import { TransportBadge, TransportNote } from "./transport";
 import { TradeCash } from "./trade_cash";
 import { Crossing } from "./crossing";
@@ -273,7 +273,7 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined 
     for (const w of session.view()?.waiting ?? []) {
       const give = w.sell ? token(w.amount) : sol(w.amount), get = w.sell ? sol(w.least) : token(w.least);
       result.push({ href: notes ? objectHref(notes) : "#/you/notes", name: "Private offer", holding: give + " for at least " + get, status:
-        w.cleared ? "Collect payout" : w.over ? "Window closed without a trade" : w.unknown ? "Checking the order" : "Until slot " + w.until });
+        w.cleared ? "Collect payout" : w.over ? "Window closed" : w.unknown ? "Checking the order" : "Until slot " + w.until });
     }
     return result.concat(found());
   });
@@ -676,10 +676,12 @@ function Waiting(p: { chain: Chain; session: Session }) {
 function Activity(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false), list = () => p.session.view()?.activity ?? [];
   const state = (e: Entry) => {
+    if (e.flowOutcome?.state === "credited") return "Credits verified";
+    if (e.flowOutcome?.state === "entitled") return "Waiting for collection";
     if (e.status === "unconfirmed") return "Unconfirmed";
     if (e.offer && !e.offer.gone) {
       const order = p.session.view()?.waiting.find(w => w.id === e.id);
-      if (order) return order.cleared ? "Collect payout" : order.over ? "Window closed without a trade" : order.unknown ? "Checking the order" : "Waiting for a trade";
+      if (order) return order.cleared ? "Collect payout" : order.over ? "Window closed" : order.unknown ? "Checking the order" : "Waiting for a trade";
     }
     if (e.status !== "done") return e.status === "working" ? "In progress" : "Did not go through";
     if (e.exit?.claimed) return "Arrived on Solana";
@@ -691,7 +693,8 @@ function Activity(p: { chain: Chain; session: Session }) {
   return <Show when={list().length}><Panel title="Activity"><ul class="rows activity">
     <For each={all() ? list() : list().slice(0, 8)}>{e => <li data-is={e.status}><div><span>{e.title}</span>
       <small>{state(e)}, <Show when={e.seq !== undefined}><a href={"#/network/batch/" + e.seq}>batch {e.seq}</a>, </Show>{ago(e.at)}<Show when={e.signature}>{s => <>, <Seen chain={p.chain} of={s()} is="tx">Solana transaction</Seen></>}</Show></small>
-      <Show when={e.detail}><small>{plainly(e.detail, p.session.asset())}</small></Show></div>
+      <Show when={e.detail}><small>{plainly(e.detail, p.session.asset())}</small></Show>
+      <CheckOrder session={p.session} entry={e} /></div>
       <Show when={e.moved}>{n => <strong>{n().startsWith("-") ? "" : "+"}{sol(n())}</strong>}</Show></li>}</For>
   </ul><Show when={list().length > 8 && !all()}><p class="fine"><button type="button" class="text" onClick={() => setAll(true)}>Show all {some(list().length, "entry", "entries")}</button></p></Show></Panel></Show>;
 }

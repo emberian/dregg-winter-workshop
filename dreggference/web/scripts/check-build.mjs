@@ -178,14 +178,24 @@ if (process.argv[2] === "--stage") {
       if (oversized) throw oversized;
     } finally { rmSync(stage, { recursive: true, force: true }); }
   });
-} else if (env.FLOW_OWNER_TEST === "1") {
-  test("a reopened web wallet collects a private swap on a vault-backed localnet", () => {
+} else if (env.FLOW_OWNER_TEST === "1" || env.FLOW_RECEIPT_TEST === "1") {
+  const receipt = env.FLOW_RECEIPT_TEST === "1";
+  test(receipt ? "a restarted wallet independently verifies both keeper credits" :
+    "a reopened web wallet collects a private swap on a vault-backed localnet", () => {
     const target = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"));
     const stage = mkdtempSync(join(tmpdir(), "owner-wallet-"));
     try {
       if (env.WEB_BUILD_TOOLS === "1") tools(stage);
       run("bash", ["wallet-ext/wallet-wasm/build.sh", stage]);
       run("bash", ["wallet-ext/module.sh", "prover", stage]);
+      if (receipt) {
+        execFileSync("cargo", ["test", "--locked", "-j", env.CARGO_BUILD_JOBS || "4", "-p", "solana-squared-node",
+          "--test", "multi_node_e2e", "flow_operators::lost_keeper_reply_recovers_against_solanas_vault",
+          "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"],
+          { cwd: root, stdio: "inherit", env: { ...process.env, FLOW_RECEIPT_STAGE: stage } });
+        assert.equal(readFileSync(join(stage, "receipt.ok"), "utf8"), "verified", "the process test must actually run");
+        return;
+      }
       execFileSync("cargo", ["build", "--locked", "--profile", "test", "-j", env.CARGO_BUILD_JOBS || "4",
         "-p", "solana-squared-node", "--bin", "solana-squared"], { cwd: root, stdio: "inherit" });
       env.FLOW_TEST_DIR = stage;
