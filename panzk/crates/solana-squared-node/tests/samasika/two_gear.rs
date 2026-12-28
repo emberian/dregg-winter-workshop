@@ -146,6 +146,16 @@ fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
     let grew_tip = s.producer(2).chain().unwrap().next_seq();
     assert!(s.votes(number).is_empty(), "a minority entered a voting view");
 
+    // A slot win and an empty voting log alone cannot show that the
+    // partition actually hid an announcement from either returning voter.
+    let missed = s.producer(2).chain().unwrap().block(number).unwrap().header.root();
+    assert!(s.proposed.values().flatten().any(|(_, b)| b.header.root() == missed));
+    for member in [0, 1] {
+        assert!(!s.heard.get(&member).is_some_and(|seen| seen.contains_key(&missed)));
+        let k = s.nodes[&PeerId::Committee(member)].as_ref().unwrap().chain().unwrap();
+        assert!(!k.has(&missed));
+    }
+
     // Heal the outage: returning quorum locks what grew and settles on L1.
     s.apart.clear();
     s.until("returning quorum locks and settles Gear 2 growth", 120_000, |s| {
@@ -156,6 +166,15 @@ fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
         s.blocks()[cp_seq as usize + 1..].iter().any(|b| b.fast_view.is_none()),
         "returning quorum should lock the Gear 2 growth"
     );
+    // Receiving a packet is weaker than accepting it. Check the exact
+    // pre-heal block on the producer and both members after settlement.
+    assert_eq!(s.blocks()[number as usize].header.root(), missed);
+    for member in [0, 1] {
+        assert!(s.heard[&member].contains_key(&missed));
+        let k = s.nodes[&PeerId::Committee(member)].as_ref().unwrap().chain().unwrap();
+        assert!(k.locked() > number);
+        assert_eq!(k.block(number).unwrap().header.root(), missed);
+    }
     assert_eq!(s.lamports(&u), before_bal - pay_amt, "payment submitted during outage must execute");
     check_chain(&s);
 
