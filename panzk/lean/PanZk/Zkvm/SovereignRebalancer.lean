@@ -12,8 +12,9 @@ with a concrete pure-word (`0` `mulRows`, `0` `shoutReads`) threshold-rebalancer
 
 Because `Rebalancer.circuit` is compiled from an `RvsdgRegion Word64`, `rebalancer_thinks` and
 `rebalancer_one_thought` establish `Host.Thinks` and `Host.OneThought` directly via
-`RvsdgSlab.ofRegion_sat_iff`: for any prompt and seed, every accepted proof carries the unique
-output of `Rebalancer.region`, so `Sovereign.episode_output_unique` holds unconditionally.
+`RvsdgSlab.ofRegion_sat_iff`: if each accepted proof in the supplied list
+has a satisfying witness, its output is the result of `Rebalancer.region`. This supplies the
+brain premise of `Sovereign.episode_output_unique` for a prompt naming that verifier.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign.BrainAbi
@@ -290,18 +291,18 @@ theorem rebalancer_one_thought {HC : Comp} {me : Dg} {H : Host Reflex} {d : Dige
     H.OneThought (fun p' _ => regionThinks HC me (Rebalancer.region cfg) p' draw) p seed xs := by
   unfold Host.OneThought; rw [is]; exact rebalancer_thinks made sound
 
-/-! ## General bit-causal output uniqueness checker (for arbitrary uploaded `.slbc` brains!)
+/-! ## Checking output uniqueness for a word circuit
 
-Mirrors `panzk_ledger::solana_squared::agent::brain_book::check_circuit_unique_outputs`:
-any AND row `a & b = c` where a single unknown wire `u` appears only at strictly lower bits
+The checker below is a sufficient test in Lean. Its soundness does not depend on the circuit
+having been compiled from a region. An AND row `a & b = c` where a single unknown wire `u` appears only at strictly lower bits
 `srcBit i < i` in `a` and `b`, and at bit `i` with odd multiplicity (plus strictly lower bits) in
 `c`, uniquely determines all 64 bits of `u` from `known` by strong induction on `i < 64`.
 This single unified rule covers `commit`, `andF`, `carry`, and `sumRow` emitted by `RvsdgSlab`. -/
 
 section BitCausal
 
-/-- For a linear form `l` and bit `i < 64`, returns `(dependsStrictlyLower, hasBitI)` for wire `u`,
-and `true` if every wire other than `u` in `l` is in `known` and `u` never reads a bit `> i`. -/
+/-- Every other wire is known. Each bit reads only lower bits of `u`, with an odd number
+of reads of the bit itself also required when `wantDiag` is true. -/
 def linBitCausal (known : Nat → Bool) (u : Nat) (l : SlabLin) (wantDiag : Bool) : Bool :=
   (List.range 64).all fun i =>
     let okWires := l.terms.all fun (w, op) =>
@@ -314,7 +315,7 @@ def linBitCausal (known : Nat → Bool) (u : Nat) (l : SlabLin) (wantDiag : Bool
       if w == u && op.src i == some i then !acc else acc) false
     okWires && (!wantDiag || diagOdd)
 
-/-- An AND row `r` uniquely determines wire `u` from `known` iff `u` reads only strictly lower
+/-- An AND row `r` uniquely determines wire `u` from `known` if `u` reads only strictly lower
 bits `< i` in `r.a` and `r.b`, and appears with odd multiplicity at bit `i` (plus `< i`) in `r.c`. -/
 def isBitCausalRow (known : Nat → Bool) (u : Nat) (r : SlabAndRow) : Bool :=
   linBitCausal known u r.a false &&
@@ -482,7 +483,7 @@ def stepKnown (rows : List SlabAndRow) (known : Nat) : Nat :=
     | none => k
     | some u => k ||| 2 ^ u) known
 
-/-- Repeat `stepKnown` until a pass adds nothing, for `fuel` passes at most (as `check_circuit_unique_outputs` does). -/
+/-- Repeat `stepKnown` until a pass adds nothing, for `fuel` passes at most. -/
 def propagateKnown : Nat → List SlabAndRow → Nat → Nat
   | 0, _, known => known
   | fuel + 1, rows, known =>
@@ -508,8 +509,7 @@ private theorem mem_of_testBit_foldl (ws : List Nat) : ∀ (k x : Nat),
 theorem mem_of_testBit_bitsOf {ws : List Nat} {x : Nat} (h : (bitsOf ws).testBit x = true) : x ∈ ws :=
   (mem_of_testBit_foldl ws 0 x h).resolve_left (by rw [Nat.zero_testBit]; exact Bool.false_ne_true)
 
-/-- Whole-circuit bit-causal functional uniqueness checker (mirrors Rust
-`brain_book::check_circuit_unique_outputs`): pure word-row circuit (`mulRows = []`,
+/-- A pure word-row circuit (`mulRows = []`,
 `shoutReads = []`) where repeating `stepKnown` from the first `inCount` public input wires fixes
 every remaining public output wire. -/
 def isCircuitBitCausal (c : SlabCircuit) (inCount : Nat) : Bool :=
@@ -618,25 +618,58 @@ theorem circuitBitCausal_unique {c : SlabCircuit} {inCount : Nat}
     List.getElem_append_right (by omega), List.getElem_append_right (by omega)] at hw
   simpa only [hin, Nat.add_sub_cancel_left] using hw
 
-/-- **Whole-circuit `OneThought` for ANY uploaded bit-causal `.slbc` brain**: if `c` passes
-`isCircuitBitCausal c inCount = true` and `H.verify` is sound wrt `c.Sat`, then any two verified
-thoughts for the same prompt have the exact same output words (and hence `H.OneThought` holds,
-unlocking `Sovereign.episode_output_unique`!). -/
+open Classical in
+/-- The output relation as a partial function. The choice depends only on the circuit and its
+inputs. The checker guarantees agreement with every satisfying witness when one exists. -/
+noncomputable def circuitOutput (c : SlabCircuit) (i : List Word64) : Option (List Word64) :=
+  if h : ∃ out w, c.Sat (i ++ out) w then some h.choose else none
+
+theorem circuitOutput_of_sat {c : SlabCircuit} {n : Nat} (hc : isCircuitBitCausal c n = true)
+    {i out : List Word64} {w : Nat → BitVec 64} (len : i.length = n)
+    (sat : c.Sat (i ++ out) w) : circuitOutput c i = some out := by
+  have h : ∃ ys w', c.Sat (i ++ ys) w' := ⟨out, w, sat⟩
+  unfold circuitOutput
+  rw [dite_eq_left h]
+  obtain ⟨w', sat'⟩ := h.choose_spec
+  exact congrArg some (circuitBitCausal_unique hc len sat' sat)
+
+/-- Each accepted proof in the list gives the circuit's output on this prompt. -/
+theorem circuitBitCausal_thinks {HC : Comp} {me : Dg} {H : Host Reflex} {d : Digest}
+    {c : SlabCircuit} (hc : isCircuitBitCausal c inCount = true)
+    {p : Prompt Reflex} {draw : Dg} {seed : Digest} {xs : List (Option Shown)}
+    (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true →
+      ∃ i w, inWords HC me p draw = some i ∧ c.Sat (i ++ x.words) w) :
+    H.Thinks d (fun p' _ => (inWords HC me p' draw).bind (circuitOutput c)) p seed xs := by
+  intro x hx hv
+  obtain ⟨i, w, hi, sat⟩ := sound x hx hv
+  change (inWords HC me p draw).bind (circuitOutput c) = some x.words
+  rw [hi]
+  exact circuitOutput_of_sat hc (inWords_length hi) sat
+
+/-- The brain premise used by `episode_output_unique` when the prompt names this verifier. -/
 theorem circuitBitCausal_one_thought {HC : Comp} {me : Dg} {H : Host Reflex} {d : Digest}
     {c : SlabCircuit} (hc : isCircuitBitCausal c inCount = true)
     {p : Prompt Reflex} {draw : Dg} {seed : Digest} {xs : List (Option Shown)}
     (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true →
       ∃ i w, inWords HC me p draw = some i ∧ c.Sat (i ++ x.words) w)
     (is : p.mind = .vk d) :
+    H.OneThought (fun p' _ => (inWords HC me p' draw).bind (circuitOutput c)) p seed xs := by
+  unfold Host.OneThought
+  rw [is]
+  exact circuitBitCausal_thinks hc sound
+
+/-- Pairwise agreement needs only the common verifier, independently of the prompt's mind. -/
+theorem circuitBitCausal_words_eq {HC : Comp} {me : Dg} {H : Host Reflex} {d : Digest}
+    {c : SlabCircuit} (hc : isCircuitBitCausal c inCount = true)
+    {p : Prompt Reflex} {draw : Dg} {seed : Digest} {xs : List (Option Shown)}
+    (sound : ∀ x, some x ∈ xs → H.verify d p seed x = true →
+      ∃ i w, inWords HC me p draw = some i ∧ c.Sat (i ++ x.words) w) :
     ∀ x₁ x₂, some x₁ ∈ xs → some x₂ ∈ xs →
       H.verify d p seed x₁ = true → H.verify d p seed x₂ = true →
       x₁.words = x₂.words := by
   intro x₁ x₂ hx₁ hx₂ hv₁ hv₂
-  obtain ⟨i₁, w₁, hi₁, hs₁⟩ := sound x₁ hx₁ hv₁
-  obtain ⟨i₂, w₂, hi₂, hs₂⟩ := sound x₂ hx₂ hv₂
-  have hiEq : i₁ = i₂ := Option.some.inj (hi₁.symm.trans hi₂)
-  subst hiEq
-  exact circuitBitCausal_unique hc (inWords_length hi₁) hs₁ hs₂
+  have agrees := circuitBitCausal_thinks hc sound
+  exact Option.some.inj ((agrees x₁ hx₁ hv₁).symm.trans (agrees x₂ hx₂ hv₂))
 
 end BitCausal
 
@@ -687,7 +720,7 @@ private def evalOut (price reqLamports : Nat) : Option (List Word64) :=
 
 -- 5. Whole-circuit bit-causal functional uniqueness (`isCircuitBitCausal`) accepts BOTH emitted
 --    rebalancer circuits (`defaultCfg`, `altCfg`) and REFUSES a planted non-deterministic tautology
---    circuit `(u & ~0) ^ u = 0` on output wire `26` (matching Rust `check_circuit_unique_outputs`)!
+--    circuit `(u & ~0) ^ u = 0` on output wire `26`.
 #guard (Rebalancer.circuit Rebalancer.defaultCfg).map (fun c => isCircuitBitCausal c inCount) == some true
 #guard (Rebalancer.circuit Rebalancer.altCfg).map (fun c => isCircuitBitCausal c inCount) == some true
 
@@ -713,6 +746,7 @@ end Witness
 
 #assert_std_axioms inWords_length circuit_thinks circuit_has_thought
   rebalancer_thinks rebalancer_one_thought bitCausalRow_unique
-  stepKnown_unique propagateKnown_unique circuitBitCausal_unique circuitBitCausal_one_thought
+  stepKnown_unique propagateKnown_unique circuitBitCausal_unique circuitOutput_of_sat
+  circuitBitCausal_thinks circuitBitCausal_one_thought circuitBitCausal_words_eq
 
 end PanZk.Zkvm.SolanaSquared.Sovereign.BrainAbi
