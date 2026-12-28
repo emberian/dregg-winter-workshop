@@ -106,7 +106,15 @@ pub(super) fn lanes(desc: &Descriptor) -> Option<[usize; 9]> {
     if segments == 0 || segments % 4 != 0 || w[7] > (w.len()/2) as u64 {
         return None;
     }
-    let mut n = [1, w.len()/16, span(2)?, span(11)?, segments/4, 0, 0, 0, 3];
+    // TransparentMachine.treesSrc consumes 17 words per activation.
+    // A full final block still needs its own padding block. The high
+    // half of each sponge word is the domain, not part of its length.
+    let first = usize::try_from(*w.get(11)?).ok()?;
+    let end = usize::try_from(*w.get(12)?).ok()?;
+    let trees = w.get(first..end)?.iter().try_fold(0usize, |count, &sponge| {
+        count.checked_add(1 + (sponge as u32 as usize) / dsig_field::duplex::DUPLEX_RATE)
+    })?;
+    let mut n = [1, w.len()/16, span(2)?, trees, segments/4, 0, 0, 0, 3];
     for at in (w[6] as usize..w[7] as usize).step_by(4) {
         for j in 0..3 {
             n[5+j] = n[5+j].checked_add(span(2*at+2*j)?)?;

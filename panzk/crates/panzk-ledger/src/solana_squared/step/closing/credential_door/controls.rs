@@ -333,6 +333,10 @@ fn credential_door_closes_its_shapes() {
         drop(exec);
         let delivered = book.run(&INST, &keys, &child, &[Shown::Transmitted(&claim, &wire)]).unwrap();
         assert!(SemTileCounts::of(&delivered).fits(&closing::room()));
+        let raw = closing::program_call::lanes(keys.get(child.key).unwrap()).unwrap();
+        let program = closing::program_call::lanes(&leg.shape).unwrap();
+        let expected: [usize; 9] = std::array::from_fn(|i| raw[i] + program[i]);
+        assert_eq!(delivered.activation_counts[..9], expected);
         assert_eq!(delivered.activation_counts[18], 1);
         assert_eq!(delivered.statement.outs[1..5], ZERO);
         drop(delivered);
