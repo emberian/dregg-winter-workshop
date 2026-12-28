@@ -767,8 +767,8 @@ def sv3d_A : SemM (W .u64) := do
 
 /-- They are the program. -/
 theorem sv3d_parts : settleProg = sv3d_A := by
-  unfold settleProg sv3d_A sv3d_B sv3d_C sv3d_D sv3d_E sv3d_outsM
-  dsimp only
+  unfold settleProg settleProgWith sv3d_A sv3d_B sv3d_C sv3d_D sv3d_E sv3d_outsM
+  simp only [pure_bind]
 
 -- The region's number is read off its source, and not by running the program.
 attribute [local irreducible] settleProg in

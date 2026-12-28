@@ -401,7 +401,7 @@ def spanNodeProg : SemM (W .u64) := do
 /-- `9`: verify one child (`FoldBook`, `ClosingBook`, or a step-room batch) under the pinned key-registry
 digest `fixed`, require zero remaining claims, walk the combined inbox records and Keccak-256 exit tree,
 verify committee approval (or force-window `com = 0`), and return `post` + `Settled.outs`. -/
-def spanSettleProg (fixed : Dg) : SemM (W .u64) := do
+abbrev spanSettleProgWith (count : EntryCount) (fixed : Dg) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let vault : DW := dwAt 6
   let zero ← constW 0#64
@@ -445,7 +445,7 @@ def spanSettleProg (fixed : Dg) : SemM (W .u64) := do
   requireLtW st.acts bound
   let root ← allocD st.post
   let post := st.post
-  let acts := st.acts
+  let acts ← count names nrec rtape zero pre post st.acts
   let took := st.deposits
   let pays := st.exits
   -- The entries.
@@ -522,6 +522,10 @@ def spanSettleProg (fixed : Dg) : SemM (W .u64) := do
   let s0 ← consAllocW rot.a s1.fromConsPtr
   let ret ← consAllocW root.fromHashPtr s0.fromConsPtr
   pure ret.fromConsPtr
+
+/-- The registered span uses the original action count. -/
+def spanSettleProg (fixed : Dg) : SemM (W .u64) :=
+  spanSettleProgWith (fun _ _ _ _ _ _ acts => pure acts) fixed
 
 /-! ## The book and emitter -/
 

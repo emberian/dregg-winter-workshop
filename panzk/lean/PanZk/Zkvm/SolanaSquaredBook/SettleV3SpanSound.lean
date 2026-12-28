@@ -622,8 +622,8 @@ private def spanA (fixed : Dg) : SemM (W .u64) := do
   spanB fixed zero names i0 pre vault inst
 
 private theorem spanSettle_parts (fixed : Dg) : spanSettleProg fixed = spanA fixed := by
-  unfold spanSettleProg spanA spanB spanB2 spanC spanD spanE spanNoneM spanSaysM sv3d_outsM
-  dsimp only
+  unfold spanSettleProg spanSettleProgWith spanA spanB spanB2 spanC spanD spanE spanNoneM spanSaysM sv3d_outsM
+  simp only [pure_bind]
 
 set_option maxHeartbeats 2000000 in
 private theorem spanB2_bwp (hs : IsComp H Q sponge)

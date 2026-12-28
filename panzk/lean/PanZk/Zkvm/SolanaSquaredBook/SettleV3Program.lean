@@ -338,8 +338,12 @@ def nodeProgAt (rNode rLeaf : Nat) : SemM (W .u64) := do
 
 def nodeProg : SemM (W .u64) := nodeProgAt rNode rLeaf
 
+/-- Given the opened header, its record tape and the authenticated step roots,
+return the action count left for the ordinary force-window check. -/
+abbrev EntryCount := W .u64 → W .u64 → W .u64 → W .u64 → DW → DW → W .u64 → SemM (W .u64)
+
 /-- `0`: a closed step for the instance of the vault whose key is carried after the root before, and the vault's statement of it. -/
-def settleProg : SemM (W .u64) := do
+abbrev settleProgWith (count : EntryCount) : SemM (W .u64) := do
   let pre : DW := dwAt 2
   let vault : DW := dwAt 6
   let zero ← constW 0#64
@@ -381,6 +385,7 @@ def settleProg : SemM (W .u64) := do
   let com ← readPair h₅
   let h₇ ← addKW names 17#64
   let rot ← readPair h₇
+  let acts ← count names nrec rtape zero pre post acts
   -- The entries.
   let someR ← neZeroW nrec
   let noneR ← ~w someR
@@ -453,6 +458,9 @@ def settleProg : SemM (W .u64) := do
   let s0 ← consAllocW rot.a s1.fromConsPtr
   let ret ← consAllocW root s0.fromConsPtr
   pure ret.fromConsPtr
+
+/-- The registered book uses the original action count. -/
+def settleProg : SemM (W .u64) := settleProgWith (fun _ _ _ _ _ _ acts => pure acts)
 
 /-! ## The book -/
 
