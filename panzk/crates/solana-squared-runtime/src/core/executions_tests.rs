@@ -200,11 +200,26 @@ fn a_prover_runs_a_program_again_and_refuses_a_false_result() {
     assert_eq!(taken(&job).again(&inst).unwrap().len(), runs.len());
 }
 
+/// The bus collects custody jobs without finishing them. Keep the only
+/// prover available for the next committee proof. All header signatures
+/// still travel. The separate approvals to settle on L1 wait.
+fn defer_settlement(b: &mut Bus) {
+    b.drops = Some(Box::new(|_, _, mut msg| {
+        match &mut msg {
+            WireMsg::HeaderSignatureReply { settlement_signature_hex, .. } => *settlement_signature_hex = None,
+            WireMsg::SpanSigned { .. } => return None,
+            _ => {}
+        }
+        Some(msg)
+    }));
+}
+
 /// A node says of a message whether it will run before it is sent. One that has no proof is taken by no batch, and those before it are.
 #[test]
 fn a_message_without_a_proof_is_refused_before_it_is_in_a_batch() {
     let dir = tempfile::tempdir().unwrap();
     let mut b = counting(dir.path());
+    defer_settlement(&mut b);
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     b.until("the deposits", |b| b.nodes[&PeerId::Sequencer].common.state().ledger.inbox == 2);
     let ask = |b: &Bus, m: &[u8]| crate::core::executions::checked(&b.nodes[&PeerId::Sequencer].common, m, 0);
@@ -220,9 +235,16 @@ fn a_message_without_a_proof_is_refused_before_it_is_in_a_batch() {
 
     post(&b, &good);
     post(&b, &fails);
+    // The deposits already used one slot. Bus::until advances the
+    // nodes' timers while the embedded Solana clock stays where it was.
+    b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
     b.until("the good one", |b| b.nodes[&PeerId::Sequencer].common.state().ledger.inbox == 3);
     assert_eq!(counted(&b), 10);
+    assert!(b.certified.contains(&1), "the good prefix reached the committee");
+    assert!(b.custody.is_empty(), "no unfinished L1 job has tied up the prover");
     assert!(ask(&b, &good).unwrap_err().contains("has run already"));
+    // Give the remaining entry a slot of its own before checking refusal.
+    b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
     let end = b.now + 5_000;
     b.until("some more time", |b| b.now >= end);
     let node = &b.nodes[&PeerId::Sequencer];
