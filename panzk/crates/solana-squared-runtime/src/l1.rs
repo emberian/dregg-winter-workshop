@@ -2538,6 +2538,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
 pub mod clean;
 #[path = "l1_external.rs"]
 mod external;
+#[cfg(feature = "last-proof")]
+pub use external::custody_span::CustodySpanProver;
 #[path = "l1_settle.rs"]
 mod settling;
 pub use settling::{most_at_once, word_fits};

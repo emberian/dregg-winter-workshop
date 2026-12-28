@@ -54,8 +54,8 @@ struct Landed {
 }
 
 /// What a transaction took ([`LiteSvmRpc::spent`]).
-#[cfg(test)]
-pub(super) struct Spent {
+#[cfg(any(test, feature = "node-tests"))]
+pub struct Spent {
     pub units: u64,
     pub fee: u64,
     pub bytes: usize,
@@ -282,8 +282,8 @@ impl LiteSvmRpc {
     }
 
     /// What each transaction that went through took, in the order they did, with the units of every call of `program` in it by its first byte.
-    #[cfg(test)]
-    pub(super) fn spent(&self, program: &Address) -> Vec<Spent> {
+    #[cfg(any(test, feature = "node-tests"))]
+    pub fn spent(&self, program: &Address) -> Vec<Spent> {
         let (l, id) = (self.lock().unwrap(), Pubkey::new_from_array(*program));
         let (invoked, consumed) = (format!("Program {id} invoke [1]"), format!("Program {id} consumed "));
         let of = |t: &Landed| {
@@ -310,8 +310,8 @@ impl LiteSvmRpc {
     }
 
     /// Include fees for instructions the runtime executed and rejected.
-    #[cfg(test)]
-    pub(super) fn fees_paid(&self, payer: &Pubkey) -> u64 {
+    #[cfg(any(test, feature = "node-tests"))]
+    pub fn fees_paid(&self, payer: &Pubkey) -> u64 {
         self.lock().unwrap().landed.values().filter(|t| t.named.first() == Some(payer)).map(|t| t.fee).sum()
     }
 

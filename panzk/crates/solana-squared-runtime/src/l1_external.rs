@@ -211,25 +211,6 @@ impl<R: L1Rpc> VaultClient<R> {
             .map_err(|e| format!("SSQBDEC1 settlement: {e:?}"))
     }
 
-    /// Prove the exact 32 public words under a sparse-wired `SSQBWIR1` (`10 <= k <= 18`) circuit.
-    pub fn prove_wired_decider_settlement(
-        &self,
-        frame: &clean::Frame,
-        key: &ssqbdec2::WiredProverKey,
-        witness: &[Ext3],
-    ) -> Result<Vec<u8>, String> {
-        if frame.statement.instance_id != self.vault_address {
-            return Err("settlement is for another vault".into());
-        }
-        let pin = self.settings()?.programs.batch_circuit;
-        crate::vault_program::check_circuit_id(&pin)?;
-        if key.key_id != pin {
-            return Err("SSQBWIR1 prover key does not match vault batch_circuit pin".into());
-        }
-        key.prove(sha256, &frame.bytes(), witness)
-            .map_err(|e| format!("SSQBWIR1 settlement: {e:?}"))
-    }
-
     /// Escape has its own circuit pin and a zero-padded public frame.
     pub fn prove_decider_escape(
         &self,
@@ -245,18 +226,6 @@ impl<R: L1Rpc> VaultClient<R> {
         circuit
             .prove(sha256, pin, &statement.to_bytes(), witness)
             .map_err(|e| format!("SSQBDEC1 escape: {e:?}"))
-    }
-
-    /// Upload missing bytes and run at most one `SSQBWIR1` sparse-wired decider crank.
-    pub fn crank_wired_decider(&self, bytes: &[u8], escape: bool) -> Result<(Address, bool), String> {
-        let ok = bytes.len() >= ssqbdec2::OFF_CFG + 16
-            && ssqbdec2::WiredConfig::from_bytes(&bytes[ssqbdec2::OFF_CFG..ssqbdec2::OFF_CFG + 16])
-                .is_some_and(|c| c.ok() && bytes.len() == c.payload_bytes());
-        if !ok {
-            return Err("wrong SSQBWIR1 proof header or length".into());
-        }
-        self.drive_external(bytes, DECIDER_STATE, escape, ExternalAction::Crank, None)
-            .map(|p| (p.receipt, p.checked))
     }
 
     /// Upload missing bytes and run at most one SSQBDEC1 crank. Only a true

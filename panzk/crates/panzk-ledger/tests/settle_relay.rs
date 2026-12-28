@@ -176,8 +176,7 @@ fn run(book: &Path, swapped: &Path, cap: &SemTileCounts, d: &Descriptor, dir: &P
     }
 }
 
-// This force-window fixture has an empty residual claim list. Reuse the
-// custody wrapper's record builder but prove the full 19-region span book.
+// A span of the force window: one deposit, closed, and no committee.
 fn record_span(sem: &Path, dir: &Path) {
     use dsig_solana_wire::{
         bridge_vault::{self as vault, InboxRecordV3},
@@ -185,7 +184,10 @@ fn record_span(sem: &Path, dir: &Path) {
         keccak::HostKeccak256,
     };
     use panzk_ledger::solana_squared::step::{
-        Batch, Ledger, account, closed::custody::opening, closing::closing_book, fold::Keys, sbpf_closing::custody::CustodyWrap,
+        Batch, Ledger, account,
+        closed::{custody::opening, custody_span::{CustodySpan, CustodySpanBook}},
+        closing::closing_book,
+        fold::Keys,
     };
     let keys = Keys::read(&sem.join("verifier")).unwrap();
     let vault = [45; 32];
@@ -224,20 +226,12 @@ fn record_span(sem: &Path, dir: &Path) {
     let now = Instant::now();
     let closed = closing_book().prove_child(&inst, &keys, &step, &[], [19; 32]).unwrap();
     println!("closed deposit in {:?}", now.elapsed());
-    let wrap = CustodyWrap {
-        before: &before,
-        opening,
-        vault,
-        records: &[r],
-        previous: [0; 32],
-        reference_slot: 2,
-        child: &closed,
-    };
-    let book = fs::read(dir.join("solana_squared_custody_span.semstate")).unwrap();
-    let program = Box::leak(Box::new(SemVmProgram::from_lean_state_book_bytes(&book).unwrap()));
+    let span = CustodySpan::new(closed, vault, opening, &before, vec![r], [0; 32], 2).unwrap();
+    let book = CustodySpanBook::read(dir, &keys).unwrap();
+    let program = book.program();
     assert_eq!(program.regions().len(), 19);
-    let frame = wrap.statement().unwrap().to_words();
-    let exec = wrap.run(program, &keys).unwrap();
+    let frame = span.statement().to_words();
+    let exec = book.run(&keys, &span).unwrap();
     assert_eq!(exec.statement.settled_root, ledger.root());
     let cap = SemTileCounts::of(&exec);
     println!("span execution {cap:?}");

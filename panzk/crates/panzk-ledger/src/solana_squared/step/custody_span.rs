@@ -23,7 +23,7 @@ use dsig_solana_wire::claim_run::dg;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ledger_run as wire;
 
-use super::custody::{Approval, leaf_of, opening};
+use super::custody::{Approval, crossing_of, leaf_of, opening};
 use super::super::account;
 use super::super::approval::settlement_word;
 use super::super::fold::{self, Child, Keys, ORDERS_KEY, RIGHTS_KEY, fold_book};
@@ -60,8 +60,20 @@ fn bytes(x: &Root) -> [u8; 32] {
     wire::bytes(x)
 }
 
-/// Shared with the force-window wrapper. A mint takes precedence over the native call tag.
-pub use super::super::sbpf_closing::custody::enters as span_crossing_of;
+/// How a record of the vault's queue enters the ledger (Lean `spanCrossing`): a native record of the kind of a forced message is
+/// that call, bound to its payload and to who has the lamports back. A mint takes precedence over the record's kind.
+pub fn span_crossing_of(record: &InboxRecordV3) -> Crossing {
+    if record.mint == [0; 32] && record.kind == vault::INBOX_KIND_FORCED_PUBLIC_TX {
+        Crossing {
+            to: dg(&record.l2_recipient),
+            n: record.amount,
+            kind: wire::CALL,
+            data: wire::carried(&dg(&record.refund_to), &dg(&record.payload_hash)),
+        }
+    } else {
+        crossing_of(record)
+    }
+}
 
 fn append_record(a: &mut Vec<u64>, r: &InboxRecordV3) {
     a.extend([r.seq, r.posted_slot]);
@@ -313,6 +325,29 @@ impl CustodySpan {
         prev: [u8; 32],
         l1_ref_slot: u64,
     ) -> Result<Self, String> {
+        if child.statement().pre_root != pre_ledger.root() {
+            return Err("child pre_root does not match pre_ledger".into());
+        }
+        let roots = [pre_ledger.acc.root(), pre_ledger.done.root(), pre_ledger.registry.root()];
+        let header = [pre_ledger.vault, pre_ledger.fees, pre_ledger.inbox, pre_ledger.slot, pre_ledger.bond_pool];
+        Self::opened(child, vault, names, roots, header, records, prev, l1_ref_slot)
+    }
+
+    /// [`Self::new`] for whoever has the opening of the state before the span and not the ledger: the roots of its accounts, of what
+    /// is done and of its registry, and its vault, fees, inbox, slot and bond pool. [`CustodySpanBook::run`] compares them with the child's first root,
+    /// and nothing before it does: run the span before anybody signs it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn opened(
+        child: Child,
+        vault: [u8; 32],
+        names: Opening,
+        pre_roots: [Root; 3],
+        pre_header: [u64; 5],
+        records: Vec<InboxRecordV3>,
+        prev: [u8; 32],
+        l1_ref_slot: u64,
+    ) -> Result<Self, String> {
+        let inbox = pre_header[2];
         if !child.claims.is_empty() || child.statement().outs.get(1..5) != Some(ZERO.as_slice()) {
             return Err("a custody span child must leave zero claims (discharge them via ClosingBook first)".into());
         }
@@ -323,9 +358,6 @@ impl CustodySpan {
             return Err("the vault opening id does not match the vault key".into());
         }
         let st = child.statement();
-        if st.pre_root != pre_ledger.root() {
-            return Err("child pre_root does not match pre_ledger".into());
-        }
         if st.args.len() < 4 || st.args[..4] != names.instance() {
             return Err("child instance does not match vault opening".into());
         }
@@ -339,10 +371,10 @@ impl CustodySpan {
                 child.deposits.len()
             ));
         }
-        pre_ledger.inbox.checked_add(records.len() as u64).ok_or("full inbox")?;
+        inbox.checked_add(records.len() as u64).ok_or("full inbox")?;
         let mut chain = prev;
         for (i, (r, d)) in records.iter().zip(&child.deposits).enumerate() {
-            let want_seq = pre_ledger.inbox + i as u64;
+            let want_seq = inbox + i as u64;
             if r.seq != want_seq {
                 return Err(format!("record {i} has seq {}, expected {want_seq}", r.seq));
             }
@@ -377,8 +409,8 @@ impl CustodySpan {
             child,
             vault,
             names,
-            pre_roots: [pre_ledger.acc.root(), pre_ledger.done.root(), pre_ledger.registry.root()],
-            pre_header: [pre_ledger.vault, pre_ledger.fees, pre_ledger.inbox, pre_ledger.slot, pre_ledger.bond_pool],
+            pre_roots,
+            pre_header,
             records,
             prev,
             l1_ref_slot,
@@ -398,6 +430,13 @@ impl CustodySpan {
         self.rotation = rotation;
         self.approval = Some((approval, data));
         Ok(self)
+    }
+
+    /// The same span over another child, compared with nothing: what the book itself makes of a child that [`Self::new`] refuses.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    pub fn over_unchecked(mut self, child: Child) -> Self {
+        self.child = child;
+        self
     }
 
     pub fn child(&self) -> &Child {

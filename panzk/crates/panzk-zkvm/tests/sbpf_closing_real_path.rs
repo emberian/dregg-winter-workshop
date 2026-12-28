@@ -1,24 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Real-path ClosingBook region 19 + CustodyWrap refusal and acceptance tests
-//! against `step::sbpf_evidence_book::{PostedRun, Stretch}`.
+//! Region 20 of the closing book and the custody span book on runs of the counter, against
+//! `step::sbpf_evidence_book::{PostedRun, Stretch}`.
 //!
-//! Covers:
-//! 1. Genuine joined child proof for counter +7 (3 -> 10) accepted by `ClosingBook::run`,
-//!    with residual claims digest equal to `ZERO` and `settled_root == batch.ledger().root()`.
-//! 2. Genuine, cryptographically valid joined child proof for altered counter +8 (3 -> 11)
-//!    refused by BOTH `ClosingBook::run` (host preflight) AND `ClosingBook::run_unchecked_executed`
-//!    (inside the ClosingBook SemVM circuit itself after verifying the child proof in region 19).
-//! 3. One-bit damaged child proof refused inside ClosingBook region 19.
-//! 4. End-to-end `ClosingBook::prove_child` -> `CustodyWrap::run` verifying all 32 words of
-//!    `SettleStatementV3` over the real `INBOX_KIND_FORCED_PUBLIC_TX` record, plus refusal on
-//!    a mismatched registry or damaged closing child.
+//! 1. A proof of the run 3 -> 10 closes the batch that says so: no claim is left and the root is the batch's.
+//! 2. A proof as good, of the run 3 -> 11, does not: not in our own checks before the run, and not in the book.
+//! 3. The span book takes the closed proof with the record of the forced message, states the 32 words of `SettleStatementV3`,
+//!    and does not run under another registry of keys.
 //!
-//! Run once the 20-region closing book, 16-region custody wrap book, and slot-5
-//! `sbpf-evidence` book/descriptor are emitted:
-//!   SSQ_SBPF_EVIDENCE_BOOK=<path/to/solana_squared_sbpf_evidence.semstate> \
-//!   SSQ_CLOSING_BOOK=<path/to/solana_squared_closing.semstate> \
-//!   SSQ_CUSTODY_WRAP_BOOK=<path/to/solana_squared_custody_wrap.semstate> \
-//!   cargo test --locked -p panzk-zkvm --test sbpf_closing_real_path -- --nocapture
+//! `cargo test --locked -p panzk-zkvm --test sbpf_closing_real_path -- --nocapture`
 
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
@@ -39,10 +28,10 @@ use panzk_zkvm::{
         solana_key,
         step::{
             Batch, Ledger, StepError,
-            closed::Opening,
+            closed::{Opening, custody_span::{CustodySpan, CustodySpanBook, custody_span_room}},
             closing::{ClosingBook, Shown, closing_book, descriptor},
             fold::{Keys, ROOMS},
-            sbpf_closing::{Engine, Executed, custody::CustodyWrap, with_execution},
+            sbpf_closing::{Engine, Executed, with_execution},
             sbpf_evidence_book::{PostedRun, Stretch},
         },
     },
@@ -281,55 +270,54 @@ fn closing_book_accepts_counter_and_refuses_altered_counter_child() {
         "ClosingBook VM itself must refuse valid child proof ending in altered counter=11, got: {vm_refusal:?}"
     );
 
-    // 4. Optional CustodyWrap verification over the real closed child and INBOX_KIND_FORCED_PUBLIC_TX record.
-    if let Some(wrap_path) = std::env::var_os("SSQ_CUSTODY_WRAP_BOOK") {
-        let wrap_bytes = fs::read(&wrap_path).expect("read SSQ_CUSTODY_WRAP_BOOK");
-        let wrap_vm = SemVmProgram::from_lean_state_book_bytes(&wrap_bytes).expect("decode custody wrap");
-        let closed_child = closing
-            .prove_child(&inst, &keys, &step_child_10, &[Shown::Executed(&executed_10)], [0x44; 32])
-            .expect("prove closed child");
-        assert!(closed_child.claims.is_empty());
+    // 4. The span book on the closed proof and the record of the forced message.
+    let closed_child = closing
+        .prove_child(&inst, &keys, &step_child_10, &[Shown::Executed(&executed_10)], [0x44; 32])
+        .expect("prove closed child");
+    assert!(closed_child.claims.is_empty());
+    let mut record = InboxRecordV3 {
+        seq: before_ledger.inbox,
+        posted_slot: 10,
+        mint: [0; 32],
+        amount: 0,
+        refund_to: payer,
+        l2_recipient: payer,
+        decimals: 0,
+        kind: vault::INBOX_KIND_FORCED_PUBLIC_TX,
+        payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, &msg_7),
+        chain: [0; 32],
+    };
+    let link = |r: &InboxRecordV3| {
+        vault::inbox_chain_link_v3(
+            &HostKeccak256, &[0; 32], r.seq, r.posted_slot, &r.mint, r.amount, &r.refund_to, &r.l2_recipient, r.kind, r.decimals, &r.payload_hash,
+        )
+    };
+    record.chain = link(&record);
+    let sem_vm = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm");
+    let span_book = CustodySpanBook::read(&sem_vm, &keys).expect("scripts/emit-all panzk/solana-squared-custody-span");
+    let span_of = |r: InboxRecordV3| CustodySpan::new(closed_child.clone(), VAULT, opening, &before_ledger, vec![r], [0; 32], 12);
+    let span = span_of(record).expect("a closed batch is a span");
+    let stmt = span.statement();
+    let run = span_book.run(&keys, &span).expect("the span book takes a batch closed by region 20");
+    assert!(SemTileCounts::of(&run).fits(&custody_span_room()));
+    assert_eq!(run.statement.settled_root, batch_10.ledger().root());
+    assert_eq!(stmt.post_root, dsig_solana_wire::ledger_run::bytes(&batch_10.ledger().root()));
+    assert_eq!(stmt.consumed_to, before_ledger.inbox + 1);
+    let mut other = record;
+    other.payload_hash = vault::inbox_payload_hash_v3(&HostKeccak256, &msg_8);
+    other.chain = link(&other);
+    assert!(span_of(other).is_err(), "the record of another message");
 
-        let record = InboxRecordV3 {
-            seq: before_ledger.inbox,
-            posted_slot: 10,
-            mint: [0; 32],
-            amount: 0,
-            refund_to: payer,
-            l2_recipient: payer,
-            decimals: 0,
-            kind: vault::INBOX_KIND_FORCED_PUBLIC_TX,
-            payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, &msg_7),
-            chain: [0; 32],
-        };
-        let records = [record];
-        let wrap = CustodyWrap {
-            before: &before_ledger,
-            opening,
-            vault: VAULT,
-            records: &records,
-            previous: [0; 32],
-            reference_slot: 12,
-            child: &closed_child,
-        };
-        let stmt = wrap.statement().expect("compute SettleStatementV3");
-        let wrap_exec = wrap.run(&wrap_vm, &keys).expect("CustodyWrap::run must accept closed counter batch");
-        assert_eq!(wrap_exec.statement.settled_root, batch_10.ledger().root());
-        assert_eq!(stmt.post_root, dsig_solana_wire::ledger_run::bytes(&batch_10.ledger().root()));
-        assert_eq!(stmt.consumed_to, before_ledger.inbox + 1);
-
-        // Wrong registry digest is refused by CustodyWrap::run.
-        let vdir = std::env::var_os("SSQ_VERIFIER_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/verifier"));
-        let base = Keys::new(
-            descriptor(&vdir, "fold").unwrap(),
-            descriptor(&vdir, "closing").unwrap(),
-            descriptor(&vdir, "orders").unwrap(),
-            descriptor(&vdir, "rights").unwrap(),
-            ROOMS.map(|n| descriptor(&vdir, n).unwrap()),
-        );
-        let wrong_keys = with_execution(base, keys.orders().clone(), None).unwrap();
-        assert!(wrap.run(&wrap_vm, &wrong_keys).is_err());
-    }
+    // Another registry of keys is refused before the run, and by the book, which has its registry's digest in it.
+    let vdir = sem_vm.join("verifier");
+    let base = Keys::new(
+        descriptor(&vdir, "fold").unwrap(),
+        descriptor(&vdir, "closing").unwrap(),
+        descriptor(&vdir, "orders").unwrap(),
+        descriptor(&vdir, "rights").unwrap(),
+        ROOMS.map(|n| descriptor(&vdir, n).unwrap()),
+    );
+    let wrong_keys = with_execution(base, keys.orders().clone(), None).unwrap();
+    assert!(span_book.run(&wrong_keys, &span).is_err());
+    assert!(matches!(span_book.run_input(&stmt, span.arena(&wrong_keys).unwrap()), Err(StepError::Refused)));
 }

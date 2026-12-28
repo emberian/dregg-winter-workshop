@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Mutation-sweep killer tests for the sBPF evidence book, sBPF closing book,
-//! CustodyWrap, close_runs, and FoldBook slot 6-7 exclusion (`3775fd8196`).
+//! CustodySpan, close_runs, and FoldBook slot 6-7 exclusion (`3775fd8196`).
 //!
 //! Covers E03 to E08, E10 to E12 and E14 to E22.
 
@@ -25,11 +25,11 @@ use panzk_zkvm::{
         solana_key,
         step::{
             self, Batch, Ledger, StepError, ZERO,
-            closed::{Opening, custody::custody_book},
+            closed::{Opening, custody_span::CustodySpan},
             closing::{Shown, closing_book, descriptor},
             fold::{Child, Keys, ROOMS, fold_book},
             h,
-            sbpf_closing::{Engine, Executed, custody::CustodyWrap, mixed::{Evidence, close_runs}},
+            sbpf_closing::{Engine, Executed, mixed::{Evidence, close_runs}},
             sbpf_evidence_book::{
                 PostedRun, ProgramEntry, Stretch, legacy_stack_len, room as ev_room,
                 sbpf_evidence_book,
@@ -120,6 +120,14 @@ fn synth_chain(counter_prog: Program, spl_prog: Program) -> Chain {
         },
     }
     .with_sparse_programs()
+}
+
+/// The record with the queue's chain after it, when it is the first.
+fn linked(mut r: InboxRecordV3) -> InboxRecordV3 {
+    r.chain = vault::inbox_chain_link_v3(
+        &HostKeccak256, &[0; 32], r.seq, r.posted_slot, &r.mint, r.amount, &r.refund_to, &r.l2_recipient, r.kind, r.decimals, &r.payload_hash,
+    );
+    r
 }
 
 fn holder_key() -> [u8; 32] {
@@ -338,7 +346,7 @@ fn e05_to_e12_evidence_book_host_guards() {
     }
 }
 
-/// Kills E15 (read_execution batched without sparse), E16..E19 (CustodyWrap guards),
+/// Kills E15 (read_execution batched without sparse), E16, E17, E19 (what CustodySpan refuses; the force window of E18 is the book's, and custody_span_tests asks it),
 /// and E21a/E21b/E21c (FoldBook/Child slot 6-7 exclusion under a 7-key registry).
 #[test]
 fn e15_e16_e17_e18_e19_e21_custody_and_slot6_guards() {
@@ -404,6 +412,7 @@ fn e15_e16_e17_e18_e19_e21_custody_and_slot6_guards() {
         payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, &[]),
         chain: [0; 32],
     };
+    let rec = linked(rec);
     let recipient = dg(&rec.l2_recipient);
     let before = Ledger::genesis(vec![(recipient, step::account(&[7; 4], &ZERO))], &[]).unwrap();
     let mut b = Batch::new(inst, &before);
@@ -411,79 +420,54 @@ fn e15_e16_e17_e18_e19_e21_custody_and_slot6_guards() {
     let tape = b.proving_tape();
     let told = tape.told().unwrap();
     let child = tape.prove_child("small", [0x18; 32]).unwrap();
-    let records = [rec];
-    let good_wrap = CustodyWrap {
-        before: &before,
-        opening: opening.clone(),
-        vault,
-        records: &records,
-        previous: [0; 32],
-        reference_slot: 2,
-        child: &child,
+    let span = |child: &Child, opening: &Opening, vault: [u8; 32], before: &Ledger, rec: InboxRecordV3| {
+        CustodySpan::new(child.clone(), vault, opening.clone(), before, vec![rec], [0; 32], 2).map(drop)
     };
-    good_wrap.statement().expect("baseline CustodyWrap::statement must succeed");
+    let refused = |got: Result<(), String>, why: &str| {
+        let e = got.expect_err(why);
+        assert!(e.contains(why), "wanted {why:?}, got {e:?}");
+    };
+    span(&child, &opening, vault, &before, rec).expect("the span as it is");
 
-    // E16: CustodyWrap::statement rejects wrong vault, wrong pre_root, wrong instance,
-    // nonempty claims, or nonzero outs[1..5].
+    // E16: another vault, another chain, another state before, a claim left over, and a remainder of claims in the statement.
     {
         let mut wrong_vault = vault;
         wrong_vault[0] ^= 1;
-        assert!(CustodyWrap { vault: wrong_vault, ..good_wrap }.statement().is_err());
+        refused(span(&child, &opening, wrong_vault, &before, rec), "does not match the vault key");
 
         let mut wrong_opening = opening.clone();
         wrong_opening.chain[0] ^= 1;
-        assert!(CustodyWrap { opening: wrong_opening, ..good_wrap }.statement().is_err());
+        refused(span(&child, &wrong_opening, vault, &before, rec), "child instance");
 
         let other_before = Ledger::genesis(vec![(recipient, step::account(&[8; 4], &ZERO))], &[]).unwrap();
-        assert!(CustodyWrap { before: &other_before, ..good_wrap }.statement().is_err());
+        refused(span(&child, &opening, vault, &other_before, rec), "child pre_root");
 
         let mut with_claim = child.clone();
         with_claim.claims.push([1; 4]);
-        assert!(CustodyWrap { child: &with_claim, ..good_wrap }.statement().is_err());
+        refused(span(&with_claim, &opening, vault, &before, rec), "zero claims");
 
         let mut nonzero_out = child.clone();
         nonzero_out.proof.statement.outs[1] = 1;
-        assert!(CustodyWrap { child: &nonzero_out, ..good_wrap }.statement().is_err());
+        refused(span(&nonzero_out, &opening, vault, &before, rec), "zero claims");
     }
 
-    // E17: CustodyWrap::statement rejects wrong seq, posted_slot > reference_slot, and altered enters(r).
+    // E17: another place in the queue, a slot after the reference, and another amount. Each record has the chain that goes with it.
     {
-        let mut bad_seq = rec;
-        bad_seq.seq = 1;
-        let rs = [bad_seq];
-        assert!(CustodyWrap { records: &rs, ..good_wrap }.statement().is_err());
-
-        let mut future_slot = rec;
-        future_slot.posted_slot = 3;
-        let rs = [future_slot];
-        assert!(CustodyWrap { records: &rs, ..good_wrap }.statement().is_err());
-
-        let mut bad_amt = rec;
-        bad_amt.amount += 1;
-        let rs = [bad_amt];
-        assert!(CustodyWrap { records: &rs, ..good_wrap }.statement().is_err());
+        let with = |change: fn(&mut InboxRecordV3)| {
+            let mut r = rec;
+            change(&mut r);
+            span(&child, &opening, vault, &before, linked(r))
+        };
+        refused(with(|r| r.seq = 1), "expected 0");
+        refused(with(|r| r.posted_slot = 3), "after l1_ref_slot");
+        refused(with(|r| r.amount += 1), "deposit crossing");
     }
 
-    // E18: CustodyWrap::statement rejects extra unauthorized action under force window.
-    {
-        let mut extra_act = child.clone();
-        extra_act.proof.statement.outs[0] += 1;
-        assert!(CustodyWrap { child: &extra_act, ..good_wrap }.statement().is_err());
-    }
-
-    // E19: CustodyWrap::arena rejects ORDERS_KEY (2), RIGHTS_KEY (3), and slot 6 & 7 execution keys.
-    {
-        for bad_key in [2usize, 3, 6, 7] {
-            let mut bad_child = child.clone();
-            bad_child.key = bad_key;
-            let err = CustodyWrap { child: &bad_child, ..good_wrap }
-                .run(custody_book(), &keys)
-                .unwrap_err();
-            assert!(
-                matches!(err, StepError::Shape("not a span descriptor")),
-                "CustodyWrap::arena must reject key {bad_key} as non-span descriptor, got {err:?}"
-            );
-        }
+    // E19: the keys of the orders, of the rights and of the two execution books are of no span.
+    for bad_key in [2usize, 3, 6, 7] {
+        let mut bad_child = child.clone();
+        bad_child.key = bad_key;
+        refused(span(&bad_child, &opening, vault, &before, rec), "a leg proof");
     }
 
     // E21a: Child::read accepts unchanged bytes (positive control), then rejects slots 6 and 7 under 7-key Keys.

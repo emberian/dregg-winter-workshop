@@ -230,8 +230,8 @@ pub enum Ops {
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["signer_key", "one_time_key", "recovery_code", "notes", "partition", "right", "share"])]
         legs: Option<PathBuf>,
         /// Universal frozen-vault escape for any `boundKey` program, venue, hall, contract, agent,
-        /// or LP-tracked pool: a JSON descriptor pointing to a finished `wired_decider.so` `BoundLegStatement`
-        /// receipt (`bound_receipt`, optional `nonce` for voucher crash-recovery), `names_hex`, `terms_hex`,
+        /// or LP-tracked pool: a JSON descriptor pointing to a finished `BoundLegStatement`
+        /// receipt of one of the vault's batch verifiers (`bound_receipt`, optional `nonce` for voucher crash-recovery), `names_hex`, `terms_hex`,
         /// `asset`, optional bridged SPL `(mint, decimals, reg_opening_hex)`, `l1_slot`, `tx_salt_hex`,
         /// optional `vk_path`, and optional `holder_address` (Mode 1 `--signer-key` or Mode 2
         /// `--one-time-key` / `--recovery-code`). Note: no standalone CLI prover for `BoundLegBook` is wired yet.

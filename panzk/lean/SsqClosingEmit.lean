@@ -1,5 +1,4 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredBook.SettleV3CustodyWrap
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceBook
 import PanZk.Zkvm.SolanaSquaredClosing
 import PanZk.Zkvm.SovereignBook.Program
@@ -8,11 +7,9 @@ import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
 import PanZk.Zkvm.SolanaSquaredBook.SignedRights
 import PanZk.Zkvm.WalletAuthorityBook
 
-/-! `ssq-closing-emit <dir>`: `solana_squared_closing`, a batch and the proofs of its claims as one proof, and `solana_squared_orders`, the orders of a transaction on a market, and `solana_squared_rights`, the claims of a transaction that moves bearer rights. Studio emits both the guest request check and the bound child verifier. `--sbpf-evidence <dir>` emits the joined sBPF execution evidence book, and `--custody-wrap <dir> <w0..w3>` emits the force-window custody wrapper. -/
+/-! `ssq-closing-emit <dir>`: `solana_squared_closing`, a batch and the proofs of its claims as one proof, and `solana_squared_orders`, the orders of a transaction on a market, and `solana_squared_rights`, the claims of a transaction that moves bearer rights. Studio emits both the guest request check and the bound child verifier. `--sbpf-evidence <dir>` emits the joined sBPF execution evidence book. -/
 
 def main (args : List String) : IO Unit := do
-  if let "--custody-wrap" :: dir :: words := args then
-    return ← PanZk.Zkvm.SolanaSquared.Book.CustodyWrap.emit dir words
   if let "--sbpf-evidence" :: rest := args then
     return ← PanZk.Zkvm.SolanaSquared.SbpfEvidence.main rest
   PanZk.Zkvm.SolanaSquared.Closing.main args

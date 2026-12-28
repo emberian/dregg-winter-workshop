@@ -11,6 +11,30 @@ use crate::l1::last_proof::{LastProof, LastProver};
 use panzk_zkvm::solana_squared::step::closed::custody_span::{CustodySpan, CustodySpanBook, SPAN_OPENING, custody_span_room};
 use panzk_zkvm::solana_squared::step::fold::Keys as FoldKeys;
 
+/// What a prover of spans keeps: the span book over the registry of keys, and the circuit of its last proof.
+pub struct CustodySpanProver {
+    pub book: &'static CustodySpanBook,
+    pub keys: FoldKeys,
+    pub last: LastProver,
+}
+
+impl CustodySpanProver {
+    /// Of the emitted files: the book and the registry in `sem_vm`, the circuit's rows and its plan in `last_proof`
+    /// (`scripts/emit-all solift/last-proof-custody-span`). `program` is the address of `last_proof_span.so`.
+    pub fn read(sem_vm: &std::path::Path, last_proof: &std::path::Path, program: Address) -> Result<Self, String> {
+        let file = |name: &str| std::fs::read(last_proof.join(name)).map_err(|e| format!("{}: {e}", last_proof.join(name).display()));
+        let plan = String::from_utf8(file("wired-19.plan")?).map_err(|e| format!("wired-19.plan: {e}"))?;
+        let keys = FoldKeys::read(&sem_vm.join("verifier"))?;
+        let book = CustodySpanBook::read(sem_vm, &keys)?;
+        let last = LastProver::new(&plan, &file("last_proof_span.rows")?, program)?;
+        let named = String::from_utf8(file("last_proof_span.name")?).map_err(|e| format!("last_proof_span.name: {e}"))?;
+        if named.trim() != hex::encode(last.circuit_name()) {
+            return Err("last_proof_span.name and last_proof_span.rows are of two circuits: emit them again".into());
+        }
+        Ok(CustodySpanProver { book, keys, last })
+    }
+}
+
 impl<R: L1Rpc> VaultClient<R> {
     /// Produce a reusable receipt input for this vault. The plan, circuit and
     /// verifier travel together, including when the span is a secondary tier.

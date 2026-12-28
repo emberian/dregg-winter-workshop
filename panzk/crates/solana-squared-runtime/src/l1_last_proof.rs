@@ -78,7 +78,8 @@ impl LastProver {
         Arc::ptr_eq(&self.key, &other.key)
     }
 
-    pub(crate) fn circuit_name(&self) -> Address {
+    /// The name of the circuit, which a vault is opened with and the program writes into its receipts.
+    pub fn circuit_name(&self) -> Address {
         self.key.name
     }
 

@@ -4,7 +4,6 @@
 //! A descriptor here must prove the *joined* statement. A standalone execution
 //! trace, even one of the right ELF, is not a proof of any ledger claim.
 
-pub mod custody;
 pub mod mixed;
 
 use super::{

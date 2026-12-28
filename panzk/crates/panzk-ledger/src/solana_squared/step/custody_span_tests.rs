@@ -312,3 +312,27 @@ fn custody_span_checks_force_window_approval_and_refusals() {
     assert!(book.run(&keys, &span2.clone().approved([0; 32], [99; 32], signed([true, false, true])).unwrap()).is_err());
     assert!(book.run(&keys, &span2.approved([0; 32], DATA, signed([false, false, true])).unwrap()).is_err());
 }
+
+/// A forced message that no run answers is a call that goes back: its lamports leave as an exit that names the record, and
+/// what is left to show is that it could not run.
+#[test]
+fn a_message_that_cannot_run_goes_back_and_leaves_a_claim() {
+    let record = InboxRecordV3 {
+        seq: 0,
+        posted_slot: 7,
+        mint: [0; 32],
+        amount: 9,
+        refund_to: [11; 32],
+        l2_recipient: [3; 32],
+        kind: vault::INBOX_KIND_FORCED_PUBLIC_TX,
+        decimals: 0,
+        payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, &[7]),
+        chain: [0; 32],
+    };
+    let mut batch = Batch::new([12; 4], &Ledger::default());
+    let salt = dg(&record.payload_hash);
+    batch.bounce(dg(&record.l2_recipient), record.amount, dg(&record.refund_to), salt).unwrap();
+    assert_eq!(batch.deposits, [span_crossing_of(&record)]);
+    assert_eq!(batch.exits, [Crossing::given_back(dg(&record.refund_to), 9, 0)]);
+    assert!(matches!(batch.claims(), [crate::solana_squared::step::claims::Claim::Stuck { what, .. }] if *what == salt));
+}

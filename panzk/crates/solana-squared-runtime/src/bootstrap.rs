@@ -164,8 +164,14 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
                 return Err(format!("deploy {} at {key} before opening the vault", b.so));
             }
         }
-        for id in [Some(p.decider), p.escape_verifier].into_iter().flatten() {
-            crate::vault_program::check_network_verifier(&l1.program_bytes(&id.into())?)?;
+        // The vault takes the receipts of each of these for as long as it is there.
+        for id in std::iter::once(p.decider).chain(p.batch_verifiers.iter().map(|k| k.0)).chain(p.escape_verifier) {
+            let so = l1.program_bytes(&id.into()).map_err(|e| {
+                let more = p.batch_verifiers.iter().any(|k| k.0 == id);
+                let named = if more { " (SOLANA_SQUARED_BATCH_VERIFIERS names it: whoever has the key of an empty address would choose what the vault trusts)" } else { "" };
+                format!("deploy the verifier before opening the vault: {e}{named}")
+            })?;
+            crate::vault_program::check_network_verifier(&so)?;
         }
     } else if let Some(tramp) = m.trampoline_program_id()? {
         let tramp_pk = Pubkey::new_from_array(tramp);

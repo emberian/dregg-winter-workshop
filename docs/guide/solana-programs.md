@@ -108,7 +108,28 @@ Nobody can keep an entry of the vault's queue out for good. No batch settles tha
 * **Accounts (`POST`):** payer (signer), vault, record, System program, then the message's signers in its order.
 * **Data (`POST`):** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
 
-The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. It gives back an account that you send it too ([above](#before-you-send-anything-but-sol)).
+The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). On the older vault a network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. `vault_node.so` refuses the message at `ENQUEUE`, unless the vault was opened to take it. It gives back an account that you send it too ([above](#before-you-send-anything-but-sol)).
+
+A test takes a run of two programs all the way to such a vault: `solana-squared-node/tests/emberdancer_proved_counter_vault_settle.rs`. The block is one that emberdancer ran, with a message of the counter and one `TransferChecked` of the token program. Both messages are run again with this ledger's lifetime in the place of the recorded one and with the layout of accounts that the ledger uses, and give the units and the accounts that emberdancer recorded. Those runs are proved, the batch is closed with that proof, and the vault settles on a last proof whose circuit checks the closed batch (`last_proof_span.so`). A message may have one signer and one instruction, for any program of the chain's list that calls no other. No node makes these proofs, and a message that fails cannot be settled yet.
+
+What it took on 27 December 2026, with eight threads of a shared 48-core machine and LiteSVM as the chain:
+
+| Step | |
+|---|---|
+| Proof of the batch (step book) | 8.2 s |
+| Proof of the two runs | 0.7 s |
+| Closing the batch with that proof | 30.9 s |
+| Last proof, 239,043 bytes | 60.7 s |
+| Most memory at any time | 29.9 GB |
+| On Solana | 74 transactions, 2,861,777 units, 370,000 lamports of fees |
+| of which the check of the last proof | 1,043,468, 448,596 and 1,343,062 units in three calls |
+| of which `SETTLE` | 15,094 units |
+
+```sh
+scripts/emit-all solift/last-proof-custody-span solift/wired-decider solift/wired-rows
+cargo test --locked -p solana-squared-node --features last-proof \
+  --test emberdancer_proved_counter_vault_settle -- --nocapture
+```
 
 **A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind, and no command opens one: it is a library (`solana_squared::mempool`) and its tests.
 
