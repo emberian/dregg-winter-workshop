@@ -385,8 +385,7 @@ fn verify_child<'a>(
         child.keccak.first().ok_or("child Keccak")?.instances,
     )?;
     kg.record(rec, dst, &input.kg, &mut words[layout.word_range(kg.seg)])?;
-    spec.binext_regions.extend(kg.regions());
-    spec.link_ranges.extend(kg.links());
+    kg.install(layout, spec)?;
     rec.absorb_const_word(1);
     let link = LinkReplay::new(id(names.ss)?, &child.lookup, &child.layout)?;
     link.record(rec, dst, &input.lookup, &mut words[layout.word_range(link.seg)])?;

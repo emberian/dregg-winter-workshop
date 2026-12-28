@@ -31,7 +31,7 @@ use dsig_keccak_gkr::rmfe::{EMBED, EMBED_BITS, PACK, PRODUCT_BITS, PROJECT};
 use dsig_slab::SegId;
 use dsig_slab::binext_mul::apply_frob;
 
-use crate::structured::{LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm};
+use crate::structured::RowBinExtRegion;
 
 pub mod packed;
 
@@ -137,13 +137,10 @@ impl KeccakGkrLayout {
         (ka, kb)
     }
 
-    /// Emit both regions' rows.
+    /// Both regions' rows, `Dsig.Sheetpan.KeccakRows.layerRowsA` and `layerRowsB`: one row for the twelve layers.
     pub fn emit_rows(&self, ka: &mut RowBinExtRegion, kb: &mut RowBinExtRegion) {
         assert!(ka.rows.is_empty() && kb.rows.is_empty(), "the Keccak GKR regions start with their SSA rows");
-        let mut p = Prog { rows: Some((ka, kb)), words: None, lane: [0; 2], next: [0; 2], deferred: [Vec::new(), Vec::new()] };
-        let zero = LayerInputs::zero();
-        layer_program(&mut p, &zero);
-        p.finish();
+        crate::lean_piece::keccak_layers(ka, kb).expect("Dsig.Sheetpan.KeccakRows.layerRowsA and layerRowsB");
     }
 
     /// Fill both regions for all twelve layers. `top_mu` and `top_value` are the top claim's `mu`
@@ -158,7 +155,7 @@ impl KeccakGkrLayout {
         f_in: BinExt,
         layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
     ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
-        let first = self.start_layers(words, nz_bit, layers);
+        let first = self.start_layers(words, layers);
         self.finish_layers(words, nz_bit, (top_mu, top_value, f_in), layers, &first)
     }
 
@@ -168,10 +165,9 @@ impl KeccakGkrLayout {
     fn start_layers(
         &self,
         words: &mut [u64],
-        nz_bit: BinExt,
         layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
     ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
-        Self::run_layers(words, nz_bit, &[BinExt::ZERO; PACK], BinExt::ZERO, layers, |_| BinExt::ZERO)
+        Self::run_layers(words, &[BinExt::ZERO; PACK], layers, |_| BinExt::ZERO)
     }
 
     fn finish_layers(
@@ -191,176 +187,75 @@ impl KeccakGkrLayout {
         RowBinExtRegion::write_slot(words, sv, top, Self::B_V, top_value);
         RowBinExtRegion::write_slot(words, sv, Self::kb_lane(KECCAK_GKR_LAYERS), Self::B_F, f_in);
 
-        Self::run_layers(words, nz_bit, top_mu, top_value, layers, |l| {
+        Self::run_layers(words, top_mu, layers, |l| {
             if l + 1 < KECCAK_GKR_LAYERS { first[l + 1].f } else { f_in }
         })
     }
 
     fn run_layers(
         words: &mut [u64],
-        nz_bit: BinExt,
         top_mu: &[BinExt; PACK],
-        top_value: BinExt,
         layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
         f_next: impl Fn(usize) -> BinExt,
     ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
         let mut mu_in = *top_mu;
-        let mut v_in = top_value;
         core::array::from_fn(|l| {
-            let inp = LayerInputs::of(&layers[l], nz_bit, &mu_in, v_in, f_next(l));
-            let mut p = Prog {
-                rows: None,
-                words: Some(&mut *words),
-                lane: [l, Self::kb_lane(l)],
-                next: [0; 2],
-                deferred: [Vec::new(), Vec::new()],
-            };
+            let inp = LayerInputs::of(&layers[l], &mu_in, f_next(l));
+            let mut p = Prog { words: &mut *words, lane: [l, Self::kb_lane(l)], next: [0; 2] };
             let out = layer_program(&mut p, &inp);
             mu_in = out.mu;
-            v_in = out.v_next;
             out
         })
     }
 }
 
 // ------------------------------------------------------------------------------------------------
-// The program: one layer's rows (emitted once for all twelve lanes) and values (filled per lane).
+// The witness of one layer. The rows are `Dsig.Sheetpan.KeccakRows.layerA` and `layerB`; this program
+// makes their products in the same order, so its `i`-th product is the value of slot `i`.
 // ------------------------------------------------------------------------------------------------
 
 const KA: usize = 0;
 const KB: usize = 1;
 const SSA_CAP: [usize; 2] = [KeccakGkrLayout::A_IN, KeccakGkrLayout::B_IN];
-const START: [usize; 2] = [0, KeccakGkrLayout::KB_LANE0];
-/// `KB` lane minus `KA` lane of the same layer.
-const KB_FROM_KA: i32 = KeccakGkrLayout::KB_LANE0 as i32;
 
-/// An affine form over the regions' slots and, when filling, its value.
-#[derive(Clone, Debug)]
-struct V {
-    lin: RowBinExtLin,
-    v: BinExt,
-}
-
-impl V {
-    fn slot(slot: usize, v: BinExt) -> Self {
-        Self { lin: RowBinExtLin::same(slot as u32), v }
-    }
-    fn at(slot: usize, delta: i32, v: BinExt) -> Self {
-        let t = if delta == 0 { RowBinExtTerm::same(slot as u32) } else { RowBinExtTerm::shifted(slot as u32, 0, delta) };
-        Self { lin: RowBinExtLin::zero().with_term(t), v }
-    }
-    fn constant(c: BinExt) -> Self {
-        Self { lin: RowBinExtLin::constant(c), v: c }
-    }
-    fn zero() -> Self {
-        Self::constant(BinExt::ZERO)
-    }
-    fn one() -> Self {
-        Self::constant(BinExt::ONE)
-    }
-    fn xor(&self, o: &Self) -> Self {
-        Self { lin: self.lin.xor_with(&o.lin), v: self.v ^ o.v }
-    }
-    fn sum<'a>(it: impl IntoIterator<Item = &'a V>) -> Self {
-        it.into_iter().fold(Self::zero(), |a, b| a.xor(b))
-    }
-    /// `x^(2^k)`.
-    fn frob(&self, k: u16) -> Self {
-        let mut lin = RowBinExtLin::constant(apply_frob(self.lin.constant, k));
-        for &t in &self.lin.terms {
-            lin.terms.push(RowBinExtTerm { frob: t.frob + k, ..t });
-        }
-        lin.canonicalize();
-        Self { lin, v: apply_frob(self.v, k) }
-    }
-    /// The same form read from the lane `delta` away.
-    fn shift(&self, delta: i32) -> Self {
-        let mut lin = RowBinExtLin::constant(self.lin.constant);
-        for &t in &self.lin.terms {
-            let lane_ref = match t.lane_ref {
-                LaneRef::Same => LaneRef::Shift(delta),
-                LaneRef::Shift(d) if d + delta == 0 => LaneRef::Same,
-                LaneRef::Shift(d) => LaneRef::Shift(d + delta),
-                other => other,
-            };
-            lin.terms.push(RowBinExtTerm { lane_ref, ..t });
-        }
-        lin.canonicalize();
-        Self { lin, v: self.v }
-    }
+fn sum<'a>(it: impl IntoIterator<Item = &'a BinExt>) -> BinExt {
+    it.into_iter().fold(BinExt::ZERO, |a, &b| a ^ b)
 }
 
 struct Prog<'w> {
-    rows: Option<(&'w mut RowBinExtRegion, &'w mut RowBinExtRegion)>,
-    words: Option<&'w mut [u64]>,
+    words: &'w mut [u64],
     lane: [usize; 2],
     next: [usize; 2],
-    deferred: [Vec<(RowBinExtLin, RowBinExtLin, RowBinExtLin)>; 2],
 }
 
 impl Prog<'_> {
-    fn region(&mut self, r: usize) -> Option<&mut RowBinExtRegion> {
-        self.rows.as_mut().map(|(a, b)| if r == KA { &mut **a } else { &mut **b })
-    }
-
     fn write(&mut self, r: usize, slot: usize, v: BinExt) {
-        let lane = self.lane[r];
-        if let Some(w) = self.words.as_deref_mut() {
-            RowBinExtRegion::write_slot(w, KeccakGkrLayout::SLOT_VARS, lane, slot, v);
-        }
+        RowBinExtRegion::write_slot(self.words, KeccakGkrLayout::SLOT_VARS, self.lane[r], slot, v);
     }
 
-    fn input(&mut self, r: usize, slot: usize, v: BinExt) -> V {
+    fn input(&mut self, r: usize, slot: usize, v: BinExt) -> BinExt {
         self.write(r, slot, v);
-        V::slot(slot, v)
+        v
     }
 
-    /// SSA row `x * y = slot(i)`, `i` the row's index.
-    fn mul(&mut self, r: usize, x: &V, y: &V) -> V {
+    /// The next product row of region `r`: `x * y` into the slot of the row's number.
+    fn mul(&mut self, r: usize, x: BinExt, y: BinExt) -> BinExt {
         let s = self.next[r];
         assert!(s < SSA_CAP[r], "Keccak GKR region {r}: SSA slot overflow at {s}");
         self.next[r] += 1;
-        if let Some(reg) = self.region(r) {
-            assert_eq!(reg.rows.len(), s);
-            reg.push_mul(START[r], KECCAK_GKR_LAYERS, x.lin.clone(), y.lin.clone(), RowBinExtLin::same(s as u32));
-        }
-        let v = x.v * y.v;
+        let v = x * y;
         self.write(r, s, v);
-        V::slot(s, v)
+        v
     }
 
-    /// SSA copy of an affine form (keeps later forms short).
-    fn mat(&mut self, r: usize, x: &V) -> V {
-        self.mul(r, x, &V::one())
-    }
-
-    /// `x` into the fixed output `slot` (a row after the SSA rows).
-    fn put(&mut self, r: usize, slot: usize, x: &V) -> V {
-        self.deferred[r].push((x.lin.clone(), RowBinExtLin::constant(BinExt::ONE), RowBinExtLin::same(slot as u32)));
-        self.write(r, slot, x.v);
-        V::slot(slot, x.v)
-    }
-
-    /// `nz * d == 0` (a row after the SSA rows).
-    fn check(&mut self, r: usize, nz: &V, d: &V) {
-        self.deferred[r].push((nz.lin.clone(), d.lin.clone(), RowBinExtLin::zero()));
-    }
-
-    fn finish(mut self) {
-        let deferred = core::mem::take(&mut self.deferred);
-        for (r, rows) in deferred.into_iter().enumerate() {
-            if let Some(reg) = self.region(r) {
-                for (a, b, c) in rows {
-                    reg.push_mul(START[r], KECCAK_GKR_LAYERS, a, b, c);
-                }
-            }
-        }
+    /// `KeccakRows.copy`: a form copied into the next product slot.
+    fn copy(&mut self, r: usize, x: BinExt) -> BinExt {
+        self.mul(r, x, BinExt::ONE)
     }
 }
 
-/// Inputs of one run of [`layer_program`] (zeros when only emitting rows).
+/// Inputs of one run of [`layer_program`].
 struct LayerInputs {
-    nz: BinExt,
     s: BinExt,
     inv64: BinExt,
     inv160: BinExt,
@@ -372,37 +267,16 @@ struct LayerInputs {
     beta: BinExt,
     end_next: BinExt,
     mu_in: [BinExt; PACK],
-    v_in: BinExt,
     f_next: BinExt,
 }
 
 impl LayerInputs {
-    fn zero() -> Self {
-        Self {
-            nz: BinExt::ZERO,
-            s: BinExt::ZERO,
-            inv64: BinExt::ZERO,
-            inv160: BinExt::ZERO,
-            product: [BinExt::ZERO; PRODUCT_BITS],
-            values: [BinExt::ZERO; 3],
-            rc_next: 0,
-            rho_x: [BinExt::ZERO; 11],
-            next_rho_x: [BinExt::ZERO; 11],
-            beta: BinExt::ZERO,
-            end_next: BinExt::ZERO,
-            mu_in: [BinExt::ZERO; PACK],
-            v_in: BinExt::ZERO,
-            f_next: BinExt::ZERO,
-        }
-    }
-
-    fn of(w: &KeccakLayerWitness, nz: BinExt, mu_in: &[BinExt; PACK], v_in: BinExt, f_next: BinExt) -> Self {
+    fn of(w: &KeccakLayerWitness, mu_in: &[BinExt; PACK], f_next: BinExt) -> Self {
         let mut product = [BinExt::ZERO; PRODUCT_BITS];
         for (d, &c) in product.iter_mut().zip(&w.product) {
             *d = c;
         }
         Self {
-            nz,
             s: w.s,
             inv64: (w.s ^ w.s.frobenius(1)).inverse(),
             inv160: (w.s ^ apply_frob(w.s, 160)).inverse(),
@@ -414,7 +288,6 @@ impl LayerInputs {
             beta: w.beta,
             end_next: w.end_next,
             mu_in: *mu_in,
-            v_in,
             f_next,
         }
     }
@@ -422,174 +295,152 @@ impl LayerInputs {
 
 type L = KeccakGkrLayout;
 
-/// One layer: rows for both regions, values when filling.
+/// One layer's values in its `KA` and `KB` lanes.
 fn layer_program(p: &mut Prog<'_>, inp: &LayerInputs) -> KeccakLayerOutput {
-    let nz = V { lin: RowBinExtLin::zero().with_term(RowBinExtTerm::fixed(L::A_NZ as u32, 0, L::NZ_LANE as u32)), v: inp.nz };
-
-    // ---- KB: `s`, its powers, the RMFE weights, the product polynomial at `s`, `F` ----
+    // KB (`KeccakRows.layerB`): `s`, its powers, the RMFE weights, the product polynomial at `s`, `F`.
     let s = p.input(KB, L::B_S, inp.s);
     let inv64 = p.input(KB, L::B_INV64, inp.inv64);
     let inv160 = p.input(KB, L::B_INV160, inp.inv160);
-    let u: Vec<V> = (0..PRODUCT_BITS).map(|c| p.input(KB, L::B_U + c, inp.product[c])).collect();
-    let t: [V; 3] = core::array::from_fn(|i| p.input(KB, L::B_T + i, inp.values[i]));
-    let rc: [V; 7] = core::array::from_fn(|k| {
+    let u: Vec<BinExt> = (0..PRODUCT_BITS).map(|c| p.input(KB, L::B_U + c, inp.product[c])).collect();
+    let t: [BinExt; 3] = core::array::from_fn(|i| p.input(KB, L::B_T + i, inp.values[i]));
+    let rc: [BinExt; 7] = core::array::from_fn(|k| {
         let bit = (inp.rc_next >> KECCAK_RC_BITS[k]) & 1 == 1;
         p.input(KB, L::B_RC + k, BinExt::from_bit(bit))
     });
+    p.mul(KB, s ^ apply_frob(s, 64), inv64);
+    p.mul(KB, s ^ apply_frob(s, 160), inv160);
 
-    // `s` generates `GF(2^320)`: `s != s^(2^64)` and `s != s^(2^160)` (what `draw_generator` redraws on).
-    let g64 = p.mul(KB, &s.xor(&s.frob(64)), &inv64);
-    let g160 = p.mul(KB, &s.xor(&s.frob(160)), &inv160);
-
-    // `s^b` for `b < 24`: an odd power by one product, an even one as the square (Frobenius `1`) of
-    // its half, materialized when itself squared again (every Frobenius exponent costs the
-    // unified verifier constants, so only exponent `1` is used).
-    let mut pw: Vec<V> = vec![V::one(), s.clone()];
+    // `KeccakRows.powers`: an odd power is a product; an even one squares its half, which is copied
+    // first when it is itself a square (`b / 2` even).
+    let mut pw: Vec<BinExt> = vec![BinExt::ONE, s];
     for b in 2..EMBED_BITS {
         let next = if b % 2 == 1 {
-            p.mul(KB, &s, &pw[b - 1])
+            p.mul(KB, s, pw[b - 1])
         } else {
-            let half = &pw[b / 2];
-            let base = if half.lin.terms.iter().any(|t| t.frob != 0) { p.mat(KB, half) } else { half.clone() };
-            base.frob(1)
+            let half = pw[b / 2];
+            let base = if (b / 2) % 2 == 0 { p.copy(KB, half) } else { half };
+            apply_frob(base, 1)
         };
         pw.push(next);
     }
-    let embed_at = |mask: u32| V::sum((0..EMBED_BITS).filter(|b| mask >> b & 1 == 1).map(|b| &pw[b]));
+    let embed_at = |mask: u32| sum((0..EMBED_BITS).filter(|b| mask >> b & 1 == 1).map(|b| &pw[b]));
     let kappa = embed_at(EMBED.iter().fold(0, |a, &e| a ^ e));
-
-    // `U(s)`, Horner from the top coefficient.
-    let mut h = u[PRODUCT_BITS - 1].clone();
+    let mut h = u[PRODUCT_BITS - 1];
     for c in (0..PRODUCT_BITS - 1).rev() {
-        h = p.mul(KB, &h, &s).xor(&u[c]);
+        h = p.mul(KB, h, s) ^ u[c];
     }
-    let f_a = p.mul(KB, &kappa, &t[0]);
-    let f_b = p.mul(KB, &kappa.xor(&t[1]), &t[2]);
+    let f_a = p.mul(KB, kappa, t[0]);
+    let f_b = p.mul(KB, kappa ^ t[1], t[2]);
 
-    // ---- KA: the transposed linear map's weight `W = <K(X, beta), eq(UX)>` ----
-    let x: [V; 11] = core::array::from_fn(|i| p.input(KA, L::A_X + i, inp.rho_x[i]));
-    let ux: [V; 11] = core::array::from_fn(|i| p.input(KA, L::A_UX + i, inp.next_rho_x[i]));
+    // KA (`KeccakRows.layerA`): the transposed linear map's weight `W = <K(X, beta), eq(UX)>`.
+    let x: [BinExt; 11] = core::array::from_fn(|i| p.input(KA, L::A_X + i, inp.rho_x[i]));
+    let ux: [BinExt; 11] = core::array::from_fn(|i| p.input(KA, L::A_UX + i, inp.next_rho_x[i]));
     let beta = p.input(KA, L::A_BETA, inp.beta);
-    let end_next = p.input(KA, L::A_END_NEXT, inp.end_next);
-    let wiring = wiring_weight(p, &x, &ux, &beta);
-    let f_next = V::at(L::B_F, KB_FROM_KA + 1, inp.f_next);
-    let w_f = p.mul(KA, &wiring.w, &f_next);
-    p.check(KA, &nz, &end_next.xor(&w_f));
+    p.input(KA, L::A_END_NEXT, inp.end_next);
+    let wiring = wiring_weight(p, &x, &ux, beta);
+    p.mul(KA, wiring.w, inp.f_next);
 
-    // ---- KB: `iota` of the next layer, the next claim value, the projection check ----
-    // `sum_{z in RC} K[z]` (lane `(0, 0)`): `K[z] = e_t[z] + sum_y e_t[1, y, z] + sum_y e_t[4, y, z + 1]`,
-    // `e_t[rho_pi_src[b]] = wb[b]`, `wb[b] = wb_lane[b / 64] * ex_z[b % 64]`, `ex_z = x_lo (x) x_hi`.
+    // KB (`KeccakRows.constantWeights`): `K[z]` at the bits a round constant may have.
     let m = maps();
     let mut b_of_t = [0usize; 1600];
     for b in 0..1600 {
         b_of_t[m.rho_pi_src[b] as usize] = b;
     }
-    let ka_v = |v: &V| v.shift(-KB_FROM_KA);
-    let mut ex_cache: Vec<Option<V>> = vec![None; 64];
-    let mut prod_cache: std::collections::BTreeMap<(usize, usize), V> = std::collections::BTreeMap::new();
-    let mut y_k: Vec<V> = Vec::with_capacity(7);
+    let mut ex_cache: Vec<Option<BinExt>> = vec![None; 64];
+    let mut prod_cache: std::collections::BTreeMap<(usize, usize), BinExt> = std::collections::BTreeMap::new();
+    let mut y_k: Vec<BinExt> = Vec::with_capacity(7);
     for &z in &KECCAK_RC_BITS {
         let mut ts = vec![z];
         for y in 0..5 {
             ts.push(64 * (1 + 5 * y) + z);
             ts.push(64 * (4 + 5 * y) + (z + 1) % 64);
         }
-        let mut terms = Vec::with_capacity(ts.len());
+        let mut k = BinExt::ZERO;
         for t_pos in ts {
             let b = b_of_t[t_pos];
             let (lane, zz) = (b / 64, b % 64);
             if !prod_cache.contains_key(&(lane, zz)) {
-                if ex_cache[zz].is_none() {
-                    let e = p.mul(KB, &ka_v(&wiring.x_lo[zz & 7]), &ka_v(&wiring.x_hi[zz >> 3]));
-                    ex_cache[zz] = Some(e);
-                }
-                let e = ex_cache[zz].clone().expect("cached");
-                let prod = p.mul(KB, &ka_v(&wiring.wb_lane[lane]), &e);
+                let e = match ex_cache[zz] {
+                    Some(e) => e,
+                    None => {
+                        let e = p.mul(KB, wiring.x_lo[zz & 7], wiring.x_hi[zz >> 3]);
+                        ex_cache[zz] = Some(e);
+                        e
+                    }
+                };
+                let prod = p.mul(KB, wiring.wb_lane[lane], e);
                 prod_cache.insert((lane, zz), prod);
             }
-            terms.push(prod_cache[&(lane, zz)].clone());
+            k ^= prod_cache[&(lane, zz)];
         }
-        y_k.push(V::sum(&terms));
+        y_k.push(k);
     }
-    let r_terms: Vec<V> = (0..7).map(|k| p.mul(KB, &rc[k], &y_k[k])).collect();
-    let rc_sum = V::sum(&r_terms);
-    let beta_b = ka_v(&beta);
-    let v1 = p.mul(KB, &beta_b, &t[1]);
-    let v2 = p.mul(KB, &beta_b.frob(1), &t[2]);
-    let v3 = p.mul(KB, &kappa, &rc_sum);
-
-    // Projection of the product polynomial against the incoming claim:
-    // `sum_c pi_c U_c = sum_i mu_i sum_{c in PROJECT[i]} U_c`.
-    let q: Vec<V> = (0..PACK)
-        .map(|i| {
-            let mu_i = V::at(L::B_MU + i, -1, inp.mu_in[i]);
-            let ui = V::sum((0..PRODUCT_BITS).filter(|c| PROJECT[i] >> c & 1 == 1).map(|c| &u[c]));
-            p.mul(KB, &mu_i, &ui)
-        })
-        .collect();
-
-    // Fixed output slots (rows after the SSA rows).
-    let mu: [V; PACK] = core::array::from_fn(|i| p.put(KB, L::B_MU + i, &embed_at(EMBED[i])));
-    let v_next = p.put(KB, L::B_V, &V::sum([&t[0], &v1, &v2, &v3]));
-    let f = p.put(KB, L::B_F, &f_a.xor(&f_b));
-    let u_at_s = p.put(KB, L::B_UEVAL, &h);
-    p.check(KB, &nz, &g64.xor(&V::one()));
-    p.check(KB, &nz, &g160.xor(&V::one()));
-    let v_in = V::at(L::B_V, -1, inp.v_in);
-    p.check(KB, &nz, &V::sum(&q).xor(&v_in));
-
-    KeccakLayerOutput {
-        mu: core::array::from_fn(|i| mu[i].v),
-        v_next: v_next.v,
-        f: f.v,
-        u_at_s: u_at_s.v,
-        w_next: wiring.w.v,
+    let r_terms: Vec<BinExt> = (0..7).map(|k| p.mul(KB, rc[k], y_k[k])).collect();
+    let v1 = p.mul(KB, beta, t[1]);
+    let v2 = p.mul(KB, apply_frob(beta, 1), t[2]);
+    let v3 = p.mul(KB, kappa, sum(&r_terms));
+    for i in 0..PACK {
+        let ui = sum((0..PRODUCT_BITS).filter(|c| PROJECT[i] >> c & 1 == 1).map(|c| &u[c]));
+        p.mul(KB, inp.mu_in[i], ui);
     }
+
+    // The fixed outputs.
+    let mu: [BinExt; PACK] = core::array::from_fn(|i| embed_at(EMBED[i]));
+    for (i, &m) in mu.iter().enumerate() {
+        p.write(KB, L::B_MU + i, m);
+    }
+    let v_next = t[0] ^ v1 ^ v2 ^ v3;
+    let f = f_a ^ f_b;
+    p.write(KB, L::B_V, v_next);
+    p.write(KB, L::B_F, f);
+    p.write(KB, L::B_UEVAL, h);
+
+    KeccakLayerOutput { mu, v_next, f, u_at_s: h, w_next: wiring.w }
 }
 
 struct Wiring {
     /// `W = sum_u K[u] eq(UX, u)`.
-    w: V,
+    w: BinExt,
     /// `eq(X[0..3])`, `eq(X[3..6])`.
-    x_lo: [V; 8],
-    x_hi: [V; 8],
+    x_lo: [BinExt; 8],
+    x_hi: [BinExt; 8],
     /// `eq(X)` on lane `b` plus `beta` and `beta^2` times it on the `chi` input shifts.
-    wb_lane: [V; 25],
+    wb_lane: [BinExt; 25],
 }
 
-/// `eq_table` of three variables.
-fn eq3(p: &mut Prog<'_>, v: [&V; 3]) -> [V; 8] {
+/// `KeccakRows.eq3`: the equality table of three variables.
+fn eq3(p: &mut Prog<'_>, v: [BinExt; 3]) -> [BinExt; 8] {
     let m01 = p.mul(KA, v[0], v[1]);
-    let e2 = [V::one().xor(v[0]).xor(v[1]).xor(&m01), v[0].xor(&m01), v[1].xor(&m01), m01];
-    let hi: [V; 4] = core::array::from_fn(|i| p.mul(KA, &e2[i], v[2]));
-    core::array::from_fn(|i| if i < 4 { e2[i].xor(&hi[i]) } else { hi[i - 4].clone() })
+    let e2 = [BinExt::ONE ^ v[0] ^ v[1] ^ m01, v[0] ^ m01, v[1] ^ m01, m01];
+    let hi: [BinExt; 4] = core::array::from_fn(|i| p.mul(KA, e2[i], v[2]));
+    core::array::from_fn(|i| if i < 4 { e2[i] ^ hi[i] } else { hi[i - 4] })
 }
 
-/// `eq_table` of five variables at the `25` lane indices.
-fn eq25(p: &mut Prog<'_>, v: [&V; 5]) -> [V; 25] {
+/// `KeccakRows.eq25`: the equality table of five variables at the `25` lanes.
+fn eq25(p: &mut Prog<'_>, v: [BinExt; 5]) -> [BinExt; 25] {
     let lo8 = eq3(p, [v[0], v[1], v[2]]);
     let m34 = p.mul(KA, v[3], v[4]);
-    let top = [V::one().xor(v[3]).xor(v[4]).xor(&m34), v[3].xor(&m34), v[4].xor(&m34), m34];
-    core::array::from_fn(|i| p.mul(KA, &lo8[i % 8], &top[i / 8]))
+    let top = [BinExt::ONE ^ v[3] ^ v[4] ^ m34, v[3] ^ m34, v[4] ^ m34, m34];
+    core::array::from_fn(|i| p.mul(KA, lo8[i % 8], top[i / 8]))
 }
 
-/// Product of polynomials with coefficients `a`, `b` (`2n - 1` coefficients).
-fn karatsuba(p: &mut Prog<'_>, a: &[V], b: &[V]) -> Vec<V> {
+/// `KeccakRows.karatsuba`: the product of two polynomials of `n` coefficients.
+fn karatsuba(p: &mut Prog<'_>, a: &[BinExt], b: &[BinExt]) -> Vec<BinExt> {
     let n = a.len();
     if n == 1 {
-        return vec![p.mul(KA, &a[0], &b[0])];
+        return vec![p.mul(KA, a[0], b[0])];
     }
     let h = n / 2;
-    let a_sum: Vec<V> = (0..h).map(|i| a[i].xor(&a[h + i])).collect();
-    let b_sum: Vec<V> = (0..h).map(|i| b[i].xor(&b[h + i])).collect();
+    let a_sum: Vec<BinExt> = (0..h).map(|i| a[i] ^ a[h + i]).collect();
+    let b_sum: Vec<BinExt> = (0..h).map(|i| b[i] ^ b[h + i]).collect();
     let z0 = karatsuba(p, &a[..h], &b[..h]);
     let z2 = karatsuba(p, &a[h..], &b[h..]);
     let z1 = karatsuba(p, &a_sum, &b_sum);
-    let mut out = vec![V::zero(); 2 * n - 1];
+    let mut out = vec![BinExt::ZERO; 2 * n - 1];
     for i in 0..(2 * h - 1) {
-        out[i] = out[i].xor(&z0[i]);
-        out[i + h] = out[i + h].xor(&z1[i].xor(&z0[i]).xor(&z2[i]));
-        out[i + 2 * h] = out[i + 2 * h].xor(&z2[i]);
+        out[i] ^= z0[i];
+        out[i + h] ^= z1[i] ^ z0[i] ^ z2[i];
+        out[i + 2 * h] ^= z2[i];
     }
     out
 }
@@ -604,60 +455,49 @@ fn keccak_used_rotations() -> Vec<usize> {
     (0..64).filter(|&r| used[r]).collect()
 }
 
-/// `W = sum_u K[u] eq(UX, u)` with `K = L^T (eq(X) + beta eq(X)∘prev1 + beta^2 eq(X)∘prev2)`:
-/// `eq(X, (lane, z)) = e_lane[lane] x_lo[z & 7] x_hi[z >> 3]`; the `rho` rotations make the `z`
-/// sums correlations of `x_lo (x) x_hi` with `u_lo (x) u_hi`, by two `8 x 8` Karatsuba products.
-fn wiring_weight(p: &mut Prog<'_>, x: &[V; 11], ux: &[V; 11], beta: &V) -> Wiring {
-    let x_lo = eq3(p, [&x[0], &x[1], &x[2]]);
-    let x_hi = eq3(p, [&x[3], &x[4], &x[5]]);
-    let u_lo = eq3(p, [&ux[0], &ux[1], &ux[2]]);
-    let u_hi = eq3(p, [&ux[3], &ux[4], &ux[5]]);
-
-    let u_lo_rev: Vec<V> = (0..8).map(|i| u_lo[7 - i].clone()).collect();
-    let u_hi_rev: Vec<V> = (0..8).map(|i| u_hi[7 - i].clone()).collect();
+/// `KeccakRows.wiring`: `W = sum_u K[u] eq(UX, u)` with `K = L^T (eq(X) + beta eq(X)∘prev1 + beta^2
+/// eq(X)∘prev2)`, the rotations of `rho` as correlations of `x_lo (x) x_hi` with `u_lo (x) u_hi`.
+fn wiring_weight(p: &mut Prog<'_>, x: &[BinExt; 11], ux: &[BinExt; 11], beta: BinExt) -> Wiring {
+    let x_lo = eq3(p, [x[0], x[1], x[2]]);
+    let x_hi = eq3(p, [x[3], x[4], x[5]]);
+    let u_lo = eq3(p, [ux[0], ux[1], ux[2]]);
+    let u_hi = eq3(p, [ux[3], ux[4], ux[5]]);
+    let u_lo_rev: Vec<BinExt> = (0..8).map(|i| u_lo[7 - i]).collect();
+    let u_hi_rev: Vec<BinExt> = (0..8).map(|i| u_hi[7 - i]).collect();
     let c_lo_raw = karatsuba(p, &x_lo, &u_lo_rev);
     let c_hi_raw = karatsuba(p, &x_hi, &u_hi_rev);
-    let c_lo: Vec<V> = c_lo_raw.iter().map(|c| p.mat(KA, c)).collect();
-    let c_hi: Vec<V> = c_hi_raw.iter().map(|c| p.mat(KA, c)).collect();
-    let hi_rot: [V; 8] = core::array::from_fn(|r| if r == 0 { c_hi[7].clone() } else { c_hi[7 + r].xor(&c_hi[r - 1]) });
+    let c_lo: Vec<BinExt> = c_lo_raw.iter().map(|&c| p.copy(KA, c)).collect();
+    let c_hi: Vec<BinExt> = c_hi_raw.iter().map(|&c| p.copy(KA, c)).collect();
+    let hi_rot: [BinExt; 8] = core::array::from_fn(|r| if r == 0 { c_hi[7] } else { c_hi[7 + r] ^ c_hi[r - 1] });
 
-    let e_lane_x = eq25(p, [&x[6], &x[7], &x[8], &x[9], &x[10]]);
-    let e_lane_u = eq25(p, [&ux[6], &ux[7], &ux[8], &ux[9], &ux[10]]);
-    let c_u: [V; 5] = core::array::from_fn(|c| {
-        let s = V::sum([&e_lane_u[c], &e_lane_u[c + 5], &e_lane_u[c + 10], &e_lane_u[c + 15], &e_lane_u[c + 20]]);
-        p.mat(KA, &s)
+    let e_lane_x = eq25(p, [x[6], x[7], x[8], x[9], x[10]]);
+    let e_lane_u = eq25(p, [ux[6], ux[7], ux[8], ux[9], ux[10]]);
+    let c_u: [BinExt; 5] = core::array::from_fn(|c| {
+        let s = e_lane_u[c] ^ e_lane_u[c + 5] ^ e_lane_u[c + 10] ^ e_lane_u[c + 15] ^ e_lane_u[c + 20];
+        p.copy(KA, s)
     });
-
-    let mut z_shift: Vec<Option<V>> = vec![None; 64];
+    let mut z_shift = [BinExt::ZERO; 64];
     for r in keccak_used_rotations() {
         let (r_lo, r_hi) = (r & 7, r >> 3);
-        let p0 = p.mul(KA, &c_lo[7 + r_lo], &hi_rot[r_hi]);
-        z_shift[r] = Some(if r_lo == 0 {
-            p0
-        } else {
-            let p1 = p.mul(KA, &c_lo[r_lo - 1], &hi_rot[(r_hi + 1) & 7]);
-            p0.xor(&p1)
-        });
+        let p0 = p.mul(KA, c_lo[7 + r_lo], hi_rot[r_hi]);
+        z_shift[r] = if r_lo == 0 { p0 } else { p0 ^ p.mul(KA, c_lo[r_lo - 1], hi_rot[(r_hi + 1) & 7]) };
     }
-    let zs = |r: usize| z_shift[r].clone().expect("a used rotation");
-    let t_vec: Vec<V> = (0..25usize)
+    let t_vec: Vec<BinExt> = (0..25usize)
         .map(|src| {
             let col = src % 5;
             let rot = RHO[src] as usize;
-            let p0 = p.mul(KA, &e_lane_u[src].xor(&c_u[(col + 4) % 5]), &zs(rot));
-            let p1 = p.mul(KA, &c_u[(col + 1) % 5], &zs((rot + 1) & 63));
-            p0.xor(&p1)
+            let p0 = p.mul(KA, e_lane_u[src] ^ c_u[(col + 4) % 5], z_shift[rot]);
+            p0 ^ p.mul(KA, c_u[(col + 1) % 5], z_shift[(rot + 1) & 63])
         })
         .collect();
-    let beta2 = beta.frob(1);
-    let eg1: Vec<V> = (0..25).map(|i| p.mul(KA, beta, &e_lane_x[i])).collect();
-    let eg2: Vec<V> = (0..25).map(|i| p.mul(KA, &beta2, &e_lane_x[i])).collect();
-    let wb_lane: [V; 25] = core::array::from_fn(|b| {
+    let eg1: Vec<BinExt> = (0..25).map(|i| p.mul(KA, beta, e_lane_x[i])).collect();
+    let eg2: Vec<BinExt> = (0..25).map(|i| p.mul(KA, apply_frob(beta, 1), e_lane_x[i])).collect();
+    let wb_lane: [BinExt; 25] = core::array::from_fn(|b| {
         let (col, row) = (b % 5, b / 5);
-        e_lane_x[b].xor(&eg1[(col + 4) % 5 + 5 * row]).xor(&eg2[(col + 3) % 5 + 5 * row])
+        e_lane_x[b] ^ eg1[(col + 4) % 5 + 5 * row] ^ eg2[(col + 3) % 5 + 5 * row]
     });
-    let prods: Vec<V> = (0..25).map(|b| p.mul(KA, &wb_lane[b], &t_vec[PI_SRC[b]])).collect();
-    Wiring { w: V::sum(&prods), x_lo, x_hi, wb_lane }
+    let prods: Vec<BinExt> = (0..25).map(|b| p.mul(KA, wb_lane[b], t_vec[PI_SRC[b]])).collect();
+    Wiring { w: sum(&prods), x_lo, x_hi, wb_lane }
 }
 
 #[cfg(test)]

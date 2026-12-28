@@ -1,0 +1,679 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Sheetpan.KeccakRows
+import Dsig.Sheetpan.TraceRows
+import Dsig.Tactics.StdAxioms
+
+/-! # What the rows of `KeccakRows` compute
+
+A program of `KeccakRows` returns forms and leaves rows. `Spec m P` says: on a table on which every row that `m` left holds, the
+returned value satisfies `P`. It composes along `do` (`Spec.bind`), so each gadget has one statement about the values of its forms
+(`E`), and the rows never appear again after `mul_spec`, `put_spec` and `check_spec`. -/
+namespace Dsig.Sheetpan.KeccakRowsSound
+
+open Lean.Grind
+open Gen KeccakRows
+set_option autoImplicit false
+
+variable {F : Type} [CommRing F]
+
+/-- A reading in which adding constants limb by limb is addition and the constant one is one. -/
+structure Reads (d : Decode F) : Prop extends d.Lawful where
+  xor : ∀ a b : Limbs, (Limbs.xor a b).eval d = a.eval d + b.eval d
+  one : one.eval d = 1
+
+variable {d : Decode F} (hd : Reads d) {w : Seg}
+
+/-- The value of a form at lane `l`. -/
+def E (d : Decode F) (w : Seg) (l : Nat) (a : Lin) : F := a.eval d 9 w l
+
+def terms (d : Decode F) (w : Seg) (l : Nat) (ts : List Term) : F := ts.foldr (fun t acc => t.eval d 9 w l + acc) 0
+
+omit hd in
+theorem E_eq (l : Nat) (a : Lin) : E d w l a = terms d w l a.terms + a.const.eval d := by
+  unfold E Lin.eval terms
+  induction a.terms with
+  | nil => simp only [List.foldr_nil]; grind
+  | cons t ts ih => simp only [List.foldr_cons, ih]; grind
+
+omit hd in
+theorem terms_append (l : Nat) (a b : List Term) : terms d w l (a ++ b) = terms d w l a + terms d w l b := by
+  induction a with
+  | nil => simp only [List.nil_append, terms, List.foldr_nil]; grind
+  | cons t ts ih =>
+    have : terms d w l (t :: ts ++ b) = t.eval d 9 w l + terms d w l (ts ++ b) := rfl
+    have h2 : terms d w l (t :: ts) = t.eval d 9 w l + terms d w l ts := rfl
+    rw [this, h2, ih]; grind
+
+include hd
+
+theorem E_canon (l : Nat) (a : Lin) : E d w l a.canon = E d w l a := Lin.eval_canon d hd.toLawful 9 w l a
+
+theorem E_zero (l : Nat) : E d w l zero = 0 := by
+  rw [E_eq]; have : Limbs.eval d {} = 0 := hd.zero
+  simp only [zero, terms, List.foldr_nil, this]; grind
+
+theorem E_unit (l : Nat) : E d w l unit = 1 := by
+  rw [E_eq]; simp only [unit, terms, List.foldr_nil, hd.one]; grind
+
+theorem E_add (l : Nat) (a b : Lin) : E d w l (a + b) = E d w l a + E d w l b := by
+  change E d w l (add a b) = _
+  unfold add
+  rw [E_canon hd, E_eq, E_eq, E_eq, terms_append, hd.xor]
+  grind
+
+theorem E_sum (l : Nat) (as : List Lin) : E d w l (sum as) = (as.map (E d w l)).foldl (· + ·) 0 := by
+  have : ∀ (as : List Lin) (z : Lin), E d w l (as.foldl add z) = (as.map (E d w l)).foldl (· + ·) (E d w l z) := by
+    intro as
+    induction as with
+    | nil => intro z; rfl
+    | cons a as ih => intro z; rw [List.foldl_cons, ih, List.map_cons, List.foldl_cons]; congr 1; exact E_add hd l z a
+  rw [sum, this, E_zero hd]
+
+theorem sq_add (x y : F) : (x + y) * (x + y) = x * x + y * y := by have := hd.char2 (x * y); grind
+
+theorem pow2_add (k : Nat) (x y : F) : (x + y) ^ 2 ^ k = x ^ 2 ^ k + y ^ 2 ^ k := by
+  induction k generalizing x y with
+  | zero => simp only [Nat.pow_zero]; grind
+  | succ k ih => rw [TraceRows.pow_two_pow_succ, TraceRows.pow_two_pow_succ, TraceRows.pow_two_pow_succ, ih, sq_add hd]
+
+theorem pow2_pow2 (j k : Nat) (x : F) : x ^ 2 ^ (j + k) = (x ^ 2 ^ j) ^ 2 ^ k := by
+  induction k with
+  | zero => simp only [Nat.add_zero, Nat.pow_zero]; grind
+  | succ k ih => rw [← Nat.add_assoc, TraceRows.pow_two_pow_succ, TraceRows.pow_two_pow_succ, ih]
+
+theorem zero_pow2 (k : Nat) : (0 : F) ^ 2 ^ k = 0 := by
+  induction k with
+  | zero => simp only [Nat.pow_zero]; grind
+  | succ k ih => rw [TraceRows.pow_two_pow_succ, ih]; grind
+
+/-- Squaring a form that has no constant. -/
+theorem E_frob (l k : Nat) (a : Lin) (hc : a.const = {}) : E d w l (frob k a) = E d w l a ^ 2 ^ k := by
+  unfold frob
+  rw [E_canon hd, E_eq, E_eq, hc]
+  have h0 : Limbs.eval d {} = 0 := hd.zero
+  have ht : ∀ ts : List Term, terms d w l (ts.map fun t => { t with frob := t.frob + k }) = terms d w l ts ^ 2 ^ k := by
+    intro ts
+    induction ts with
+    | nil => exact (zero_pow2 hd k).symm
+    | cons t ts ih =>
+      change Term.eval d 9 w l { t with frob := t.frob + k } + terms d w l _ = (t.eval d 9 w l + terms d w l ts) ^ 2 ^ k
+      rw [ih, pow2_add hd]
+      congr 1
+      simp only [Term.eval, hd.frob]
+      exact pow2_pow2 hd _ _ _
+  rw [ht, h0, pow2_add hd, zero_pow2 hd]
+
+omit hd in
+/-- All the terms of a form are on the row's own lane. -/
+def Own (a : Lin) : Prop := ∀ t ∈ a.terms, t.lane = .same
+
+omit hd in
+theorem mem_cancel : ∀ (ts : List Term) (t : Term), t ∈ cancelPairs ts → t ∈ ts
+  | [], _, h => h
+  | [_], _, h => h
+  | a :: b :: rest, t, h => by
+    unfold cancelPairs at h
+    split at h
+    · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (mem_cancel rest t h))
+    · rcases List.mem_cons.1 h with rfl | h
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (mem_cancel (b :: rest) t h)
+
+omit hd in
+theorem Own.canon {a : Lin} (h : Own a) : Own a.canon := fun t ht =>
+  h t (List.mem_mergeSort.1 (mem_cancel _ t ht))
+
+omit hd in
+theorem Own.add {a b : Lin} (ha : Own a) (hb : Own b) : Own (a + b) :=
+  Own.canon fun t ht => (List.mem_append.1 ht).elim (ha t) (hb t)
+
+omit hd in
+theorem own_slot (s : Nat) : Own (slot s) := fun t ht => by rw [List.mem_singleton.1 ht]
+omit hd in
+theorem own_unit : Own unit := by intro t ht; cases ht
+omit hd in
+theorem own_zero : Own zero := by intro t ht; cases ht
+
+omit hd in
+theorem term_shift (l m : Nat) (δ : Int) (h : ((l : Int) + δ).toNat = m) (t : Term) (ht : t.lane = .same) :
+    Term.eval d 9 w l { t with lane := shiftLane δ t.lane } = Term.eval d 9 w m t := by
+  obtain ⟨s, f, ln, g⟩ := t
+  cases ht
+  simp only [Term.eval, shiftLane, LaneRef.resolve, h]
+
+/-- A term read from the lane `δ` away. -/
+def moveTerm (δ : Int) (t : Term) : Term := { t with lane := shiftLane δ t.lane }
+
+omit hd in
+theorem terms_shift (l m : Nat) (δ : Int) (h : ((l : Int) + δ).toNat = m) (ts : List Term) (ht : ∀ t ∈ ts, t.lane = .same) :
+    terms d w l (ts.map (moveTerm δ)) = terms d w m ts := by
+  unfold terms
+  rw [List.foldr_map]
+  have step : ∀ us : List Term, (∀ t ∈ us, t ∈ ts) → us.foldr (fun t acc => Term.eval d 9 w l (moveTerm δ t) + acc) 0 =
+      us.foldr (fun t acc => Term.eval d 9 w m t + acc) (0 : F) := by
+    intro us hu
+    induction us with
+    | nil => simp only [List.foldr_nil]
+    | cons t us ih =>
+      simp only [List.foldr_cons]
+      rw [ih fun q hq => hu q (List.mem_cons_of_mem _ hq)]
+      exact congrArg (· + _) (term_shift l m δ h t (ht t (hu t List.mem_cons_self)))
+  exact step ts fun _ h => h
+
+/-- A form of its own lane, read from the lane `δ` away. -/
+theorem E_shift (l m : Nat) (δ : Int) (h : ((l : Int) + δ).toNat = m) (a : Lin) (ha : Own a) : E d w l (shift δ a) = E d w m a := by
+  have e : shift δ a = Lin.canon { terms := a.terms.map (moveTerm δ), const := a.const } := rfl
+  rw [e, E_canon hd, E_eq, E_eq]
+  exact congrArg (· + a.const.eval d) (terms_shift l m δ h a.terms ha)
+
+/-! ## Programs -/
+
+omit hd
+
+/-- Every row of a region's list holds. -/
+def Ok (d : Decode F) (w : Seg) (r : Rows) : Prop := (∀ q ∈ r.prods, q.Holds d 9 w) ∧ ∀ q ∈ r.ends, q.Holds d 9 w
+
+/-- On a table on which all rows hold that `m` leaves, the rows before `m` hold and `m` returned something with `P`. -/
+def Spec {α : Type} (d : Decode F) (w : Seg) (lane : Nat) (m : B α) (P : α → Prop) : Prop :=
+  ∀ r : Rows, r.first = lane → (m r).2.first = lane ∧ (Ok d w (m r).2 → Ok d w r ∧ P (m r).1)
+
+variable {lane : Nat}
+
+theorem Spec.pure {α : Type} {P : α → Prop} {a : α} (h : P a) : Spec d w lane (pure a : B α) P :=
+  fun _ hr => ⟨hr, fun ho => ⟨ho, h⟩⟩
+
+/-- The meaning of the first program is a hypothesis of the second's. -/
+theorem Spec.bind {α β : Type} {m : B α} {f : α → B β} {P : α → Prop} {Q : β → Prop} (hm : Spec d w lane m P)
+    (hf : ∀ a, Spec d w lane (f a) fun b => P a → Q b) : Spec d w lane (m >>= f) Q := by
+  intro r hr
+  have h1 := hm r hr
+  have h2 := hf (m r).1 (m r).2 h1.1
+  exact ⟨h2.1, fun ho => ⟨(h1.2 (h2.2 ho).1).1, (h2.2 ho).2 (h1.2 (h2.2 ho).1).2⟩⟩
+
+theorem Spec.weaken {α : Type} {m : B α} {P Q : α → Prop} (h : Spec d w lane m P) (hq : ∀ a, P a → Q a) : Spec d w lane m Q :=
+  fun r hr => ⟨(h r hr).1, fun ho => ⟨((h r hr).2 ho).1, hq _ ((h r hr).2 ho).2⟩⟩
+
+theorem Spec.map {α β : Type} {m : B α} {f : α → β} {P : β → Prop} (h : Spec d w lane m fun a => P (f a)) :
+    Spec d w lane (f <$> m) P := fun r hr => h r hr
+
+/-- Two lists related element by element. -/
+inductive Each {α β : Type} (P : α → β → Prop) : List α → List β → Prop
+  | nil : Each P [] []
+  | cons {a : α} {b : β} {as : List α} {bs : List β} : P a b → Each P as bs → Each P (a :: as) (b :: bs)
+
+/-- A program for each element of a list. -/
+theorem Spec.mapM {α β : Type} {g : α → B β} {P : α → β → Prop} (h : ∀ a, Spec d w lane (g a) (P a)) :
+    ∀ l : List α, Spec d w lane (l.mapM g) fun vs => Each P l vs
+  | [] => by rw [List.mapM_nil]; exact .pure .nil
+  | a :: l => by
+    rw [List.mapM_cons]
+    refine .bind (h a) fun v => .bind (Spec.mapM h l) fun vs => .pure fun h2 h1 => .cons h1 h2
+
+theorem each_getD {α β : Type} {P : α → β → Prop} {xs : List α} {ys : List β} (h : Each P xs ys) (x : α) (y : β) :
+    xs.length = ys.length ∧ ∀ i, i < xs.length → P (xs.getD i x) (ys.getD i y) := by
+  induction h with
+  | nil => exact ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | cons h _ ih =>
+    refine ⟨congrArg (· + 1) ih.1, fun i hi => ?_⟩
+    cases i with
+    | zero => exact h
+    | succ i => exact ih.2 i (Nat.lt_of_succ_lt_succ hi)
+
+/-- The values of a table of forms. -/
+theorem tabM_spec {n : Nat} {g : Nat → B Lin} {P : Nat → Lin → Prop} (h : ∀ i, Spec d w lane (g i) (P i)) :
+    Spec d w lane (tabM n g) fun vs => vs.length = n ∧ ∀ i, i < n → P i (at' vs i) :=
+  (Spec.mapM h _).weaken fun vs h => by
+    have := each_getD h 0 zero
+    simp only [List.length_range] at this
+    refine ⟨this.1.symm, fun i hi => ?_⟩
+    have e := this.2 i hi
+    rwa [show (List.range n).getD i 0 = i by simp [List.getD_eq_getElem?_getD, hi]] at e
+
+/-- The lanes of a region. -/
+def On (lane l : Nat) : Prop := lane ≤ l ∧ l < lane + 12
+
+/-- `v` is on its own lane and has the value `x l` at every lane `l` of the region. -/
+def Val (d : Decode F) (w : Seg) (lane : Nat) (v : Lin) (x : Nat → F) : Prop := Own v ∧ v.const = {} ∧ ∀ l, On lane l → E d w l v = x l
+
+include hd
+
+/-- **A product row.** -/
+theorem mul_spec (x y : Lin) : Spec d w lane (mul x y) fun v => Val d w lane v fun l => E d w l x * E d w l y := by
+  intro r hr
+  refine ⟨hr, fun ho => ⟨⟨fun q hq => ho.1 q (Array.mem_push_of_mem _ hq), ho.2⟩, own_slot _, rfl, fun l hl => ?_⟩⟩
+  have e := ho.1 _ Array.mem_push_self l (by rw [hr]; exact hl.1) (by rw [hr]; exact hl.2)
+  have := hd.char2 (E d w l (slot r.prods.size))
+  change E d w l x * E d w l y + E d w l (slot r.prods.size) = 0 at e
+  change E d w l (slot r.prods.size) = _
+  grind
+
+theorem copy_spec (x : Lin) : Spec d w lane (copy x) fun v => Val d w lane v fun l => E d w l x :=
+  (mul_spec hd x unit).weaken fun v h => ⟨h.1, h.2.1, fun l hl => (h.2.2 l hl).trans (by simp only [E_unit hd]; grind)⟩
+
+/-- A fixed output. -/
+theorem put_spec (s : Nat) (x : Lin) : Spec d w lane (put s x) fun _ => ∀ l, On lane l → E d w l (slot s) = E d w l x := by
+  intro r hr
+  refine ⟨hr, fun ho => ⟨⟨ho.1, fun q hq => ho.2 q (Array.mem_push_of_mem _ hq)⟩, fun l hl => ?_⟩⟩
+  have e := ho.2 _ Array.mem_push_self l (by rw [hr]; exact hl.1) (by rw [hr]; exact hl.2)
+  have := hd.char2 (E d w l (slot s))
+  change E d w l x * E d w l unit + E d w l (slot s) = 0 at e
+  rw [E_unit hd] at e
+  grind
+
+/-- A check, once the switch is one. -/
+theorem check_spec (hnz : cell d 9 w 0 aNz = 1) (x : Lin) : Spec d w lane (check x) fun _ => ∀ l, On lane l → E d w l x = 0 := by
+  intro r hr
+  refine ⟨hr, fun ho => ⟨⟨ho.1, fun q hq => ho.2 q (Array.mem_push_of_mem _ hq)⟩, fun l hl => ?_⟩⟩
+  have e := ho.2 _ Array.mem_push_self l (by rw [hr]; exact hl.1) (by rw [hr]; exact hl.2)
+  have hn : E d w l { terms := [{ slot := aNz, lane := .fixed 0 }] } = 1 := by
+    rw [E_eq]
+    have h0 : Limbs.eval d {} = 0 := hd.zero
+    simp only [terms, List.foldr_cons, List.foldr_nil, Term.eval, LaneRef.resolve, hd.frob, hnz, h0, Nat.pow_zero]
+    grind
+  change E d w l { terms := [{ slot := aNz, lane := .fixed 0 }] } * E d w l x + E d w l zero = 0 at e
+  rw [hn, E_zero hd] at e
+  grind
+
+/-! ## Equality tables -/
+
+/-- The equality table, low bit first. -/
+def eqT : List F → Nat → F
+  | [], _ => 1
+  | r :: rs, x => (if x % 2 = 1 then r else 1 + r) * eqT rs (x / 2)
+
+/-- The three-variable table. -/
+theorem eq3_spec (v : Nat → Lin) (hv : ∀ i, Own (v i)) :
+    Spec d w lane (eq3 v) fun t => t.length = 8 ∧ ∀ i, i < 8 → Own (at' t i) ∧
+      ∀ l, On lane l → E d w l (at' t i) = eqT [E d w l (v 0), E d w l (v 1), E d w l (v 2)] i := by
+  unfold eq3
+  refine .bind (mul_spec hd _ _) fun m => ?_
+  refine .bind (tabM_spec fun i => mul_spec hd _ _) fun h => .pure fun hh hm => ⟨by simp, fun i hi => ?_⟩
+  obtain ⟨_, hh⟩ := hh
+  have h0 := hh 0 (by decide); have h1 := hh 1 (by decide); have h2 := hh 2 (by decide); have h3 := hh 3 (by decide)
+  have o1 : Own (unit + v 0 + v 1 + m) := ((own_unit.add (hv 0)).add (hv 1)).add hm.1
+  have o2 : Own (v 0 + m) := (hv 0).add hm.1
+  have o3 : Own (v 1 + m) := (hv 1).add hm.1
+  have c := hd.char2
+  rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · refine ⟨o1.add h0.1, fun l hl => ?_⟩
+    have a := h0.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l ((unit + v 0 + v 1 + m) + at' h 0) = _
+    change _ = E d w l (unit + v 0 + v 1 + m) * _ at a
+    simp only [E_add hd, E_unit hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨o2.add h1.1, fun l hl => ?_⟩
+    have a := h1.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l ((v 0 + m) + at' h 1) = _
+    change _ = E d w l (v 0 + m) * _ at a
+    simp only [E_add hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨o3.add h2.1, fun l hl => ?_⟩
+    have a := h2.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l ((v 1 + m) + at' h 2) = _
+    change _ = E d w l (v 1 + m) * _ at a
+    simp only [E_add hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨hm.1.add h3.1, fun l hl => ?_⟩
+    have a := h3.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l (m + at' h 3) = _
+    change _ = E d w l m * _ at a
+    simp only [E_add hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨h0.1, fun l hl => ?_⟩
+    have a := h0.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l (at' h 0) = _
+    change _ = E d w l (unit + v 0 + v 1 + m) * _ at a
+    simp only [E_add hd, E_unit hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨h1.1, fun l hl => ?_⟩
+    have a := h1.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l (at' h 1) = _
+    change _ = E d w l (v 0 + m) * _ at a
+    simp only [E_add hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨h2.1, fun l hl => ?_⟩
+    have a := h2.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l (at' h 2) = _
+    change _ = E d w l (v 1 + m) * _ at a
+    simp only [E_add hd, eqT] at a ⊢
+    simp; grind
+  · refine ⟨h3.1, fun l hl => ?_⟩
+    have a := h3.2.2 l hl; have b := hm.2.2 l hl
+    change E d w l (at' h 3) = _
+    change _ = E d w l m * _ at a
+    simp only [eqT] at a ⊢
+    simp; grind
+
+omit hd in
+theorem eqT_append : ∀ (xs ys : List F) (k : Nat), eqT (xs ++ ys) k = eqT xs (k % 2 ^ xs.length) * eqT ys (k / 2 ^ xs.length)
+  | [], ys, k => by
+    change eqT ys k = 1 * eqT ys (k / 1)
+    rw [Nat.div_one]; grind
+  | x :: xs, ys, k => by
+    have hp : 2 ^ (x :: xs).length = 2 * 2 ^ xs.length := Nat.pow_succ'
+    change (if k % 2 = 1 then x else 1 + x) * eqT (xs ++ ys) (k / 2) =
+      ((if k % 2 ^ (x :: xs).length % 2 = 1 then x else 1 + x) * eqT xs (k % 2 ^ (x :: xs).length / 2)) * _
+    rw [eqT_append xs ys, hp, Nat.mod_mul_right_mod, Nat.mod_mul_right_div_self, Nat.div_div_eq_div_mul]
+    grind
+
+/-- The five-variable table at the 25 lanes. -/
+theorem eq25_spec (v : Nat → Lin) (hv : ∀ i, Own (v i)) :
+    Spec d w lane (eq25 v) fun t => t.length = 25 ∧ ∀ i, i < 25 → Own (at' t i) ∧
+      ∀ l, On lane l → E d w l (at' t i) = eqT [E d w l (v 0), E d w l (v 1), E d w l (v 2), E d w l (v 3), E d w l (v 4)] i := by
+  unfold eq25
+  refine .bind (eq3_spec hd v hv) fun lo => .bind (mul_spec hd _ _) fun m => ?_
+  refine (tabM_spec fun i => mul_spec hd _ _).weaken fun t ht hm hlo => ⟨ht.1, fun i hi => ?_⟩
+  obtain ⟨o, _, e⟩ := ht.2 i hi
+  refine ⟨o, fun l hl => ?_⟩
+  have split := eqT_append [E d w l (v 0), E d w l (v 1), E d w l (v 2)] [E d w l (v 3), E d w l (v 4)] i
+  change eqT [_, _, _, _, _] i = eqT _ (i % 8) * eqT _ (i / 8) at split
+  refine (e l hl).trans ?_
+  rw [split]
+  dsimp only
+  rw [(hlo.2 (i % 8) (by omega)).2 l hl]
+  refine congrArg _ ?_
+  have b := hm.2.2 l hl
+  have c := hd.char2
+  rcases (by omega : i / 8 = 0 ∨ i / 8 = 1 ∨ i / 8 = 2 ∨ i / 8 = 3) with h | h | h | h <;> rw [h]
+  · change E d w l (unit + v 3 + v 4 + m) = _
+    simp only [E_add hd, E_unit hd, eqT]; simp; grind
+  · change E d w l (v 3 + m) = _
+    simp only [E_add hd, eqT]; simp; grind
+  · change E d w l (v 4 + m) = _
+    simp only [E_add hd, eqT]; simp; grind
+  · change E d w l m = _
+    simp only [eqT]; simp; grind
+
+/-! ## Products of polynomials -/
+
+omit hd in
+/-- Coefficient `n` of the product of the polynomials with coefficients `a` and `b`. -/
+def conv (a b : Nat → F) : Nat → Nat → F
+  | 0, n => a 0 * b n
+  | j + 1, n => conv a b j n + (if j + 1 ≤ n then a (j + 1) * b (n - (j + 1)) else 0)
+
+omit hd in
+/-- Coefficients cut off at `m`. -/
+def cut (m : Nat) (a : Nat → F) (i : Nat) : F := if i < m then a i else 0
+
+omit hd in
+theorem conv_high (h : Nat) (a b : Nat → F) (n i : Nat) (hn : n < h) (hi : 2 * h ≤ i + 1) : conv (cut h a) (cut h b) n i = 0 := by
+  induction n with
+  | zero => simp only [conv, cut, ite_eq_right (show ¬i < h by omega)]; grind
+  | succ n ih =>
+    rw [conv, ih (by omega)]
+    split
+    · simp only [cut, ite_eq_right (show ¬i - (n + 1) < h by omega)]; grind
+    · grind
+
+/-- What `karatsuba k` returns, for `m = 2 ^ k`: coefficients past the last are zero. -/
+def Prod (d : Decode F) (w : Seg) (lane m : Nat) (a b vs : List Lin) : Prop :=
+  ∀ i, Own (at' vs i) ∧ ∀ l, On lane l →
+    E d w l (at' vs i) = conv (cut m fun j => E d w l (at' a j)) (cut m fun j => E d w l (at' b j)) (m - 1) i
+
+omit hd in
+theorem at'_table (n : Nat) (g : Nat → Lin) (i : Nat) : at' ((List.range n).map g) i = if i < n then g i else zero := by
+  unfold at'
+  split
+  · next h => simp [List.getD_eq_getElem?_getD, h]
+  · next h => simp [List.getD_eq_getElem?_getD, h]
+
+/-- A table of coefficients is a product when its coefficients below `2 m - 1` are. -/
+theorem prod_of (m : Nat) (hm : 0 < m) (a b : List Lin) (g : Nat → Lin)
+    (h : ∀ i, i < 2 * m - 1 → Own (g i) ∧ ∀ l, On lane l →
+      E d w l (g i) = conv (cut m fun j => E d w l (at' a j)) (cut m fun j => E d w l (at' b j)) (m - 1) i) :
+    Prod d w lane m a b ((List.range (2 * m - 1)).map g) := by
+  intro i
+  rw [at'_table]
+  split
+  · next hi => exact h i hi
+  · next hi => exact ⟨own_zero, fun l _ => by rw [E_zero hd, conv_high m _ _ _ _ (by omega) (by omega)]⟩
+
+theorem karatsuba0 (a b : List Lin) : Spec d w lane (karatsuba 0 a b) (Prod d w lane 1 a b) := by
+  unfold karatsuba
+  refine .bind (mul_spec hd _ _) fun m => .pure fun hm => ?_
+  refine prod_of hd 1 (by decide) a b (fun _ => m) fun i hi => ?_
+  obtain rfl : i = 0 := by omega
+  exact ⟨hm.1, fun l hl => by rw [hm.2.2 l hl]; simp [conv, cut]⟩
+
+omit hd in
+/-- The product from the products of the halves and of their sum. -/
+def halves (h : Nat) (a b : Nat → F) (i : Nat) : F :=
+  conv (cut h a) (cut h b) (h - 1) i +
+    (if h ≤ i then conv (cut h fun j => a j + a (h + j)) (cut h fun j => b j + b (h + j)) (h - 1) (i - h) -
+      conv (cut h a) (cut h b) (h - 1) (i - h) - conv (cut h fun j => a (h + j)) (cut h fun j => b (h + j)) (h - 1) (i - h) else 0) +
+    (if 2 * h ≤ i then conv (cut h fun j => a (h + j)) (cut h fun j => b (h + j)) (h - 1) (i - 2 * h) else 0)
+
+omit hd in
+theorem halves1 (a b : Nat → F) (i : Nat) (hi : i < 3) : halves 1 a b i = conv (cut 2 a) (cut 2 b) 1 i := by
+  rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl <;> simp [halves, conv, cut] <;> grind
+
+omit hd in
+theorem halves2 (a b : Nat → F) (i : Nat) (hi : i < 7) : halves 2 a b i = conv (cut 4 a) (cut 4 b) 3 i := by
+  rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6) with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [halves, conv, cut] <;> grind
+
+omit hd in
+theorem halves4 (a b : Nat → F) (i : Nat) (hi : i < 15) : halves 4 a b i = conv (cut 8 a) (cut 8 b) 7 i := by
+  rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨
+    i = 13 ∨ i = 14) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [halves, conv, cut] <;> grind
+
+omit hd in
+theorem at'_take (a : List Lin) (h j : Nat) (hj : j < h) : at' (a.take h) j = at' a j := by
+  simp [at', List.getD_eq_getElem?_getD, List.getElem?_take, hj]
+omit hd in
+theorem at'_drop (a : List Lin) (h j : Nat) : at' (a.drop h) j = at' a (h + j) := by
+  simp [at', List.getD_eq_getElem?_getD]
+
+omit hd in
+theorem cut_congr {m : Nat} {a b : Nat → F} (h : ∀ j, j < m → a j = b j) : cut m a = cut m b := by
+  funext j; unfold cut; split
+  · next hj => exact h j hj
+  · rfl
+
+/-- One step, for a size at which the halves give the product. -/
+theorem karatsuba_step (k : Nat) (rec' : ∀ a b, Spec d w lane (karatsuba k a b) (Prod d w lane (2 ^ k) a b))
+    (id' : ∀ (a b : Nat → F) i, i < 4 * 2 ^ k - 1 → halves (2 ^ k) a b i = conv (cut (2 * 2 ^ k) a) (cut (2 * 2 ^ k) b) (2 * 2 ^ k - 1) i)
+    (a b : List Lin) : Spec d w lane (karatsuba (k + 1) a b) (Prod d w lane (2 * 2 ^ k) a b) := by
+  have hpos : 0 < 2 ^ k := Nat.two_pow_pos k
+  unfold karatsuba
+  dsimp only
+  refine .bind (rec' _ _) fun z0 => .bind (rec' _ _) fun z2 => .bind (rec' _ _) fun z1 => .pure fun h1 h2 h0 => ?_
+  rw [show 4 * 2 ^ k - 1 = 2 * (2 * 2 ^ k) - 1 by omega]
+  refine prod_of hd _ (by omega) a b _ fun i hi => ⟨?_, fun l hl => ?_⟩
+  · refine ((h0 i).1.add ?_).add ?_
+    · split
+      · exact ((h1 _).1.add (h0 _).1).add (h2 _).1
+      · exact own_zero
+    · split
+      · exact (h2 _).1
+      · exact own_zero
+  · rw [← id' _ _ i (by omega)]
+    have c := hd.char2
+    have e0 := fun n => (h0 n).2 l hl
+    have e1 := fun n => (h1 n).2 l hl
+    have e2 := fun n => (h2 n).2 l hl
+    rw [cut_congr fun j hj => by rw [at'_take _ _ _ hj], cut_congr (a := fun j => E d w l (at' (b.take _) j)) fun j hj => by
+      rw [at'_take _ _ _ hj]] at e0
+    simp only [at'_drop] at e2
+    rw [cut_congr fun j hj => by rw [at'_table, ite_eq_left hj, E_add hd], cut_congr (a := fun j => E d w l (at' ((List.range (2 ^ k)).map
+      fun i => at' b i + at' b (2 ^ k + i)) j)) fun j hj => by rw [at'_table, ite_eq_left hj, E_add hd]] at e1
+    unfold halves
+    rw [E_add hd, E_add hd, e0]
+    have two : ∀ (p : Prop) [Decidable p] (x y : Lin), E d w l (if p then x else y) = if p then E d w l x else E d w l y := by
+      intro p _ x y; split <;> rfl
+    have minus : ∀ x y z : F, x + y + z = x - y - z := by intro x y z; have := c y; have := c z; grind
+    rw [two, two, E_add hd, E_add hd, E_zero hd, e0, e1, e2, e2]
+    refine congrArg (· + _) (congrArg (_ + ·) ?_)
+    by_cases h : 2 ^ k ≤ i
+    · rw [ite_eq_left h, ite_eq_left h]; exact minus _ _ _
+    · rw [ite_eq_right h, ite_eq_right h]
+
+theorem karatsuba_spec (a b : List Lin) : Spec d w lane (karatsuba 3 a b) (Prod d w lane 8 a b) :=
+  karatsuba_step hd 2 (karatsuba_step hd 1 (karatsuba_step hd 0 (karatsuba0 hd) halves1) halves2) halves4 a b
+
+/-! ## Rotated sums -/
+
+omit hd
+
+/-- `Σ_{i < n} f i`. -/
+def S : Nat → (Nat → F) → F
+  | 0, _ => 0
+  | n + 1, f => S n f + f n
+
+theorem S_congr {n : Nat} {f g : Nat → F} (h : ∀ i, i < n → f i = g i) : S n f = S n g := by
+  induction n with
+  | zero => simp only [S]
+  | succ n ih => rw [S, S, ih fun i hi => h i (by omega), h n (by omega)]
+
+theorem S_mul (n : Nat) (c : F) (f : Nat → F) : c * S n f = S n fun i => c * f i := by
+  induction n with
+  | zero => simp only [S]; grind
+  | succ n ih => rw [S, S, ← ih]; grind
+
+theorem S_add (n : Nat) (f g : Nat → F) : (S n fun i => f i + g i) = S n f + S n g := by
+  induction n with
+  | zero => simp only [S]; grind
+  | succ n ih => rw [S, S, S, ih]; grind
+
+theorem S_64 (f : Nat → F) : S 64 f = S 8 fun j => S 8 fun k => f (8 * k + j) := by simp only [S]; grind
+
+/-- `Σ_z A(z) B(z - r)` over the 64 bits of a lane. -/
+def rot (A B : Nat → F) (r : Nat) : F := S 64 fun z => A z * B ((z + 64 - r) % 64)
+
+variable (xl xh ul uh : Nat → F)
+
+theorem rot_low (q : Nat) (hq : q < 8) : conv (cut 8 xl) (cut 8 fun j => ul (7 - j)) 7 (7 + q) =
+    S 8 fun j => if q ≤ j then xl j * ul (j - q) else 0 := by
+  rcases (by omega : q = 0 ∨ q = 1 ∨ q = 2 ∨ q = 3 ∨ q = 4 ∨ q = 5 ∨ q = 6 ∨ q = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [S, conv, cut] <;> grind
+
+theorem rot_carry (q : Nat) (h0 : 0 < q) (hq : q < 8) : conv (cut 8 xl) (cut 8 fun j => ul (7 - j)) 7 (q - 1) =
+    S 8 fun j => if q ≤ j then 0 else xl j * ul (j + 8 - q) := by
+  rcases (by omega : q = 1 ∨ q = 2 ∨ q = 3 ∨ q = 4 ∨ q = 5 ∨ q = 6 ∨ q = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [S, conv, cut] <;> grind
+
+/-- The eight values of the high half, whose product wraps. -/
+theorem rot_high (q : Nat) (hq : q < 8) :
+    (if q = 0 then conv (cut 8 xh) (cut 8 fun j => uh (7 - j)) 7 7 else
+      conv (cut 8 xh) (cut 8 fun j => uh (7 - j)) 7 (7 + q) + conv (cut 8 xh) (cut 8 fun j => uh (7 - j)) 7 (q - 1)) =
+    S 8 fun k => xh k * uh ((k + 8 - q) % 8) := by
+  rcases (by omega : q = 0 ∨ q = 1 ∨ q = 2 ∨ q = 3 ∨ q = 4 ∨ q = 5 ∨ q = 6 ∨ q = 7) with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [S, conv, cut] <;> grind
+
+/-- **A rotated sum from the two halves.** -/
+theorem rot_split (r : Nat) (hr : r < 64) (H : Nat → F) (hH : ∀ q, q < 8 → H q = S 8 fun k => xh k * uh ((k + 8 - q) % 8)) :
+    rot (fun z => xl (z % 8) * xh (z / 8)) (fun z => ul (z % 8) * uh (z / 8)) r =
+      (S 8 fun j => if r % 8 ≤ j then xl j * ul (j - r % 8) else 0) * H (r / 8) +
+        (S 8 fun j => if r % 8 ≤ j then 0 else xl j * ul (j + 8 - r % 8)) * H ((r / 8 + 1) % 8) := by
+  have comm : ∀ (c : F) (f : Nat → F), S 8 f * c = S 8 fun i => f i * c := by
+    intro c f
+    rw [show S 8 f * c = c * S 8 f by grind, S_mul]
+    exact S_congr fun i _ => by grind
+  rw [rot, S_64, comm, comm, ← S_add]
+  refine S_congr fun j hj => ?_
+  by_cases h : r % 8 ≤ j
+  · rw [ite_eq_left h, ite_eq_left h, hH _ (by omega)]
+    rw [show (xl j * ul (j - r % 8) * S 8 fun k => xh k * uh ((k + 8 - r / 8) % 8)) + 0 * H ((r / 8 + 1) % 8) =
+      xl j * ul (j - r % 8) * S 8 fun k => xh k * uh ((k + 8 - r / 8) % 8) by grind, S_mul]
+    refine S_congr fun k hk => ?_
+    rw [show (8 * k + j) % 8 = j by omega, show (8 * k + j) / 8 = k by omega,
+      show (8 * k + j + 64 - r) % 64 % 8 = j - r % 8 by omega, show (8 * k + j + 64 - r) % 64 / 8 = (k + 8 - r / 8) % 8 by omega]
+    grind
+  · rw [ite_eq_right h, ite_eq_right h, hH ((r / 8 + 1) % 8) (by omega)]
+    rw [show 0 * H (r / 8) + (xl j * ul (j + 8 - r % 8) * S 8 fun k => xh k * uh ((k + 8 - (r / 8 + 1) % 8) % 8)) =
+      xl j * ul (j + 8 - r % 8) * S 8 fun k => xh k * uh ((k + 8 - (r / 8 + 1) % 8) % 8) by grind, S_mul]
+    refine S_congr fun k hk => ?_
+    rw [show (8 * k + j) % 8 = j by omega, show (8 * k + j) / 8 = k by omega,
+      show (8 * k + j + 64 - r) % 64 % 8 = j + 8 - r % 8 by omega,
+      show (8 * k + j + 64 - r) % 64 / 8 = (k + 8 - (r / 8 + 1) % 8) % 8 by omega]
+    grind
+
+/-! ## The transposed linear layer -/
+
+theorem each_length {α β : Type} {P : α → β → Prop} {xs : List α} {ys : List β} (h : Each P xs ys) : xs.length = ys.length := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => exact congrArg (· + 1) ih
+
+/-- A keyed list read at one of its keys. -/
+theorem lookup_each {P : Nat → Lin → Prop} {xs : List Nat} {ys : List (Nat × Lin)} (h : Each (fun x y => y.1 = x ∧ P x y.2) xs ys)
+    (r : Nat) (hr : r ∈ xs) : P r ((ys.lookup r).getD zero) := by
+  induction h with
+  | nil => cases hr
+  | @cons a b as bs hab _ ih =>
+    obtain ⟨k, v⟩ := b
+    obtain ⟨rfl, hv⟩ := hab
+    by_cases e : r = k
+    · subst e; simpa [List.lookup] using hv
+    · rcases List.mem_cons.1 hr with h | h
+      · exact absurd h e
+      · rw [List.lookup, show (r == k) = false by simpa using e]; exact ih h
+
+/-- `eq(X)` at lane `s`, from the five lane coordinates. -/
+def lane5 (x : Nat → F) (s : Nat) : F := eqT [x 6, x 7, x 8, x 9, x 10] s
+/-- `eq(X)` at bit `z` of a lane. -/
+def bit6 (x : Nat → F) (z : Nat) : F := eqT [x 0, x 1, x 2] (z % 8) * eqT [x 3, x 4, x 5] (z / 8)
+/-- The parity of column `c` of `eq(U)`. -/
+def col (u : Nat → F) (c : Nat) : F := lane5 u c + lane5 u (c + 5) + lane5 u (c + 10) + lane5 u (c + 15) + lane5 u (c + 20)
+/-- What lane `s` before rho and pi brings: `Σ_z eq(X, z) · (theta applied to eq(U))` at the rotated places. -/
+def lanes (x u : Nat → F) (s : Nat) : F :=
+  (lane5 u s + col u ((s + 4) % 5)) * rot (bit6 x) (bit6 u) (rho.getD s 0) +
+    col u ((s + 1) % 5) * rot (bit6 x) (bit6 u) ((rho.getD s 0 + 1) % 64)
+/-- `eq(X)` on lane `b`, with `β` and `β²` times the lanes one and two before it in the row. -/
+def weights (x : Nat → F) (β : F) (b : Nat) : F :=
+  lane5 x b + β * lane5 x ((b % 5 + 4) % 5 + 5 * (b / 5)) + β ^ 2 * lane5 x ((b % 5 + 3) % 5 + 5 * (b / 5))
+
+include hd
+
+theorem E_sumS (l n : Nat) (g : Nat → Lin) : E d w l (sum ((List.range n).map g)) = S n fun i => E d w l (g i) := by
+  rw [E_sum hd]
+  induction n with
+  | zero => simp [S]
+  | succ n ih =>
+    rw [List.range_succ, List.map_append, List.map_append, List.foldl_append, ih]
+    rfl
+
+theorem own_sum (as : List Lin) (h : ∀ a ∈ as, Own a) : Own (sum as) := by
+  have : ∀ (as : List Lin) (z : Lin), Own z → (∀ a ∈ as, Own a) → Own (as.foldl add z) := by
+    intro as
+    induction as with
+    | nil => intro z hz _; exact hz
+    | cons a as ih =>
+      intro z hz h
+      exact ih _ (hz.add (h a List.mem_cons_self)) fun b hb => h b (List.mem_cons_of_mem _ hb)
+  exact this as zero own_zero h
+
+omit hd in
+theorem at'_reverse (a : List Lin) (h : a.length = 8) (j : Nat) (hj : j < 8) : at' a.reverse j = at' a (7 - j) := by
+  unfold at'
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_reverse (by omega), h]
+
+omit hd in
+theorem mem_used (s : Nat) (hs : s < 25) : rho.getD s 0 ∈ usedRotations ∧ (rho.getD s 0 + 1) % 64 ∈ usedRotations := by
+  revert s; decide
+
+omit hd in
+theorem used_lt (r : Nat) (h : r ∈ usedRotations) : r < 64 := by
+  unfold usedRotations at h
+  exact List.mem_range.1 (List.mem_filter.1 h).1
+
+omit hd in
+theorem own_at' (as : List Lin) (h : ∀ i, i < as.length → Own (at' as i)) : ∀ a ∈ as, Own a := by
+  intro a ha
+  obtain ⟨i, hi, e⟩ := List.getElem_of_mem ha
+  have := h i hi
+  rwa [at', List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some, e] at this
+
+omit hd in
+theorem table_eq (as : List Lin) (n : Nat) (h : as.length = n) : as = (List.range n).map (at' as) := by
+  subst h
+  apply List.ext_getElem (by simp)
+  intro i h1 h2
+  simp [at', List.getD_eq_getElem?_getD, h1]
+
+#assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift
+
+end Dsig.Sheetpan.KeccakRowsSound

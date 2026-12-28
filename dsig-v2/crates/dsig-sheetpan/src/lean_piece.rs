@@ -109,6 +109,13 @@ pub const TAPE_WORK: &[u8] = include_bytes!("../descriptors/tape_work.spg");
 pub const CHAIN_ZERO: &[u8] = include_bytes!("../descriptors/chain_zero.spg");
 /// `Dsig.Sheetpan.Header.template`: a child's statement header tied to the digest its gate selects and its pins.
 pub const HEADER: &[u8] = include_bytes!("../descriptors/header.spg");
+/// `Dsig.Sheetpan.KeccakRows.template`: the Keccak GKR segment of a cycle key, its three regions and
+/// its links, at one parameter, the pack rounds of a layer (9 or 10).
+pub const KECCAK: &[u8] = include_bytes!("../descriptors/keccak.spg");
+/// `Dsig.Sheetpan.KeccakRows.layerRowsA`: the rows of the transposed linear layer, lanes 0 to 11.
+pub const KECCAK_KA: &[u8] = include_bytes!("../descriptors/keccak_ka.spg");
+/// `Dsig.Sheetpan.KeccakRows.layerRowsB`: the rest of a layer's rows, lanes 17 to 28.
+pub const KECCAK_KB: &[u8] = include_bytes!("../descriptors/keccak_kb.spg");
 
 /// The table available when installing emitted rows. Ordinary callers
 /// provide the complete table. The Machine verifier builds its witness
@@ -1314,6 +1321,21 @@ fn extend_with(
         .map_err(Clone::clone)?
         .piece(ps)?
         .extend(reg)
+}
+
+/// The Keccak GKR segment at `rounds` pack rounds a layer (`KeccakRows.template`).
+pub fn keccak_segment(rounds: usize) -> R<Piece> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    T.get_or_init(|| Template::decode(KECCAK)).as_ref().map_err(Clone::clone)?.piece(&[rounds as u64])
+}
+
+/// The rows of the two layer regions of a Keccak GKR segment that another circuit surrounds
+/// (`KeccakRows.layerRowsA`, `layerRowsB`), appended to `ka` and `kb`.
+pub fn keccak_layers(ka: &mut RowBinExtRegion, kb: &mut RowBinExtRegion) -> R<()> {
+    static A: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    static B: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    extend_with(&A, KECCAK_KA, &[], ka)?;
+    extend_with(&B, KECCAK_KB, &[], kb)
 }
 
 /// `count` degree-four monomial rounds `[c0, c2, c3, c4]` from lane `start`

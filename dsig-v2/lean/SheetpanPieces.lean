@@ -20,6 +20,7 @@ import Dsig.Sheetpan.MachinePcs
 import Dsig.Sheetpan.MachinePaths
 import Dsig.Sheetpan.Header
 import Dsig.Sheetpan.Tape
+import Dsig.Sheetpan.KeccakRows
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -70,6 +71,8 @@ def outputs : List (String × ByteArray) :=
    ("machine_paths.spg", MachinePaths.template.bytes),
    ("header.spg", Header.template.bytes), ("chain_zero.spg", Chain.zero.bytes),
    ("tape_links.spg", Tape.links.bytes), ("tape_state.spg", Tape.state.bytes), ("tape_work.spg", Tape.work.bytes),
+   ("keccak.spg", KeccakRows.template.bytes), ("keccak_ka.spg", KeccakRows.layerRowsA.bytes),
+   ("keccak_kb.spg", KeccakRows.layerRowsB.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do
