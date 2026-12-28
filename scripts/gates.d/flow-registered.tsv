@@ -1,0 +1,1 @@
+flow-registered	panzk-ledger	lib	-	solana_squared::shielded_amm::flow_clear::public::registered_opening_requires_every_record	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4 RUST_MIN_STACK=33554432	--exact --nocapture --test-threads=1
