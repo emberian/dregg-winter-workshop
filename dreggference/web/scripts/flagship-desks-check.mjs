@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { base58 } from "../wallet-ext/src/wire.ts";
+import { venueBatch } from "../wallet-ext/tests/venue-batch.mjs";
 import { polytopeEscrow } from "../wallet-ext/src/polytope.ts";
 import { Q62, dealerGrid, prepareDealer, foundingSubsidy } from "../src/lib/q3_protocols.ts";
 import { optionalLine, readyNode, recordNode } from "./demo-checks.mjs";
@@ -581,6 +582,11 @@ async function runE2e() {
       if (pathname === "/state") return reply({ ...fx["/state"], light: header(), batches: String(batchSeq), slot: String(slotNum) });
       if (pathname === "/next") return reply({ seq: String(batchSeq), slot: String(slotNum + 1) });
       if (pathname === "/markets") return reply({ ...fx["/markets"], slot: String(slotNum) });
+      if (pathname.startsWith("/light/batch/")) {
+        assert.equal(submittedActs.at(-1)?.order?.action?.do, "lock");
+        return reply(venueBatch(batchSeq - 1, { tx: word(0x75), venue: VENUE_ADDR, owner: HERE,
+          cash: -5000n, asset: "7", tokens: 0n, issue: true }));
+      }
       if (pathname === "/chains") return reply(fx["/chains"]);
       if (pathname.startsWith("/light/account/")) {
         return reply({ package_hex: header(), owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
@@ -702,6 +708,7 @@ async function runE2e() {
                 (proof?.length !== 1 || (proof[0] !== currentBatch - 1 && proof[0] !== currentBatch))) {
               throw new Error("Unexpected recorded batch");
             }
+            if (r.verifyBatch) return { seq: String(proof[0]) };
             if (r.signerKey) return "66".repeat(50);
             if (r.accountAt) return HERE;
             if (r.holding) return HERE;
@@ -780,7 +787,11 @@ async function runE2e() {
           const dispose = mount(() => LiveGauge({ desk: makeDesk(), initialAddress: VENUE_ADDR }));
           await waitFor(() => rootEl.textContent?.includes("Dependency stream actions"), "LiveGauge " + step);
           if (step === "tick") await clickActBtn("Tick gauge & flush LP stream");
-          if (step === "lock") await clickActBtn("Buy these shares");
+          if (step === "lock") {
+            await clickActBtn("Buy these shares");
+            await waitFor(() => rootEl.querySelector(".outcome[data-is=done]")?.innerText ===
+              "Done. Bought 1 LP share in epoch 3.", "LP receipt");
+          }
           if (step === "endow") {
             [...rootEl.querySelectorAll("summary")].find(s => s.textContent?.includes("Endow reverse-Dutch")).click();
             await clickActBtn("Endow reward pool");

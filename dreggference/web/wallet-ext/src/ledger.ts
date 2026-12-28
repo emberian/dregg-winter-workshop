@@ -2325,11 +2325,37 @@ export class Ledger {
     }
   }
 
+  /** A later signed head alone says nothing about this order. Locate the wallet's
+   * transaction on the checked tape and match the actual holder movement. For LP
+   * issuance the wallet also committed to the holder and epoch rights in tx. */
+  async #venueFill(node: Node, n: Network, before: NodeState, tx: string, holder: string, venue: string,
+    cash: bigint, asset: string, tokens: bigint, issue: boolean): Promise<string> {
+    try {
+      const last = await this.#at(node, n, before.slot);
+      const seq = await this.#having(node, n, new Set([tx]), BigInt(before.batches), BigInt(last.seq) + 1n, (_, data, found) => {
+        if (!found) return;
+        const matches = steps(data, key => this.wallet.core.call<string>({ accountAt: { key } })).filter(s => s.digest === tx);
+        const items = matches[0]?.items ?? [], mine = items[issue ? 1 : 0], other = items[issue ? 0 : 1], fee = items.at(-1);
+        if (matches.length !== 1 || venue === holder || mine?.is !== "leg" || mine.account !== holder || mine.signed === issue ||
+            mine.lamports !== cash || mine.asset !== asset || mine.amount !== tokens ||
+            other?.is !== "leg" || other.account !== venue || other.signed || other.lamports !== -cash - FEE ||
+            other.amount !== -tokens || (tokens !== 0n && other.asset !== asset) ||
+            fee?.is !== "fee" || fee.lamports !== FEE || items.length !== (issue ? 6 : 3))
+          throw new Error("The batch does not show the approved venue payment.");
+      });
+      if (seq === undefined) throw new Error("No checked batch contains this venue order yet.");
+      return String(seq);
+    } catch (e) {
+      // Submission already returned. A missing or inconsistent read is not a refusal.
+      throw unconfirmed(e) ? e : new Unconfirmed(said(e));
+    }
+  }
+
   /** Lots of the price ladder bought (`lots` above zero) or sold to it, from the public account. `net` is what the user read: the SOL that goes into the ladder, below zero where it pays out. */
   sweep(lots: bigint, net: bigint): Promise<Entry> {
     return this.#do(lots > 0n ? "Bought from the price ladder" : "Sold to the price ladder", async () => {
-      const { node, n } = await this.#pinned(), before = await node.state();
-      let base = 0n;
+      const { node, n, here } = await this.#pinned(), before = await node.state();
+      let tx = "";
       const prepare = async () => {
         const a = await this.#mine(), m = await this.#markets(node), d = m.darkLadder;
         await this.#requireAction(n, node, before, "darkLadder", d?.address, d, m);
@@ -2347,7 +2373,6 @@ export class Ledger {
       };
       const { d, tokens } = await prepare();
       const buy = lots > 0n;
-      base = tokens;
       await this.#signedVenue(
         node,
         n,
@@ -2358,10 +2383,13 @@ export class Ledger {
           max_quote: buy ? new U64(net) : null,
           min_quote: buy ? null : new U64(-net),
         },
-        { lamports: buy ? net : -net, withSalt: true },
+        { lamports: buy ? net : -net, withSalt: true, beforeOrder: async (owner, _to, _key, digest) => {
+          if (owner !== here) throw new Error("The account changed during the sweep.");
+          tx = digest;
+        } },
       );
-      const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
-      return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
+      const seq = await this.#venueFill(node, n, before, tx, here, d.address, -net - FEE, d.asset, tokens, false);
+      return { seq, moved: String(-net - FEE), detail: `${buy ? "Got" : "Gave"} ${buy ? tokens : -tokens} units of asset ${d.asset}.` };
     });
   }
 
@@ -2599,6 +2627,9 @@ export class Ledger {
           .map(r => [BigInt(r.kind), BigInt(r.change)] as [bigint, bigint])
           .filter(([, d]) => d !== 0n)
           .sort(([aKind], [bKind]) => (aKind < bKind ? -1 : aKind > bKind ? 1 : 0));
+        const lp = 1n << 62n;
+        if (action.do === "lock" && (rights.length !== 1 || rights[0]![0] < lp || rights[0]![0] >= 2n * lp || rights[0]![1] !== action.shares || action.shares <= 0n))
+          throw new Error("The quoted rights do not match this LP deposit.");
         const signed = await this.wallet.approve({
           update: {
             nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
@@ -2661,6 +2692,10 @@ export class Ledger {
             }
             throw e;
           }
+        }
+        if (action.do === "lock") {
+          const seq = await this.#venueFill(node, n, before, signed.tx, here, venueAddress, cash, q.asset, tokens, true);
+          return { seq, moved: q.lamports, detail: `Bought ${action.shares} LP share${action.shares === 1n ? "" : "s"} in epoch ${rights[0]![0] - lp}.` };
         }
         const { seq } = await this.#at(node, n, before.slot);
         return { seq, moved: q.lamports, detail: "" };

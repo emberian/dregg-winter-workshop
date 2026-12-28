@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
+import { venueBatch } from "./venue-batch.mjs";
 import { journalBook } from "./shared-book.mjs";
 import { Wallet } from "../src/wallet.ts";
 import { backupOf } from "../src/vault.ts";
@@ -20,7 +21,8 @@ const base58 = "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY";      // PAID, as p
 /** A wallet with a list of its own, before a node of `net.batches` batches, each with the exits of `net.exits`. While `net.down`, the node answers nothing. */
 function played(net, list = []) {
   const store = new Map([["activity", list]]);
-  const core = { call(r) {
+  const core = { call(r, proof) {
+    if (r.verifyBatch && net.venueFill) return { seq: String(proof[0]) };
     if (r.signerKey) return h(50);
     if (r.accountAt) return HERE;
     if (r.verifyLight) return { seq: String(net.batches - 1), postState: "s", signers: 3, soundnessBits: 80 };
@@ -43,6 +45,10 @@ function played(net, list = []) {
     if (pathname === "/next") return say({ seq: String(net.batches), slot: String(net.batches + 6) });
     if (pathname === "/flow-settle") return say(net.settle(JSON.parse(init.body)));
     if (pathname.startsWith("/light/account/")) return say({ package_hex: "00", owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
+    if (pathname.startsWith("/light/batch/") && net.venueFill) {
+      const seq = Number(pathname.split("/").pop());
+      return say(venueBatch(seq, net.venueFill(seq)));
+    }
     if (pathname.startsWith("/light/batch/")) return say({ header_hex: "00", exits: net.exits[Number(pathname.split("/").pop())] ?? [] });
     if (net.refuses?.length && init?.body) { net.batches++; return new Response(JSON.stringify({ error: net.refuses.shift() }), { status: 400 }); }
     if (init?.method === "POST" || init?.body) { net.taken = JSON.parse(init.body); net.onTaken?.(); return say({ seq: String(net.batches - 1) }); }
@@ -1151,6 +1157,8 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
   // Proof-settled DarkLadder sweeps (`oneTime: true`) sign via `update.what.sweep` with empty
   // `signer_pubkey_hex`, supporting buy, rotated buy, sell, and pre-approval balance/quote checks.
   for (const scenario of [
+    { name: "other transaction", lots: 1n, net: 4_222_221n, baseOut: "1", lotSize: "1000000", other: true },
+    { name: "wrong amount", lots: 1n, net: 4_222_221n, baseOut: "1", lotSize: "1000000", wrong: true },
     { name: "buy direct", lots: 1n, net: 4_222_221n, baseOut: "1", lotSize: "1000000", withChange: false, wantDetail: "Got 1000000 units of asset 1." },
     { name: "buy with key rotation", lots: 2n, net: 8_444_442n, baseOut: "2", lotSize: "1000000", withChange: true, wantDetail: "Got 2000000 units of asset 1." },
     { name: "sell direct", lots: -1n, net: -4_222_221n, baseOut: "-1", lotSize: "1000000", withChange: false, wantDetail: "Gave 1000000 units of asset 1." },
@@ -1158,15 +1166,19 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     const net = { batches: 2, state: { slot: "9" } };
     const { wallet } = played(net);
     const prevCall = wallet.core.call;
-    wallet.core.call = r => r.verifyAccount
-      ? { mine: true, held: null, plain: false, nonce: "1", commitment: h(50), lamports: "9000000", asset: "1", tokens: "1000000" }
-      : prevCall(r);
+    wallet.core.call = (r, proof) => r.verifyAccount
+      ? { mine: true, held: null, plain: false, nonce: "1", commitment: h(50), under: h(32), lamports: "9000000", asset: "1", tokens: "1000000" }
+      : prevCall(r, proof);
     wallet.network = async () => ({ ...network, proved: true, oneTime: true });
     const submitted = [], approved = [];
+    const tx = "98".repeat(32);
+    net.venueFill = seq => ({ tx: scenario.other || seq !== net.batches - 1 ? h(32) : tx,
+      venue: ladderAddr, owner: HERE, cash: -scenario.net - 5000n, asset: "1",
+      tokens: scenario.wrong ? 1n : BigInt(scenario.baseOut) * BigInt(scenario.lotSize) });
     wallet.approve = async req => {
       approved.push(req);
       return {
-        auth: ["ab".repeat(32)],
+        auth: ["ab".repeat(32)], tx, from: HERE, uses: [{ account: HERE, nonce: "1" }],
         change: scenario.withChange ? { account: h(32), next: "bb".repeat(32), auth: "cc".repeat(16) } : null,
         until: String(req.update.until),
       };
@@ -1208,7 +1220,14 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     };
     try {
       const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+      if (scenario.other || scenario.wrong) {
+        await assert.rejects(ledger.sweep(scenario.lots, scenario.net), scenario.other ? /No checked batch/ : /approved venue payment/);
+        assert.equal((await ledger.activity())[0].status, "unconfirmed");
+        assert.equal(submitted.length, 1);
+        continue;
+      }
       const entry = await ledger.sweep(scenario.lots, scenario.net);
+      assert.equal(entry.seq, String(net.batches - 1));
       assert.equal(entry.detail, scenario.wantDetail, scenario.name);
       assert.equal(approved.length, 1, scenario.name);
       const u = approved[0].update;
@@ -2482,7 +2501,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
             nonce: "1", slot: "10", until: String(q.order.until),
             keys: isLock ? [q.order.address, HERE] : [HERE, q.order.address],
             lamports: "-5000", asset: "7", amount: "0",
-            rights: isLock ? [{ kind: String((1n << 62n) + 3n), asset: "42", balance: "0", change: String(q.order.action.shares) }] : [],
+            rights: isLock ? [{ kind: String((1n << 62n) + 3n), asset: "42", balance: "0", change: otherUnits ? "3" : String(q.order.action.shares) }] : [],
             proofMode: "l1_proof",
           },
         });
@@ -2498,7 +2517,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   };
   const signedReqs = [];
   let digestReply = expectedMsg;
-  let venueTxReply = venueTx, venueDigestReply = venueDigest;
+  let venueTxReply = venueTx, venueDigestReply = venueDigest, otherUnits = false;
   wallet.approve = async req => {
     signedReqs.push(req);
     if (req.update?.what?.venue) {
@@ -2591,8 +2610,11 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   assert.equal(signedReqs.length, beforeReqs);
 
   // H1a venueOrder: Lock (with rights) & Tick (pair, empty rights) + digest mismatch + unproved address refusal.
+  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, owner: HERE, cash: -5000n, asset: "7", tokens: 0n, issue: true });
   const locked = await ledger.venueOrder("Locked LP shares", venueAddr, "autopoieticVenue", { do: "lock", shares: 2n, open_at: 1 });
   assert.equal(locked.status, "done");
+  assert.equal(locked.detail, "Bought 2 LP shares in epoch 3.");
+  assert.equal(locked.seq, String(net.batches - 1));
   assert.equal(sent[3].act, "venue_order");
   assert.equal(sent[3].order.address, venueAddr);
   assert.equal(sent[3].order.action.do, "lock");
@@ -2615,6 +2637,18 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
 
   // Refuse unproved autopoieticVenue address even though venueAddr has l1_proof.
   await assert.rejects(ledger.venueOrder("Unproved venue", otherVenue, "autopoieticVenue", { do: "tick" }), /Refusing to submit to autopoieticVenue/);
+
+  const lock = () => ledger.venueOrder("Lock again", venueAddr, "autopoieticVenue", { do: "lock", shares: 2n, open_at: 1 });
+  const approvals = signedReqs.length;
+  otherUnits = true;
+  await assert.rejects(lock(), /quoted rights/);
+  assert.equal(signedReqs.length, approvals);
+  assert.equal(sent.length, 5);
+  otherUnits = false;
+  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, owner: ME, cash: -5000n, asset: "7", tokens: 0n, issue: true });
+  await assert.rejects(lock(), /approved venue payment/);
+  assert.equal((await ledger.activity())[0].status, "unconfirmed");
+  assert.equal(sent.length, 6, "an unrelated holder never triggers resubmission");
 });
 
 

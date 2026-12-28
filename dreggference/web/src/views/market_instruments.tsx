@@ -51,7 +51,7 @@ export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.El
     <Show when={tab() !== "trade"}>{p.otherTabs}</Show>
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>
       <Show when={tab() === "dealer" && market()}>{m => <Dealer desk={p} market={m()} />}</Show>
-      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed && canActOn(p, "darkLadder", p.all.darkLadder.address, p.all.darkLadder)}><Sweep desk={p} /></Show></div></Show>
+      <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Sweep desk={p} /></div></Show>
       <Show when={tab() === "liquidity"}><LiveGauge desk={p} /><FeedPanel desk={p} /></Show>
       <Show when={tab() === "margin"}><Margin desk={p} /></Show>
     </ErrorBoundary>
@@ -112,7 +112,7 @@ function acts(desk: Desk) {
       detail = await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order), venueName));
     }
     desk.refresh();
-    return detail;
+    return venueOrder?.do === "lock" ? "Done. " + detail : detail;
   });
   return {
     of,
@@ -632,12 +632,12 @@ export function Sweep(p: { desk: Desk }) {
   const ask = doing(async () => {
     setQuote(undefined);
     const key = id(), d = p.desk.all.darkLadder, n = uint(lots(), 4096n);
-    if (!d?.backed || !n || n > BigInt(buy() ? d.totalLots - d.cursor : d.cursor))
+    if (!canAct() || !d?.backed || !n || n > BigInt(buy() ? d.totalLots - d.cursor : d.cursor))
       throw new Error("Choose a quantity within the available depth.");
     const delta = buy() ? n : -n;
     const q = await new MarketClient(p.desk.chain.node()).ladder(delta);
     const net = BigInt(q.netQuoteIntoVault);
-    if (id() !== key || !q.certValid || !q.current.backed || q.current.address !== d.address ||
+    if (!canAct() || id() !== key || !q.certValid || !q.current.backed || q.current.address !== d.address ||
         q.cursorBefore !== d.cursor || q.cursorAfter !== d.cursor + Number(delta) || net * delta <= 0n)
       throw new Error("No matching quote for this ladder. Refresh the depth.");
     setQuote({ id: key, delta, net, after: q.cursorAfter });
@@ -645,14 +645,16 @@ export function Sweep(p: { desk: Desk }) {
   const session = p.desk.session, account = () => { const a = good(session.view()?.account); return a?.mine && !session.elsewhere() ? a : undefined; };
   const trade = doing(async () => {
     const q = quote();
-    if (!q || q.id !== id()) throw new Error("Quote the sweep again.");
+    if (!canAct() || !q || q.id !== id() || !account()) throw new Error("Quote the sweep again.");
     const told = await session.act(l => l.sweep(q.delta, q.net));
     setQuote(undefined); p.desk.refresh();
     return "Done. " + told;
   });
-  const canAct = () => { const d = p.desk.all.darkLadder; return !!d && canActOn(p.desk, "darkLadder", d.address, d); };
-  return <Panel title="Sweep lots">
-    <Show when={canAct()} fallback={<p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p>}>
+  // State and market snapshots arrive separately. Keep the action through that gap,
+  // but offer neither quotes nor trades until both snapshots authorize this ladder.
+  const canAct = () => { const d = p.desk.all.darkLadder; return !!d?.backed && canActOn(p.desk, "darkLadder", d.address, d); };
+  return <Show when={canAct() || trade.state().is !== "idle"}><Panel title="Sweep lots">
+    <Show when={canAct()}>
       <Choice name="Sweep direction" of={[["buy", "Buy base"], ["sell", "Sell base"]]} value={buy() ? "buy" : "sell"}
         set={v => { setBuy(v === "buy"); ask.clear(); trade.clear(); setQuote(undefined); }} />
       <Field name="Lots to sweep" value={lots()} set={v => { setLots(v); ask.clear(); trade.clear(); setQuote(undefined); }} numeric />
@@ -663,9 +665,10 @@ export function Sweep(p: { desk: Desk }) {
           <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
         </Show>
       </>}</Show>
-      <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
+      <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} children={false} /></Show>
     </Show>
-  </Panel>;
+    <Outcome of={trade} />
+  </Panel></Show>;
 }
 
 export function Ladder(p: { desk: Desk }) {

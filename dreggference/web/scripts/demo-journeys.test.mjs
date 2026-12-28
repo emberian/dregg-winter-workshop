@@ -941,8 +941,7 @@ row("shared_book: two makers, one sweep, three withdrawals", async (t, visitor) 
 });
 
 row("ladder: a lot bought from the price ladder at the price quoted, and sold back to it", async (t, visitor) => {
-  const markets = async () => await ask("/markets"), m0 = net.markets ? await markets() : undefined;
-  const ladder = async () => (await markets()).darkLadder, before = m0?.darkLadder;
+  const m0 = net.markets ? await ask("/markets") : undefined, before = m0?.darkLadder;
   if (!before?.backed || before.cursor >= before.totalLots) return t.skip("this network has no price ladder with an open lot");
   if (!venueTakesActs(net.settledBy === "proof", before.proofMode, m0?.venueProofs, before.address, "darkLadder", before.l1Proved)) {
     const v = await visitor("reader"), { page } = v;
@@ -957,35 +956,19 @@ row("ladder: a lot bought from the price ladder at the price quoted, and sold ba
     t.diagnostic("darkLadder is readable and offers no unproved writes");
     return t.skip("no L1 proof for darkLadder");
   }
-  const v = await visitor("trader"), { page } = v, desk = v.panel("Sweep lots");
-  await v.account();
-  await v.go("markets/dark-ladder/" + base58(before.address));
-  if (net.settledBy === "proof") {
-    assert.equal(
-      await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Submit signed action)$/ }).count(),
-      0,
-      "proved darkLadder offers sweeps only and no unproved post/tap-out buttons",
-    );
-  }
-  for (const [way, act, says, to] of [["Buy base", "Buy these lots", /^Done\. Got /, before.cursor + 1], ["Sell base", "Sell these lots", /^Done\. Gave /, before.cursor]]) {
-    await desk.getByRole("button", { name: way, exact: true }).click();
-    await desk.getByLabel("Lots to sweep").fill("1");
-    await desk.getByRole("button", { name: "Quote sweep", exact: true }).click();
-    await desk.getByRole("button", { name: act, exact: true }).click();
-    await until(way + ": the page says what came of it", async () => { await v.noFailure(); return says.test(await desk.locator(".outcome[data-is=done]").last().innerText({ timeout: 1_000 }).catch(() => "")); });
-    assert.equal((await ladder()).cursor, to, "the ladder's cursor moved by the lot");
-  }
+  const v = await visitor("trader");
+  const { walkLadder } = await import("./venue-journeys.mjs");
+  await walkLadder({ t, v, ask, until, net, node: NODE, timeout: T }, before);
   await v.end();
 });
 
 row("liquidity: a share of a venue's liquidity bought with the page's wallet, and held by its account", async (t, visitor) => {
-  const markets = async () => await ask("/markets"), m0 = net.markets ? await markets() : undefined;
-  const venue = async () => (await markets()).autopoieticVenues?.[0], before = m0?.autopoieticVenues?.[0];
+  const m0 = net.markets ? await ask("/markets") : undefined, before = m0?.autopoieticVenues?.[0];
   if (!before) return t.skip("this network has no venue with shares of liquidity");
   if (!venueTakesActs(net.settledBy === "proof", before.proofMode, m0?.venueProofs, before.address, "autopoieticVenue", before.l1Proved)) {
     const v = await visitor("reader"), { page } = v;
-    await v.go(m0?.darkLadder ? "markets/dark-ladder/" + base58(m0.darkLadder.address) : "markets/dark-ladder");
-    await page.getByText(/Trading LP shares on this venue requires an L1 proof/).first().waitFor();
+    await v.go("markets/autopoietic-venue/" + base58(before.address));
+    await page.getByText(/trading LP shares on this venue requires an L1 proof/i).first().waitFor();
     assert.equal(
       await page.getByRole("button", { name: /^(Buy these shares|Exit these shares|Submit signed order)$/ }).count(),
       0,
@@ -995,18 +978,9 @@ row("liquidity: a share of a venue's liquidity bought with the page's wallet, an
     t.diagnostic("liquidity is readable and offers no unproved writes");
     return t.skip("no L1 proof for liquidity shares");
   }
-  const v = await visitor("provider"), { page } = v, desk = v.panel("$DREGG Liquidity & Dependency Gauges");
-  await v.account();
-  await page.getByRole("button", { name: "Liquidity & rewards", exact: true }).click();
-  await desk.getByLabel(/Shares to mint/).fill("1");
-  await desk.getByRole("button", { name: "Buy these shares", exact: true }).click();
-  // The batch that sells the share changes the quote, and the form with it. What came of the act stays.
-  await until("the page says what came of it", async () => { await v.noFailure(); return await desk.locator(".outcome[data-is=done]", { hasText: /^Done\./ }).count(); });
-  // Others may buy shares beside this one. What this account has is what the exit of the page asks the node for.
-  await until("the venue has the share", async () => BigInt((await venue()).totalShares) > BigInt(before.totalShares));
-  await desk.getByRole("button", { name: "Exit shares", exact: true }).click();
-  await desk.getByLabel(/Shares to redeem/).fill("1");
-  await desk.getByText(/^(Redeemable|Locked until epoch [\d,]+)$/).waitFor();
+  const v = await visitor("provider");
+  const { walkLiquidity } = await import("./venue-journeys.mjs");
+  await walkLiquidity({ t, v, ask, until, net, node: NODE, timeout: T }, before);
   await v.end();
 });
 
