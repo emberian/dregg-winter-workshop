@@ -34,6 +34,7 @@ pub mod cpi;
 pub mod flow_collect;
 pub mod masp;
 pub mod payword;
+pub mod pool5_shield;
 pub mod reverse_order;
 
 use dsig_binfield::{BinZkProfile, Destination};

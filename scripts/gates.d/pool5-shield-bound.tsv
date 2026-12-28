@@ -1,0 +1,1 @@
+pool5-shield-bound	panzk-zkvm	example:record_pool5_shield	-	signed_step_closes_the_shield_once	heavy	GATE_GB=32	--exact --nocapture
