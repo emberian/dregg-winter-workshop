@@ -650,6 +650,10 @@ impl Sim {
             return None;
         }
         let block = self.nodes[&p].as_ref()?.chain()?.rival(key, &first, ([0x99; 50], first.pair, [9; 50]));
+        if first.fast_view.is_some() {
+            // Nobody reads a scheduled proposal without the proof of its view. A signed header is evidence however it comes, so it goes as one of the chain.
+            return Some(WireMsg::ChainBlocks { blocks_hex: vec![hex::encode(block.to_bytes())], locks_hex: vec![], begins: false });
+        }
         Some(WireMsg::ProposeBlock { number: *number, round: *round, block_hex: hex::encode(block.to_bytes()), body: None, polka_hex: None, proof: None })
     }
 

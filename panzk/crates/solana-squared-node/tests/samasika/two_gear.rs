@@ -629,8 +629,8 @@ fn unopenable_envelopes_do_not_halt_two_gear_chain() {
 /// length from view 5 onward so a later view locks and settles cleanly.
 #[test]
 fn wish_view_backoff_locks_on_slow_links() {
-    let mut s = two_gear_sim(77, 550);
-    s.l1_slot_ms = 2_000;
+    let mut s = two_gear_sim(77, 2_000);
+    s.fixed_link_ms = Some(550);
     let pay = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &user(0), [0x91; 32], 1_000_000, 0);
     let id = s.ask(PeerId::Producer(0), RpcRequest::SubmitAction { action: pay });
     s.until("slow link locks and settles via view backoff", 90_000, |s| {
