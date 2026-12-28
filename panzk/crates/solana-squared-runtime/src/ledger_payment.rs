@@ -13,7 +13,7 @@ use panzk_zkvm::solana_squared::step::{Signature, settle::Opening, sig_ok};
 mod wire;
 use wire::{Answer, Document, KIND, RequestFile, Terms, Transfer, amounts, participant, transfer};
 
-pub(super) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, String> {
+pub(crate) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, String> {
     use std::io::Read as _;
     let mut b = Vec::new();
     std::fs::File::open(file).and_then(|f| f.take(65537).read_to_end(&mut b)).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -23,16 +23,32 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, Str
     serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// A payment needs the local verifier keys, even with a trusted manifest.
+pub(crate) fn proof_keys(m: &NetworkManifest) -> Result<([u8; 32], Root), String> {
+    if m.custody.is_some() || !m.execution.program_calls() || !crate::core::has_roots(crate::config::profile_named(&m.profile)?) {
+        return Err("a payment needs a recursive proof network with a root and tree".into());
+    }
+    let execution = l1::execution_name(m)?;
+    let tree = crate::core::tree_keys()?.digest();
+    let expected = [l1::sealed_key_digest(&crate::core::vault_key(m)?[0]), l1::sealed_key_digest(&crate::core::root_key()?[0])];
+    if m.execution.tree()? != Some(tree) || m.execution.keys()? != expected {
+        return Err("the network uses different proof keys".into());
+    }
+    Ok((execution, tree))
+}
+
 /// The independent starting point is the finalized vault at the manifest's
 /// Solana RPC. A current node opening may be ahead of it. Never treat a
-/// certified but unsettled batch as a payment receipt.
-fn parent(m: &NetworkManifest, node: &str, key: &Root, execution: &[u8; 32]) -> Result<Account, String> {
+/// certified but unsettled batch as a payment receipt. Return the account,
+/// its authenticated ledger slot and the finalized number of batches.
+pub(crate) fn finalized(m: &NetworkManifest, node: &str, key: &Root, execution: &[u8; 32]) -> Result<(Account, u64, u64), String> {
     let v = ask(&format!("{node}/light/account/{}", hex_of(key)), None)?;
     let bytes = unhex("parent account", text(&v, "account_hex")?)?;
     let mut rest = &bytes[..];
     let account = Account::read(&mut rest).filter(|_| rest.is_empty()).ok_or("invalid parent account")?;
     let opening = unhex("parent opening", text(&v, "opening_hex")?)?;
-    let root = Opening::from_bytes(&opening).and_then(|p| p.root(key, &account)).ok_or("invalid parent opening")?;
+    let opening = Opening::from_bytes(&opening).ok_or("invalid parent opening")?;
+    let root = opening.root(key, &account).ok_or("invalid parent opening")?;
     let vault = solana_address::Address::new_from_array(m.vault_address()?);
     if v["key_hex"] != hex_of(key) {
         return Err("the node opened a different ledger account".into());
@@ -51,12 +67,12 @@ fn parent(m: &NetworkManifest, node: &str, key: &Root, execution: &[u8; 32]) -> 
         {
             return Err("the finalized vault is frozen or belongs to another proof network".into());
         }
+        let next = u64::from_le_bytes(b[vault::V_SEQ..vault::V_SEQ + 8].try_into().unwrap());
         if b[vault::V_STATE..vault::V_LAST_BATCH] == wide(&root) {
-            return Ok(account);
+            return Ok((account, opening.slot(), next));
         }
         // Immediately after open, the node may already have the next
         // batch. Its sequence is only a hint to wait, never evidence.
-        let next = u64::from_le_bytes(b[vault::V_SEQ..vault::V_SEQ + 8].try_into().unwrap());
         if start.elapsed() >= TO_SETTLE || !num(&v, "seq").is_ok_and(|seq| seq >= next) {
             return Err("the parent opening does not match the finalized vault. Wait for settlement and retry".into());
         }
@@ -132,17 +148,9 @@ impl View {
     pub(super) fn open(m: &NetworkManifest, node: &str, path: &[Root]) -> Result<Self, String> {
         shallow(path)?;
         let first = path.first().ok_or("--in needs a named child ledger")?;
-        if m.custody.is_some() || !m.execution.program_calls() || !crate::core::has_roots(crate::config::profile_named(&m.profile)?) {
-            return Err("a child payment needs a recursive proof network with a root and tree".into());
-        }
-        let execution = l1::execution_name(m)?;
-        let tree = crate::core::tree_keys()?.digest();
-        let expected = [l1::sealed_key_digest(&crate::core::vault_key(m)?[0]), l1::sealed_key_digest(&crate::core::root_key()?[0])];
-        if m.execution.tree()? != Some(tree) || m.execution.keys()? != expected {
-            return Err("the network uses different child proof keys".into());
-        }
+        let (execution, tree) = proof_keys(m)?;
         let net = Network { node: node.trim_end_matches('/').to_owned(), of: m.step_chain()?, code: Code { tree } };
-        let top = parent(m, &net.node, first, &execution)?;
+        let (top, _, _) = finalized(m, &net.node, first, &execution)?;
         let mut ledger = child_state(&net, &path[..1], &top)?;
         for i in 1..path.len() {
             ledger = child_state(&net, &path[..=i], ledger.get(&path[i]).ok_or("no such ledger in its parent")?)?;

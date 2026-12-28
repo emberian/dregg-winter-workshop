@@ -387,6 +387,79 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
     }
 }
 
+/// A recipient requests a real credit only beside the issuer's door. Use the
+/// two signers from the CLI, and put the result through both batch makers.
+#[test]
+fn a_recipient_requires_a_pass_for_the_exact_credit() {
+    use crate::credentials::payment::{DEMO, Payment};
+    use panzk_zkvm::solana_squared::net;
+
+    let mut n = Network::new(false);
+    let (inst, door, blind) = (n.t.member.inst, n.door(), [21, 22, 23]);
+    n.office.enroll(DEMO, vc_hold(&blind)).unwrap();
+    assert!(n.word(TODAY));
+    let [payer, payee, other] = [71, 72, 73].map(|i| Holder::new([i; 32], &inst));
+    let make = [&payer, &payee, &other].map(|k| MempoolAction::CreateAccount {
+        vk: k.first, commitment: PLAIN, number: 0, signer_pubkey_hex: None,
+    });
+    let made = n.t.batch(&[(address_of(&payer.account), 1_000)], make.into(), &[]);
+    assert!(made.results.iter().all(Result::is_ok), "{:?}", made.results);
+
+    let keys = [payer.account, payee.account];
+    let l = &n.t.state.ledger;
+    let env = n.t.member.doors.as_ref().unwrap();
+    let terms = |amount, until| Payment::new(inst, env, keys, [keys[0], keys[1], door].map(|k| l.get(&k).unwrap()), l.slot, amount, until);
+    let p = terms(125, 900).unwrap();
+    let credit = p.request(&payee).unwrap();
+    let (salt, tx) = p.check(&credit).unwrap();
+    assert_ne!(salt, terms(126, 900).unwrap().transaction(0).0);
+    assert!(terms(126, 900).unwrap().check(&credit).is_err());
+    assert!(terms(125, 901).unwrap().check(&credit).is_err());
+    assert!(terms(125, l.slot).is_err());
+    assert!(terms(125, u64::MAX).is_err());
+    let mut altered = credit.clone();
+    altered.amount = 1;
+    assert!(p.check(&altered).is_err());
+    assert!(p.pay(&payer, credit.clone(), n.doors(), [0; 3]).is_err());
+    let good = p.pay(&payer, credit, n.doors(), blind).unwrap();
+    let MempoolAction::AcrossInstances { legs, .. } = &good else { unreachable!() };
+    let AcrossProof::Pass { admission_hex, .. } = &legs[2].shown else { unreachable!() };
+    let admission = panzk_zkvm::solana_squared::credentials::Admission::from_bytes(&hex::decode(admission_hex).unwrap()).unwrap();
+    assert_eq!(admission.presentation.outputs().0, [0; 32]);
+    let prior = (n.doors().to_bytes(), l.get(&door).unwrap().as_vk().unwrap().nonce);
+    let mut draft = Draft::new(&mut n.t.sequencer, &n.t.state, &[]).unwrap();
+    let mut reject = |a: MempoolAction, reason: &str| {
+        let err = draft.offer(&mut n.t.sequencer, a.into()).unwrap_err();
+        assert!(err.contains(reason), "{reason}: {err}");
+    };
+    let act = |legs| MempoolAction::AcrossInstances { salt, fee: 0, legs };
+    let mut changed = legs.clone();
+    changed[1].account = other.account;
+    reject(act(changed), "does not hold here");
+    let mut later = legs.clone();
+    let AcrossProof::Pass { until, .. } = &mut later[2].shown else { unreachable!() };
+    *until += 1;
+    reject(act(later), "does not hold here");
+    // Same accounts, same salt, same pass, balanced but different amounts.
+    let mut more = legs.clone();
+    more[0].lamports -= 1;
+    more[1].lamports += 1;
+    reject(act(more), "signature");
+    reject(act(legs[..2].to_vec()), "signature");
+    draft.offer(&mut n.t.sequencer, good.clone().into()).unwrap();
+
+    let a = n.t.batch(&[], vec![good.clone()], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert!(matches!(&a.proofs[..], [Proof::Door(w)] if !w.requires_first()));
+    let l = &n.t.state.ledger;
+    assert!(l.is_done(&tx));
+    assert_eq!(keys.map(|k| net(&l.get(&k).unwrap().holds(), NATIVE)), [875, 125]);
+    assert_eq!(l.get(&door).unwrap().as_vk().unwrap().nonce, prior.1 + 1);
+    assert_eq!(n.doors().to_bytes(), prior.0);
+    let mut again = Draft::new(&mut n.t.sequencer, &n.t.state, &[]).unwrap();
+    assert!(again.offer(&mut n.t.sequencer, good.into()).is_err());
+}
+
 /// A payment goes in one transaction with a pass: somebody with a credential approves this payment and no other, no tag is left of it, and the doors stay as they are. A closing takes the
 /// pass in. What is refused: the pass of another payment, one whose slot is over, one alone, and one by a list from before a revocation.
 #[test]

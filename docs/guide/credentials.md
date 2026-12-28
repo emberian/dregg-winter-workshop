@@ -62,7 +62,7 @@ The doors have an account of the ledger of their own: `account` in `GET /credent
 * **The proof binds the result.** A vote increments the chosen option. A claim increments the count and commits the day, recipient and tag to the claims log. The faucet reads the claim from a node and sends the payment separately. A higher claim count alone cannot establish that the payment arrived.
 * **Check the receiving account.** The wallet checks that the reply carries the tag it presented and the amount you saw. It shows the faucet’s report separately from the balance it reads for your account. Other transfers can affect that balance. If the payment is unclear, check the account history before retrying and use the same address for the same day.
 
-* **A pass lets one transaction in.** Put a leg of the door's account (`AcrossProof::Pass`) into a transaction of several legs. Somebody whom the door's policy lets in has then approved that transaction, until a slot that they chose. The account stays as it was, and a pass has no tag, so nobody can match two passes of one person by one. The digest of a transaction covers its salt, its exits and its accounts, and not the amounts of its legs: whoever approves one relies on the other legs' own signatures and proofs for those.
+* **A pass lets one transaction in.** Put a leg of the door's account (`AcrossProof::Pass`) into a transaction of several legs. Somebody whom the door's policy lets in has then approved that transaction, until a slot that they chose. The door nonce advances but its commitment stays the same, and a pass has no tag, so nobody can match two passes of one person by one. The digest of a transaction covers its salt, its exits and its accounts, and not the amounts of its legs: whoever approves one relies on the other legs' own signatures and proofs for those.
 
 A program of yours can ask for a pass without any setting of the network. It opens its transaction and requires the door's account among the accounts. A vote, a claim and the issuer's word are of a fixed list of accounts, so beside your program's account that leg can only be a pass (`accompanied_only_by_pass`).
 
@@ -99,6 +99,71 @@ Know these limits:
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
 * A batch takes up to sixteen names, claims and votes together. The door takes at most one vote or faucet claim in that batch, for its proof needs the first closing of the original batch. A pass has no such limit.
 * The door keeps 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
+
+## Request a payment with a pass
+
+On a proof localnet, a recipient can require a pass for one payment. Both
+parties use ordinary ledger accounts. The recipient signs the credit only
+for a transaction that includes the credential door. The payer checks the
+credit, proves membership and signs the matching debit. Either party can
+submit the result. A different credit needs another request.
+
+Here is a complete example with two new accounts and a synthetic credential.
+Run it in a fresh directory with the localnet programs installed. Keep each
+party's key and its `.signed` file together. Only the payer needs the blind
+key. The test issuer accepts fictional attributes, so use no personal data.
+
+```sh
+umask 077
+solana-squared localnet up --dir net --credentials
+m=net/network.toml
+openssl rand -hex 32 > payer.key
+openssl rand -hex 32 > recipient.key
+openssl rand -hex 32 > blind.key
+payer=$(solana-squared ledger open --network "$m" --key payer.key)
+recipient=$(solana-squared ledger open --network "$m" --key recipient.key)
+solana-squared deposit --manifest "$m" --payer-key net/keys/payer.key --to "$payer" --lamports 20000000
+solana-squared credentials enroll --network "$m" --blind blind.key
+solana-squared credentials account --network "$m" --address "$payer"
+```
+
+Wait for the payer's finalized balance to show 20,000,000 lamports.
+Choose a last ledger slot together. Here the recipient allows another
+1,000 slots and sends the resulting credit and the deadline to the payer.
+
+```sh
+slot=$(solana-squared credentials account --network "$m" | jq -r .slot)
+until=$((slot + 1000))
+solana-squared credentials request --network "$m" --key recipient.key \
+  --payer "$payer" --lamports 5000000 --until "$until" > credit.json
+solana-squared credentials pay --network "$m" --key payer.key --blind blind.key \
+  --payee "$recipient" --lamports 5000000 --until "$until" --request credit.json > payment.json
+solana-squared submit --manifest "$m" --action payment.json
+```
+
+A submission acknowledgment is a promise. Check both balances under the
+finalized proof vault. In this example with no other activity, the payer
+has 15,000,000 lamports and the recipient 5,000,000. The payment fee is zero.
+
+```sh
+solana-squared credentials account --network "$m" --address "$payer"
+solana-squared credentials account --network "$m" --address "$recipient"
+solana-squared localnet down --dir net
+```
+
+* Both signatures name the same last slot, amount and ordered accounts.
+  The salt includes the amount, credit nonce and deadline. Removing the
+  pass invalidates the signatures. The pass proves that a credential
+  holder approved this transaction. It does not identify that holder as
+  the owner of either account. The accounts and amount are public.
+* These commands use a trusted local manifest and loopback services.
+  The payer replays published entries from genesis to recover the issuer's
+  list and checks its commitment against the finalized door. This needs
+  batch history and takes longer as the network grows.
+* If the list changes, the network can refuse a proof made for the earlier
+  list. Check the accounts before trying again. A new request is needed
+  after expiry or a change of recipient key. Use `ledger open` to renew a
+  key when prompted.
 
 ## Whom you trust
 

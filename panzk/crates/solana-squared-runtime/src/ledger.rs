@@ -41,7 +41,7 @@ use crate::net::{Reply, refuse, reply};
 use crate::wire::MempoolAction;
 
 #[path = "ledger_payment.rs"]
-mod payment;
+pub(crate) mod payment;
 
 /// How long a holder has to sign what a batch needs of them, and a batch to be in the ledger above.
 const TO_SIGN: Duration = Duration::from_secs(90);

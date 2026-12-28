@@ -936,6 +936,22 @@ impl Doors {
         })
     }
 
+    /// Find our own leaf locally after replaying the published entries. No
+    /// address, leaf index or blinding factor goes to the node for a pass.
+    pub(crate) fn held(&self, env: &DoorsEnv, attrs: Attributes, blind: [u64; 3]) -> Result<panzk_zkvm::solana_squared::credentials::Credential, String> {
+        use panzk_zkvm::uniform_blind_vc::{vc_held_leaf, vc_hold};
+        let tree = tree_of(&self.leaves)?;
+        let attestation = IssuerRootAttestation {
+            issuer_vk: env.issuer.clone(), issuer_epoch: self.era, cred_root: tree.root(), signature: PqSignature::MlDsa44(self.attested.clone()),
+        };
+        attestation.verify(&env.issuer).map_err(why)?;
+        let leaf = vc_held_leaf(SCHEMA, self.era, &issuer_pk_digest(&env.issuer), &attrs, &vc_hold(&blind));
+        let i = self.leaves.iter().position(|l| *l == leaf).ok_or("credential absent from the settled issuer list")?;
+        Ok(panzk_zkvm::solana_squared::credentials::Credential {
+            schema_id: SCHEMA, attrs, blind, slot: i as u64, path: tree.path(i).map_err(why)?, attestation,
+        })
+    }
+
     /// `GET /credentials/tree`: every leaf, from which a holder makes its own path.
     pub fn tree(&self) -> Result<Value, String> {
         let last = self.lists.back().ok_or("the issuer has said nothing yet")?;

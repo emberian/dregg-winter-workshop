@@ -498,10 +498,15 @@ impl Desk {
     }
 }
 
-// --- The operator ---
+#[path = "credentials_payment.rs"]
+pub mod payment;
+
+// --- The holder and operator ---
 
 #[derive(Debug, Subcommand)]
 pub enum CredentialsCmd {
+    #[command(flatten)]
+    Payment(payment::Operation),
     /// Make the issuer's key, or read the one there is, and print what a network's manifest has of it (`genesis_credentials.issuer_pubkey_hex`).
     IssuerKey {
         #[arg(long)]
@@ -546,6 +551,7 @@ pub(crate) fn issuer_keys(file: &Path) -> Result<(String, Root, step::Keys), Str
 pub fn run(cmd: CredentialsCmd) -> Result<(), String> {
     let of = |config: &Path| RoleConfig::load(config)?.credentials.ok_or_else(|| format!("{}: no [credentials]", config.display()));
     match cmd {
+        CredentialsCmd::Payment(cmd) => cmd.run(),
         CredentialsCmd::IssuerKey { file } => {
             println!("{}", issuer_key(&file)?);
             Ok(())
