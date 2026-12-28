@@ -26,6 +26,29 @@ If either quote comes from the shared book, check its full address, asset number
 
 On a shared book, **Activity** shows the difference from the saved quote when the wallet finds the signed fill in a verified batch. Wait for **Settled on Solana**. If you lose the reply, reopen the same wallet and check Activity before placing another order.
 
+While you wait, **3 earlier batches pending** means the first unsettled batch is three places before yours. One proof can settle several batches at once. **Proof in progress** means a prover is working on a job that includes your batch. For a withdrawal, check the destination balance after settlement.
+
+### Try the trade with three wallets
+
+Two makers post four bids on an empty shared book. A seller buys tUSD from the concentrated pool and compares an offer to sell it back with the bids on the book. An order for 75.000001 tUSD needs all four bids, so the wallet declines it. The seller then sells 62.500001 tUSD across three bids using the pool quote as the minimum. The makers reopen their wallets, collect their proceeds and recover the unused part of each bid.
+
+Follow [Build it](localnet.md#build-it) and [The web app](localnet.md#the-web-app) at the same commit. Use `VITE_SOLANA2_NODE=node npm run build` for the finished site. Start the following block at the repository root. It creates a separate local proof network, uses test funds and stops the network when the walk ends. Leave out any background maker so the wallets see only their own offers.
+
+```sh
+export SOURCE_COMMIT="$(git rev-parse HEAD)"
+export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
+export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so"
+export DSIG_SOLANA_SBF_SO="$PWD/dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"
+cd dreggference/web
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+DEMO_ONLY=shared_book DEMO_PATIENCE_MS=2400000 \
+  node ../../scripts/browser-network.mjs --no-maker \
+  node --test --test-reporter=spec --test-name-pattern='^shared_book:' scripts/demo-journeys.test.mjs
+```
+
+Look for the pool minimum, the book payment, four offers, one sale and four collections in the test output. The three wallets withdraw 0.1, 0.062499995 and 0.337162504 SOL to separate addresses. The test checks each payout against the published batch and the destination balance. It reads all three wallet balances and the fees left in the book at the same settled batch.
+
 ## What an order is
 
 `provedPool` in `GET /state` is the plain pool, and `GET /markets` has the concentrated pool and the house's book. The batch prover combines the venue proof with a proof of the signed orders. Solana checks the resulting [batch proof](provers.md#when-more-batches-come-than-solana-takes-one-by-one).
