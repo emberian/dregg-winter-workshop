@@ -33,6 +33,15 @@ fn sign(n: &Net, keys: &Keys, order: Order, tx: Root, delta: i64) -> MarketAct {
     assert_eq!(quote["tx"], hex_of(&tx));
     assert_eq!(quote["lamports"], delta.to_string());
     assert_eq!(quote["proofMode"], "l1_proof");
+    // Public test vectors for wallets that independently derive the
+    // scope, collateral and message. No signature or private input.
+    let m = n.get("/markets");
+    let vector = json!({
+        "instanceHex":hex_of(&n.inst), "vkHex":hex_of(&keys.vk()), "nonce":nonce.to_string(),
+        "order":order, "quote":quote, "marginShape":m["marginShape"], "slot":m["slot"],
+        "bearerPartitions":m["bearerPartitions"], "marginPositions":m["marginPositions"],
+    });
+    println!("MARGIN_PARITY {vector}");
     let signature_hex = hex::encode(keys.sign(nonce, &digest).unwrap().to_bytes());
     MarketAct::Margin { order, signature_hex }
 }
