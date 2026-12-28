@@ -40,26 +40,20 @@ open PanZk.Zkvm.SbpfWordSem (chunkCells)
 private theorem typedChunk (a : Word) :
     chunkCells (.write, a, rentBytes ++ List.replicate 7 0#8) =
       [(a, 0x8000000000000018#64), (0xa0f#64, 0x3ff0000000000000#64), (50#64, 0#64)] := by
-  rw [chunkCells, List.cons.injEq]
-  refine ⟨rfl, ?_⟩
-  try dsimp only
+  simp only [chunkCells, List.cons.injEq, Prod.mk.injEq, true_and]
   decide +kernel
 
 private theorem idChunk (a : Word) :
     chunkCells (.read, a, sysvarRentId) =
       [(a, 0x4000000000000020#64), (0x515c2c1917d5a706#64, 0x7ff14a3d4cc98c21#64),
        (0x44fda19b08eeda58#64, 0x8ad9dbe3#64)] := by
-  rw [chunkCells, List.cons.injEq]
-  refine ⟨rfl, ?_⟩
-  try dsimp only
+  simp only [chunkCells, List.cons.injEq, Prod.mk.injEq, true_and]
   decide +kernel
 
 private theorem getChunk (b : Word) :
     chunkCells (.write, b, rentBytes) =
       [(b, 0x8000000000000011#64), (0xa0f#64, 0x3ff0000000000000#64), (50#64, 0#64)] := by
-  rw [chunkCells, List.cons.injEq]
-  refine ⟨rfl, ?_⟩
-  try dsimp only
+  simp only [chunkCells, List.cons.injEq, Prod.mk.injEq, true_and]
   decide +kernel
 
 theorem typedRent_cells (spent a b c d e : Word) :
