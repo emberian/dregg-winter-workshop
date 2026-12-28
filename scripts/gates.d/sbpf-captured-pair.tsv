@@ -1,0 +1,1 @@
+sbpf-captured-pair	panzk-ledger	test:sbpf_captured_pair	-	captured_legacy_pair_matches_endpoints	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--show-output --test-threads=1
