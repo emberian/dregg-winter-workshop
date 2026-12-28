@@ -988,8 +988,18 @@ mod tests {
         assert!(ProgramCall::from_node_bytes(&bytes[..reg_end]).is_err());
         // Close the multi-shape bound leg in ClosingBook lane 18 and reject the reversed registry.
         let keys = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), descriptor(RIGHTS), ROOMS.map(descriptor));
+        let plan = super::super::ProgramPlan::new(&keys, "small", 0).unwrap();
+        let raw = super::super::Companion::Raw;
+        let estimate = plan.bound(&leg.shape, &leg.key, raw).unwrap();
+        let actual = plan.program(&call, raw).unwrap();
+        assert_eq!(actual.wire.min, bytes.len());
+        assert_eq!(actual.wire.max, bytes.len());
+        assert!((estimate.wire.min..=estimate.wire.max).contains(&bytes.len()));
+        assert_eq!(estimate.program, actual.program);
         let child = batch.proving_tape().prove_child("small", [5; 32]).unwrap();
         let closed = closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &call)]).unwrap();
+        assert_eq!(closed.activation_counts[..9], estimate.pair.lanes);
+        assert!(closed.arena_words.len() <= estimate.pair.arena_words);
         assert_eq!(closed.statement.outs[1..5], ZERO);
         println!("closed slot {which}: {:?}", SemTileCounts::of(&closed));
         assert_eq!(closed.activation_counts[18], 1);

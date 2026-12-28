@@ -284,7 +284,8 @@ fn credential_door_closes_its_shapes() {
         (ACCOUNT, account(&key.bound_vk(), &update.before.commitment())),
         (t.issuer_acct, account(&signer.vk(), &ZERO)),
     ], &[]).unwrap();
-    let run = |ledger: &Ledger, post, salt, shape: Descriptor, proof, issuer: bool| {
+    let shapes = key.shapes.as_slice().try_into().unwrap();
+    let run = |ledger: &Ledger, post, salt, shape: Descriptor, proof, issuer: bool, work: DoorWork| {
         let mut batch = Batch::new(INST, ledger);
         let moves = Moves::default();
         let mut legs = vec![StepLeg { key: ACCOUNT, commitment: post, moves, auth: Auth::Claimed }];
@@ -295,7 +296,9 @@ fn credential_door_closes_its_shapes() {
         }
         batch.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
         let claim = batch.claims()[0].clone();
-        let (child, after) = batch.prove_child(if issuer { "small" } else { "open" }, [71; 32]).unwrap();
+        let raw = if issuer { "small" } else { "open" };
+        let plan = closing::ProgramPlan::new(&keys, raw, usize::from(!issuer)).unwrap();
+        let (child, after) = batch.prove_child(raw, [71; 32]).unwrap();
         let leg = ProvenLeg { key: key.clone(), shape, proof };
         let encoded = leg.node_bytes().unwrap();
         eprintln!("credential issuer={issuer} program call {} bytes", encoded.len());
@@ -303,6 +306,11 @@ fn credential_door_closes_its_shapes() {
         assert_eq!(wire.node_bytes(), encoded);
         wire.check_node(&INST, &claim).unwrap();
         assert_eq!(wire.requires_first(), !issuer);
+        let measured = plan.program(&wire, closing::Companion::Raw).unwrap();
+        let predicted = plan.door(&work, closing::Companion::Raw).unwrap();
+        assert_eq!(measured, predicted);
+        assert_eq!((measured.wire.min, measured.wire.max), (encoded.len(), encoded.len()));
+        eprintln!("credential issuer={issuer} fixed demand {measured:?}");
         if !issuer {
             // SSQREG01 + count + three names, followed by the local stream codec.
             assert_eq!(&encoded[112..120], b"SSQVC001");
@@ -337,6 +345,8 @@ fn credential_door_closes_its_shapes() {
         let program = closing::program_call::lanes(&leg.shape).unwrap();
         let expected: [usize; 9] = std::array::from_fn(|i| raw[i] + program[i]);
         assert_eq!(delivered.activation_counts[..9], expected);
+        assert_eq!(measured.pair.lanes, expected);
+        assert!(delivered.arena_words.len() <= measured.pair.arena_words);
         assert_eq!(delivered.activation_counts[18], 1);
         assert_eq!(delivered.statement.outs[1..5], ZERO);
         drop(delivered);
@@ -348,8 +358,8 @@ fn credential_door_closes_its_shapes() {
         after
     };
     let enrolled = run(&genesis, update.after.commitment(), update.salt, word,
-        update.prove(credential_word_program(), [32; 32]).unwrap(), true);
+        update.prove(credential_word_program(), [32; 32]).unwrap(), true, update.work(shapes));
     let cast = vote(&update.after, &w, 1);
     run(&enrolled, cast.after.commitment(), SALT, act,
-        cast.prove(credential_act_program(), [34; 32]).unwrap(), false);
+        cast.prove(credential_act_program(), [34; 32]).unwrap(), false, cast.work(shapes));
 }

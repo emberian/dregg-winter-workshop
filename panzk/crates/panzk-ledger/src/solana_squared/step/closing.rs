@@ -52,6 +52,10 @@ use crate::verifier_machine::Descriptor;
 
 #[path = "program_call.rs"]
 mod program_call;
+mod program_plan;
+pub use program_plan::{
+    Companion, Excess, FixedDemand, ProgramDemand, ProgramPlan, ProgramRefusal, Resource, Scope, UnvalidatedLimits, WireBytes,
+};
 pub use program_call::ProgramCall;
 pub(crate) use program_call::VERIFIER_BOOK;
 

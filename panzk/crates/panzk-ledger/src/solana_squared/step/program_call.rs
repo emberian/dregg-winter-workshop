@@ -49,8 +49,9 @@ pub struct ProgramCall {
     shapes: Arc<[Root]>,
     // Set only by the installed credential decoder.
     credential: bool,
+    wire_bytes: usize,
     // Only immutable proof data is cached. Always check the actual claim and instance.
-    verified: Arc<OnceLock<Result<(), String>>>,
+    verified: Arc<OnceLock<Result<[usize; 9], String>>>,
 }
 
 impl ProvenLeg {
@@ -128,11 +129,9 @@ pub(super) fn lanes(desc: &Descriptor) -> Option<[usize; 9]> {
 /// subsequent closings. Allow eight words per left claim plus the fixed
 /// header, names, leg record, terminal, alignment and output allocations.
 pub(super) fn action_fits(act: &Descriptor, companion: &Descriptor) -> bool {
+    let (Some(a), Some(b)) = (FixedDemand::of(act), FixedDemand::of(companion)) else { return false };
     let cap = super::room();
-    let (Some(a), Some(b)) = (lanes(act), lanes(companion)) else { return false };
-    let overhead = 8 * cap.activations[LEFT as usize] + 512;
-    a.iter().zip(b).zip(&cap.activations).all(|((&x, y), &max)| x <= max && y <= max-x)
-        && act.block_words().saturating_add(companion.block_words()).saturating_add(overhead) <= cap.arena_words
+    a.pair(b, &cap).excess(&cap).is_none()
 }
 
 /// The names of the doors' three programs, and the installed verifiers of `[word, act, pass, the credential's own proof]`. An act fits beside a batch's proof in every room. The two others are programs like any.
@@ -166,7 +165,7 @@ pub(super) fn installed_child(shapes: &[Root; 3]) -> Result<&'static Descriptor,
     Ok(&doors_descriptors()?.1[3])
 }
 
-fn registered_action(shapes: &[Root]) -> Result<&'static Descriptor, String> {
+pub(super) fn registered_action(shapes: &[Root]) -> Result<&'static Descriptor, String> {
     if shapes.len() != 3 {
         return Err("credential registry length".into());
     }
@@ -218,7 +217,7 @@ fn register_file(head: &[u64], n: usize) -> Option<usize> {
     (n > ProgramCall::MAX_WORDS).then(|| register_file_at(head, n)).flatten()
 }
 
-fn shared(shapes: &[Root], name: &Root) -> bool {
+pub(super) fn shared(shapes: &[Root], name: &Root) -> bool {
     (2..=MAX_SHAPES).contains(&shapes.len()) && shapes.contains(name)
         && !shapes.contains(&RIGHTS_MARK) && !shapes.contains(&ZERO)
         && shapes.iter().enumerate().all(|(i, d)| !shapes[..i].contains(d))
@@ -277,6 +276,31 @@ fn read_planes(mut bytes: &[u8], out: &mut [u64]) -> Option<()> {
     bytes.is_empty().then_some(())
 }
 
+// Count the same tag, registry and register tail as wrap/encode. Only
+// locally installed descriptors reach here. For planes we already know
+// the masks of the whole descriptor (an integral number of groups).
+pub(super) fn wire_bounds(desc: &Descriptor, names: usize, credential: bool) -> Option<WireBytes> {
+    let prefix = 8 + if names == 0 { 0 } else { 16 + 32 * names };
+    let w = desc.words();
+    let n = usize::try_from(w[17]).ok()?.checked_mul(2)?;
+    if credential {
+        let start = usize::try_from(w[4]).ok()?;
+        let end = usize::try_from(w[15]).ok()?;
+        if start != w.len() || end > n || n > super::room().arena_words { return None; }
+        return Some(WireBytes::exact(prefix + 8 * end.checked_sub(start)?));
+    }
+    let file = register_file_at(w, n)?;
+    if file < w.len() { return None; }
+    if n <= ProgramCall::MAX_WORDS { return Some(WireBytes::exact(prefix + 8 * n)); }
+    let tail = 6 * (n - file);
+    if n - (n - file) / 4 <= ProgramCall::MAX_WORDS {
+        return Some(WireBytes::exact(prefix + 8 * file + tail));
+    }
+    let columns: usize = w[32..].chunks(8).map(|g| g.iter().fold(0u64, |m, x| m | x).count_ones() as usize).sum();
+    let min = prefix + 32 * 8 + 8 * (file - 32).div_ceil(8) + columns + tail;
+    Some(WireBytes { min, max: min + 64 * (file - w.len()).div_ceil(8) })
+}
+
 fn encode(block: &[u64]) -> Vec<u8> {
     let packed = block.len() > ProgramCall::MAX_WORDS;
     let file = if packed { 2 * block[8] as usize } else { block.len() };
@@ -333,6 +357,7 @@ impl ProgramCall {
         if bytes.len() > Self::MAX_BYTES {
             return Err("program proof length".into());
         }
+        let wire_bytes = bytes.len();
         let (shapes, bytes) = if let Some(rest) = bytes.strip_prefix(SHARED) {
             let (count, rest) = rest.split_first_chunk::<8>().ok_or("missing shape count")?;
             let n = u64::from_le_bytes(*count);
@@ -398,7 +423,7 @@ impl ProgramCall {
         if block[17] != (block.len() / 2) as u64 {
             return Err("program proof block length".into());
         }
-        let call = Self { block, shapes, credential, verified: Default::default() };
+        let call = Self { block, shapes, credential, wire_bytes, verified: Default::default() };
         let out = call.record()?;
         // 4 name words + 15 statement words + 4 terms + 17 outputs = 40 words.
         // This extent is already register aligned. The pinned descriptor
@@ -434,7 +459,7 @@ impl ProgramCall {
         Ok(&self.block[out..file])
     }
 
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self) -> Result<[usize; 9], String> {
         static BOOK: OnceLock<Result<SemVmProgram, String>> = OnceLock::new();
         let vm = BOOK.get_or_init(|| {
             let rooms = std::env::var_os("SSQ_L1_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
@@ -446,17 +471,21 @@ impl ProgramCall {
         // Ordinary programs reserve half the lanes for the batch. Locally
         // pinned actions have already been sized beside each raw room.
         // The closing still checks the combined execution against room().
-        let room = if self.credential { super::room() } else { root_room() };
+        let room = program_plan::program_room(self.requires_first());
         let lanes = &room.activations[..9];
         let exec = vm.execute(0, 0, 0, lanes.iter().sum::<usize>() as u64, ZERO, self.block.to_vec())
             .map_err(|e| format!("program verifier: {e:?}"))?;
-        if exec.statement.outcome != SemOutcome::Ok || exec.statement.ret0 != self.block[9]
-            || exec.activation_counts.len() != lanes.len()
-            || exec.activation_counts.iter().zip(lanes).any(|(n, cap)| n > cap)
-        {
+        if exec.statement.outcome != SemOutcome::Ok || exec.statement.ret0 != self.block[9] {
             return Err("program proof refused or too large for a closing".into());
         }
-        Ok(())
+        exec.activation_counts.try_into().map_err(|_| "program verifier region count".into())
+    }
+
+    // The caller's block is never a host descriptor. Reuse exactly the
+    // counts of the run that checked it, including on a cache hit.
+    pub(super) fn measured(&self) -> Result<(FixedDemand, WireBytes), String> {
+        let lanes = self.verified.get_or_init(|| self.verify()).clone()?;
+        Ok((FixedDemand { lanes, arena_words: self.block.len() }, WireBytes::exact(self.wire_bytes)))
     }
 
     pub(in crate::solana_squared::step) fn registration(&self, inst: &Root, claim: &Claim) -> Result<(ProvenKey, bool), String> {
@@ -505,7 +534,10 @@ impl ProgramCall {
         } else {
             return Err("program proof does not authorize this leg".into());
         };
-        self.verified.get_or_init(|| self.verify()).clone()?;
+        let (demand, _) = self.measured()?;
+        if let Some(e) = demand.excess(&program_plan::program_room(self.requires_first())) {
+            return Err(ProgramRefusal::Limit(Scope::Program, e).to_string());
+        }
         Ok((pkey, bound))
     }
 
