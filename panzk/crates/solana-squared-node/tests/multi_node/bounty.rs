@@ -3,7 +3,7 @@
 //! network's sockets: opened by `TreasuryOpen`, funded, improved twice by somebody its owner
 //! never heard of via `.zolean` derivations (`bounty_first`, `bounty_second`), paid out to the
 //! owner under every circuit (and the immutable first circuit), and settled on L1 by closing-book
-//! proofs (`AcrossProof::Contract`).
+//! proofs (`AcrossProof::Contract`). The owner and the finder each withdraw their own funds to L1.
 
 use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::step::closing::{ProgramCall, descriptor};
@@ -382,7 +382,8 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
             l[0].shown = AcrossProof::Proven(proof_hex.clone());
         }
     });
-    refused_at(&n, "/improve", "bare Proven on /improve", |_| bare_proven.clone());
+    let bare = refused_at(&n, "/improve", "bare Proven on /improve", |_| bare_proven.clone());
+    assert!(bare.contains("AcrossProof::Contract"), "unexpected refusal of a bare proof: {bare}");
     c.stands(&n);
 
     // Fund principal + bounty via real closing-book proof on /improve.
@@ -477,33 +478,42 @@ fn a_contract_pays_strangers_for_a_cheaper_circuit() {
     assert_eq!(n.shown(&c.key).lamports, 0);
     assert_eq!(n.shown(&mine).lamports, principal);
 
-    // Owner withdraws all released principal out to L1 and confirms L1 payout.
-    let (to, was) = ([0xB7; 32], n.balances(&[[0xB7; 32]]));
-    let salt = n.salt();
-    let exit_seq = n.act(|slot| {
-        let exits = vec![Crossing::value(key_of(&to), principal)];
-        let tx = tx_of(&salt, &exits, std::iter::once(mine));
-        let s = n.shown(&mine);
-        let m = n.leg(&tx, &mine, &s, &owner.vk(), &COMMITMENT, Moves::lamports(-(principal as i64)), s.nonce, slot);
-        let auth_hex = hex::encode(owner.sign(s.nonce, &m).unwrap().to_bytes());
-        MempoolAction::TransferOrExit {
-            salt,
-            from: mine,
-            from_new_commitment: COMMITMENT,
-            to: None,
-            to_new_commitment: None,
-            to_new_vk: None,
-            exit_recipient_hex: Some(hex::encode(to)),
-            lamports: principal,
-            asset: NATIVE,
-            token_amount: 0,
-            fee: 0,
-            auth_hex,
-            signer_pubkey_hex: None,
-        }
-    });
-    n.paid_out(exit_seq, &[(to, principal)], &was);
-    assert_eq!(n.balances(&[to])[0], was[0] + principal);
+    // Each holder spends the balance credited to their account in a separate
+    // exit. Check its destination in the settled batch and the actual L1 balance.
+    for (from, keys, to, lamports) in [
+        (mine, &owner, [0xB7; 32], principal),
+        (finder, &stranger, [0xB8; 32], bounty),
+    ] {
+        let was = n.balances(&[to]);
+        let salt = n.salt();
+        let exit_seq = n.act(|slot| {
+            let exits = [Crossing::value(key_of(&to), lamports)];
+            let tx = tx_of(&salt, &exits, std::iter::once(from));
+            let s = n.shown(&from);
+            assert_eq!(s.lamports, lamports);
+            let m = n.leg(&tx, &from, &s, &keys.vk(), &COMMITMENT, Moves::lamports(-(lamports as i64)), s.nonce, slot);
+            let auth_hex = hex::encode(keys.sign(s.nonce, &m).unwrap().to_bytes());
+            MempoolAction::TransferOrExit {
+                salt,
+                from,
+                from_new_commitment: COMMITMENT,
+                to: None,
+                to_new_commitment: None,
+                to_new_vk: None,
+                exit_recipient_hex: Some(hex::encode(to)),
+                lamports,
+                asset: NATIVE,
+                token_amount: 0,
+                fee: 0,
+                auth_hex,
+                signer_pubkey_hex: None,
+            }
+        });
+        n.paid_out(exit_seq, &[(to, lamports)], &was);
+        assert_eq!(n.balances(&[to])[0], was[0] + lamports);
+        assert_eq!(n.shown(&from).lamports, 0);
+        println!("  batch {exit_seq} paid {lamports} lamports on L1 to {}", hex::encode(to));
+    }
 
     // The members agree on the proven contract from their own logs, after a restart too.
     n.of.kill("committee-1").unwrap();
