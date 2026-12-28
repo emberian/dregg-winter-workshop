@@ -129,6 +129,11 @@ MAX_SEQS="${SSQ_MAX_SEQS:-16384}"
 # how long such a network takes private orders. Every batch counts.
 # The keys of 4,096 take some two minutes to make, once, and 180 MB with all members; 64 took ten seconds, and a busy network was past them in six minutes.
 FIRST_EPOCH="${SSQ_FIRST_EPOCH:-4096}"
+# How long a leader has for its block and the members' votes on it, and after how many ledger slots of waiting the lottery draws too. At `keygen`'s 1,200 ms the members of a busy machine did not
+# check a private order in time: the round was given up, the lottery made the block, and a visitor waited a minute (28 December). They change when somebody speaks, not what counts, so a standing
+# network takes others by its manifest and a restart.
+FAST_TIMEOUT_MS="${SSQ_FAST_TIMEOUT_MS:-4000}"
+STALL_SLOTS="${SSQ_STALL_SLOTS:-40}"
 GATHER_MS="${SSQ_GATHER_MS:-4000}"
 USE_GPU="${SSQ_USE_GPU:-1}"
 WITH_CREDENTIALS="${SSQ_WITH_CREDENTIALS:-0}"
@@ -1031,6 +1036,11 @@ PY
       fi
     )
     mv "$env_stage" "$NET_DIR/node.env"
+    if [[ "$LOTTERY_ONLY" == 0 ]]; then
+      [[ "$FAST_TIMEOUT_MS" =~ ^[1-9][0-9]{2,5}$ && "$STALL_SLOTS" =~ ^[1-9][0-9]{0,4}$ ]] || die "SSQ_FAST_TIMEOUT_MS is milliseconds, SSQ_STALL_SLOTS ledger slots"
+      sed -i "s/^fast_timeout_ms = .*/fast_timeout_ms = $FAST_TIMEOUT_MS/; s/^stall_slots = .*/stall_slots = $STALL_SLOTS/" "$NET_DIR/network.toml"
+      grep -qx "fast_timeout_ms = $FAST_TIMEOUT_MS" "$NET_DIR/network.toml" || die "the manifest has no clock of leaders to set"
+    fi
     # Tune gather_ms across sequencer & producers cleanly
     for cfg in "$NET_DIR"/sequencer.toml "$NET_DIR"/producer-*.toml; do
       [[ -f "$cfg" ]] || continue
@@ -1063,7 +1073,7 @@ clock = m.get("two_gear")
 if sys.argv[6] == "1":
     assert clock is None, "--lottery-only, and the manifest has the on-demand clock"
 else:
-    assert clock == {"fast_timeout_ms": 1200, "stall_slots": 12}, "expected on-demand producer clock"
+    assert clock is not None and clock["fast_timeout_ms"] > 0 and clock["stall_slots"] > 0, "expected on-demand producer clock"
 assert m["genesis_pool"]["flow_epoch_key_hex"], "Flow key missing"
 assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer count"
 if sys.argv[5] == "checks":
