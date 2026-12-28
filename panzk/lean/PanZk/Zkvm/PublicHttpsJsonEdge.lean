@@ -19,11 +19,11 @@ set_option autoImplicit false
 set_option maxRecDepth 16384
 set_option maxHeartbeats 4000000
 
-private def hasRecord : SOp → Bool
+def hasRecord : SOp → Bool
   | .call .. | .callRow0 .. | .look .. | .peek .. => true
   | _ => false
 
-private def countLog (p : ESt × List BinExt320) := (p.1.log.filterMap callRec).length
+def countLog (p : ESt × List BinExt320) := (p.1.log.filterMap callRec).length
 
 private theorem nextLog (op : SOp) (p : ESt × List BinExt320) :
     countLog (estepX p op) ≤ countLog p + (if hasRecord op then 1 else 0) := by
@@ -36,7 +36,7 @@ private theorem nextLog (op : SOp) (p : ESt × List BinExt320) :
     try split
     all_goals simp [List.filterMap_append, List.filterMap_cons, callRec]
 
-private theorem logBound (ops : List SOp) (p : ESt × List BinExt320) :
+theorem logBound (ops : List SOp) (p : ESt × List BinExt320) :
     countLog (ops.foldl estepX p) ≤ countLog p + ops.countP hasRecord := by
   induction ops generalizing p with
   | nil => exact Nat.le_refl _
