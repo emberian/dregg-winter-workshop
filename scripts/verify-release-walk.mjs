@@ -76,12 +76,16 @@ export function verifyWalk(report, log, pin) {
     paid: withdrawal.lamports, controls: [missing.paid, damaged.paid], recovered: [first.lamports, second.lamports] };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [, , dir, pin, mode = "public"] = process.argv;
+export function verifyEvidence(dir, pin, mode) {
   assert.ok(mode === "private" || mode === "public");
   const log = readFileSync(join(dir, "run.log"), "utf8");
-  const summary = mode === "private" ? verifyPrivate(log, pin)
+  return mode === "private" ? verifyPrivate(log, pin)
     : verifyWalk(JSON.parse(readFileSync(join(dir, "evidence/walk.json"), "utf8")), log, pin);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , dir, pin, mode = "public"] = process.argv;
+  const summary = verifyEvidence(dir, pin, mode);
   writeFileSync(join(dir, "verified.json"), JSON.stringify(summary) + "\n", { flag: "wx" });
   console.log("Verified release walk", JSON.stringify(summary));
 }

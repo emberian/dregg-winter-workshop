@@ -84,10 +84,19 @@ set -eu
 [[ "$(cat "$1/COMMIT")" = "$2" ]]
 mkdir "$3"
 if [[ $4 == private ]]; then exit 1; fi
-if [[ $2 == ${pin} ]]; then echo result > "$3/verified.json"; fi
+if [[ $2 == ${pin} ]]; then
+  cp -R "$1/sample/." "$3/"
+else
+  echo 'not a report' > "$3/verified.json"
+fi
 `, { mode: 0o700 });
   assert.equal(run(), "");
   offer(pin);
+  const sample = join(current, "sample");
+  mkdirSync(join(sample, "evidence"), { recursive: true });
+  writeFileSync(join(sample, "evidence", "walk.json"), JSON.stringify(walk()));
+  writeFileSync(join(sample, "run.log"), log);
+  writeFileSync(join(sample, "verified.json"), JSON.stringify(verifyWalk(walk(), log, pin)));
   assert.equal(run(pin), "");
   assert.match(run(), /public\tpassed\t0\n.*private\tfailed\t1/);
   assert.equal(run(), "");
@@ -109,4 +118,37 @@ test("a different node or module pin stops the release before it can start a net
     assert.throws(() => execFileSync("bash", [run, root, pin, join(root, "unused")],
       { stdio: "pipe" }), e => e.status !== 0 && e.stderr.toString().includes("Wrong build in " + bad));
   }
+});
+
+test("a new bundle is reserved while the first job waits and survives rotation", t => {
+  const root = mkdtempSync(join(tmpdir(), "rotation-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "watch"), worker = join(root, "work");
+  const watch = fileURLToPath(new URL("./watch-release-walks.sh", import.meta.url));
+  const next = "81".repeat(20);
+  for (const build of [pin, next]) {
+    const dir = join(root, build.slice(0, 9));
+    mkdirSync(dir);
+    writeFileSync(join(dir, "COMMIT"), build);
+  }
+  symlinkSync(pin.slice(0, 9), join(root, "current"));
+  writeFileSync(worker, `#!/bin/bash
+set -eu
+root=$(dirname "$0")
+[[ "$(cat "$1/COMMIT")" == "$2" ]]
+if [[ $2 == ${pin} && $4 == public ]]; then
+  ln -sfn ${next.slice(0, 9)} "$root/current"
+  for n in {1..100}; do
+    if [[ -e "$root/watch/${next}/bundle/COMMIT" ]]; then break; fi
+    sleep 0.02
+  done
+  test -f "$root/watch/${next}/bundle/COMMIT"
+  mv "$root/${next.slice(0, 9)}" "$root/retired"
+fi
+exit 17
+`, { mode: 0o700 });
+  const output = execFileSync("bash", [watch, root, state, worker, "2"], { encoding: "utf8" });
+  assert.deepEqual(output.trim().split("\n").map(line => line.split("\t").slice(1)),
+    [pin, next].flatMap(build => ["public", "private"].map(mode => [build, mode, "failed", "17"])));
+  assert.equal(readFileSync(join(root, "retired", "COMMIT"), "utf8"), next);
 });
