@@ -1697,7 +1697,7 @@ cmd_visitor() {
 }
 
 cmd_acts() {
-  local stage_url="http://$STAGE_BIND_ADDR" web="$REPO_ROOT/dreggference/web/scripts" act args
+  local stage_url="http://$STAGE_BIND_ADDR" web="$REPO_ROOT/dreggference/web/scripts" act args red=()
   [[ "$EXECUTE" != 1 ]] || check_staged_page
   for act in $ACTS; do
     case "$act" in
@@ -1710,11 +1710,16 @@ cmd_acts() {
     elif was_done "act-$act"; then
       note "act $act: done before"
     else
-      ( cd "$REPO_ROOT/dreggference/web" && NODE_PATH="$PLAYWRIGHT_NODE_MODULES" DEMO_ONLY="$act" DEMO_SITE="$stage_url" DEMO_NODE="$stage_url/node" DEMO_PATIENCE_MS=900000 "${args[@]}" ) || die "the act $act did not come to its end"
-      is_done "act-$act"
-      note "act $act: green"
+      if ( cd "$REPO_ROOT/dreggference/web" && NODE_PATH="$PLAYWRIGHT_NODE_MODULES" DEMO_ONLY="$act" DEMO_SITE="$stage_url" DEMO_NODE="$stage_url/node" DEMO_PATIENCE_MS=900000 "${args[@]}" ); then
+        is_done "act-$act"
+        note "act $act: green"
+      else
+        note "act $act: RED"
+        red+=("$act")
+      fi
     fi
   done
+  (( ${#red[@]} == 0 )) || die "acts that did not come to their end: ${red[*]}"
 }
 
 cmd_swap() {
