@@ -312,6 +312,66 @@ try {
     check("redeem the remaining five of the winning leg once", paid?.join("/") === claims.of.address + "/0/5/0" && !claimButton("Redeem") && own().includes("5 of Yes"));
     dispose();
 
+    // A proved public hall and an unproved private market can reference the same outcome.
+    {
+      const address = "35".repeat(32), issuer = "36".repeat(32), network = { ...net, oneTime: true };
+      const listing = { address: issuer, basisOf: claims.of.address, proofMode: "l1_proof", legs: claims.of.legs,
+        cut: "1", publicationSlot: "15", deadline: "20", feed: { address: issuer, reporters: [] },
+        hall: { address, proofMode: "l1_proof", closes: "14", orders: [], maxOrders: 8, cleared: false } };
+      const snapshot = { ...markets, claims: [{ ...claims, dealer: null, proofMode: "unproved" }], bearerPartitions: [listing],
+        venueProofs: [{ venue: "hall", address, proofMode: "l1_proof" }, { venue: "claims", address: issuer, proofMode: "l1_proof" },
+          { venue: "claims", address: claims.of.address, proofMode: "unproved" }] };
+      const mixed = { ...chain, network: () => network, node: () => ({ ...chain.node(), markets: async () => snapshot }) };
+      ledger = { ...ledger, claimsIn: async () => [], hallBid: record("bid") };
+      dispose = render(() => Markets({ chain: mixed, session, kind: "claims", address: claims.of.address, at: "", tools: () => null }), root);
+      await tick();
+      const bid = el('[aria-label="Public partition hall"]');
+      check("public bids do not unlock private claims", bid?.innerText.includes("Check your receipt") &&
+        !el('[aria-label="Make sets"]') && !!el('[aria-label="Your claims"]'));
+      input(bid.querySelectorAll("input")[1], "0.01");
+      bid.querySelector(".go button").click(); await tick();
+      check("the public bid uses the hall account", calls.at(-1)?.join("/") === "bid/" + address + "/1/1/10000000");
+      dispose();
+    }
+
+    // About keeps lookups and frozen exits accessible through every registration state.
+    {
+      const { About } = await import("/src/views/about.tsx");
+      const { directoryReadiness } = await import("/src/objects.ts");
+      const key = "12".repeat(32);
+      const [n, choose] = createSignal({ name: "Playground", rpc: "http://127.0.0.1", vault: key, bridge: "13".repeat(32), anchor: "first" });
+      const [status, report] = createSignal({ settled_by: "proof", batches: 2 });
+      const [kind, service] = createSignal("studio");
+      const [batch, step] = createSignal(2);
+      let setup = null;
+      const observed = { ...chain, network: n, status, producers: () => undefined, runs: () => ({ names: true }),
+        node: () => ({ names: async () => ({ key_hex: key, v2: setup }) }),
+        state: () => ({ slot: "9", commitment: "root", light: "00", batches: String(batch()),
+          venueProofs: [{ venue: kind(), address: key, proofMode: "l1_proof" }] }),
+        light: () => ({ seq: String(batch() - 1), postState: "root" }) };
+      dispose = render(() => About({ chain: observed }), root);
+      await tick();
+      const words = () => root.textContent;
+      const register = () => root.querySelector('a[href="#/apps/names"]')?.textContent;
+      check("About reports legacy proof status while directory setup is pending", words().includes("The node reports proof settlement.") &&
+        words().includes("check its receipt") && register() === "Look up names" &&
+        directoryReadiness(observed, "directoryV2") === "awaiting_setup");
+      setup = { nextSlot: 2, scope: "21".repeat(32), snapshot: "22".repeat(32), dirStateCommit: "23".repeat(50) };
+      step(3); report({ settled_by: "proof", batches: 3 }); await tick();
+      check("same-account Studio cannot unlock About registration", register() === "Look up names" &&
+        directoryReadiness(observed, "directoryV2") === "unknown");
+      service("directoryV2"); await tick();
+      check("the current directory account enables About registration", register() === "Register a name");
+      report({ settled_by: "committee", batches: 3 }); await tick();
+      check("About refuses explicit committee even on Playground", words().includes("No proof settlement") &&
+        !words().includes("The node reports proof settlement.") && register() === "Look up names" &&
+        !!root.querySelector('a[href="#/you/escape"]'));
+      choose({ ...n(), anchor: "second", proved: true }); await tick();
+      check("conflicting network evidence cannot authorize writes", words().includes("Settlement method unknown") &&
+        register() === "Look up names");
+      dispose();
+    }
+
     // A failed issuer read retains the old public data without retaining permission to write.
     {
       const { directory, directoryReadiness } = await import("/src/objects.ts");

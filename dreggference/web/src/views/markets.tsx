@@ -668,7 +668,7 @@ function PublicBid(p: { session: Session; all: All; id: string; ready: boolean }
   const send = doing(() => p.session.act(l => l.hallBid(p.id, BigInt(mask()), units(lots(), 0) ?? 0n, units(price(), 9) ?? 0n)));
   return <Panel title="Public partition hall">
     <Facts of={[["Hall", base58(p.id)], ["Orders", hall().orders.length], ["Closes at slot", hall().closes], ["Expiry slot", v().deadline]]} />
-    <p>The L1 batch proof covers this public bid. The outcome depends on a reported value at slot {v().publicationSlot}.</p>
+    <p>The node reports L1 proof support for public bids. Check your receipt after submitting. The outcome depends on a reported value at slot {v().publicationSlot}.</p>
     <p>{v().trust}</p>
     <details><summary>Feed and reporter accounts</summary>
       <Facts of={[["Feed", base58(v().feed.address)], ...v().feed.reporters.map((key, i) => ["Reporter " + (i + 1), base58(key)] as [string, string])]} />
