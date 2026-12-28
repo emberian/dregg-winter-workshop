@@ -96,7 +96,9 @@ before(async () => {
       ? join(dir, "net/keys/credential-faucet.key")
       : join(dir, "net/keys/faucet.key");
     faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", faucetKey,
-      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", programs ? "400000000" : "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
+      "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", programs ? "400000000" : "20000000", "--above", "0", "--daily", "100",
+      // What it gives goes through the treasury that `--demo` opened for it (the row "bounty").
+      "--purse-key", join(dir, "net/keys/user-faucet-purse.key")], { stdio: "inherit" });
     localLight = NODE;
     proxy = localProxy(NODE, port);
   }
@@ -337,17 +339,20 @@ row("bounty: a new network pays whoever proves a cheaper circuit for its payment
   assert.deepEqual(open.treasury, { cap: "20000000", flexible: false, unit: "1000000", share: "5", rows: "4" });
   assert.equal(open.circuit, open.first);
   assert.equal(open.cost, "12");
-  assert.equal(open.principal, open.treasury.cap);
+  // Whole payments for the faucet, which draws one for each visitor that it pays.
+  assert.ok(BigInt(open.principal) > 0n && BigInt(open.principal) % BigInt(open.treasury.cap) === 0n);
   // The four rows weigh 12 and fold to one of weight 3: the bounty is all that the prizes for it come to.
   assert.equal(open.bounty, String(9n * BigInt(open.reward)));
   assert.equal(open.proofMode, "l1_proof");
   const v = await visitor("finder"), { page } = v;
+  const treasury = async () => (await ask("/state")).provenContracts.find(c => c.address === open.address);
   const initial = await v.account();
+  // The faucet draws a payment of the treasury for the coins it gave, which moves the contract: an improvement proved before that move would be of a state gone.
+  await until("the faucet draws the treasury's payment for the finder's coins", async () => BigInt((await treasury()).released) > BigInt(open.released));
   await v.go("apps/optimize");
   await page.getByRole("link", { name: open.address.slice(0, 12) + "…" }).click();
   await page.getByText("multiply 1,000,000 by 5, and add it to what was paid out so far").first().waitFor();
   const tries = v.panel("Try it"), offer = title => tries.locator("li").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
-  const treasury = async () => (await ask("/state")).provenContracts.find(c => c.address === open.address);
   // Half the passes: fewer rows, and half of each payment, which the browser shows before anything is sent. The network takes no proof of it.
   const wrong = offer("A mistake that is easy to miss");
   await wrong.getByText(sol(10_000_000n) + ", where the circuit in force pays " + sol(20_000_000n)).waitFor();
@@ -368,6 +373,14 @@ row("bounty: a new network pays whoever proves a cheaper circuit for its payment
   await v.go("you");
   await until("the finder holds the prize", () => v.holds(initial + prize));
   await v.end();
+  // The faucet's money goes through the treasury: it draws one payment for each visitor that it pays. The next visitor's is paid by the finder's circuit.
+  const drawn = BigInt((await treasury()).released);
+  const next = await visitor("next visitor");
+  await next.account();
+  const paid = await until("the treasury pays the faucet by the finder's circuit", async () => { const c = await treasury(); return BigInt(c.released) > drawn ? c : undefined; });
+  assert.equal(paid.circuit, now.circuit);
+  assert.equal(BigInt(paid.released) - drawn, BigInt(open.treasury.cap));
+  await next.end();
 });
 
 row("apps: creation links and directory actions agree with this proof network", async (t, visitor) => {

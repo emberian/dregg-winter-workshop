@@ -111,6 +111,9 @@ pub struct SeedDemoArgs {
     /// Bounty prize pool (lamports).
     #[arg(long, default_value_t = 900_000)]
     pub bounty_pool: u64,
+    /// Where contracts are moved by proofs: the payments of 0.02 SOL that the bounty's treasury holds for the faucet, which draws one for each visitor that it pays.
+    #[arg(long, default_value_t = 8)]
+    pub treasury_payments: u64,
     /// Offer a resting counterparty order for the browser demo.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub seed_flow_maker: bool,
@@ -155,6 +158,7 @@ impl SeedDemoArgs {
             maker_lamports: DEFAULT_MAKER_LAMPORTS,
             keep: false,
             bounty_only: false,
+            treasury_payments: 8,
             most_lamports_a_day: 500_000_000,
             most_orders_a_day: 200,
             patience_s: 300,
@@ -1463,20 +1467,21 @@ impl Seeder {
             None => mine.iter().map(|c| json_u64(&c["number"]).map(|n| n + 1)).try_fold(0, |a, n| n.map(|n| a.max(n)))?,
         };
         let policy = crate::treasury::Policy { owner: owner_hex, unit: 1_000_000, share: 5, rows: 4, flexible: false, reward: args.bounty_reward, number };
+        let principal = args.treasury_payments.checked_mul(policy.unit * policy.share * policy.rows).ok_or("too many payments")?;
         let artifacts = args.artifacts.clone().or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from)).unwrap_or_else(crate::book::statements_dir);
         let address = hex::encode(address_of(&crate::treasury::address_of_policy(&artifacts, &policy)?));
         let row = |s: &Value| s["provenContracts"].as_array().into_iter().flatten().find(|c| c["address"] == address.as_str()).cloned();
         self.made(&MempoolAction::TreasuryOpen(policy), || Ok(row(&self.ask("/state", None)?).is_some()))?;
-        let total = args.bounty_principal.checked_add(args.bounty_pool).ok_or("bounty total overflow")?;
+        let total = principal.checked_add(args.bounty_pool).ok_or("bounty total overflow")?;
         let sponsor = self.user(&args.dir, "bounty-sponsor")?;
         self.ensure_balance(&sponsor, total)?;
         let manifest = args.manifest.clone().unwrap_or_else(|| args.dir.join("network.toml"));
         let key = args.dir.join("keys/user-bounty-sponsor.key");
-        crate::treasury::fund_from(&manifest, &artifacts, &address, &key, args.bounty_principal, args.bounty_pool)?;
+        crate::treasury::fund_from(&manifest, &artifacts, &address, &key, principal, args.bounty_pool)?;
         let funded = self.until("the treasury's bounty to be funded", || {
             Ok(row(&self.ask("/state", None)?).filter(|c| json_u64(&c["bounty"]).is_ok_and(|b| b > 0)))
         })?;
-        self.say(format_args!("seeded treasury {address} (principal={}, bounty={})", args.bounty_principal, args.bounty_pool));
+        self.say(format_args!("seeded treasury {address} (principal={principal}, bounty={})", args.bounty_pool));
         Ok(report("seeded", Some(address), json_u64(&funded["bounty"])?, None))
     }
 }

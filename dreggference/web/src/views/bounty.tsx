@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A treasury with a bounty, as a visitor meets it: the circuit that checks its payments, what a cheaper one has to keep, a cheaper one to bring, and one that
 // looks cheaper and pays less, which the network refuses.
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createResource } from "solid-js";
 import type { ProvenContract } from "../../wallet-ext/src/node";
 import { codeCost, payCode, prizeFor } from "../../wallet-ext/src/praod";
-import type { Chain } from "../chain";
+import { type Chain, asked } from "../chain";
 import { count, sol } from "../format";
 import type { Session } from "../session";
 import { Facts, Go, Panel, TheoremChip, doing } from "../ui";
@@ -60,10 +60,16 @@ export function Bounty(p: { chain: Chain; session: Session; account: ProvenContr
   const rule = () => payOf(c().circuit);
   const first = () => payOf(c().first);
   const payments = () => c().treasury ? BigInt(c().released) / BigInt(c().treasury!.cap) : 0n;
+  // The faucet says which account its treasuries pay: then this one is where the coins that visitors are given come from.
+  const [offer] = createResource(() => asked<{ purse?: string | null }>(p.chain.node(), "/faucet").catch(() => ({ purse: null })));
+  const faucets = () => !!offer()?.purse && offer()!.purse === c().owner;
   return <>
     <Panel title="A contract that pays you to make it cheaper">
       <p>This treasury pays its owner {sol(c().treasury?.cap ?? "0")} at a time, and nothing else. Every payment is checked inside a zero-knowledge proof that
         Solana verifies, and the proof runs the treasury's circuit:</p>
+      <Show when={faucets()}><p>Its owner is this network's faucet. For every visitor that it gives coins to, the faucet draws one payment of this treasury and
+        takes it out to the key that it pays visitors from: what visitors are given goes through this circuit, and a cheaper circuit is what pays for everybody
+        after you.</p></Show>
       <Show when={rule()} fallback={<p class="quote">a circuit of {count(BigInt(c().rows))} rows</p>}>{r => <p class="quote">{say(r())}</p>}</Show>
       <Facts of={[
         ["Each payment checks", count(BigInt(c().cost)) + " constraint rows"],

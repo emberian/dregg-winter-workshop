@@ -159,6 +159,7 @@ fn a_program_with_another_book_does_not_begin_on_a_network() {
         here: 1,
         above: 1,
         daily: 1,
+        purse: None,
     };
     names_both(rt.block_on(crate::faucet::run(faucet)).unwrap_err());
     names_both(theirs.cipherclerk_network_json().unwrap_err());

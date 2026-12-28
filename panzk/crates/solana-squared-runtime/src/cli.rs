@@ -377,6 +377,9 @@ pub enum Commands {
         /// Payments in a day.
         #[arg(long, default_value_t = 50)]
         daily: usize,
+        /// The secret of its account in the ledger (`keys/user-faucet-purse.key` of `seed-demo`): after each payment it draws one payment of a treasury that this account owns into it, and takes that out to its key on L1.
+        #[arg(long)]
+        purse_key: Option<PathBuf>,
     },
     /// Keep the index of an explorer: what each batch did, how L1 checked it, and where each account, deposit and payment is. It holds no key, and serves `/explore`.
     Explorer {
@@ -1072,8 +1075,8 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             let text = fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
             front(toml::from_str(&text).map_err(|e| format!("{}: {e}", config.display()))?)
         }
-        Commands::Faucet { network, key_file, ledger, bind_addr, here, above, daily } => {
-            runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily }))
+        Commands::Faucet { network, key_file, ledger, bind_addr, here, above, daily, purse_key } => {
+            runtime()?.block_on(crate::faucet::run(crate::faucet::FaucetOptions { network, key_file, ledger, bind_addr, here, above, daily, purse: purse_key }))
         }
         Commands::Explorer { network, data, bind_addr } => crate::explorer::run(crate::explorer::ExplorerOptions { network, data, bind_addr }),
         Commands::Follow(o) => crate::follow::run(&o),

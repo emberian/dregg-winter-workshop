@@ -285,11 +285,19 @@ pub(crate) fn address_of_policy(artifacts: &Path, policy: &Policy) -> Result<Roo
     Ok(address(&policy.open(&ProvenContractEnv::load_strict(artifacts)?)?))
 }
 
+fn spend_at(network: &Path, artifacts: &Path, treasury: &str, key: &Path) -> Spend {
+    let access = Access { at: At { network: network.to_path_buf(), node: None }, artifacts: artifacts.to_path_buf() };
+    Spend { access, treasury: treasury.to_owned(), key: key.to_path_buf() }
+}
+
 /// Put `principal` and `bounty` into the treasury at `treasury` (hex) from the one-time account of the secret in `key`, as `treasury fund` does.
 pub(crate) fn fund_from(network: &Path, artifacts: &Path, treasury: &str, key: &Path, principal: u64, bounty: u64) -> Result<serde_json::Value, String> {
-    let access = Access { at: At { network: network.to_path_buf(), node: None }, artifacts: artifacts.to_path_buf() };
-    let a = Spend { access, treasury: treasury.to_owned(), key: key.to_path_buf() };
-    spend(a, Some(|c: &ProvenContract| Policy::recover(&c.terms)?.fund(principal, bounty)), None)
+    spend(spend_at(network, artifacts, treasury, key), Some(|c: &ProvenContract| Policy::recover(&c.terms)?.fund(principal, bounty)), None)
+}
+
+/// Pay `lamports` of the treasury at `treasury` (hex) to its owner, the one-time account of the secret in `key`, by the circuit in force, as `treasury pay` does.
+pub(crate) fn pay_from(network: &Path, artifacts: &Path, treasury: &str, key: &Path, lamports: u64) -> Result<serde_json::Value, String> {
+    spend(spend_at(network, artifacts, treasury, key), Some(|_: &ProvenContract| Ok(Move::Pay { lamports, first: false })), None)
 }
 
 pub fn run(cmd: TreasuryCmd) -> Result<(), String> {

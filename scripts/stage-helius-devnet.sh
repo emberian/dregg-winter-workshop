@@ -172,9 +172,10 @@ MAKER_LAMPORTS_A_DAY="${SSQ_MAKER_LAMPORTS_A_DAY:-300000000}"
 MAKER_ORDERS_A_DAY="${SSQ_MAKER_ORDERS_A_DAY:-200}"
 
 # The bounty (`seed-demo --bounty-only`): a treasury that pays whoever proves a cheaper circuit for its payments, out of the payer's purse. Its four rows weigh 12 and
-# fold to one row of weight 3, so a bounty of 9 times the reward is all that prizes can take out; what is put in beyond that stays there for good.
+# fold to one row of weight 3, so a bounty of 9 times the reward is all that prizes can take out; what is put in beyond that stays there for good. It holds
+# SSQ_BOUNTY_PAYMENTS payments of 0.02 SOL for the faucet, which draws one for each visitor that it pays (`faucet --purse-key`).
 BOUNTY_REWARD="${SSQ_BOUNTY_REWARD:-10000000}"
-BOUNTY_PRINCIPAL="${SSQ_BOUNTY_PRINCIPAL:-20000000}"
+BOUNTY_PAYMENTS="${SSQ_BOUNTY_PAYMENTS:-25}"
 BOUNTY_POOL="${SSQ_BOUNTY_POOL:-$((9 * BOUNTY_REWARD))}"
 
 # Busy hours of fees that `bootstrap` gives each producer, and that `refill` brings its purse back to. Empty: the program's own number.
@@ -235,7 +236,7 @@ Subcommands:
   seed          Seed supported demo features. Inspect each result. Proof mode
                 excludes agents and bounty contracts.
   bounty        Open and fund a treasury that pays whoever proves a cheaper circuit for its payments, unless one with a bounty left is
-                there (SSQ_BOUNTY_REWARD a row saved, SSQ_BOUNTY_PRINCIPAL, SSQ_BOUNTY_POOL, out of the payer's purse). `deploy` does it;
+                there (SSQ_BOUNTY_REWARD a row saved, SSQ_BOUNTY_PAYMENTS, SSQ_BOUNTY_POOL, out of the payer's purse). `deploy` does it;
                 on a network that runs, it opens the next once the last bounty was taken.
   maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
                 places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
@@ -1469,13 +1470,14 @@ cmd_stage() {
     stop_staged ssqnew-front ssqnew-explorer ssqnew-faucet
   fi
 
+  # It proves the treasury's payments that it draws into its purse (`--purse-key`, which the step `bounty` opens), so it has room for a proof.
   start_staged ssqnew-faucet \
-    -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
+    -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=8G" -p "UMask=0077" -p "NoNewPrivileges=true" \
     -p "StandardOutput=append:$NET_DIR/logs/faucet.log" \
     -p "StandardError=append:$NET_DIR/logs/faucet.log" \
     "$BIN" faucet --network "$NET_DIR/network.toml" --key-file "$NET_DIR/keys/faucet.key" \
       --ledger "$NET_DIR/faucet-paid.txt" --bind-addr "$STAGE_FAUCET_ADDR" \
-      --here 20000000 --above 3000000 --daily 50
+      --here 20000000 --above 3000000 --daily 50 --purse-key "$NET_DIR/keys/user-faucet-purse.key"
 
   start_staged ssqnew-explorer \
     -p "EnvironmentFile=$NET_DIR/node.env" -p "MemoryMax=2G" -p "UMask=0077" -p "NoNewPrivileges=true" \
@@ -1544,7 +1546,7 @@ cmd_seed() {
 
 cmd_bounty() {
   local args=("$BIN" seed-demo --bounty-only --dir "$NET_DIR" --manifest "$NET_DIR/network.toml" --payer-key "$NET_DIR/keys/payer.key"
-    --bounty-reward "$BOUNTY_REWARD" --bounty-principal "$BOUNTY_PRINCIPAL" --bounty-pool "$BOUNTY_POOL")
+    --bounty-reward "$BOUNTY_REWARD" --treasury-payments "$BOUNTY_PAYMENTS" --bounty-pool "$BOUNTY_POOL")
   if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
   (
     set -a

@@ -22,6 +22,11 @@
 //! **Claims.** `POST /credentials/claim` pays what the ledger owes under the tag of a credential ([`crate::doors`]). The ledger takes a claim once a day from each credential and has
 //! written down whom it names. This process asks its node for that, and pays each tag once.
 //!
+//! **What it gives goes through a treasury.** With `--purse-key`, the faucet has an account in the ledger, which owns treasuries ([`crate::treasury`]) and is the owner of the
+//! bounty that every network begins with ([`crate::demo_seed`]). It pays a visitor at once out of its key on L1, as above, and then draws one payment of such a treasury into that
+//! account, proved by the circuit in force, and takes it out to its own address on L1: so after the first, what visitors are given was paid by the treasury's circuit, and once a
+//! finder made the circuit cheaper, by theirs. Where no treasury has a payment left, it pays out of its key alone.
+//!
 //! What it paid is in a file that is read at the start: so a restart pays nobody twice. A payment has a line before it is made, with its time and the account that is paid, or the
 //! tag of the credential on that day. `sent` and `paid` lines say which transaction it is and that L1 has it, and a time of 0 strikes the payment out. Between `sent` and either of
 //! those it is open: it uses its place in the day, and L1 is asked about it ([`Faucet::settle`]) until it has it or never can.
@@ -43,8 +48,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solana_hash::Hash;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dsig_solana_wire::ledger_run::Crossing;
+use panzk_zkvm::solana_squared::NATIVE;
+use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
+use panzk_zkvm::solana_squared::step::{Moves, Root, tx_of};
+
+use crate::book::{PLAIN, address_of};
+use crate::bounty::{Desk, num, text};
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::credentials::Owed;
+use crate::holder::Holder;
+use crate::wire::MempoolAction;
 use crate::l1::{Fate, L1Adapter as _, L1Rpc as _, SolanaRpcL1Client, Unlanded};
 use crate::net::{Reply, refuse, reply};
 
@@ -145,6 +161,17 @@ pub struct FaucetOptions {
     pub above: u64,
     /// Payments in a day.
     pub daily: usize,
+    /// The secret of the faucet's account in the ledger, which owns treasuries: after each payment it draws one of a treasury's into it, and takes that out to its key on L1.
+    pub purse: Option<PathBuf>,
+}
+
+/// The faucet's account in the ledger ([`FaucetOptions::purse`]), and the payments of treasuries that it still has to draw: one for each visitor that it paid.
+struct Purse {
+    network: PathBuf,
+    key: PathBuf,
+    /// The ledger's instance, of which the account's keys are.
+    inst: Root,
+    owed: AtomicU64,
 }
 
 struct Paid {
@@ -268,6 +295,13 @@ struct Faucet {
     /// One payment at a time.
     pays: Mutex<()>,
     calls: Calls,
+    purse: Option<Purse>,
+}
+
+/// The lamports of an account of the ledger.
+fn net_lamports(desk: &Desk, key: &Root) -> Result<u64, String> {
+    let (v, _) = desk.account(key)?;
+    Ok(u64::try_from(panzk_zkvm::solana_squared::net(&v.port, NATIVE).max(0)).unwrap_or(0))
 }
 
 fn now() -> u64 {
@@ -285,7 +319,9 @@ impl Faucet {
 
     /// What it gives, and that it answers requests to pay (`/pay`), so that a page need not try.
     fn offers(&self) -> Value {
-        json!({ "pay": true, "lamports": self.o.here.to_string(), "above": self.o.above.to_string(), "left_today": self.paid().left(self.o.daily, now()) })
+        // The account in the ledger that its treasuries pay, where it has one: a page shows that what visitors are given goes through them.
+        let purse = self.purse.as_ref().filter(|p| p.key.exists()).and_then(|p| Holder::load(&p.key, &p.inst).ok()).map(|h| hex::encode(address_of(&h.account)));
+        json!({ "pay": true, "lamports": self.o.here.to_string(), "above": self.o.above.to_string(), "left_today": self.paid().left(self.o.daily, now()), "purse": purse })
     }
 
     /// Whether the ledger has an account under a key at `who`, by the node.
@@ -298,7 +334,79 @@ impl Faucet {
 
     /// Pay the account `who` of the ledger, and `to` on L1.
     fn pay(&self, who: [u8; 32], to: [u8; 32]) -> Result<Value, String> {
-        self.once(who, "the faucet has paid this account", who, to, self.o.above)
+        let paid = self.once(who, "the faucet has paid this account", who, to, self.o.above)?;
+        if let Some(p) = &self.purse {
+            p.owed.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(paid)
+    }
+
+    /// Draw what the treasuries owe for the visitors that it paid, one payment at a time ([`Self::draw`]).
+    fn draws(&self) {
+        let Some(p) = &self.purse else { return };
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if p.owed.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            match self.draw(p) {
+                Ok(true) => {
+                    p.owed.fetch_sub(1, Ordering::SeqCst);
+                }
+                // No treasury of the purse has a payment left: what it gave stays the key's.
+                Ok(false) => p.owed.store(0, Ordering::SeqCst),
+                Err(e) => {
+                    eprintln!("the purse did not draw a treasury's payment: {e}");
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    /// One payment of a treasury that the purse owns, into the purse, by the circuit in force; then out to this key on L1. Whether there was one to draw.
+    fn draw(&self, p: &Purse) -> Result<bool, String> {
+        if !p.key.exists() {
+            return Ok(false);
+        }
+        let desk = Desk::new(&crate::bounty::At { network: p.network.clone(), node: Some(self.node.clone()) })?;
+        let holder = Holder::load(&p.key, &p.inst)?;
+        let mine = hex::encode(address_of(&holder.account));
+        let state = desk.ask("/state", None)?;
+        let row = state["provenContracts"].as_array().into_iter().flatten().find(|c| {
+            c["owner"] == mine.as_str() && !c["treasury"].is_null() && num(&c["treasury"], "cap").is_ok_and(|cap| num(c, "principal").is_ok_and(|n| n >= cap))
+        });
+        let Some(row) = row else { return Ok(false) };
+        let cap = num(&row["treasury"], "cap")?;
+        let had = net_lamports(&desk, &holder.account)?;
+        crate::treasury::pay_from(&p.network, &crate::book::statements_dir(), text(row, "address")?, &p.key, cap)?;
+        let until = Instant::now() + Duration::from_secs(600);
+        while net_lamports(&desk, &holder.account)? < had + cap {
+            if Instant::now() > until {
+                return Err("the treasury's payment did not come into the purse within ten minutes".into());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        self.take_out(&desk, &holder, cap)?;
+        Ok(true)
+    }
+
+    /// Take `lamports` out of the purse to this key on L1: the vault pays it when its batch is settled ([`Self::pays_out`]).
+    fn take_out(&self, desk: &Desk, holder: &Holder, lamports: u64) -> Result<Value, String> {
+        let salt = crate::bounty::salt()?;
+        let exits = vec![Crossing::value(key_of(&self.me), lamports)];
+        let tx = tx_of(&salt, &exits, std::iter::once(holder.account));
+        holder.send(|choice| {
+            let (v, before) = desk.account(&holder.account)?;
+            let turn = holder.turn(&v, choice)?;
+            let last = num(&desk.ask("/next", None)?, "slot")? + 64;
+            let leg = Claim::Leg { tx, key: holder.account, commitment: PLAIN, moves: Moves::lamports(-i64::try_from(lamports).map_err(|e| e.to_string())?), before, vk: turn.vk(), nonce: turn.nonce, slot: last };
+            let auth = turn.sign_until(&leg.digest(&desk.inst).ok_or("the purse's leg")?, last)?;
+            let out = MempoolAction::TransferOrExit {
+                salt, from: holder.account, from_new_commitment: PLAIN, to: None, to_new_commitment: None, to_new_vk: None, exit_recipient_hex: Some(hex::encode(self.me)),
+                lamports, asset: NATIVE, token_amount: 0, fee: 0, auth_hex: auth, signer_pubkey_hex: None,
+            };
+            desk.ask("/submit", Some(&serde_json::to_value(turn.then(out)).map_err(|e| e.to_string())?))
+        })
     }
 
     /// Pay what the ledger owes under a credential's tag, once. The ledger took the claim, and says whom it names.
@@ -572,6 +680,7 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     // The site is where the node is, without the node's path.
     let site = m.public_url.as_deref().map_or("", |u| u.trim_end_matches('/').trim_end_matches("/node"));
     let (icon, votes) = (format!("{site}/solana2.svg"), m.producers.is_some());
+    let purse = o.purse.clone().map(|key| Ok::<_, String>(Purse { network: o.network.clone(), key, inst: m.step_chain()?.instance(), owed: AtomicU64::new(0) })).transpose()?;
     let (node, network, key) = (m.light_client_url.trim_end_matches('/').to_string(), m, o.key_file.clone());
     // It pays into a vault, so it is of the vault's network or it does not begin.
     let open = move || {
@@ -583,11 +692,13 @@ pub async fn run(o: FaucetOptions) -> Result<(), String> {
     let l1 = tokio::task::spawn_blocking(open).await.map_err(|e| e.to_string())??;
     let listener = tokio::net::TcpListener::bind(&o.bind_addr).await.map_err(|e| format!("{}: {e}", o.bind_addr))?;
     eprintln!("{} pays at http://{}/faucet", solana_address::Address::new_from_array(me), o.bind_addr);
-    let f = Arc::new(Faucet { l1, node, me, votes, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Calls::default() });
+    let f = Arc::new(Faucet { l1, node, me, votes, icon, o, paid: Mutex::new(paid), stakes: Mutex::new(stakes), pays: Mutex::new(()), calls: Calls::default(), purse });
     let pays = f.clone();
     std::thread::Builder::new().name("pays-out".into()).spawn(move || pays.pays_out()).map_err(|e| e.to_string())?;
     let settles = f.clone();
     std::thread::Builder::new().name("settles".into()).spawn(move || settles.settles()).map_err(|e| e.to_string())?;
+    let draws = f.clone();
+    std::thread::Builder::new().name("draws".into()).spawn(move || draws.draws()).map_err(|e| e.to_string())?;
     crate::front::listen(listener, 64, move |_, req| f.clone().serve(req)).await;
     Ok(())
 }
