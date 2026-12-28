@@ -144,6 +144,47 @@ fn agent_fulfil_book_runs_public_quorum_call_with_zero_cats() {
 }
 
 #[test]
+fn valid_quorum_for_a_different_response_cannot_authorize_the_same_answer() {
+    // Change one unselected digit. Both responses open to the same JSON
+    // answer, payout and new state. Only the signed response root changes.
+    let fixture = |digit: u8| {
+        let body = format!(r#"{{"a":7,"b":{digit}}}"#);
+        let http = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        setup_leg(http.as_bytes(), vec![PathSeg::Key(b"a".to_vec())])
+    };
+    let (leg, place) = fixture(1);
+    let (other, there) = fixture(2);
+    let (exec, after, gain, value) = leg.run(&place).unwrap();
+    let (_, other_after, other_gain, other_value) = other.run(&there).unwrap();
+    assert_eq!(value, b"7");
+    assert_eq!((after.root(), gain, value), (other_after.root(), other_gain, other_value));
+    let a = &leg.witness.statement;
+    let b = &other.witness.statement;
+    assert_eq!(a.len(), 387);
+    assert_eq!(b.len(), 387);
+    assert_eq!(&a[..355], &b[..355]);
+    assert_ne!(&a[355..], &b[355..]);
+
+    // Run the VM directly so that the host's commitment check cannot
+    // cause the refusal. Relocating the original quorum must still work.
+    let replay = |w: &PublicFulfilWitness| {
+        let mut arena = exec.arena_words.clone();
+        arena.resize(arena.len().next_multiple_of(4), 0);
+        arena[2 * C_FULFIL] = (arena.len() / 2) as u64;
+        arena.extend(quorum::arena(&w.call.notary.pins, &w.statement, &w.signatures).unwrap());
+        book()
+            .execute_with_args(0, 0, 0, &leg.terms.root(), FUEL, leg.before.root(), arena)
+            .unwrap()
+            .statement
+    };
+    let control = replay(&leg.witness);
+    assert_eq!(control.outcome, SemOutcome::Ok);
+    assert_eq!(control.settled_root, after.root());
+    assert_eq!(control.outs, exec.statement.outs);
+    assert_eq!(replay(&other.witness).outcome, SemOutcome::Trap);
+}
+
+#[test]
 fn http_and_json_edge_cases_reject_malformed_responses() {
     let path = vec![PathSeg::Key(b"x".to_vec())];
     // Transfer-Encoding refused
