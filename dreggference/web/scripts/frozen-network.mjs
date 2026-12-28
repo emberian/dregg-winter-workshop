@@ -35,19 +35,32 @@ const viewport = { width: 1280, height: 900 };
 const ctx = await browser.newContext({ viewport, ...(record && { recordVideo: { dir: record, size: viewport } }) });
 const page = await ctx.newPage();
 const cdp = await ctx.newCDPSession(page);
-const fetched = [];
+// The driver needs the digest at the eventual settled sequence. Don't keep
+// every intermediate ledger alive in both Node and Playwright until payout.
+const fetched = new Map();
 let after = false;
 const reads = new Set();
+const unexpected = new Set();
 await page.route("**/node/exit.ssq", async route => {
   const response = await route.fetch();
-  const body = await response.body();
-  if (!after && response.ok()) fetched.push(body);
-  await route.fulfill({ response, body });
+  try {
+    const body = await response.body();
+    if (!after && response.ok() && body.length >= 16 && body.toString("latin1", 0, 8) === "SSQEND01") {
+      const seq = body.readBigUInt64LE(8);
+      if (!fetched.has(seq)) fetched.set(seq, createHash("sha256").update(body).digest("hex"));
+    }
+    await route.fulfill({ response, body });
+  } finally {
+    await response.dispose();
+  }
 });
 page.on("response", response => {
+  if (!after || !response.ok() || response.request().method() === "OPTIONS") return;
   const path = new URL(response.url()).pathname;
-  if (!response.ok()) return;
-  if (after && response.url().startsWith(follower + "/light/")) reads.add(path);
+  if (response.url().startsWith(follower + "/light/")) reads.add(path);
+  // The static front survives too. A successful proxy read must not supply
+  // missing state to a withdrawal from the browser's saved file.
+  if (!light && /^\/(?:node\/)?(?:light\/|state$|exit\.ssq$)/.test(path)) unexpected.add(path);
 });
 page.on("pageerror", e => step(e.message));
 page.on("console", m => {
@@ -85,11 +98,11 @@ try {
   send("settle", { lamports: String(expected.lamports) });
   const { seq } = await receive();
   await page.locator('[data-escape-saved="' + seq + '"]').waitFor({ timeout: 120_000 });
-  const last = fetched.find(s => s.toString("ascii", 0, 8) === "SSQEND01" && s.readBigUInt64LE(8) === BigInt(seq));
-  assert.ok(last, "the page fetched the settled follower file while the network was still live");
+  const sha256 = fetched.get(BigInt(seq));
+  assert.ok(sha256, "the page fetched the settled follower file while the network was still live");
   step("The browser saved the follower's exit.ssq after " + seq + " batches.");
   await snap(page, "saved");
-  send("saved", { sha256: createHash("sha256").update(last).digest("hex") });
+  send("saved", { sha256 });
   assert.equal((await receive()).frozen, seq);
   after = true;
   await page.unroute("**/node/exit.ssq");
@@ -131,6 +144,7 @@ try {
   assert.ok(await page.locator("[data-escape-empty]").isVisible(), "no amount can be paid again");
   await page.locator("[data-escape-done]").scrollIntoViewIfNeeded();
   await snap(page, "received");
+  assert.deepEqual([...unexpected], [], "no node supplied state from freeze through payout");
   send("paid");
 } catch (error) {
   await snap(page, "failure").catch(() => {});

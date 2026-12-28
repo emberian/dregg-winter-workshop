@@ -5,12 +5,15 @@
 //      On the first one light client is left, and one button takes everything out by what it
 //      says. On the second that stops too, the page is loaded again, and one button takes
 //      everything out by the last state that a follower left and Solana alone.
-//   2. Recovery-code wallet with SOL + bridged SPL tokens + private notes, with ALL nodes
-//      stopped (using a coded ZODA `SSQZODA1` stripe file replayed inside `escape.wasm`).
+//   2. Recovery-code wallet with an unopened SOL + SPL payment, with ALL nodes
+//      stopped (SSQZODA1 with an SSQEXIT1 trailer replayed inside escape.wasm).
 //   3. Verifies `escape.wasm` is lazy-loaded only on `#/you/escape`, verifies preview & cost
 //      display, presses the one-click withdraw button, asserts SOL + bridged tokens arrive at
 //      the destination Solana address & ATA on real L1 SBF programs, asserts a second try is
 //      refused, and verifies zero-secret passkey bundle export for `solana-squared escape --bundle`.
+//
+// The custody fixture stages the initial batch with settle_unproved. The
+// five-producer proof-settled walk is frozen-network.mjs.
 //
 // Usage:
 //   NODE_PATH=~/tools/playwright/node_modules node dreggference/web/scripts/frozen-escape-journey.mjs \
@@ -173,11 +176,14 @@ async function journeys(light) {
   stageProc = spawn(STAGE_BIN, ["--dir", tmp], { stdio: ["ignore", "pipe", "inherit"] });
   const readyLine = await new Promise((resolveReady, rejectReady) => {
     let buf = "";
-    stageProc.stdout.on("data", chunk => {
+    function ready(chunk) {
       buf += chunk.toString("utf8");
       const nl = buf.indexOf("\n");
-      if (nl >= 0) resolveReady(buf.slice(0, nl));
-    });
+      if (nl < 0) return;
+      stageProc.stdout.off("data", ready);
+      resolveReady(buf.slice(0, nl));
+    }
+    stageProc.stdout.on("data", ready);
     stageProc.once("exit", code => rejectReady(new Error(`stage harness exited early (${code})`)));
   });
   const stage = JSON.parse(readyLine);
@@ -266,6 +272,7 @@ async function journeys(light) {
     await page.getByRole("button", { name: /Inspect recoverable balances/i }).click();
 
     await page.waitForSelector('[data-escape-account="true"]', { timeout: 30_000 });
+    assert.equal(await page.locator("[data-escape-source]").getAttribute("data-escape-source"), "light");
     await snap(page, "passkey-preview");
     assert.ok(
       wasmFetches.some(u => u.includes("escape")),
@@ -302,7 +309,7 @@ async function journeys(light) {
     step(`passkey zero-secret bundle exported (${bundle.accounts.length} acct, ${bundle.links.length} unmade link, ${bundle.notes.length} notes)`);
 
     if (!light) {
-      // The last node stops, and the page is loaded again: what follows has the passkey, the coded stripes file and Solana.
+      // Reload with the passkey, the follower's exit.ssq file and Solana.
       await postJson(`${stage.controlUrl}/stop-all-nodes`, {});
       assert.equal((await fetch(`${stage.lightUrl}/light/notes`)).status, 503, "the light client has stopped");
       await page.reload();
@@ -314,6 +321,7 @@ async function journeys(light) {
       await page.locator('input[data-zoda-input="true"]').setInputFiles(funded.exitFilePath);
       await page.getByRole("button", { name: /Inspect recoverable balances/i }).click();
       await page.waitForSelector('[data-escape-notes="true"]', { timeout: 60_000 });
+      assert.equal(await page.locator("[data-escape-source]").getAttribute("data-escape-source"), "file");
       await page.locator('[data-escape-account="true"]').scrollIntoViewIfNeeded();
       await snap(page, "passkey-no-node-preview");
       const alone = await page.locator('[data-escape-door="true"]').innerText();
@@ -327,14 +335,15 @@ async function journeys(light) {
     assert.equal(before.units, 0n);
     await caption(page, `Before: Solana shows ${before.text} at the destination. One button takes out the account, the payment link and both private notes.`);
     const stopWatching = watch(stage.rpcUrl, funded.destination, funded.destinationAta, page);
-    await page.getByRole("button", { name: /Sign and withdraw all to Solana/i }).click();
+    let changes;
     try {
+      await page.getByRole("button", { name: /Sign and withdraw all to Solana/i }).click();
       await page.waitForSelector('[data-escape-done="true"], [data-escape-failures="true"]', { timeout: 600_000 });
     } finally {
+      changes = await stopWatching();
       await snap(page, "passkey-withdrawn");
       step(`the page's word: ${(await page.locator('[data-escape-failures="true"], [data-escape-done="true"]').allInnerTexts()).join(" | ").slice(0, 1_500)}`);
     }
-    const changes = await stopWatching();
     assert.equal(await page.locator('[data-escape-failures="true"]').count(), 0, "nothing of the withdrawal failed");
 
     const solAfter = await rpcBalance(stage.rpcUrl, funded.destination);
@@ -404,6 +413,7 @@ async function journeys(light) {
     await page.getByRole("button", { name: /Inspect recoverable balances/i }).click();
 
     await page.waitForSelector('[data-escape-account="true"]', { timeout: 30_000 });
+    assert.equal(await page.locator("[data-escape-source]").getAttribute("data-escape-source"), "file");
     await snap(page, "zoda-preview");
     const txt = await page.locator('[data-escape-door="true"]').innerText();
     assert.match(txt, /Coded ZODA stripes/i);
@@ -432,6 +442,7 @@ async function journeys(light) {
     });
 
     const solBefore = await rpcBalance(stage.rpcUrl, seeded.destination);
+    assert.equal(await rpcTokenBalance(stage.rpcUrl, seeded.destinationAta), 0n);
     await page.getByRole("button", { name: /Sign and withdraw all to Solana/i }).click();
     await page.waitForSelector('[data-escape-failures="true"]', { timeout: 60_000 });
     assert.ok(injectedFault, "expected simulated RPC fault on 2nd tx");
