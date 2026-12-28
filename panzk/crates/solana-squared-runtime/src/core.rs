@@ -3052,7 +3052,7 @@ impl NodeCore {
                 .markets
                 .as_ref()
                 .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, &c.state().ledger, m, c.state().ledger.slot + 1))),
-            RpcRequest::GetDeployments => Ok(c.state().programs_view(&c.env)),
+            RpcRequest::GetDeployments => Ok(c.state().programs_at_vault(&c.env, &c.execution, c.l1.as_ref())),
             RpcRequest::GetDeployment { address } => Ok(c.state().program_view(&crate::book::address_of(&address))),
             RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),

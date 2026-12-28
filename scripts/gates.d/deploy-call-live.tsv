@@ -1,0 +1,1 @@
+deploy-call-live	solana-squared-node	test:deploy_call_live	-	deployed_program_takes_an_account_and_writes_it	heavy	GATE_GB=64 DSIG_PIN=0	--ignored --exact --nocapture

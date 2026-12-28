@@ -164,6 +164,15 @@ impl DeskState {
         }
     }
 
+    /// Describe the two ways to send a call separately. A missing or stale
+    /// view of another vault cannot advertise this network's queue.
+    pub(crate) fn programs_at_vault(&self, env: &Env, execution: &[u8; 32], head: Option<&crate::l1::L1VaultSnapshot>) -> Value {
+        let mut view = self.programs_view(env);
+        let open = head.is_some_and(|v| v.allow_forced_public_tx && !v.frozen && crate::l1::is_opened_for(execution, v).is_ok());
+        view["queuedCalls"] = Value::Bool(env.posted_deployments && open);
+        view
+    }
+
     /// The deployed programs, what one costs, and what a message for this ledger has before its number in place of a recent blockhash.
     pub fn programs_view(&self, env: &Env) -> Value {
         json!({ "runs": env.takes_programs(), "calls": env.takes_calls(), "lifetime_hex": env.solana.as_ref().map(|c| hex::encode(&c.lifetime(0)[..24])), "perByte": dec(deployed::PER_BYTE), "overhead": dec(deployed::OVERHEAD), "mostBytes": deployed::MOST_ELF,

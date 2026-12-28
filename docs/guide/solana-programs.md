@@ -112,7 +112,7 @@ solana-squared localnet up --dir net --program vault_node.so
 solana-squared message call --network net/network.toml --key-file me.key --program <address> --account <counter>:w --account me:s --data 07 --wait 900
 ```
 
-Use `--dry-run` to preview the instruction without posting. On submission, `entry` is the position of the confirmed transaction in the vault queue. Two calls can carry the same message, and a consumed entry can disappear before the sender reads it. Keep the position so you can follow it independently.
+Use `--dry-run` to preview the instruction without posting. On submission, `entry` is the position of the confirmed transaction in the vault queue. Two calls can carry the same message, and a consumed entry can disappear before the sender reads it. Keep the position so you can follow it independently. The reported `units` are the preview estimate. Even with `--wait`, `settled` confirms that the vault consumed the entry. Check an account opening against the vault root to verify the effect.
 
 ```sh
 solana-squared message status --network net/network.toml --entry <entry>
@@ -126,9 +126,9 @@ The node provides these reads over HTTP.
 | `GET /messages/<entry>` | `waiting`, `in a batch` or `settled`, and how far the queue is taken in and settled |
 | `GET /light/account/<address in hex>` | The account with its data (`data_hex`, `owner_hex`, `number`) and the path from the certified root to its digest |
 
-**What happens to it.** The maker of the batch runs it, and so does every member of the committee before it signs. A prover gets the message and the accounts as they were. It takes the programs from its own manifest, runs the message again, and stops if that is not what the batch says. It proves the batch and the runs, closes the batch's claims with the proofs of the runs, and makes the last proof, which the vault's verifier checks. A prover that ends in the middle leaves nothing behind: when it has said nothing for the time of its lease, the job goes to the next that asks.
+**What happens to it.** The batch maker and each committee member run the message. For a program installed after genesis the prover also gets the file and an opening under the batch's initial root. It checks the deployed program, repeats the run and compares the result with the batch's claim. The vault checks the last proof over the batch and its execution proofs. If a prover stops, another can take the job when its lease expires.
 
-**Which programs can I call?** On a local custody span, start with a program named in the manifest, one signer and one instruction. The proof supports sBPF version 0 or 3, a successful return, no calls into other programs and a run that fits the available proof capacity. A preview uses the node's current state. An earlier entry can change the accounts before yours runs.
+**Which programs can I call?** You can call a program named in the manifest, or [a program deployed later](#deploy-a-program-on-the-ledger) when the node advertises `queuedCalls`. The proof covers one signer and one instruction, an sBPF version 0 or 3 program, a successful return and no calls into other programs. The node checks whether both the ledger step and the execution fit. Earlier queue entries can still change the accounts before yours runs.
 
 **Try the whole path.** The following test starts a local network, deposits funds, posts three calls from two users and stops a prover while its proof is in progress. The other prover completes settlement. The test checks both account openings against the same state root read from the vault. The two counters must end at 7 and 9.
 
@@ -226,7 +226,7 @@ solana-squared solana-program account --network net/network.toml <address>
 * **The address** is a hash of the program and a number. The same program under another number is a second copy. An address that somebody paid into before keeps those lamports in the program's account.
 * **For good.** There is no upgrade authority and no closing. Nothing signs for a program's account (`DeployedPrograms.a_program_stays`).
 * **Check a deployment.** Build the program locally and run `verify` with its address and your file. Use a manifest and Solana RPC you trust. The command gets the account opening from the node and checks it against the vault root read over RPC. It compares the program as loaded, so differences in file metadata can leave the same program name. The file stays on your machine. The command needs no signing key. If the node and the vault are on different batches, wait for them to catch up and try again.
-* **From the next batch on,** where the network’s proof takes calls (`calls` in `GET /solana/programs`). A call in the batch of the deployment is refused. The messages of one batch have 1,400,000 compute units together, and one instruction 200,000. What does not fit goes in the next batch.
+* **From the next batch on.** The batch that installs a program cannot also invoke it. Wait for the deployment to settle, then verify it before calling. An instruction has at most 200,000 compute units.
 
 **A program that has its address compiled in** (`declare_id!`, so every Anchor program) refuses to run anywhere else. Make its address first, build it for that, and deploy it there:
 
@@ -237,7 +237,30 @@ solana-squared solana-program deploy --network net/network.toml --key-file me.ke
 
 **Its accounts** are made on the ledger by the System program, as on Solana, and need their rent. They are at addresses that did not come down from Solana, and they never go there. A deployed program makes no token accounts: those only come down. That nothing is at an address here says nothing of Solana: a program that asks is answered for this ledger alone. An account that [crossed](#let-your-accounts-cross) belongs to a program of the network's manifest and is not given to a deployed one.
 
-**Check the call route before sending funds.** Deployment and execution have separate proofs. The `calls` field in `GET /solana/programs` refers to direct submission with `solana-program call`. A local custody span can settle the deployment even when it refuses that command. Its queue accepts calls to programs named at genesis. Do not assume that sending an unsupported message will produce a refund.
+### Call a program deployed after startup
+
+Check `GET /solana/programs`. A missing flag means the corresponding route is unavailable.
+
+* `queuedCalls` lets you use `solana-squared message call` on a local custody span. The vault must already accept paid messages and the network must name at least one program at genesis. The target can be a different program installed later. The node checks its last observation of the vault. Check the current vault and run `--dry-run` before sending.
+* `calls` lets you submit a signed message directly with `solana-squared solana-program call`. The proof network refuses this route.
+* When both flags are false, you can still inspect a deployment. A network can settle a deployment without admitting any calls.
+
+**Give a program a fresh account.** System Assign changes the owner of the signing wallet. Use a new key on your local network and fund it for rent and the signature fee. For the example below, set `PROGRAM_HEX` to the 64 hex digits of the verified address (`address_hex` in the deployment list). The program name digest is a different value.
+
+```sh
+solana-squared message call --network net/network.toml --key-file fresh.key \
+  --program 11111111111111111111111111111111 --account me:ws \
+  --data "01000000${PROGRAM_HEX}" --lamports 5005000 --dry-run
+```
+
+Check the proposed owner, balance and fee. To assign the wallet, replace `--dry-run` with `--wait 900`. A separate payer can then invoke the program with the assigned address as a writable account. A settled queue position tells you the vault consumed that entry. Check the account opening under the vault root for the actual owner and data.
+
+**Run the local test.** It starts with only SPL Token in the manifest. A deployer installs a different program, one key assigns its account, and another pays for a call that grows the account from zero to 16 bytes. The test checks the balances, the bytes and the owner against Solana's settled root, and checks that the old opening fails there. After the [local setup](#run-programs-on-a-network-of-your-own), run
+
+```sh
+DSIG_PIN=0 cargo test --locked -p solana-squared-node --test deploy_call_live -- \
+  --ignored --exact deployed_program_takes_an_account_and_writes_it --nocapture
+```
 
 **If the vault freezes, what is in its accounts stays there.** Lamports in an account that a program made on the ledger, and in the program's own account, have no way out of a frozen vault today (`FrozenVaultItems`). Do not leave in a program what you cannot lose in that case.
 

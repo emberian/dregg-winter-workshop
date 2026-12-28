@@ -133,6 +133,28 @@ fn counted(b: &Bus) -> u64 {
     u64::from_le_bytes(data[32..40].try_into().unwrap())
 }
 
+#[test]
+fn deployment_view_requires_a_matching_open_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = counting(dir.path());
+    b.up(PeerId::Sequencer);
+    let c = &b.nodes[&PeerId::Sequencer].common;
+    let view = |head: Option<&crate::l1::L1VaultSnapshot>| c.state().programs_at_vault(&c.env, &c.execution, head);
+    let mut v = crate::l1::L1Adapter::observe_vault(&b.l1).unwrap();
+    assert_eq!(view(None)["queuedCalls"], false);
+    let live = view(Some(&v));
+    assert_eq!(live["queuedCalls"], true);
+    assert_eq!(live["calls"], false);
+    v.frozen = true;
+    assert_eq!(view(Some(&v))["queuedCalls"], false);
+    v.frozen = false;
+    v.allow_forced_public_tx = false;
+    assert_eq!(view(Some(&v))["queuedCalls"], false);
+    v.allow_forced_public_tx = true;
+    v.execution[0] ^= 1;
+    assert_eq!(view(Some(&v))["queuedCalls"], false);
+}
+
 /// The evidence book reads the chain that the nodes run, and whoever writes a message names the same one.
 #[test]
 fn the_evidence_book_reads_the_chain_of_the_network() {
