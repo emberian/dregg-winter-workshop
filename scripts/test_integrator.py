@@ -519,6 +519,15 @@ class Shares(unittest.TestCase):
         for k in ({"env": "X=/tank/a"}, {"features": "last-proof"}, {"target": "browser"}, {"crate": "path:x"}, {"class": "light"}, {"request": "r"}):
             self.assertFalse(I.lent(g | k), k)
 
+    def test_each_plain_heavy_gate_has_one_machine(self):
+        n = {"light": 0, "hbox": 0, "box": 0}
+        for i in range(300):
+            g = self.gate(i, crate=("panzk-ledger", "solana-squared-node")[i % 2])
+            at = "light" if not I.for_hbox(g) else "hbox" if I.only_hbox(g) else "box"
+            self.assertFalse(at == "hbox" and i % 2)
+            n[at] += 1
+        self.assertTrue(all(n.values()), n)
+
     def test_a_feature_set_does_not_wait_for_the_files_of_red_jobs(self):
         jobs = [{"name": "red", "outputs": "r"}, {"name": "good", "outputs": "g"}]
         for have, want in (({"g"}, "E"), (set(), None)):

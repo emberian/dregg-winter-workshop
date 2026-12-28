@@ -1010,6 +1010,10 @@ def note(got, c):
 # ---------------------------------------------------------------------------------------------
 # Gates
 # ---------------------------------------------------------------------------------------------
+def row(line, gid):
+    return dict(zip(("lane", "crate", "target", "features", "filters", "class", "env", "args"), ("" if x == "-" else x for x in line.split("\t"))), id=gid, line=line)
+
+
 def gate_rows(src, asked=True):
     """The rows of the gate registry and, unless `asked` is false, the requests that wait."""
     rows = []
@@ -1020,8 +1024,7 @@ def gate_rows(src, asked=True):
         if len(f) != 8:
             rows.append({"id": sha(l), "line": l, "bad": f"{len(f)} columns, not 8", "lane": f[0], "crate": f[1] if len(f) > 1 else ""})
             continue
-        rows.append(dict(zip(("lane", "crate", "target", "features", "filters", "class", "env", "args"),
-                             ("" if x == "-" else x for x in f)), id=sha(l), line=l))
+        rows.append(row(l, sha(l)))
     check_count("gate", len(rows), S.get("rows", 0))
     for p in sorted((LOOP / "requests").glob("*.json")) if asked else []:
         try:
@@ -2166,12 +2169,24 @@ def browser_need():
     return ""
 
 
-def lent(g):
-    """Heavy, and still for the machine of the light gates: every second one that needs nothing which only the box of the heavy ones has (a path
-    outside the tree, a feature set, a tree or workspace of its own, a browser). On 2026-12-27 some 210 stood in line on that box at its load limit
-    for hours, and the other was half idle. One that does not fit there goes back by `elsewhere`."""
+def plain_heavy(g):
+    """Heavy, and in need of nothing that only one machine has: a path outside the tree, a feature set, a tree or workspace of its own, a browser."""
     return g["class"] == "heavy" and not g.get("request") and "=/" not in g["env"] and not g["features"] and not on_gpu(g["line"]) \
-        and g["target"] != "browser" and not g["crate"].startswith(("tree:", "path:")) and int(hashlib.sha256(g["id"].encode()).hexdigest(), 16) % 2 == 0
+        and g["target"] != "browser" and not g["crate"].startswith(("tree:", "path:"))
+
+
+def share(g):
+    return int(hashlib.sha256(g["id"].encode()).hexdigest(), 16) % 2
+
+
+def lent(g):
+    """Every second plain one goes to the machine of the light gates. On 2026-12-27 some 210 stood in line on the box of the heavy ones at its load
+    limit for hours, and the other was half idle. One that does not fit there goes back by `elsewhere`."""
+    return plain_heavy(g) and share(g) == 0
+
+
+# Of the other half hbox takes these. The tests of the node and of the runtime stay on the box: with them a target is 100 GB, more than hbox's disk has.
+HBOX_CRATES = {"panzk-ledger", "panzk-zkvm", "panzk-vm", "dsig-agg", "dark-pcg-custody", "dsig-realcrypto", "dsig-binfield"}
 
 
 def for_hbox(g):
@@ -2182,7 +2197,7 @@ def for_hbox(g):
 def only_hbox(g):
     """Of what forge cannot run, what no other machine of ours can: it needs the GPU, or data of hbox's /tank. The drivers of the GPU's crates are there too."""
     data = [x for x in shlex.split(g["env"]) if "/tank/" in x and f"{LEAN}/src/" not in x]      # also a list of directories, of which another machine of ours has the second
-    return on_gpu(g["line"]) or bool(data) or "vulkan" in g["features"]
+    return on_gpu(g["line"]) or bool(data) or "vulkan" in g["features"] or plain_heavy(g) and share(g) == 1 and g["crate"] in HBOX_CRATES
 
 
 RED_S = 3600                 # what is built apart, and seldom, is built again this soon while a gate of it is not green
@@ -3445,7 +3460,7 @@ def run():
     if GPU:
         S["emit"] = {}
     if BOX or GPU:                                       # what the other of the two runs from now on is not told, queued or run here
-        for k in [k for k, x in S["gates"].items() for f in [x["line"].split("\t")] if len(f) < 8 or only_hbox({"line": x["line"], "env": f[6] if f[6] != "-" else "", "features": f[3]}) != GPU]:
+        for k in [k for k, x in S["gates"].items() for f in [x["line"].split("\t")] if len(f) < 8 or only_hbox(row(x["line"], k)) != GPU]:
             del S["gates"][k]
     mine = [] if LIGHT_PART else [d for d in sorted((LEAN / "logs").iterdir())[-30:] if (d / "verdict.tsv").exists() and (d / "rev").read_text().startswith("integrator ")]
     if mine:                                              # a pass the last loop did not live to record
@@ -3509,7 +3524,7 @@ def run():
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if LIGHT_PART:
         threading.Thread(target=guard, daemon=True).start()
-    for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] + [(slow_loop, (w, True)) for w in (("heavy", "heavy2") if LIGHT_BOX else ())] if LIGHT_PART else loops + [(slow_loop, ("heavy", True))] if GPU \
+    for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] + [(slow_loop, (w, True)) for w in (("heavy", "heavy2") if LIGHT_BOX else ())] if LIGHT_PART else loops + [(slow_loop, (w, True)) for w in ("heavy", "heavy2")] if GPU \
             else loops + [(lean_loop, ()), (slow_loop, ("slow2", False))] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3, 4, 5, 6)] if BOX \
             else loops + [(lean_loop, ())] + [(slow_loop, (f"heavy{i or ''}", True)) for i in (0, 2, 3)] + [(away_loop, (f"away{i or ''}",)) for i in (0, *range(2, AT_AWAY["loops"] + 1))]:
         threading.Thread(target=f, args=a, daemon=True).start()
