@@ -1,1 +1,2 @@
 agent-fulfil	panzk-ledger	lib	-	solana_squared::agent::fulfil::tests::	light	-	--nocapture
+agent-fulfil-l1	panzk-zkvm	test:solana_squared_e2e	devnet	agent_fulfil::	heavy	GATE_GB=28	--nocapture

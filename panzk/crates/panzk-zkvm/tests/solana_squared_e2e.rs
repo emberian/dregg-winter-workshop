@@ -3703,3 +3703,6 @@ fn a_program_and_a_house_in_one_transaction() {
     assert!(settle(&u.alice, &calls[..1], 250).unwrap_err().contains("does not ask for the calls"));
     assert!(settle(&mallory, &calls, 50).unwrap_err().contains("does not sign the transaction"));
 }
+
+#[path = "solana_squared_l1/agent_fulfil.rs"]
+mod agent_fulfil;
