@@ -35,7 +35,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
     bridge_vault::inbox_payload_hash_v3,
     claim_run::{TOKEN, dg},
-    crossing::{ends, marked},
+    crossing::{SYSTEM_UNITS, ends, marked},
     keccak::HostKeccak256,
 };
 
@@ -115,6 +115,7 @@ pub fn room() -> SemTileCounts {
             2,   // 41: deployed
             2,   // 42: under
             16,  // 43: climb
+            2,   // 44: assign
         ],
         arena_words: 10_240,
         hash_ops: 768,
@@ -265,6 +266,7 @@ fn put(arena: &mut Vec<u64>, words: impl IntoIterator<Item = u64>) -> u64 {
 /// The parts of a message that the book reads: one signer, who pays, and one instruction, each length in its shortest form.
 struct Message<'a> {
     keys: Vec<Address>,
+    program: usize,
     /// How many of the last addresses are read-only.
     read_only: usize,
     accounts: &'a [u8],
@@ -297,7 +299,7 @@ impl<'a> Message<'a> {
         if data.len() != len || usize::from(program) >= n || accounts.iter().any(|&a| usize::from(a) >= n) {
             return Err("the message's instruction".into());
         }
-        Ok(Self { keys, read_only, accounts, data })
+        Ok(Self { keys, program: usize::from(program), read_only, accounts, data })
     }
 
     fn writable(&self, i: usize) -> bool {
@@ -393,14 +395,32 @@ fn directory(chain: &Chain) -> Vec<(Root, usize)> {
     d
 }
 
+/// The regions of a message's lane.
+const RUN: u64 = 25;
+const ASSIGN: u64 = 44;
+
+/// A posted message and what it does: a run of a program, or the System program's instruction by which the payer gives its own address to a program that was deployed on the ledger.
 #[derive(Clone, Debug)]
 pub struct PostedRun {
     instance: Root,
     transaction: Transaction,
     after: Vec<Image>,
     items: Vec<EvItem>,
-    io: SparsePublicIo,
     message: Vec<u8>,
+    act: Act,
+}
+
+#[derive(Clone, Debug)]
+enum Act {
+    Run(Box<Ran>),
+    /// To whom, and the place that this address has among those of the chain's programs.
+    Assign { to: Root, entry: u64 },
+}
+
+/// The advice for a run.
+#[derive(Clone, Debug)]
+struct Ran {
+    io: SparsePublicIo,
     /// The indices of the instruction's accounts, and the words after them in the input: the data's length, the data, the program's address.
     indices: Vec<u8>,
     last_words: Vec<u64>,
@@ -465,6 +485,14 @@ impl PostedRun {
         }
         let places = directory(chain);
         let entry_of = |k: &Address| places.partition_point(|e| e.0 <= dg(k)) as u64;
+        if m.keys[m.program] == [0; 32] {
+            let walked = evidence::walk(chain, msg, before, aside, &Default::default(), &mut |_, _, _| Err("a message of the System program".into()))?;
+            let to: Address = m.data.strip_prefix(&[1, 0, 0, 0]).and_then(|d| d.try_into().ok()).ok_or("another instruction of the System program than Assign")?;
+            if m.keys.len() != 2 || m.read_only != 1 || m.accounts != [0] || !chain.is_deployed_here(&to) {
+                return Err("an address that its payer does not give to a program that was deployed here".into());
+            }
+            return Self::claimed(instance, msg, before, aside, walked, Act::Assign { to: dg(&to), entry: entry_of(&to) });
+        }
         let at = |b: &[u8], i: usize| {
             let mut w = [0; 8];
             b.get(i..).unwrap_or_default().iter().take(8).zip(&mut w).for_each(|(x, y)| *y = *x);
@@ -548,6 +576,14 @@ impl PostedRun {
         } else {
             evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new(), units: io.cu_used }
         };
+        let mut order: Vec<u64> = (0..m.keys.len() as u64).collect();
+        order.sort_unstable_by_key(|&i| dg(&m.keys[i as usize]));
+        let ran = Ran { io, indices: m.accounts.to_vec(), last_words, accounts, order, program_entry, later, sparse };
+        Self::claimed(instance, msg, before, aside, walked, Act::Run(Box::new(ran)))
+    }
+
+    /// The transaction and the claim of what a message did.
+    fn claimed(instance: Root, msg: &[u8], before: &[Image], aside: &Aside, walked: evidence::Walked, act: Act) -> Result<Self, String> {
         if walked.fee != 5000 || walked.after.len() != before.len() || walked.marks != aside.marks || !walked.exits.is_empty() {
             return Err("unexpected effects".into());
         }
@@ -567,43 +603,43 @@ impl PostedRun {
             transaction.writes.push((key, new.clone()));
             items.push(EvItem::Write { key, old, new });
         }
-        let mut order: Vec<u64> = (0..m.keys.len() as u64).collect();
-        order.sort_unstable_by_key(|&i| dg(&m.keys[i as usize]));
-        Ok(Self {
-            instance,
-            transaction,
-            items,
-            after: walked.after,
-            io,
-            message: msg.to_vec(),
-            indices: m.accounts.to_vec(),
-            last_words,
-            accounts,
-            order,
-            program_entry,
-            later,
-            sparse,
-        })
+        Ok(Self { instance, transaction, items, after: walked.after, message: msg.to_vec(), act })
     }
 
     /// The addresses in the message of programs that were deployed on the ledger.
-    fn deployed_here(&self) -> impl Iterator<Item = Root> + '_ {
-        self.accounts.iter().filter(|a| a.later).map(Account::key)
+    fn deployed_here(&self) -> Vec<Root> {
+        match &self.act {
+            Act::Run(r) => r.accounts.iter().filter(|a| a.later).map(Account::key).collect(),
+            Act::Assign { to, .. } => vec![*to],
+        }
     }
 
-    /// Lay the run's advice out behind `arena`, `later` being the deployed programs that it speaks of. Where its eight cells are, and those of the sparse machine.
-    fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root]) -> (usize, usize) {
+    fn region(&self) -> u64 {
+        if matches!(self.act, Act::Run(_)) { RUN } else { ASSIGN }
+    }
+
+    /// Lay the run's advice out behind `arena`, `later` being the deployed programs that it speaks of. Where its cells are, which word of them is the region of the
+    /// next message, and where the cells of the sparse machine are, with the program's version.
+    fn lay(&self, arena: &mut Vec<u64>, slot: u64, later: &[Root]) -> (usize, usize, Option<(usize, SbpfVersion)>) {
         let number = |k: &Root| later.iter().position(|x| x == k).map_or(0, |i| i as u64 + 1);
         let message = put(arena, words(&[&b"SSQPLD01"[..], &self.message].concat()));
-        let cells: Vec<u64> = self.accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
-        let points: Vec<u64> = self.accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
-        let keys = self.accounts.iter().zip(&cells).zip(&points);
+        let tx = self.transaction.digest();
+        let run = match &self.act {
+            Act::Run(r) => r,
+            Act::Assign { to, entry } => {
+                let at = put(arena, [self.after[0].lamports, 0, slot, *entry, message, number(to), 0, 0].into_iter().chain(tx)) as usize;
+                return (at, 2 * at + 6, None);
+            }
+        };
+        let cells: Vec<u64> = run.accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
+        let points: Vec<u64> = run.accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
+        let keys = run.accounts.iter().zip(&cells).zip(&points);
         let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, if a.later { number(&a.key()) } else { 0 }, 0]).collect::<Vec<_>>());
-        let last_words = put(arena, self.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
+        let last_words = put(arena, run.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
         let mut start = 1;
-        let mut segments = vec![0, 1, 0, self.indices.len() as u64];
-        for (i, &a) in self.indices.iter().enumerate() {
-            let account = &self.accounts[usize::from(a)];
+        let mut segments = vec![0, 1, 0, run.indices.len() as u64];
+        for (i, &a) in run.indices.iter().enumerate() {
+            let account = &run.accounts[usize::from(a)];
             if account.first == i as u64 {
                 let end = start + account.cells[10][0].div_ceil(8) + 11 + 1280 + 1;
                 segments.extend([start, end, account.cells.len() as u64, cells[usize::from(a)]]);
@@ -613,22 +649,23 @@ impl PostedRun {
                 start += 1;
             }
         }
-        segments.extend([start, 1 << 29, self.last_words.len() as u64 | 1 << 32, last_words]);
+        segments.extend([start, 1 << 29, run.last_words.len() as u64 | 1 << 32, last_words]);
         let segments = put(arena, segments);
-        let order = put(arena, self.order.iter().flat_map(|&i| [i, 0]).collect::<Vec<_>>());
-        let base = put(arena, self.sparse.iter().copied());
-        let tx = self.transaction.digest();
+        let order = put(arena, run.order.iter().flat_map(|&i| [i, 0]).collect::<Vec<_>>());
+        let base = put(arena, run.sparse.iter().copied());
         let at = put(
             arena,
-            [base, 0, slot, self.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, self.program_entry, self.later.as_ref().map_or(0, number)]
+            [base, 0, slot, run.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, run.program_entry, run.later.as_ref().map_or(0, number)]
                 .into_iter()
-                .chain(tx),
-        );
-        (at as usize, base as usize)
+                .chain(tx)
+                .chain([0, 0]),
+        ) as usize;
+        (at, 2 * at + 16, Some((base as usize, run.io.version)))
     }
 
     pub fn check_capture(&self, cu: u64, exit: u64, after: &[Image]) -> Result<(), StepError> {
-        if self.io.cu_used != cu || self.io.exit_code != exit || self.after != after {
+        let (units, code) = self.io().map_or((SYSTEM_UNITS, 0), |io| (io.cu_used, io.exit_code));
+        if units != cu || code != exit || self.after != after {
             return Err(StepError::Shape("execution capture disagrees with replay"));
         }
         Ok(())
@@ -640,8 +677,9 @@ impl PostedRun {
     pub fn after(&self) -> &[Image] {
         &self.after
     }
-    pub fn io(&self) -> &SparsePublicIo {
-        &self.io
+    /// The machine's part, for a run of a program.
+    pub fn io(&self) -> Option<&SparsePublicIo> {
+        if let Act::Run(r) = &self.act { Some(&r.io) } else { None }
     }
 
     pub fn claim(&self, slot: u64) -> Claim {
@@ -697,6 +735,7 @@ impl Stretch {
         arena.extend([first.root(), first.done.root(), first.registry.root()].as_flattened());
         arena.extend([first.fees, first.inbox, first.vault, first.slot, first.bond_pool, 0]);
         arena.extend(first.acc.root());
+        arena.extend([runs[0].region(), 0]);
         let image = |(key, program): &(Address, Program)| {
             let e = ProgramEntry::of(program);
             [&[dg(key), e.shape(), e.code_root, e.ro_root].concat()[..], &[e.stack_len, e.text_vaddr]].concat()
@@ -739,7 +778,7 @@ impl Stretch {
         let mut after = before;
         let mut link = 1;
         let mut bases: Vec<(usize, SbpfVersion)> = Vec::with_capacity(runs.len());
-        for (run, c) in runs.iter().zip(claims) {
+        for (i, (run, c)) in runs.iter().zip(claims).enumerate() {
             let Claim::Evidence { slot, .. } = c else {
                 return Err(StepError::Shape("expected execution claim"));
             };
@@ -753,10 +792,11 @@ impl Stretch {
                 c.digest(&instance)
                     .ok_or(StepError::Shape("invalid evidence"))?,
             );
-            let (at, base) = run.lay(&mut arena, *slot, &later);
+            let (at, next, base) = run.lay(&mut arena, *slot, &later);
             arena[link] = at as u64;
             link = 2 * at + 1;
-            bases.push((base, run.io.version));
+            arena[next] = runs.get(i + 1).map_or(0, PostedRun::region);
+            bases.extend(base);
         }
         // The machine finds the table of its version behind its own cells.
         let mut table = |v| Ok::<_, StepError>(put(&mut arena, op_table(v)?.into_iter().flat_map(|c| [c, 0]).collect::<Vec<_>>()));

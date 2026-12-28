@@ -217,7 +217,7 @@ fn roots_and_ordered_runs() {
     assert!(replay(&v1, &msg, 0).is_ok());
 
     let ([a, b], claims, inst) = counter_and_token_runs(&chain);
-    let cu = a.io().cu_used;
+    let cu = a.io().unwrap().cu_used;
     assert!(a.check_capture(cu + 1, 0, a.after()).is_err());
     assert!(a.check_capture(cu, 1, a.after()).is_err());
     let mut wrong_after = a.after().to_vec();
@@ -614,7 +614,7 @@ fn the_token_program_instructions() {
         before.extend(images.into_iter().cloned());
         before.sort_by_key(|a| place.iter().position(|k| *k == a.pubkey));
         let run = PostedRun::reexecute(&chain, &message, &before, &Aside::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
-        let (units, claim) = (run.io().cu_used, run.claim(5));
+        let (units, claim) = (run.io().unwrap().cu_used, run.claim(5));
         let exec = execute(&chain, &[run], &[claim]);
         let counts = SemTileCounts::of(&exec);
         println!("{what}: {units} units, {counts:?}");
@@ -901,6 +901,123 @@ fn a_deployed_program_is_no_account_of_a_message() {
     let run = PostedRun::lawless(&blind, &message, &images, &aside).unwrap();
     assert_eq!(run.transaction().writes.len(), 3);
     assert!(batch(&empty, &run) && !batch(&there, &run));
+}
+
+/// A program that makes its first account sixteen bytes long and writes the first byte of its instruction there. The payer comes after the account, whose room for growth begins at its data.
+fn maker() -> Vec<u64> {
+    let v = SbpfVersion::V0;
+    vec![
+        insn::mov64_imm(3, 16),
+        insn::stxdw(v, 1, 3, 88),
+        // The account has no data yet: eleven words, its room and a word; the payer the same; the length of the instruction's data.
+        insn::mov64_reg(2, 1),
+        insn::add64_imm(2, 8 + 2 * (88 + 10_240 + 8) + 8),
+        insn::ldxb(v, 4, 2, 0),
+        insn::stxb(v, 1, 4, 96),
+        insn::mov64_imm(0, 0),
+        insn::exit(),
+    ]
+}
+
+/// A new address is given to a program that anybody deployed, and the program makes it an account of its own: Solana's runtime, the ledger and the book agree. Then each thing that the book asks
+/// of such a message, changed.
+#[test]
+fn an_account_for_a_deployed_program() {
+    use litesvm::LiteSVM;
+    use solana_address::Address as Pubkey;
+    use solana_instruction::{AccountMeta, Instruction as SvmIx};
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+    use solana_transaction::Transaction as SvmTx;
+
+    const RENT_OF_NOTHING: u64 = 128 * 2575;
+    let elf_ = v0_elf(&maker());
+    let program = elf::load_elf_bytes(&elf_).deployed_here();
+    let name = name_here(&program);
+    let home = deployed::home(&name, 0);
+    let at = dsig_solana_wire::ledger_run::bytes(&home);
+    let chain = chain().with_deployed([(at, program)].into_iter());
+    let inst = sbpf_evidence_book::opening(&chain).unwrap().instance();
+    let [new, payer] = [[0x62; 32], [0x61; 32]].map(Keypair::new_from_array);
+    let [n, h] = [&new, &payer].map(|k| k.pubkey().to_bytes());
+    let wallet = |k, lamports| Image { lamports, ..image(k, [0; 32], vec![]) };
+    let assign = |to: [u8; 32]| {
+        let data = [&[1, 0, 0, 0][..], &to].concat();
+        evidence::message(&chain, 1, &n, &[Instruction { program: [0; 32], accounts: vec![(n, true, true)], data }])
+    };
+    let make = Instruction { program: at, accounts: vec![(n, false, true), (h, true, false)], data: vec![9] };
+    let make = evidence::message(&chain, 2, &h, &[make]);
+
+    // What Solana does.
+    let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
+    svm.add_program(Pubkey::new_from_array(at), &elf_).unwrap();
+    svm.airdrop(&new.pubkey(), 5_005_000).unwrap();
+    svm.airdrop(&payer.pubkey(), 5_000_000).unwrap();
+    let of = |svm: &LiteSVM, k: &Keypair| {
+        let a = svm.get_account(&k.pubkey()).unwrap();
+        Image { pubkey: k.pubkey().to_bytes(), owner: a.owner.to_bytes(), data: a.data, lamports: a.lamports, executable: a.executable }
+    };
+    let ix = SvmIx { program_id: Pubkey::new_from_array([0; 32]), accounts: vec![AccountMeta::new(new.pubkey(), true)], data: [&[1, 0, 0, 0][..], &at].concat() };
+    let done = svm.send_transaction(SvmTx::new_signed_with_payer(&[ix], Some(&new.pubkey()), &[&new], svm.latest_blockhash())).unwrap();
+    let given = of(&svm, &new);
+    let ix = SvmIx { program_id: Pubkey::new_from_array(at), accounts: vec![AccountMeta::new(new.pubkey(), false), AccountMeta::new_readonly(payer.pubkey(), true)], data: vec![9] };
+    svm.send_transaction(SvmTx::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], svm.latest_blockhash())).unwrap();
+    let made = of(&svm, &new);
+    assert_eq!((given.owner, given.lamports, made.data.len(), made.data[0]), (at, 5_000_000, 16, 9));
+
+    // The same on a ledger that has the program, both in one batch.
+    let there = [(home, step::account(&deployed::vk(), &name))];
+    let genesis = Ledger::genesis(there.to_vec(), &[deployed::vk()]).unwrap();
+    let a = PostedRun::reexecute(&chain, &assign(at), &[wallet(n, 5_005_000)], &Aside::default()).unwrap();
+    assert_eq!(a.after(), std::slice::from_ref(&given));
+    a.check_capture(done.compute_units_consumed, 0, std::slice::from_ref(&given)).unwrap();
+    let b = PostedRun::reexecute(&chain, &make, &[wallet(h, 5_000_000), given.clone()], &Aside::default()).unwrap();
+    assert_eq!(b.after()[1], made);
+    let mut batch = Batch::new(inst, &genesis);
+    batch.call(dg(&n), 5_005_000, dg(&n), a.transaction()).unwrap();
+    batch.call(dg(&h), 5_000_000, dg(&h), b.transaction()).unwrap();
+    batch.run().unwrap();
+    let claims = batch.claims().to_vec();
+    let both = Stretch::new(&chain, &genesis, BEFORE, &[a.clone(), b.clone()], &claims).unwrap().execute(sbpf_evidence_book()).unwrap();
+    println!("an account and its program's run: {:?}", SemTileCounts::of(&both));
+    let last = Stretch::new(&chain, &genesis, BEFORE, std::slice::from_ref(&a), &claims[..1]).unwrap().execute(sbpf_evidence_book()).unwrap();
+    let cap = room();
+    assert!(SemTileCounts::of(&both).fits(&cap) && SemTileCounts::of(&last).fits(&cap));
+
+    // Who gets no address so, by the ledger's rules and by the book: a program of the chain's name, an address where no program is, and any program where the address has less than its rent.
+    let refused = |to, lamports| PostedRun::reexecute(&chain, &assign(to), &[wallet(n, lamports)], &Aside::default()).map(drop).unwrap_err();
+    refused(PROGRAM, 5_005_000);
+    refused([0xee; 32], 5_005_000);
+    refused(at, 5_000 + RENT_OF_NOTHING - 1);
+    let down = Aside::from([(n, 1)].into_iter().collect::<evidence::Marks>());
+    assert!(PostedRun::reexecute(&chain, &assign(at), &[wallet(n, 5_005_000)], &down).is_err(), "an address that came down");
+    let least = PostedRun::reexecute(&chain, &assign(at), &[wallet(n, 5_000 + RENT_OF_NOTHING)], &Aside::default()).unwrap();
+    let claim = least.claim(3);
+    let least = Stretch::new(&chain, &genesis, BEFORE, &[least], &[claim]).unwrap().execute(sbpf_evidence_book()).unwrap();
+    let heap = &least.arena_words;
+    let root = accepted(inst, heap.clone()).unwrap();
+    let p = 2 * heap[1] as usize;
+    let changed = |f: &dyn Fn(&mut Vec<u64>)| {
+        let mut h = heap.clone();
+        f(&mut h);
+        accepted(inst, h)
+    };
+    assert_ne!(changed(&|h| h[p] += 1).unwrap(), root, "more lamports are another claim");
+    assert_eq!(changed(&|h| h[p] -= 1), None, "a lamport less than the rent");
+    assert_eq!(changed(&|h| h[p + 5] = 0), None, "a program that is not said to be deployed here");
+    assert_eq!(changed(&|h| h[54] = 25), None, "read as a run");
+    assert_eq!(changed(&|h| h[54] = 43), None, "read by another region");
+    let words = 2 * heap[p + 4] as usize;
+    for at in 0..19 {
+        for bit in [0, 33] {
+            // The last word has five bytes.
+            assert_eq!(changed(&|h| h[words + at] ^= 1 << bit), None, "word {at} of the message, bit {bit}");
+        }
+    }
+    // The program is not on the ledger that the batch begins with.
+    let without = Ledger::genesis(vec![], &[deployed::vk()]).unwrap();
+    assert!(Stretch::new(&chain, &without, BEFORE, std::slice::from_ref(&a), &claims[..1]).is_err());
+    assert_eq!(accepted(inst, moved_to(heap, &without, &home)), None);
 }
 
 #[test]

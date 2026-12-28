@@ -238,7 +238,7 @@ theorem sbpfEvidenceBook_small : ∀ src ∈ sbpfEvidenceBook.srcs, src.regionId
   · exact Nat.lt_trans (relocate_mem_regionId_lt s h) (by decide)
   · exact Nat.lt_of_le_of_lt (outerSrcs_meta s h).2.1 (by decide)
 
-theorem laterContracts_else {k : Nat} (h : k ≠ 34 ∧ k < 41) : laterContracts H Q k = fun _ _ _ _ _ => True := by
+theorem laterContracts_else {k : Nat} (h : k ≠ 34 ∧ (k < 41 ∨ 43 < k)) : laterContracts H Q k = fun _ _ _ _ _ => True := by
   unfold laterContracts
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right h.1]
 
@@ -246,13 +246,13 @@ theorem laterContracts_else {k : Nat} (h : k ≠ 34 ∧ k < 41) : laterContracts
 theorem later_known (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge) (mem : Heap) (r : SRec) (hder : BookSem sbpfEvidenceBook mem sponge r) : Meets H Q mem r := by
   refine Closing.records_meet _ sbpfEvidenceBook_small _ mem (fun src hsrc a0 a1 fuelIn cs rs hcs hst hlog => ?_) r hder
   have log : ∀ qr ∈ (evalSrc src a0 a1 fuelIn cs rs).log, EnvLogOk mem sponge (Meets H Q mem) qr := fun qr m => ⟨(hlog qr m).1, fun c e => ((hlog qr m).2 c e).2⟩
-  have none_ : src.regionId ≠ 34 ∧ src.regionId < 41 → laterContracts H Q src.regionId mem a0 a1 cs (evalSrc src a0 a1 fuelIn cs rs).ret := fun h => by
+  have none_ : src.regionId ≠ 34 ∧ (src.regionId < 41 ∨ 43 < src.regionId) → laterContracts H Q src.regionId mem a0 a1 cs (evalSrc src a0 a1 fuelIn cs rs).ret := fun h => by
     rw [laterContracts_else h]; trivial
   simp only [sbpfEvidenceBook, List.mem_append] at hsrc
   rcases hsrc with h | h
   · have := relocate_mem_regionId_lt src h
     exact none_ (by omega)
-  · by_cases low : src.regionId ≠ 34 ∧ src.regionId < 41
+  · by_cases low : src.regionId ≠ 34 ∧ (src.regionId < 41 ∨ 43 < src.regionId)
     · exact none_ low
     · have at_ := outerSrcs_at (s := src) h
       have m := outerSrcs_meta src h

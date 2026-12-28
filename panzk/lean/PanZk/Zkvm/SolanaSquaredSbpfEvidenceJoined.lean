@@ -63,16 +63,21 @@ theorem provides_bounded {rid nc : Nat} {prog : SemM Wire} {name : String} {P : 
 set_option maxHeartbeats 6000000 in
 private theorem entry_noLook : entrySrc.ops.all SemBookLookFree.sopNoLook = true := by decide +kernel
 
+def FirstMessage (mem : Heap) (sponge : SpongeRel) : RegionPost := fun p n cs ret =>
+  Called mem sponge 25 p n cs ret ∨ Called mem sponge 44 p n cs ret
+
 /-- Entry interprets the first actual call at the exact count and
 accumulator. It can be used before giving the messages a semantic reading. -/
 theorem entry_provides (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
     (textCalls : Provides (BookSem sbpfEvidenceBook mem sponge) 30 28 (TextOk mem sponge)) :
-    Provides (BoundedCall mem sponge) 24 8 (EntryOk H Q mem sponge (Called mem sponge 25)) := by
+    Provides (BoundedCall mem sponge) 24 8 (EntryOk H Q mem sponge (FirstMessage mem sponge)) := by
   refine provides_bounded (prog := entry) (name := "evidence")
     (by change entrySrc ∈ outerSrcs; simp [outerSrcs]) entry_noLook ?_
   intro C sub _
   exact entry_bwp hp (bwp_begins hs hp (fun c hc => (sub c hc).1)) (fun c hc => (sub c hc).1)
-    (Provides.restrict textCalls (fun c hc => (sub c hc).1)) (called_of_sub sub 25 4)
+    (Provides.restrict textCalls (fun c hc => (sub c hc).1))
+    (fun r hc ok id len => .inl (called_of_sub sub 25 4 r hc ok id len))
+    (fun r hc ok id len => .inr (called_of_sub sub 44 4 r hc ok id len))
 
 /-- Compose the ordered message projections, with the manifest recovered
 from the same entry and heap. Only the public child statement is taken
@@ -83,6 +88,7 @@ theorem joinedAt_of_messages {E : Type} {ev : Dg → Dg → Backend E}
     (textCalls : ∀ mem, Provides (BookSem sbpfEvidenceBook mem sponge) 30 28 (TextOk mem sponge))
     (step : Heap → MessageStep)
     (messages : ∀ mem, Provides (BoundedCall mem sponge) 25 4 (MessagePost H Q mem (step mem)))
+    (assignments : ∀ mem, Provides (BoundedCall mem sponge) 44 4 (MessagePost H Q mem (step mem)))
     (read : ∀ mem inst root, Deployment H Q mem root → Manifest mem sponge inst → ∀ p claim next, step mem p claim next →
       Closing.EvidenceHeld H Q (ev inst root) inst claim)
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
@@ -94,10 +100,12 @@ theorem joinedAt_of_messages {E : Type} {ev : Dg → Dg → Backend E}
   have facts := entryCall.use (entry_provides hs hp (textCalls mem)) rfl
   change Deployment H Q mem (initialRoot mem ret) ∧ Manifest mem sponge inst ∧ 0 < (mem 0#64).1.toNat ∧ (mem 0#64).1.toNat < 65 ∧
     (mem (mem ret).2).1 = (mem 0#64).1 ∧
-    Called mem sponge 25 (mem 0#64).2 (mem 0#64).1 acc.words (mem ret).1 at facts
+    FirstMessage mem sponge (mem 0#64).2 (mem 0#64).1 acc.words (mem ret).1 at facts
   obtain ⟨opened, manifest, pos, limit, out, first⟩ := facts
   rw [← post, ← count, out, ← root]
-  exact evidenceBatch_of_messages (first.use (messages mem) rfl) pos limit (read mem inst _ opened manifest)
+  have walk : MessagePost H Q mem (step mem) (mem 0#64).2 (mem 0#64).1 acc.words (mem ret).1 :=
+    first.elim (fun run => run.use (messages mem) rfl) (fun run => run.use (assignments mem) rfl)
+  exact evidenceBatch_of_messages walk pos limit (read mem inst _ opened manifest)
 
 #assert_std_axioms public_of_run provides_bounded entry_provides joinedAt_of_messages
 

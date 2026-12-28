@@ -126,7 +126,7 @@ theorem entry_bwp {H : Comp} {Q : Asked} (hp : MlDsaBook.IsPerm sponge)
         (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧ Deployment H Q mem (o.v V)))
     (sub : ∀ c, C c → BookSem sbpfEvidenceBook mem sponge c)
     (texts : Provides C 30 28 (TextOk mem sponge))
-    (messages : Provides C 25 4 M) : RegionBWP mem sponge C 8 entry (EntryOk H Q mem sponge M) := by
+    (messages : Provides C 25 4 M) (assignments : Provides C 44 4 M) : RegionBWP mem sponge C 8 entry (EntryOk H Q mem sponge M) := by
   intro V es _ _ cs _ _ _ hv
   have pre : (dwAt 2).v V = dgAt cs 0 :=
     Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide))
@@ -352,11 +352,21 @@ theorem entry_bwp {H : Comp} {Q : Asked} (hp : MlDsaBook.IsPerm sponge)
   refine SemBWP.step beginsOk ?_
   intro root _ _ _ ⟨_, broot, deploy⟩
   have ⟨ra, rb, rc, rd⟩ := broot
+  bstep k27 v27
+  refine SemBWP.step (cellsM_words 1 (by wlt)) ?_
+  intro kind nk _ _ ⟨_, bkind, _, _⟩
+  have kind0 := idx_lt bkind (show 0 < nk by omega) 0
   bstep k25 v25
-  refine (bwp_callW (by wlt) (by wlt) (by wlt) (wires_lt (dwAt_lt (by omega)))).step ?_
+  bstep is25 is25v
+  bstep k44 v44
+  bstep is44 is44v
+  bstep either eitherv
+  bstep known region
+  rw [eitherv, is25v, is44v, v25, v44, BitVec.getLsbD_or, maskOf_getLsbD_zero, maskOf_getLsbD_zero, Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq] at region
+  refine (bwp_callW (by omega) (by wlt) (by wlt) (wires_lt (dwAt_lt (by omega)))).step ?_
   intro post _ _ _ ⟨_, hpost, msg, _⟩
-  have run := messages _ (msg rfl) rfl v25 rfl
-  change M (V first.id) (V count.id) ((dwAt 2).v V).words (V post.id) at run
+  have run : M (V first.id) (V count.id) ((dwAt 2).v V).words (V post.id) :=
+    region.elim (fun r => messages _ (msg rfl) rfl r rfl) (fun r => assignments _ (msg rfl) rfl r rfl)
   rw [vf, vc, pre] at run
   bstep o4 v4o
   bstep o3 v3o

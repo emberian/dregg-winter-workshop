@@ -707,8 +707,8 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
         .expect("tx0 JoinedEvidenceBook replay matches Emberdancer capture bit-for-bit");
     // Cross-check verified static TrjittBatch statement against JoinedEvidenceBook re-execution.
     assert_eq!(static_stmt.registrations, [counter_key.digest(), spl_key.digest()]);
-    assert_eq!(static_stmt.invocations[0].cu_used, run0.io().cu_used);
-    assert_eq!(static_stmt.invocations[0].exit_code, run0.io().exit_code);
+    assert_eq!(static_stmt.invocations[0].cu_used, run0.io().unwrap().cu_used);
+    assert_eq!(static_stmt.invocations[0].exit_code, run0.io().unwrap().exit_code);
     assert_eq!(static_stmt.invocations[0].ix_data, [7]);
     assert!(
         static_stmt.invocations[0]
@@ -731,8 +731,8 @@ fn emberdancer_execwit_static_joined_closing_and_litesvm_op_settle_with_refusals
     assert_eq!(run1.transaction().fee, tx1.fee);
     run1.check_capture(tx1.units, 0, &tx1_after)
         .expect("tx1 JoinedEvidenceBook replay matches Emberdancer capture bit-for-bit");
-    assert_eq!(static_stmt.invocations[1].cu_used, run1.io().cu_used);
-    assert_eq!(static_stmt.invocations[1].exit_code, run1.io().exit_code);
+    assert_eq!(static_stmt.invocations[1].cu_used, run1.io().unwrap().cu_used);
+    assert_eq!(static_stmt.invocations[1].exit_code, run1.io().unwrap().exit_code);
     assert!(
         static_stmt.invocations[1]
             .accounts

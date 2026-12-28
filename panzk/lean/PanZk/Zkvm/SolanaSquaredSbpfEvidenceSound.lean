@@ -21,10 +21,10 @@ variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
 
 def Projected (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     (root : Dg) : MessageStep := fun p claim next =>
-  ∃ (r : JoinedRun H Q mem sponge p claim next) (rows : List AccountRow),
+  (∃ (r : JoinedRun H Q mem sponge p claim next) (rows : List AccountRow),
     Selected H Q mem sponge root r.key (r.advice.getD 11 0#64) r.layout.ptr ∧
     SparseLifted mem sponge (r.advice.getD 0 0#64) r.machine.ret ∧
-    r.Projection (CurveOk mem) rows
+    r.Projection (CurveOk mem) rows) ∨ AssignStep H Q mem sponge (Called mem sponge 34) p claim next
 
 theorem Messages.strengthen {step stronger : MessageStep} {first : Word} {claims : List Dg}
     (m : Messages step first claims)
@@ -52,15 +52,18 @@ theorem sbpfEvidenceBook_projects (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPer
   obtain ⟨claims, walk, len, asked, endAt⟩ := messages pos
   rw [count]
   refine ⟨deployment, manifest, pos, lim, claims, walk.strengthen ?_, len, asked, endAt⟩
-  rintro p y next ⟨r⟩
+  rintro p y next (invocation | assignment)
+  case inr => exact .inr assignment
+  obtain ⟨r⟩ := invocation
   obtain ⟨rows, account⟩ := r.project (Curve := CurveOk)
     (account_provides hs hp program_provides curve_provides)
-  exact ⟨r, rows, r.selected manifest deployment, r.sparse manifest.tabs, account⟩
+  exact .inl ⟨r, rows, r.selected manifest deployment, r.sparse manifest.tabs, account⟩
 
 /-- Close a single public statement with the discharges computed from
 its account rows. The verifier obligation is for the exact ordered items. -/
 theorem Public.batch {S : Nat → Word} (statement : Public sponge S)
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (assignRead : ReadsAssignment H Q sponge ev)
     (read : AcceptsRows H Q sponge CurveOk ev) :
     let inst := Fold.dgS S (Fold.nameWords + Fold.instAt)
     let root := Fold.dgS S (Fold.nameWords + (Fold.outsAt + 1))
@@ -75,24 +78,31 @@ theorem Public.batch {S : Nat → Word} (statement : Public sponge S)
   obtain ⟨ds, size, kinds, ok, hashed, eq⟩ := walk.discharges
     (H := H) (Q := Q) (inst := Fold.dgS S (Fold.nameWords + Fold.instAt))
     (be := ev (Fold.dgS S (Fold.nameWords + Fold.instAt)) (initialRoot mem ret)) (by
-      rintro p y next ⟨r, rows, selected, sparse, projected⟩
+      rintro p y next (invocation | assignment)
+      case inr =>
+        obtain ⟨a⟩ := assignment
+        obtain ⟨proof, accepted⟩ := assignRead mem _ _ p y next a deployed manifest
+        exact a.effects.discharge accepted
+      obtain ⟨r, rows, selected, sparse, projected⟩ := invocation
       obtain ⟨proof, accepted⟩ := read mem _ _ p y next r rows deployed manifest selected sparse projected
       exact projected.effects.held accepted)
   exact ⟨ds, pos, lim, size.trans len, kinds, ok, hashed, by rw [eq]; exact asks, by rw [eq]; exact endAt⟩
 
 theorem joinedAt_of_rows {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (assignRead : ReadsAssignment H Q sponge ev)
     (read : AcceptsRows H Q sponge CurveOk ev)
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.JoinedAt H Q ev Says ns :=
-  fun j name S lo hi atSlot said => (slots j name S lo hi atSlot said).batch hs hp read
+  fun j name S lo hi atSlot said => (slots j name S lo hi atSlot said).batch hs hp assignRead read
 
 theorem joined_of_rows {be : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {ns : List Dg}
     (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
+    (assignRead : ReadsAssignment H Q sponge (fun i _ => be i))
     (read : AcceptsRows H Q sponge CurveOk (fun i _ => be i))
     (slots : ∀ j name S, 5 < j → j < 8 → ns[j]? = some name → Says name S → Public sponge S) :
     Closing.Joined H Q be Says ns :=
-  joinedAt_of_rows (ev := fun i _ => be i) hs hp read slots
+  joinedAt_of_rows (ev := fun i _ => be i) hs hp assignRead read slots
 
 #assert_std_axioms sbpfEvidenceBook_projects Public.batch joinedAt_of_rows joined_of_rows
 

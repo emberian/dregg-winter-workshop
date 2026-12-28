@@ -6,7 +6,8 @@ import PanZk.Zkvm.MlDsaBook.Program
 import PanZk.Zkvm.SolanaSquaredFold
 import PanZk.Zkvm.ProofFission.Limbs
 
-/-! A state child for posted messages of one instruction of any program that the chain names.
+/-! A state child for posted messages of one instruction of any program that the chain names or that somebody deployed on its ledger, or of the System program's instruction that gives the payer's own address
+to such a program (`assign`).
 
 The first 24 regions run the sparse machine, each run with its own even cell base: no sparse region reads a
 table by physical row number (`sparseCallBook_noLook`), so the producers can start at later rows.
@@ -967,13 +968,19 @@ def executionRoot (program words calls : DW) (stk len cu n z : Wire) : SemM DW :
   let both ← hashD (← hashD program regs) (← hashD words calls)
   hashD (← hashD both ⟨← constW SbpfSparse.domSparse,z,cu,n⟩) zero
 
+/-- The lane of the next message: a run's or an assignment's, as the word `region` says. -/
+def messageM (region p left : Wire) (after : DW) : SemM Wire := do
+  requireW (← (← region === (← k 25)) ||w (← region === (← k 44)))
+  callW region p left after.wires
+
 /-- One posted message of one instruction. The cells of its advice, at `arg0`: `(the sparse run's cells, the next message)`,
 `(slot, units)`, `(message, its bytes)`, `(accounts, segments)`, `(the last words of the input, the order of the addresses)`,
-`(the program's entry in the directory, which deployed one it is)`, and the digest of the transaction. -/
+`(the program's entry in the directory, which deployed one it is)`, the digest of the transaction, and
+`(the region of the next message, _)`. -/
 def runOne : SemM Wire := do
   let p ← arg0W
   let remaining ← arg1W
-  let advice ← cellsM p 8
+  let advice ← cellsM p 9
   let base := idx advice 0
   let next := idx advice 1
   let slot := idx advice 2
@@ -983,6 +990,7 @@ def runOne : SemM Wire := do
   let segs := idx advice 7
   let lastWords := idx advice 8
   let tx := headD (advice.drop 12)
+  let region := idx advice 16
   requireLtW cu (← k 200001)
   let z ← k 0
   let one ← k 1
@@ -1090,15 +1098,64 @@ def runOne : SemM Wire := do
   let claim ← hashD (← readD claim') ⟨← k 9, ← constW feeW, slot, z⟩
   let after ← hashD (dwAt 2) claim
   let left ← remaining -w one
-  sem_if (← neZeroW left) then
-    callNextW (← k 25) next left after.wires
+  sem_if (← neZeroW left) then do
+    messageM region next left after
+  else do
+    requireEqW next z
+    return (← allocD after).fromHashPtr
+
+/-- One posted message by which its payer gives its own address to a program that was deployed on the ledger: `Assign`, the System program's instruction 1, and nothing else. From then on the program has the
+account, and makes it longer in a run of its own. The address holds the rent of an account without data when the message ends, as Solana asks of it. The cells of the advice, at `arg0`: `(lamports after the fee,
+the next message)`, `(slot, the program's place in the directory)`, `(message, which deployed program it is)`, `(the region of the next message, _)`, and the digest of the transaction.
+
+The message is of 141 bytes: one signer, two addresses of which the System program's is read-only, the chain and a number, one instruction of 36 bytes. A program in the chain's name gets no account so: it
+is above too, and may have made its account there (`cpi::Came`). -/
+def assign : SemM Wire := do
+  let p ← arg0W
+  let remaining ← arg1W
+  let advice ← cellsM p 6
+  let lam := idx advice 0
+  let next := idx advice 1
+  let slot := idx advice 2
+  let msg := idx advice 4
+  let which := idx advice 5
+  let region := idx advice 6
+  let tx := headD (advice.drop 8)
+  let z ← k 0
+  let zero := zeroD z
+  let w ← cellsM msg 10
+  let high : Nat → SemM Wire := fun i => do (← shrW (idx w i) 32) ^w (← shlW (idx w (i+1)) 32)
+  requireEqW (idx w 0) (idx (← literal "SSQPLD01").2 0)
+  requireEqW (← andW (idx w 1) (← k 0xffffffff)) (← k 0x02010001)
+  let payer : DW := ⟨← high 1, ← high 2, ← high 3, ← high 4⟩
+  sameL [← high 5, ← high 6, ← high 7, ← high 8] zero.wires
+  let chainName ← cellsM (← k 4) 2
+  sameL [← high 9, ← high 10, ← high 11] (chainName.drop 1)
+  requireEqW (← shrW (idx w 13) 32) (← k 0x00010101)
+  requireEqW (← andW (idx w 14) (← k 0xffffffffff)) (← k 0x124)
+  let part : Nat → SemM Wire := fun i => do (← shrW (idx w i) 40) ^w (← shlW (idx w (i+1)) 24)
+  let to : DW := ⟨← part 14, ← part 15, ← part 16, ← part 17⟩
+  requireW (← neZeroW which)
+  let _ ← callW (← k 34) (idx advice 3) which to.wires
+  requireLtW lam (← k (2^57))
+  requireLeW (← k (128 * 0xa0f)) lam
+  let (salt, _) ← digestOf (← isZeroW z) msg (← k 149)
+  sameD (← hashD (← chainM zero [← hashD salt zero]) payer) tx
+  let given ← framed "solana-squared.account/v1" [(32,to.wires), (1,[z]), (0,[])]
+  let none_ : Holds := { token := ⟨z.id⟩, mint := ⟨z.id⟩, asset := z, amount := z }
+  let pair ← chainM zero [← leafOf zero payer (← constD emptyData) none_ (← lam +w (← constW feeW)), ← leafOf zero payer (headD given) none_ lam]
+  let claim ← chainM zero [tx, ⟨← k 10,z,z,z⟩, ⟨← k 6,z,z,z⟩, pair, ⟨← k 9, ← constW feeW, slot, z⟩]
+  let after ← hashD (dwAt 2) claim
+  let left ← remaining -w (← k 1)
+  sem_if (← neZeroW left) then do
+    messageM region next left after
   else do
     requireEqW next z
     return (← allocD after).fromHashPtr
 
 /-- The instance's opening, the programs of the chain and the opcode tables of versions 0 and 3. The key is common to all vaults
 and programs. Cell 11 on: `(profile, features)`, `(how many programs, where they are described)`, `(the directory, the text of the chain's name)`,
-the two tables, `(how many programs were deployed later, what shows them)`, and from cell 16 to 26 the state that the batch begins with (`begins`). Advice begins after them.
+the two tables, `(how many programs were deployed later, what shows them)`, from cell 16 to 26 the state that the batch begins with (`begins`), and `(the region of the first message, _)`. Advice begins after them.
 The outputs are how many runs there are and the root of that state. -/
 def entry : SemM Wire := do
   let z ← k 0
@@ -1141,7 +1198,9 @@ def entry : SemM Wire := do
   let tabs := l.drop 6
   let _ ← callW (← k 29) z (idx tabs 0) [idx tabs 1]
   let root ← begins
-  let post ← callW (← k 25) first count (dwAt 2).wires
+  let kind ← cellsM (← k 27) 1
+  requireW (← (← idx kind 0 === (← k 25)) ||w (← idx kind 0 === (← k 44)))
+  let post ← callW (idx kind 0) first count (dwAt 2).wires
   let o4 ← consAllocW root.d z
   let o3 ← consAllocW root.c o4.fromConsPtr
   let o2 ← consAllocW root.b o3.fromConsPtr
@@ -1169,6 +1228,7 @@ def directorySrc : SemSrc := SemM.regionC 37 "directory" 1 4 directory
 def deployedSrc : SemSrc := SemM.regionC 41 "deployed" 1 4 deployed
 def underSrc : SemSrc := SemM.regionC 42 "under" 1 8 under
 def climbSrc : SemSrc := SemM.regionC 43 "climb" 1 6 climb
+def assignSrc : SemSrc := SemM.regionC 44 "assign" 1 4 assign
 
 def sbpfEvidenceBook : SemBook :=
   { name := "solana_squared_sbpf_evidence"
@@ -1176,7 +1236,7 @@ def sbpfEvidenceBook : SemBook :=
     rootMode := .arenaHashPtr
     srcs := FpPcsLink.relocate 0 repeatedSparse ++
       [entrySrc, runOneSrc, touchesSrc, dataHeadSrc, dataBlockSrc, opTabBothSrc, textSrc, accountSrc, positionSrc,
-       distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc, deployedSrc, underSrc, climbSrc] }
+       distinctSrc, programSrc, tailSrc, namesSrc, directorySrc, asksSrc, curveSrc, reducesSrc, deployedSrc, underSrc, climbSrc, assignSrc] }
 
 def emit (dir : String) : IO Unit := do
   IO.FS.createDirAll dir

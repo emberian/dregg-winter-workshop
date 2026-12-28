@@ -5,7 +5,7 @@ import PanZk.Zkvm.SolanaSquaredSbpfEvidenceLayout
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceExecution
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceEffects
 import PanZk.Zkvm.SolanaSquaredSbpfEvidenceChain
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceInputNext
+import PanZk.Zkvm.SolanaSquaredSbpfEvidenceAssign
 
 /-! One successful instruction in the emitted evidence book. The program
 image, input length and difference count in the machine root are those
@@ -24,7 +24,7 @@ set_option autoImplicit false
 structure JoinedRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
     (p : Word) (claim : Dg) (next : Word) where
   advice : List Word
-  read : advice = heapWords mem p 8
+  read : advice = heapWords mem p 9
   successor : next = advice.getD 1 0#64
   cu : (advice.getD 3 0#64).toNat < 200001
   n : Word
@@ -48,12 +48,16 @@ structure JoinedRun (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
 def RunStep (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
   fun p claim next => Nonempty (JoinedRun H Q mem sponge p claim next)
 
+def Message (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel) : MessageStep :=
+  fun p claim next => RunStep H Q mem sponge p claim next ∨
+    AssignStep H Q mem sponge (Called mem sponge 34) p claim next
+
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
 
 theorem JoinedRun.msg {p next : Word} {claim : Dg} (r : JoinedRun H Q mem sponge p claim next) :
     r.advice.getD 4 0#64 = inputMsg mem p := by
   rw [r.read]
-  exact (heapWords_getD mem p 8 2 (by decide)).1
+  exact (heapWords_getD mem p 9 2 (by decide)).1
 
 theorem JoinedRun.sparse {p next : Word} {claim : Dg} (r : JoinedRun H Q mem sponge p claim next)
     (tables : OpTabBothOk mem (mem 14#64).1 (mem 14#64).2) :
@@ -66,7 +70,7 @@ namespace Run
 def factored : SemM Wire := do
   let p ← arg0W
   let remaining ← arg1W
-  let advice ← cellsM p 8
+  let advice ← cellsM p 9
   let base := idx advice 0
   let next := idx advice 1
   let slot := idx advice 2
@@ -85,8 +89,8 @@ def factored : SemM Wire := do
   let claim ← effectsM p msg bytes n (idx advice 9) slot (idx advice 11) changes z key tx
   let after ← hashD (dwAt 2) claim
   let left ← remaining -w one
-  sem_if (← neZeroW left) then
-    callNextW (← k 25) next left after.wires
+  sem_if (← neZeroW left) then do
+    messageM (idx advice 16) next left after
   else do
     requireEqW next z
     return (← allocD after).fromHashPtr
@@ -105,8 +109,9 @@ private theorem carry_eq {cs : List Word} (h : cs.length = 4) : (dgAt cs 0).word
 set_option maxHeartbeats 1300000 in
 theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
     (sub : ∀ c, C c → BoundedCall mem sponge c) (texts : Provides C 30 28 (TextOk mem sponge))
-    (ih : Provides C 25 4 (MessagePost H Q mem (RunStep H Q mem sponge))) :
-    RegionBWP mem sponge C 4 runOne (MessagePost H Q mem (RunStep H Q mem sponge)) := by
+    (h25 : Provides C 25 4 (MessagePost H Q mem (Message H Q mem sponge)))
+    (h44 : Provides C 44 4 (MessagePost H Q mem (Message H Q mem sponge))) :
+    RegionBWP mem sponge C 4 runOne (MessagePost H Q mem (Message H Q mem sponge)) := by
   rw [Run.factor]
   intro V es a0 a1 cs arity h0 h1 hv
   have acc : (dwAt 2).v V = dgAt cs 0 :=
@@ -118,7 +123,7 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
   intro remaining _ _ _ ⟨_, _, _, br, vr⟩
   have vr := vr.trans h1
-  refine (bwp_cellsM_val rfl 8 (by wlt)).step ?_
+  refine (bwp_cellsM_val rfl 9 (by wlt)).step ?_
   intro advice _ _ _ ⟨_, ba, la, va⟩
   dsimp only
   rw [vp] at va
@@ -134,8 +139,9 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   have i9 := atIx 9
   have i10 := atIx 10
   have i11 := atIx 11
+  have i16 := atIx 16
   have txLt := headD_lt' (drop_lt ba 12) (by simp [la])
-  have val (i : Nat) (h : i < 16) : V (idx advice i).id = (vs V advice).getD i 0#64 := idx_v advice (by omega)
+  have val (i : Nat) (h : i < 18) : V (idx advice i).id = (vs V advice).getD i 0#64 := idx_v advice (by omega)
   bstep limit vlimit
   bstep cuTest cu
   rw [val 3 (by decide), vlimit] at cu
@@ -166,25 +172,12 @@ theorem runOne_bwp (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge)
   intro after _ _ _ ⟨_, baft, answer⟩
   obtain ⟨vafter, asked⟩ := answer rfl
   rw [acc] at vafter asked
-  bstep left vleft
-  bstep more vmore
-  bstep tag vtag
-  refine (bwp_inputNext (stop := fun ret => V (idx advice 1).id = 0#64 ∧ recAt mem ret = after.v V)
-    ih (by wlt) (by wlt) (by wlt) (by wlt) (wires_lt (baft.mono (by omega))) vtag rfl ?_).weaken ?_
-  · intro guard start st _
-    refine (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))).step ?_
-    intro _ _ _ _ ⟨_, _, last⟩
-    refine (allocD_bwp (baft.mono (by omega))).step ?_
-    intro ptr _ _ _ ⟨_, bptr, written⟩
-    refine .pure fun _ _ _ => ⟨by omega, bptr, fun b => ?_⟩
-    exact ⟨(last (by rw [b]; rfl)).trans vz, written (by rw [b]; rfl)⟩
-  · intro ret _ _ _ next
-    have words : vs V after.wires = (after.v V).words := rfl
-    simp only [vmore, maskOf_getLsbD_zero, decide_eq_true_eq, vleft, vr, vo, words, vafter] at next
-    have carry := carry_eq arity
-    have h := MessagePost.cons (left := a1) (ret := V ret.id) step asked (by
-      by_cases eq : a1 - 1#64 = 0#64 <;> simpa [eq] using next)
-    rwa [carry] at h
+  refine (bwp_messageTail h25 h44 baft (by wlt) (by wlt) vo (by wlt) (by wlt) (by wlt) vz).weaken ?_
+  intro ret _ _ _ ⟨_, _, tail⟩
+  rw [vr, vafter] at tail
+  have node : Message H Q mem sponge a0 (claim.v V) (V (idx advice 1).id) := .inl step
+  have h := MessagePost.cons (left := a1) (ret := V ret.id) node asked tail
+  rwa [carry_eq arity] at h
 
 #assert_std_axioms JoinedRun.msg JoinedRun.sparse Run.factor runOne_bwp
 
