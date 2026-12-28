@@ -37,9 +37,11 @@ export const revive = (s: Step): Step => ({ digest: s.digest, items: s.items.map
 
 /** It is `clock()` for whoever shows how long ago something was. */
 const [clock, setClock] = createSignal(Date.now()), [beat, setBeat] = createSignal(0);
-setInterval(() => { if (document.visibilityState === "visible") setClock(Date.now()); }, 1_000);
-// Payments on Solana and stakes change no state of the node's.
-setInterval(() => { if (document.visibilityState === "visible") setBeat(n => n + 1); }, 15_000);
+if (typeof document !== "undefined") {
+  setInterval(() => { if (document.visibilityState === "visible") setClock(Date.now()); }, 1_000);
+  // Payments on Solana and stakes change no state of the node's.
+  setInterval(() => { if (document.visibilityState === "visible") setBeat(n => n + 1); }, 15_000);
+}
 export { clock };
 
 export const explore = <T,>(chain: Chain, path: string) => asked<T>(chain.node(), "/explore" + path);

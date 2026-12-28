@@ -190,8 +190,11 @@ async function components(ssr) {
   return { js, css: output.output.find(x => x.fileName.endsWith(".css"))?.source };
 }
 
-test("render the account panels under Use, with the other lenses and private controls closed", async () => {
+test("render the account panels under Use, with the other lenses and private controls closed", async t => {
   const { js } = await components(true);
+  // The static render imports the explorer through names. Starting its clocks
+  // here would keep Node alive after the last assertion.
+  t.mock.method(globalThis, "setInterval", (_, ms) => assert.fail("SSR started an interval of " + ms + " ms"));
   const html = (await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"))).default;
   for (const name of ["Proof-Authenticated Optimizing DAO", "Fixed floorDigest", "Matches verified opening", "SlabRun", "Mode E", "PQTR16",
     "0 per-guardian nullifiers", "Rank-12 TOPRF", "registration status"]) assert.ok(html.includes(name), name);
