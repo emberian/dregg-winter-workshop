@@ -15,7 +15,7 @@ use dsig_solana_wire::{
 };
 use panzk_zkvm::solana_squared::{
     batch::{Place, data_root, publish},
-    step::{Ledger, Root, settle::header_of},
+    step::{Ledger, Root, on_solana, settle::header_of},
 };
 
 type Hash = [u8; 32];
@@ -54,6 +54,7 @@ pub struct History {
     end: Cut,
     pre: Hash,
     consumed: u64,
+    initial: Ledger,
     ledger: Ledger,
     roots: Vec<Hash>,
     exits: Vec<clean::ExitLeaf>,
@@ -63,7 +64,7 @@ impl History {
     pub fn begin(context: Context, first: Cut, ledger: &Ledger) -> Self {
         Self {
             context, first, end: first, pre: bytes(&ledger.root()), consumed: ledger.inbox,
-            ledger: ledger.clone(), roots: Vec::new(), exits: Vec::new(),
+            initial: ledger.clone(), ledger: ledger.clone(), roots: Vec::new(), exits: Vec::new(),
         }
     }
 
@@ -115,10 +116,21 @@ impl History {
         Ok(())
     }
 
+    /// The exact header, final records and flags derived from the replay.
+    pub fn record_bytes(&self) -> Result<Vec<u8>, String> {
+        let entries = self.ledger.net_since(&self.initial).map_err(|e| format!("span records: {e:?}"))?;
+        Ok(on_solana::kept_bytes(&self.ledger.beside(), &entries))
+    }
+
     /// Compare the reconstructed range to a separately checked approval
-    /// and pre-rotation vault. The caller supplies the verified net records
-    /// digest. No serialization of this value enters the live V3 receipt.
-    pub fn finish(&self, prior: &VaultV3, settlement: &Settlement, kept: Hash) -> Result<Opening, String> {
+    /// and pre-rotation vault. Derive the records field from the starting
+    /// ledger and verified replay, including the final four header blocks.
+    pub fn finish(&self, prior: &VaultV3, settlement: &Settlement) -> Result<Opening, String> {
+        self.opening(prior, settlement, HostKeccak256.keccak256(&self.record_bytes()?))
+    }
+
+    // The fixed layout vectors deliberately supply a known 32-byte suffix.
+    fn opening(&self, prior: &VaultV3, settlement: &Settlement, kept: Hash) -> Result<Opening, String> {
         let c = self.context;
         let s = &settlement.statement;
         let first = self.first;
@@ -193,6 +205,8 @@ pub struct Opening {
 }
 
 impl Opening {
+    /// All 76 little-endian words of the proposed joint opening, including the records digest.
+    pub fn input(&self) -> &[u8; 608] { &self.input }
     pub fn end(&self) -> Cut { self.end }
     /// Compare an independently supplied opening and expected commitment to
     /// the locally reconstructed canonical encoding, including its length.

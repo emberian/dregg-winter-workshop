@@ -68,10 +68,10 @@ fn equal_endpoints_do_not_identify_a_history() {
     assert_eq!(a.end.link, b.end.link);
     assert_eq!(a.end.next, b.end.next);
     assert_ne!(a.end.trail, b.end.trail);
-    assert!(a.finish(&before(), &t, KEPT).is_err());
-    assert!(b.finish(&before(), &s, KEPT).is_err());
-    let x = a.finish(&before(), &s, KEPT).unwrap();
-    let y = b.finish(&before(), &t, KEPT).unwrap();
+    assert!(a.opening(&before(), &t, KEPT).is_err());
+    assert!(b.opening(&before(), &s, KEPT).is_err());
+    let x = a.opening(&before(), &s, KEPT).unwrap();
+    let y = b.opening(&before(), &t, KEPT).unwrap();
     assert_eq!(x.end().next, 8);
     assert_eq!(&x.input[..328], &y.input[..328]);
     assert_eq!(&x.input[360..], &y.input[360..]);
@@ -87,7 +87,7 @@ fn exact_word_layout_and_prior_policy() {
     let h = history(&[true, false]);
     let mut s = statement(&h);
     let v = before();
-    let x = h.finish(&v, &s, KEPT).unwrap();
+    let x = h.opening(&v, &s, KEPT).unwrap();
     // Assemble by LE64 words, independently of the byte offsets.
     let mut words = vec![0x3130544e4a515353u64];
     words.extend(s.statement.to_words());
@@ -119,28 +119,28 @@ fn exact_word_layout_and_prior_policy() {
         VaultV3 { inbox_chain: [12; 32], ..v }, VaultV3 { last_l1_ref_slot: 43, ..v },
         VaultV3 { seal_window_log2: 9, ..v }, VaultV3 { consumed_seq: 1, ..v },
         VaultV3 { state_root: [4; 32], ..v }, VaultV3 { frozen: true, ..v },
-    ] { assert!(h.finish(&prior, &s, KEPT).is_err()); }
-    let moved = h.finish(&VaultV3 { batch_seq: 3, ..v }, &s, KEPT).unwrap();
+    ] { assert!(h.opening(&prior, &s, KEPT).is_err()); }
+    let moved = h.opening(&VaultV3 { batch_seq: 3, ..v }, &s, KEPT).unwrap();
     assert_ne!(x.digest(), moved.digest());
     s.statement.exits_sol_total = 1;
-    assert!(h.finish(&v, &s, KEPT).is_err());
+    assert!(h.opening(&v, &s, KEPT).is_err());
     let mut h = history(&[true]);
     let mut s = statement(&h);
-    h.finish(&v, &s, KEPT).unwrap();
+    h.opening(&v, &s, KEPT).unwrap();
     s.data = span_data(&h.roots);
-    assert!(h.finish(&v, &s, KEPT).is_err());
+    assert!(h.opening(&v, &s, KEPT).is_err());
     s.data = h.roots[0];
     h.context.flow = Flow::Coupled([0; 32]);
-    assert!(h.finish(&v, &s, KEPT).is_err());
+    assert!(h.opening(&v, &s, KEPT).is_err());
     h.context.flow = Flow::Coupled([1; 32]);
-    assert!(h.finish(&VaultV3 { seal_window_log2: 0, ..v }, &s, KEPT).is_err());
-    assert!(h.finish(&v, &s, KEPT).is_ok());
+    assert!(h.opening(&VaultV3 { seal_window_log2: 0, ..v }, &s, KEPT).is_err());
+    assert!(h.opening(&v, &s, KEPT).is_ok());
 }
 
 #[test]
 fn an_invalid_leaf_never_advances_either_chain() {
     let mut h = history(&[]);
-    assert!(h.finish(&before(), &statement(&h), KEPT).is_err());
+    assert!(h.finish(&before(), &statement(&h)).is_err());
     let (head, mut body) = leaf(&h, true);
     let alt = leaf(&h, false).1;
     assert!(h.append(&head, &alt).is_err());
@@ -183,7 +183,12 @@ fn two_settlements_nine_headers_two_deposits() {
             h.append(&head, &data).unwrap();
         }
         let s = statement(&h);
-        let opening = h.finish(&prior, &s, KEPT).unwrap();
+        let opening = h.finish(&prior, &s).unwrap();
+        // The same account is new at the first settlement, then updated.
+        let changes = h.ledger.net_since(&ledger).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].new, raw == 0);
+        assert_eq!(&opening.input[576..], &on_solana::kept(&h.ledger.beside(), &changes));
         cut = opening.end();
         ledger = h.ledger;
         assert_eq!((cut.next, ledger.inbox), (past, raw + 1));
@@ -247,13 +252,42 @@ fn an_approval_covers_the_data_but_not_the_prior_cut() {
         wrong[0] ^= 1;
         assert!(approval.check(&prior.committee_root, &settlement_word(&s.statement, &wrong, s.nonce, &ctx.step)).is_err());
 
-        let opening = history.finish(&prior, &s, KEPT).unwrap();
+        let opening = history.finish(&prior, &s).unwrap();
         cut = opening.end();
         assert_eq!(cut, Cut { next: state.seq, trail: state.trail, link: state.inbox_chain });
         if raw == 1 {
-            let separate = history.finish(&VaultV3 { batch_seq: 2, ..prior }, &s, KEPT).unwrap();
+            let separate = history.finish(&VaultV3 { batch_seq: 2, ..prior }, &s).unwrap();
             assert_eq!(opening.end(), separate.end());
             assert_ne!(opening.digest(), separate.digest());
         }
     }
+}
+
+#[test]
+fn the_joint_suffix_is_the_replayed_net_change() {
+    let prior = VaultV3 { inbox_seq: 2, ..before() };
+    let h = history(&[true, false, true]);
+    let s = statement(&h);
+    let opening = h.finish(&prior, &s).unwrap();
+    let key = [7, 0, 0, 0];
+    let records = h.ledger.all_entries().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record[0], key);
+    assert_eq!(records[0].record[2][1], 22);
+    let mut bytes = h.ledger.beside().to_bytes().to_vec();
+    bytes.extend(dsig_solana_wire::kept::record_bytes(&records[0].record));
+    bytes.push(1);
+    assert_eq!(&opening.input[576..], &HostKeccak256.keccak256(&bytes));
+    let mut interleaved = bytes.clone();
+    interleaved[128..].rotate_right(1);
+    assert_ne!(&opening.input[576..], &HostKeccak256.keccak256(&interleaved));
+    for pos in [0, 128, 320] {
+        let mut changed = bytes.clone();
+        changed[pos] ^= 1;
+        let wrong = h.opening(&prior, &s, HostKeccak256.keccak256(&changed)).unwrap();
+        assert!(!opening.matches(&wrong.input, wrong.digest()));
+    }
+    let idle = history(&[false]);
+    let x = idle.finish(&before(), &statement(&idle)).unwrap();
+    assert_eq!(&x.input[576..], &HostKeccak256.keccak256(&idle.ledger.beside().to_bytes()));
 }
