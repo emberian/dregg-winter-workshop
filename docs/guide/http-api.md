@@ -37,6 +37,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
 | `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
+| `GET /claims` | yes | [Claim markets](markets.md) and portfolio covers by escrow address. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>`, `/agents/beacon/<number>` | yes | The agents without keys, one with the proof of its account, and the opened beacon secrets of a settled slot (`opening_hex`, `missing`; when one machine deals every seed at setup, e.g. in a demo, that operator knows every draw) |
 | `GET /names` | yes | The directory of names: `v2` has its state and terms, `null` until the network's directory is set up; `boundFrame` opens the ledger's account that commits to them, which `account` shows under a certified header |
 | `GET /names/v2/params`, `/names/v2/snapshot` | yes | The same with the committee's public parameters and its seats; and the tables' descriptor, which a private look-up is made with |
@@ -326,7 +327,11 @@ wallet with the new key and has all three pay into the pinned address, which pay
 
 ### Clearing venues
 
-On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_sweep` and a one-time signature. A positive sweep buys base lots. A negative sweep sells them.
+`GET /claims` and `GET /markets` return the same `claims` array. A non-null `baseObservation` identifies a read-only WETH/USDC feed. Its `baseBlock` is the observation height on Base, `pool` is the 20-byte contract address there, and `ethereumCheckpoint` is the 32-byte Ethereum block hash pinned at opening. The `of.opens` and `of.deadline` fields are Solana² slots.
+
+While the feed is pending, `outcome` is null. A settled `outcome.number` uses six decimal places, so `"1540444315"` means 1,540.444315 USDC per WETH. A null number inside an outcome means the deadline passed without a settled price. The entries of `outcome.pays` are weights in leg order and sum to `of.q`. This account cannot pay a holder or receive an order.
+
+On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_sweep` and a one-time signature. A positive sweep buys base lots and can cap its cost with `max_quote`. A negative sweep sells them and can require a minimum payout with `min_quote`. Both limits apply to the quoted lamports before the fee.
 
 For a [funded RootBook batch](trading.md#the-acts), send `venue` set to `root_book_settle` to `POST /markets/quote`. Review the fills, slot and account changes. Every owner signs the same `message_hex` bytes. Submit the orders and signatures together to `POST /market` with `act` set to `root_book_settle`.
 

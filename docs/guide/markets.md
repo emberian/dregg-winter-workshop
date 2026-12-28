@@ -1,6 +1,14 @@
 # Markets of claims
 
-**You can inspect these markets on a network that lists them.** The node refuses trades in the claims described here because the execution proof does not cover those writes. A quote alone does not mean a trade can settle.
+**Check the action before you trade.** A market can list a price, a dealer or a hall. A price alone gives you no trading rights. A registered dealer can fill a public bearer order when its own `proofMode` is `l1_proof`. The node still refuses the private claim trades and portfolio operations described below.
+
+## Read a Base price
+
+Open **WETH/USDC on Base** on a network that lists this feed. The observation is for one Base block. The opening slot and deadline are on Solana². The Ethereum checkpoint is the block hash the account pinned when it opened. Later changes to the network’s checkpoint list leave this account unchanged.
+
+The feed holds no funds and accepts no orders. When the price settles, the page shows USDC per WETH and how the rule divides the total weight across the outcomes. If the deadline passes without settlement, the weights split evenly, subject to integer rounding. You can read the same fields through the [HTTP API](http-api.md#clearing-venues).
+
+## Sets and legs
 
 A market of claims takes money in and pays all of it out. Whoever puts in the price of a set gets one claim on each *leg* of the market. When the market has its number, each leg is paid by a rule fixed at the start, and the legs together are paid exactly what the set cost. So nobody owes the market anything, nobody is asked for more, and nobody is liquidated.
 
@@ -38,7 +46,7 @@ There is no other kind of rule (`Rule.signers` was removed). No key says what a 
 
 ## How the ledger evaluates a claim
 
-The markets of the network are about the price of its own concentrated pool. Every node reads that price under the ledger's root after each batch that a market asks for. In the first batch where this is enough, the ledger settles the market by itself. A market whose window did not come about by its deadline pays each leg an even part.
+The local examples below use the price of the network’s concentrated pool. Every node reads that price under the ledger's root after each batch that a market asks for. In the first batch where this is enough, the ledger settles the market by itself. A market whose window did not come about by its deadline pays each leg an even part.
 
 Two of the first markets show what a path can say:
 
@@ -131,7 +139,7 @@ Omit `position` to discover the available cohorts and feeds first. Add `"tip":{"
 * Each feed's `claimable` prices proof of its `finalizedTip`. It is null without a newer eligible tip. The `fullRefresh` cap can exceed the payment for the actual advance. Every update needs valid evidence. Liquidity and relayers draw on the same budget, so these independent quotes cannot be added together. The circuit prize is per unit of weight saved. The batch keeper payment is further limited by the trade's fee.
 * With `"opening":true`, the reply includes the public venue leg as hex for offline inspection. The standard view omits the circuit bytes.
 
-On a fresh committee Playground, `localnet up --demo` runs `seed-demo`. The local `--demo-cohort` option also seeds markets. Both use the generated house account to lock shares, endow the venue, trade and post a two-market cover. These are ordinary transactions in test funds. Rerunning the seeder checks the venue books and the balance at the escrow address before paying. Updating the page alone cannot upgrade a running Playground's node or recreate missing ledger accounts.
+If the network starts without a funded demo house, `seed-demo` skips the gauge and portfolio cover. Check `GET /markets` for the positions actually present on your network.
 
 ## From a program
 
@@ -143,7 +151,9 @@ On a fresh committee Playground, `localnet up --demo` runs `seed-demo`. The loca
 | `{"venue": "claim_hall", "address": …, "basket": [0, 1], "sell": false, "limit": 40, "lots": 2}` | the prices, and how much of this order would be filled, with what is in the market's hall now. `limit` is in hundredths of a set, 101 at most |
 | `{"venue": "claim_notes", "address": …}` | every commitment, nullifier and sealed record. A wallet finds its own notes in them |
 
-An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answers when the batch is certified.
+The request form for `POST /market` is `{"act": "claims", "of": {"do": …}}`. On a network that admits finality markets, `open` accepts only a canonical single-block Base WETH/USDC observation. The node checks for an existing market on the same terms first. Changing the display name alone keeps the same terms.
+
+The table describes the underlying ledger operations. Only `open`, `follow` and `show` can pass the node’s admission check for `act: "claims"`. Public dealer fills use a separate `dealer_fill` action.
 
 | `do` | What it does | What allows it |
 |---|---|---|
@@ -156,7 +166,9 @@ An act is posted to `/market` as `{"act": "claims", "of": {"do": …}}`. It answ
 | `take` | Takes out what an order came to | The signature of the order's key on the transaction, a proof that the notes are those legs, and the signature of the account that has the lamports |
 | `polytope_cover` | Locks the verified cash margin for a portfolio | A margin certificate and the payer's signature or note spend |
 | `polytope_settle` | Pays the net liability and releases the remaining cash, both or `only` one of them | The final market states and a receipt from each account credited in it |
-| `open` | Makes a new market on the pool's price. The first slot that it asks for has to be ahead | Nothing |
+| `open` | Creates a read-only Base observation account | A future opening slot, canonical terms and a configured Ethereum checkpoint |
+| `follow` | Adds a chain header or rollup anchor that a market needs | Evidence under the pinned checkpoint |
+| `show` | Supplies the price observation | Account and storage proofs for the specified pool and block |
 
 The types are `claims::Act` and `ClaimsConfig` in `panzk/crates/solana-squared-runtime/src/claims.rs`. A network has 64 markets at once. A finished market can give its place to another once only burned funds remain and all covers referencing it have settled. A market here looks at 64 batches at most.
 
