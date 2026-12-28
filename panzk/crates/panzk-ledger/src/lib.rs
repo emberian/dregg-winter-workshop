@@ -9,6 +9,8 @@ pub use panzk_contracts::agile_verifier;
 #[cfg(feature = "full")]
 pub mod solana_squared;
 #[cfg(feature = "full")]
+pub mod sbpf_instructions;
+#[cfg(feature = "full")]
 pub mod transparent320;
 #[cfg(feature = "full")]
 pub mod mldsa_book;

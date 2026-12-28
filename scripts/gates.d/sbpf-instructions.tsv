@@ -1,0 +1,1 @@
+sbpf-instructions	panzk-ledger	test:sbpf_instructions	-	signed_pair_and_atomic_failure cursor_and_privilege_controls ledger_budget_is_per_instruction	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--show-output --test-threads=1
