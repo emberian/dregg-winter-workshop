@@ -108,6 +108,12 @@ pub enum Event<W> {
     /// One aggregate per batch and address for the producer, committee and
     /// excess void deposits. It matures at the same L1 frontier as the proofs.
     Credit { seq: u64, who: Address, lamports: u64 },
+    /// A checkpoint omitted a locked maker script. Must precede the first
+    /// observation that crosses it. No identity or amount is inferred here.
+    Awaiting { seq: u64 },
+    /// All aggregates from the verified script have now been recorded,
+    /// including the possible empty set. Closes only an outstanding gap.
+    Recovered { seq: u64 },
 }
 
 /// For batches without an input seal, the precommits in the checked lock
@@ -144,13 +150,7 @@ pub fn allocate<W>(
     seq: u64, fees: u64, meter: &crate::book::FeeMeter, inside: u64, seat_bps: u16,
     producer: Address, committee: &[Address], weights: Option<&[u64]>,
 ) -> Result<(u64, Vec<Event<W>>), String> {
-    use panzk_zkvm::solana_squared::economics::{Quote, split};
-    let after_keys = meter.refunds.values().try_fold(fees.checked_sub(meter.void_cost).ok_or("unfunded key set")?,
-        |left, refund| left.checked_sub(*refund).ok_or("unfunded void refunds"))?;
-    let q = Quote { data: meter.data, proving: meter.proving.checked_add(inside).ok_or("proving quote overflow")?, margin: 0, tip: 0 };
-    let shares = split(seat_bps, &q, after_keys);
-    let mut credits = meter.refunds.clone();
-    *credits.entry(producer).or_default() += shares.seat;
+    let (shares, mut credits) = before_signers(fees, meter, inside, seat_bps, producer)?;
     if weights.is_some_and(|w| w.len() != committee.len()) {
         return Err("committee weights disagree with the roster".into());
     }
@@ -174,6 +174,22 @@ pub fn allocate<W>(
     Ok((shares.settler + meter.void_cost, events))
 }
 
+/// The funded split before assigning the committee's portion. Only
+/// a retained, verified signer set can identify those beneficiaries.
+/// The producer can itself be a payer of a void order.
+pub fn before_signers(
+    fees: u64, meter: &crate::book::FeeMeter, inside: u64, seat_bps: u16, producer: Address,
+) -> Result<(panzk_zkvm::solana_squared::economics::Shares, BTreeMap<Address, u64>), String> {
+    use panzk_zkvm::solana_squared::economics::{Quote, split};
+    let after_keys = meter.refunds.values().try_fold(fees.checked_sub(meter.void_cost).ok_or("unfunded key set")?,
+        |left, refund| left.checked_sub(*refund).ok_or("unfunded void refunds"))?;
+    let q = Quote { data: meter.data, proving: meter.proving.checked_add(inside).ok_or("proving quote overflow")?, margin: 0, tip: 0 };
+    let shares = split(seat_bps, &q, after_keys);
+    let mut credits = meter.refunds.clone();
+    *credits.entry(producer).or_default() += shares.seat;
+    Ok((shares, credits))
+}
+
 pub fn credits<W>(seq: u64, amounts: &BTreeMap<Address, u64>) -> Vec<Event<W>> {
     amounts.iter().filter(|p| *p.1 > 0).map(|(&who, &lamports)| Event::Credit { seq, who, lamports }).collect()
 }
@@ -183,6 +199,8 @@ impl<W> Event<W> {
         match self {
             Event::Proved { by, task } => Event::Proved { by: f(by), task },
             Event::Selected { task } => Event::Selected { task },
+            Event::Awaiting { seq } => Event::Awaiting { seq },
+            Event::Recovered { seq } => Event::Recovered { seq },
             Event::GivenUp { first, last } => Event::GivenUp { first, last },
             Event::Settled { next } => Event::Settled { next },
             Event::Observed { next, price } => Event::Observed { next, price },
@@ -275,6 +293,10 @@ impl Event<Option<Address>> {
                 b.extend(who);
                 b.extend(lamports.to_le_bytes());
             }
+            Event::Awaiting { seq } | Event::Recovered { seq } => {
+                b.push(if matches!(self, Event::Awaiting { .. }) { 7 } else { 8 });
+                b.extend(seq.to_le_bytes());
+            }
             Event::Collected { seq, lamports } => {
                 b.push(4);
                 [seq, lamports].iter().for_each(|n| b.extend(n.to_le_bytes()));
@@ -313,6 +335,8 @@ impl Event<Option<Address>> {
             }
             4 => Event::Collected { seq: take_u64(b)?, lamports: take_u64(b)? },
             5 => Event::Observed { next: take_u64(b)?, price: take_u64(b)? },
+            7 => Event::Awaiting { seq: take_u64(b)? },
+            8 => Event::Recovered { seq: take_u64(b)? },
             _ => return None,
         })
     }
@@ -332,6 +356,14 @@ impl Due {
     }
 }
 
+// Partial delivery stays separate, even if a confirmed settlement arrives
+// between the first and the last address. No part is payable before closure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Gap {
+    fee: Option<u64>,
+    credits: BTreeMap<Address, u64>,
+}
+
 /// Who made the proofs of the batches that L1 has not settled. `None` is a prover of the network's own, whose share the operator keeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attribution {
@@ -340,7 +372,15 @@ pub struct Attribution {
     fees: BTreeMap<u64, u64>,
     credits: BTreeMap<(u64, Address), u64>,
     next: u64,
-    selected: Option<Task>,
+    // A later choice can arrive while the worker resolves an earlier root.
+    // Keep the most recent choice per complete interval. A shorter retry
+    // can be submitted before the longer interval is confirmed on L1.
+    // Last in each list is the latest choice at that start.
+    selected: BTreeMap<u64, Vec<Task>>,
+    gaps: BTreeMap<u64, Gap>,
+    // By actual settlement end. Each value contains only this interval's
+    // original proofs, selections, credits and fees. Never older gaps.
+    history: BTreeMap<u64, Attribution>,
     pending: VecDeque<(u64, u64)>,
 }
 
@@ -379,17 +419,28 @@ impl Attribution {
     }
 
     pub fn selected(&mut self, task: Task) {
-        if task.first() == self.next && matches!(task, Task::Root { .. } | Task::Span { .. } | Task::Alone(_)) && self.of.contains_key(&task) {
-            self.selected = Some(task);
+        if task.first() >= self.observed() && matches!(task, Task::Root { .. } | Task::Span { .. } | Task::Alone(_)) && self.of.contains_key(&task) {
+            self.choose(task);
         }
+    }
+
+    fn choose(&mut self, task: Task) {
+        let choices = self.selected.entry(task.first()).or_default();
+        choices.retain(|t| t.last() != task.last());
+        choices.push(task);
+    }
+
+    fn last_choice(&self, first: u64) -> Option<Task> {
+        self.selected.get(&first)?.last().copied()
     }
 
     pub fn given_up(&mut self, first: u64, last: u64) {
         for t in [Task::Root { first, last }, Task::Span { first, last }] {
             self.of.remove(&t);
-            if self.selected == Some(t) {
-                self.selected = None;
-            }
+        }
+        if let Some(choices) = self.selected.get_mut(&first) {
+            choices.retain(|t| t.last() != last || matches!(t, Task::Alone(_)));
+            if choices.is_empty() { self.selected.remove(&first); }
         }
     }
 
@@ -406,18 +457,38 @@ impl Attribution {
         // A direct span has one ordinary proof. Otherwise keep the recursive tree,
         // even where the node only knows some of its children.
         let confirmed = !self.pending.is_empty();
+        if self.gaps.range(self.next..next).next().is_some() {
+            // Preserve the exact competition, including internal proofs.
+            // Crossing tasks cannot have earned at this boundary.
+            let of: BTreeMap<_, _> = self.of.iter().filter(|(t, _)| t.last() < next).map(|(&t, &by)| (t, by)).collect();
+            let selected = self.selected.iter().filter_map(|(&n, choices)| {
+                // On an unconfirmed range the ranker uses only the latest
+                // submission. Filtering a crossing task must not promote an
+                // earlier retry and redirect the late fee to another prover.
+                let eligible = if confirmed && next - self.next > 1 { choices.as_slice() } else { &choices[choices.len().saturating_sub(1)..] };
+                let tasks: Vec<_> = eligible.iter().copied().filter(|t| of.contains_key(t)).collect();
+                (!tasks.is_empty()).then_some((n, tasks))
+            }).collect();
+            let fees = self.fees.range(..next).map(|(&n, &v)| (n, v)).collect();
+            // Include prior credits in the same checked settlement budget,
+            // even for a settlement with no external prover. A replay of
+            // this history computes a difference, never a second payment.
+            let credits = self.credits.range(..(next, [0; 32])).map(|(&k, &v)| (k, v)).collect();
+            let pending = confirmed.then_some((next, 0)).into_iter().collect();
+            self.history.insert(next, Self { next: self.next, of, selected, fees, credits, pending, ..Default::default() });
+        }
         if self.pending.front().is_some_and(|p| p.0 == next) {
             self.pending.pop_front();
         }
         if confirmed && next - self.next > 1 {
             let (first, last) = (self.next, next - 1);
             let (span, root) = (Task::Span { first, last }, Task::Root { first, last });
-            let direct = self.selected == Some(span) || (self.of.contains_key(&span) && !self.of.contains_key(&root));
+            let direct = self.selected.get(&first).is_some_and(|tasks| tasks.contains(&span)) || (self.of.contains_key(&span) && !self.of.contains_key(&root));
             ways.insert(first, if direct { span } else { root });
         } else {
             for &t in self.of.keys() {
                 if t.last() < next && matches!(t, Task::Alone(_) | Task::Span { .. } | Task::Root { .. }) {
-                    let rank = |x: Task| (self.selected == Some(x), x.last(), matches!(x, Task::Root { .. }));
+                    let rank = |x: Task| (self.last_choice(x.first()) == Some(x), x.last(), matches!(x, Task::Root { .. }));
                     let best = ways.entry(t.first()).or_insert(t);
                     if rank(t) > rank(*best) {
                         *best = t;
@@ -477,8 +548,86 @@ impl Attribution {
             false
         });
         self.next = next;
-        self.selected = None;
+        self.selected = self.selected.split_off(&next);
         due.into_iter().collect()
+    }
+
+    fn interval(&self, seq: u64) -> Option<u64> {
+        self.history.range(seq.checked_add(1)?..).next().filter(|(_, span)| span.next <= seq).map(|(&end, _)| end)
+    }
+
+    /// Check before changing attribution. A supplemental fee is part of
+    /// its own settlement, never of a subsequent batch or payment.
+    pub fn recovery_budget(&self, seq: u64) -> Result<(), String> {
+        let Some(g) = self.gaps.get(&seq) else { return Ok(()) };
+        let original = match self.interval(seq) {
+            Some(end) => self.history[&end].settlement_budget(end)?,
+            None => 0,
+        };
+        g.credits.values().copied().chain(g.fee).try_fold(original, u64::checked_add)
+            .ok_or("recovered fees exceed the account limit")?;
+        Ok(())
+    }
+
+    fn recovered(&mut self, seq: u64) -> Option<Vec<(Address, Due)>> {
+        let gap = self.gaps.remove(&seq)?;
+        if seq >= self.next {
+            // Even if an observation is queued, settlement is still ahead.
+            if let Some(fee) = gap.fee { self.fees.insert(seq, fee); }
+            self.credits.extend(gap.credits.into_iter().map(|(who, n)| ((seq, who), n)));
+            return Some(vec![]);
+        }
+        let mut due: BTreeMap<_, _> = gap.credits.iter().map(|(&who, &lamports)| (who, Due { work: 0, lamports })).collect();
+        if let Some(end) = self.interval(seq) {
+            let mut span = self.history.remove(&end).expect("retained settlement");
+            if let Some(fee) = gap.fee {
+                // The division rounds once over the entire chosen span.
+                // Reuse the ordinary splitter on exactly that span. Only
+                // the additional lamports mature, never the work again.
+                let before: BTreeMap<_, _> = span.clone().settled(end).into_iter().collect();
+                span.fees.insert(seq, fee);
+                for (who, new) in span.clone().settled(end) {
+                    let old = before[&who];
+                    debug_assert_eq!(old.work, new.work);
+                    due.entry(who).or_default().lamports += new.lamports - old.lamports;
+                }
+            }
+            if self.gaps.range(span.next..end).next().is_some() {
+                span.credits.extend(gap.credits.into_iter().map(|(who, n)| ((seq, who), n)));
+                self.history.insert(end, span);
+            }
+        }
+        Some(due.into_iter().filter(|(_, d)| d.lamports != 0).collect())
+    }
+
+    /// Format 6 kept just one choice, at the first unresolved batch,
+    /// even when a later observation was already queued. Reconstruct that
+    /// state before switching to the new representation.
+    pub fn replay_v6(&mut self, event: Event<Option<Address>>) -> Option<Vec<(Address, Due)>> {
+        match event {
+            Event::Awaiting { .. } | Event::Recovered { .. } => None,
+            Event::Selected { task } => {
+                if task.first() != self.next || !self.of.contains_key(&task)
+                    || !matches!(task, Task::Root { .. } | Task::Span { .. } | Task::Alone(_))
+                    || self.last_choice(self.next) == Some(task)
+                {
+                    return None;
+                }
+                self.selected.insert(self.next, vec![task]);
+                Some(vec![])
+            }
+            _ => self.apply(event),
+        }
+    }
+
+    /// Upgrade before retaining a second interval, even at the same start.
+    pub fn needs_recovery_reader(&self, event: Event<Option<Address>>) -> bool {
+        match event {
+            Event::Awaiting { .. } | Event::Recovered { .. } => true,
+            Event::Selected { task } => task.first() != self.next
+                || self.last_choice(self.next).is_some_and(|old| old.last() != task.last()),
+            _ => false,
+        }
     }
 
     /// None means the journal already records this event.
@@ -486,15 +635,30 @@ impl Attribution {
         match event {
             Event::Proved { task, by } if !self.has(task) => self.proved(task, by),
             Event::Selected { task } => {
-                let was = self.selected;
+                let was = self.last_choice(task.first());
                 self.selected(task);
-                if self.selected == was {
+                if self.last_choice(task.first()) == was {
                     return None;
                 }
             }
             Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) || self.of.contains_key(&Task::Span { first, last }) => self.given_up(first, last),
             Event::Observed { next, price } if next > self.observed() => self.pending.push_back((next, price)),
             Event::Settled { next } if next > self.next => return Some(self.settled(next)),
+            Event::Awaiting { seq } if seq >= self.observed() && !self.gaps.contains_key(&seq)
+                && !self.fees.contains_key(&seq) && self.credits.range((seq, [0; 32])..=(seq, [255; 32])).next().is_none() => {
+                self.gaps.insert(seq, Gap::default());
+            }
+            Event::Recovered { seq } => return self.recovered(seq),
+            Event::Credit { seq, who, lamports } if self.gaps.contains_key(&seq) => {
+                let g = self.gaps.get_mut(&seq)?;
+                if lamports == 0 || g.credits.contains_key(&who) { return None; }
+                g.credits.insert(who, lamports);
+            }
+            Event::Collected { seq, lamports } if self.gaps.contains_key(&seq) => {
+                let g = self.gaps.get_mut(&seq)?;
+                if lamports == 0 || g.fee.is_some() { return None; }
+                g.fee = Some(lamports);
+            }
             Event::Credit { seq, who, lamports } if seq >= self.observed() && lamports > 0 && !self.credits.contains_key(&(seq, who)) => {
                 self.credits.insert((seq, who), lamports);
             }
@@ -506,17 +670,38 @@ impl Attribution {
 
     /// Outstanding proof makers, batch fees and observations waiting for history.
     pub fn len(&self) -> usize {
-        self.of.len() + self.fees.len() + self.pending.len() + self.credits.len()
+        self.of.len() + self.fees.len() + self.pending.len() + self.credits.len() + self.selected.values().map(Vec::len).sum::<usize>().saturating_sub(1)
+            + self.gaps.values().map(|g| 1 + g.credits.len() + usize::from(g.fee.is_some())).sum::<usize>()
+            + self.history.values().map(|a| a.len() + 2 + usize::from(!a.selected.is_empty())).sum::<usize>()
     }
 
-    /// The events by which one that has heard nothing becomes this one: as many as [`Self::len`], and two more at most.
-    pub fn changes(&self) -> impl Iterator<Item = Event<Option<Address>>> + '_ {
-        let settled = (self.next > 0).then_some(Event::Settled { next: self.next });
+    fn outstanding(&self) -> impl Iterator<Item = Event<Option<Address>>> + '_ {
         let proved = self.of.iter().map(|(&task, &by)| Event::Proved { by, task });
         let fees = self.fees.iter().map(|(&seq, &lamports)| Event::Collected { seq, lamports });
         let credits = self.credits.iter().map(|(&(seq, who), &lamports)| Event::Credit { seq, who, lamports });
         let pending = self.pending.iter().map(|&(next, price)| Event::Observed { next, price });
-        settled.into_iter().chain(fees).chain(credits).chain(proved).chain(self.selected.map(|task| Event::Selected { task })).chain(pending)
+        fees.chain(credits).chain(proved).chain(self.selected.values().flatten().map(|&task| Event::Selected { task })).chain(pending)
+    }
+
+    /// Replay explicit gaps before crossing them. These compacted settlement
+    /// frames have no account updates: the cumulative balances are on disk.
+    /// Only retain proof history for settlements still missing a script.
+    pub fn changes(&self) -> impl Iterator<Item = Event<Option<Address>>> + '_ {
+        let gaps = self.gaps.iter().flat_map(|(&seq, g)| {
+            std::iter::once(Event::Awaiting { seq })
+                .chain(g.fee.map(|lamports| Event::Collected { seq, lamports }))
+                .chain(g.credits.iter().map(move |(&who, &lamports)| Event::Credit { seq, who, lamports }))
+        });
+        let mut from = 0;
+        let mut history = vec![];
+        for (&next, a) in &self.history {
+            if from < a.next { history.push(Event::Settled { next: a.next }); }
+            history.extend(a.outstanding());
+            history.push(Event::Settled { next });
+            from = next;
+        }
+        let settled = (self.next > from).then_some(Event::Settled { next: self.next });
+        gaps.chain(history).chain(settled).chain(self.outstanding())
     }
 }
 
@@ -773,6 +958,66 @@ mod tests {
             assert!(read.apply(e).is_some(), "{e:?} says nothing new");
         }
         read
+    }
+
+    /// The same ledger receipts may arrive before the confirmed root,
+    /// after it, or one on each side. The winning tree and total fees
+    /// must agree with the synchronous case, including the division dust.
+    #[test]
+    fn missing_maker_scripts_in_one_root_can_finish_in_either_order() {
+        let root = Task::Root { first: 0, last: 1 };
+        let payer = who(6).unwrap();
+        let run = |gaps: bool, before: usize, order: [u64; 2]| {
+            let mut a = Attribution::default();
+            prove(&mut a, 0, 1, who);
+            a.proved(Task::Span { first: 0, last: 1 }, who(5));
+            a.proved(Task::Committee(0), who(4));
+            a.selected(root);
+            let mut paid = BTreeMap::<_, Due>::new();
+            let mut record = |a: &mut Attribution, event| {
+                for (who, d) in a.apply(event).unwrap() {
+                    let p = paid.entry(who).or_default();
+                    p.work += d.work;
+                    p.lamports += d.lamports;
+                }
+                let compact = journaled(a);
+                assert_eq!(*a, compact);
+                *a = compact;
+            };
+            if gaps {
+                for seq in order { record(&mut a, Event::Awaiting { seq }); }
+            }
+            let finish = |n| [
+                Event::Credit { seq: n, who: payer, lamports: 964 },
+                Event::Collected { seq: n, lamports: 23 + n * 3 },
+            ];
+            if !gaps {
+                for n in order { for event in finish(n) { record(&mut a, event); } }
+            }
+            record(&mut a, Event::Observed { next: 2, price: 13 });
+            for i in 0..=2 {
+                if before == i { record(&mut a, Event::Settled { next: 2 }); }
+                if i == 2 || !gaps { continue; }
+                let seq = order[i];
+                for e in finish(seq) {
+                    record(&mut a, e);
+                    assert_eq!(a.apply(e), None);
+                }
+                record(&mut a, Event::Recovered { seq });
+                assert_eq!(a.apply(Event::Recovered { seq }), None);
+                assert_eq!(a.apply(Event::Awaiting { seq }), None);
+            }
+            assert_eq!(a.len(), 0);
+            assert_eq!(paid[&payer], Due { work: 0, lamports: 1928 });
+            assert_eq!(paid.values().map(|d| d.work).sum::<u64>(), 22);
+            assert_eq!(paid.values().map(|d| d.lamports).sum::<u64>(), 1928 + 22 * 2);
+            assert!(!paid.contains_key(&who(5).unwrap()));
+            paid
+        };
+        let control = run(false, 0, [0, 1]);
+        for order in [[0, 1], [1, 0]] {
+            for before in 0..=2 { assert_eq!(run(true, before, order), control); }
+        }
     }
 
     #[test]

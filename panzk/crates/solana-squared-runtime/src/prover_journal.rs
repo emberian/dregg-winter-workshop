@@ -21,8 +21,11 @@ pub const SENT: &str = "sent";
 /// The log of who made the proofs of batches that are not settled, and of what each settlement made of the accounts. The record of this name says that there is such a
 /// log ([`LOGGED`]).
 pub const MADE: &str = "made";
-/// What the record [`MADE`] says. With anything else in it the node does not start: going on would forget who made the proofs that wait and which batches are settled.
+/// The original journal and the first reader that can replay missing
+/// scripts and concurrent choices. An older binary checks this marker
+/// before opening the log. Keep the old marker until such a frame is due.
 pub const LOGGED: &[u8] = &[0, 0, 0, 0, 6];
+pub const WITH_RECOVERY: &[u8] = &[0, 0, 0, 0, 7];
 pub const FRAMES: Frames = Frames { magic: *b"SSQM", domain: b"solana-squared.provers.made/v1" };
 /// The frames that the log may have beyond twice the proofs that wait, before it is written anew.
 pub const SPARE: u64 = 1024;
@@ -84,6 +87,7 @@ pub struct Journal {
     of: BTreeMap<Address, Account>,
     pub made: Attribution,
     pub failed: bool,
+    recovery_reader: bool,
     pub standing: Arc<Standing>,
 }
 
@@ -99,7 +103,7 @@ fn write_accounts(b: &mut Vec<u8>, accounts: &[(Address, u64)]) {
 fn frame(e: &Event<Option<Address>>, earned: &[(Address, u64)]) -> Vec<u8> {
     let mut b = Vec::with_capacity(48 + 40 * earned.len());
     e.write_bytes(&mut b);
-    if matches!(e, Event::Settled { .. }) {
+    if matches!(e, Event::Settled { .. } | Event::Recovered { .. }) {
         write_accounts(&mut b, earned);
     }
     b
@@ -107,7 +111,7 @@ fn frame(e: &Event<Option<Address>>, earned: &[(Address, u64)]) -> Vec<u8> {
 
 pub fn read_frame(mut b: &[u8]) -> Option<(Event<Option<Address>>, Vec<(Address, u64)>)> {
     let e = Event::take(&mut b)?;
-    if !matches!(e, Event::Settled { .. }) {
+    if !matches!(e, Event::Settled { .. } | Event::Recovered { .. }) {
         return b.is_empty().then_some((e, vec![]));
     }
     let (n, earned) = b.split_first_chunk::<4>()?;
@@ -147,15 +151,20 @@ impl Journal {
             of.insert(who, a);
         }
         // Before the log is opened, which makes one or cuts off what a stop left of it.
-        if made.as_deref().is_some_and(|b| b != LOGGED) {
+        let recovery_reader = made.as_deref() == Some(WITH_RECOVERY);
+        if !recovery_reader && made.as_deref().is_some_and(|b| b != LOGGED) {
             return Err(UNREAD.into());
         }
         let (log, frames) = records.log(MADE, &FRAMES).map_err(disk)?;
-        let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false, standing: Arc::default() };
+        let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false, recovery_reader, standing: Arc::default() };
         for f in &frames {
             let (e, earned) = read_frame(f).ok_or(UNREAD)?;
             // Whatever was written was news when it was.
-            journal.made.apply(e).ok_or(UNREAD)?;
+            if recovery_reader {
+                journal.made.apply(e)
+            } else {
+                journal.made.replay_v6(e)
+            }.ok_or(UNREAD)?;
             // A stop may have come between that frame and the accounts.
             journal.credit(&earned)?;
         }
@@ -212,6 +221,10 @@ impl Journal {
         if let Event::Settled { next } = e {
             self.made.settlement_budget(next)?;
         }
+        if let Event::Recovered { seq } = e {
+            self.made.recovery_budget(seq)?;
+        }
+        let upgrade = (!self.recovery_reader && self.made.needs_recovery_reader(e)).then(|| self.made.clone());
         let Some(due) = self.made.apply(e) else { return Ok(()) };
         // A write that fails can leave its frame on the disk or not. Never
         // acknowledge a retry from memory until the log has been read again.
@@ -224,6 +237,14 @@ impl Journal {
         }
         // One frame at the end of the log, durable when this returns. That of a
         // settlement has the cumulative credits, for whoever reads it after a stop.
+        if let Some(previous) = upgrade {
+            // The old journal could replace a longer choice with a shorter
+            // one. Rewriting its outstanding state under the old marker
+            // gives both readers the same starting point after any stop.
+            self.log.rewrite(previous.changes().map(|e| frame(&e, &[]))).map_err(disk)?;
+            self.records.put(MADE, WITH_RECOVERY).map_err(disk)?;
+            self.recovery_reader = true;
+        }
         self.log.append(&frame(&e, &earned)).map_err(disk)?;
         self.credit(&earned)?;
         if self.log.frames() > SPARE + 2 * self.made.len() as u64 {

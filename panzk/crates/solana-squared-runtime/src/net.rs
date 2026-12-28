@@ -536,7 +536,18 @@ fn core_loop(
             }
             CoreCmd::Event(input) => {
                 match core.handle(input) {
-                    Ok(effects) => drop(fx.run(effects, None, None)),
+                    Ok(effects) => {
+                        let end = effects.iter().find_map(|e| match e {
+                            NodeEffect::Proofs(Event::Settled { next }) if fx.till.is_some() => Some(*next),
+                            _ => None,
+                        });
+                        drop(fx.run(effects, None, None));
+                        if let Some(next) = end
+                            && let Err(e) = core.recorded_frontier(next)
+                        {
+                            failed(fx.role, &e);
+                        }
+                    }
                     Err(e) => failed(fx.role, &e),
                 }
                 publish_studio(core);

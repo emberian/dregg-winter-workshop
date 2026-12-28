@@ -7115,6 +7115,12 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
 /// that the committee signed.
 pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Result<DeskState, String> {
+    again_metered(env, pre, script, h).map(|(state, _, _)| state)
+}
+
+/// Keep the meter of the same replay that checks the certified header.
+/// Only paid legs enter it. The order list alone cannot identify them.
+pub(crate) fn again_metered(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Result<(DeskState, FeeMeter, u64), String> {
     let (public, idle) = Idle::read(&script.public)?;
     *env.checks.get_mut() = Checks::Told(script.checks.iter().copied().collect());
     let made = env.with_tables(&public, |env| run(env, pre, &public, &script.opened, false, Some(&script.epoch_openings), &idle));
@@ -7123,7 +7129,8 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
     if !matches!(told, Checks::Told(l) if l.is_empty()) || made.header(pre, h.zoda)? != *h {
         return Err("a script that does not make the batch".into());
     }
-    Ok(after(env, pre, &public, made.state, h, script, made.flow.as_ref(), &idle))
+    let inside = made.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count() as u64;
+    Ok((after(env, pre, &public, made.state, h, script, made.flow.as_ref(), &idle), made.meter, inside))
 }
 
 /// The state that a batch leaves, when its header is known.

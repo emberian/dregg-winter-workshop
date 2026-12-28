@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use crate::{durable::Records, prover_journal::{LEAST, FRAMES, LOGGED, MADE, SPARE, read_frame, UNREAD}};
+use crate::{durable::Records, prover_journal::{LEAST, FRAMES, LOGGED, MADE, SPARE, read_frame, UNREAD, WITH_RECOVERY}};
 use crate::prover_market::Attribution;
 use crate::l1::{L1Adapter as _, PendingTestPayment as _};
 use crate::core::Task;
@@ -539,4 +539,442 @@ fn a_span_is_paid_for_once_whenever_the_machine_stops() {
     t.hears(Event::Settled { next: 10 }, price).unwrap();
     t.hears(Event::Settled { next: 11 }, price).unwrap();
     assert_eq!([ann, ben].map(|k| t.owes(&k)), owed);
+}
+
+#[test]
+fn maker_credits_replayed_before_a_root_keep_prior_payments() {
+    let n = net();
+    let l = opened(&n);
+    let dir = tempfile::tempdir().unwrap();
+    let (maker, seat, prover) = ([0xA1; 32], [0xB2; 32], [0xC3; 32]);
+    let balances = || [maker, seat].map(|k| l.balance(&k).unwrap());
+    let writer = |t: &Till| {
+        let (mut w, _wake) = t.recorder(7);
+        w.roots = true;
+        w
+    };
+    let mut t = Till::open(dir.path()).unwrap();
+    let w = writer(&t);
+    w.record(Event::Credit { seq: 0, who: maker, lamports: LEAST }, None).unwrap();
+    w.record(Event::Settled { next: 1 }, None).unwrap();
+    assert_eq!(t.pay(&l).unwrap(), LEAST);
+    assert_eq!(balances(), [LEAST, 0]);
+
+    // Two voids paid ten each for a single publication. The two payers
+    // also earn the producer's and sole seat's shares of the forty left.
+    let meter = crate::book::FeeMeter {
+        void_cost: 10, refunds: [(maker, 5), (seat, 5)].into(), ..Default::default()
+    };
+    let (carrier, events) = prover_market::allocate(1, 60, &meter, 0, 5000, maker, &[seat], Some(&[1])).unwrap();
+    assert_eq!(carrier, 10);
+    assert_eq!(events, [
+        Event::Credit { seq: 1, who: maker, lamports: 25 },
+        Event::Credit { seq: 1, who: seat, lamports: 25 },
+    ]);
+    w.record(events[0], None).unwrap();
+    t.journal.lock().unwrap().anew().unwrap();
+    drop((w, t));
+
+    let mut t = Till::open(dir.path()).unwrap();
+    let w = writer(&t);
+    for &event in &events {
+        w.record(event, None).unwrap();
+    }
+    let by = Asker { id: crate::prove::STRANGE, key: prover, body: [0; 32] };
+    let root = Task::Root { first: 1, last: 2 };
+    w.record(Event::Proved { task: root, by: by.id }, Some(by)).unwrap();
+    w.record(Event::Settled { next: 3 }, None).unwrap();
+    assert_eq!(made(&t).pending(), Some((1, 3, 7)));
+    assert!(t.resolve(|_| Err("history unavailable".into())).is_err());
+    assert_eq!([maker, seat, prover].map(|k| t.owes(&k)), [0; 3]);
+    t.journal.lock().unwrap().anew().unwrap();
+    drop((w, t));
+
+    let mut t = Till::open(dir.path()).unwrap();
+    t.resolve(|first| { assert_eq!(first, 1); Ok(3) }).unwrap();
+    assert_eq!([maker, seat, prover].map(|k| t.owes(&k)), [25, 25, 7 * prover_market::worth(&root)]);
+    assert_eq!(t.pay(&l).unwrap(), 0);
+    assert_eq!(balances(), [LEAST, 0]);
+    let w = writer(&t);
+    for event in events {
+        w.record(event, None).unwrap();
+    }
+    w.record(Event::Settled { next: 3 }, None).unwrap();
+    w.record(Event::Credit { seq: 3, who: maker, lamports: LEAST - 25 }, None).unwrap();
+    w.record(Event::Settled { next: 4 }, None).unwrap();
+    assert_eq!(t.pay(&l).unwrap(), LEAST);
+    t.journal.lock().unwrap().anew().unwrap();
+    drop((w, t));
+
+    let mut t = Till::open(dir.path()).unwrap();
+    assert_eq!(t.account(&maker), Account { earned: 2 * LEAST, paid: 2 * LEAST });
+    assert_eq!(t.owes(&seat), 25);
+    assert_eq!(t.pay(&l).unwrap(), 0);
+    assert_eq!(balances(), [2 * LEAST, 0]);
+}
+
+/// Two confirmed settlements, both with a competing recursive proof.
+/// A missing script in the first must not hold the second hostage, even
+/// while the history worker trails L1 and both choices are on disk.
+#[test]
+fn maker_gap_keeps_each_selected_proof_and_pays_only_the_fee_difference() {
+    let (first, second, losing, payer) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+    let balances = |t: &Till| [first, second, losing, payer].map(|k| t.owes(&k));
+    let writer = |t: &Till, price| {
+        let (mut w, _wake) = t.recorder(price);
+        w.roots = true;
+        w
+    };
+    let mut control = None;
+    for delayed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Till::open(dir.path()).unwrap();
+        let compact = |t: Till| {
+            let before = made(&t);
+            t.journal.lock().unwrap().anew().unwrap();
+            drop(t);
+            let t = open();
+            assert_eq!(made(&t), before);
+            t
+        };
+        let mut t = open();
+        let pending = Event::Awaiting { seq: 0 };
+        let recovered = Event::Recovered { seq: 0 };
+        let extra = Event::Collected { seq: 0, lamports: 6 };
+        let refund = Event::Credit { seq: 0, who: payer, lamports: 964 };
+        let again = Event::Credit { seq: 0, who: first, lamports: 3 };
+        let offer = [extra, refund, again];
+        if delayed {
+            writer(&t, 11).record(pending, None).unwrap();
+        } else {
+            for e in offer { writer(&t, 11).record(e, None).unwrap(); }
+        }
+        for (n, key, price, fees) in [(0, first, 11, 4), (2, second, 17, 100)] {
+            let w = writer(&t, price);
+            let direct = Task::Span { first: n, last: n + 1 };
+            let tree = Task::Root { first: n, last: n + 1 };
+            for (task, key) in [(direct, key), (tree, losing)] {
+                let by = Asker { id: crate::prove::STRANGE, key, body: [0; 32] };
+                w.record(Event::Proved { task, by: by.id }, Some(by)).unwrap();
+            }
+            w.record(Event::Collected { seq: n + 1, lamports: fees }, None).unwrap();
+            w.record(Event::Selected { task: direct }, None).unwrap();
+            w.record(Event::Settled { next: n + 2 }, None).unwrap();
+            drop(w);
+            t = compact(t);
+        }
+        assert_eq!(made(&t).pending(), Some((0, 2, 11)));
+        assert!(t.resolve(|_| Err("temporarily unavailable".into())).is_err());
+        assert_eq!(balances(&t), [0; 4]);
+        t.resolve(|n| match n { 0 => Ok(2), 2 => Ok(4), _ => panic!("invented settlement at {n}") }).unwrap();
+        t = compact(t);
+        if delayed {
+            // 1 direct unit plus two committee units per batch. Four
+            // lamports alone give no bonus. 4 + 6 together give two.
+            assert_eq!(balances(&t), [11, 37, 0, 0]);
+            let w = writer(&t, 99);
+            w.record(extra, None).unwrap();
+            w.record(refund, None).unwrap();
+            drop(w);
+            t = compact(t);
+            assert_eq!(balances(&t), [11, 37, 0, 0]);
+            for e in [pending, extra, refund, again, recovered] { writer(&t, 99).record(e, None).unwrap(); }
+            assert_eq!(Some(balances(&t)), control);
+        } else {
+            control = Some(balances(&t));
+        }
+        assert_eq!(balances(&t), [16, 37, 0, 964]);
+        for _ in 0..2 {
+            t = compact(t);
+            // No retroactive registration after compaction, even for
+            // another address. No replay of either the work or the fee.
+            for e in [pending, extra, refund, again, Event::Credit { seq: 0, who: second, lamports: 333 }, recovered] {
+                writer(&t, 101).record(e, None).unwrap();
+            }
+            assert_eq!(balances(&t), [16, 37, 0, 964]);
+        }
+    }
+}
+
+#[test]
+fn maker_gap_covers_an_empty_replay_and_an_interrupted_account_write() {
+    let who = [9; 32];
+    let waiting = Event::Awaiting { seq: 0 };
+    let credit = Event::Credit { seq: 0, who, lamports: 964 };
+    let close = Event::Recovered { seq: 0 };
+    for step in crate::durable::Step::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Till::open(dir.path()).unwrap();
+        let mut t = open();
+        t.hears(waiting, 0).unwrap();
+        t.hears(Event::Settled { next: 1 }, 0).unwrap();
+        earns(&mut t, 1, who, 17);
+        assert_eq!(t.owes(&who), 17);
+        t.journal.lock().unwrap().anew().unwrap();
+        drop(t);
+        let mut t = open();
+        t.hears(credit, 0).unwrap();
+        t.journal.lock().unwrap().records.stop_after(step);
+        assert!(t.hears(close, 0).is_err());
+        assert!(t.hears(close, 0).is_err(), "an uncertain write cannot be acknowledged");
+        drop(t);
+        let mut t = open();
+        assert_eq!(t.owes(&who), 981);
+        t.journal.lock().unwrap().anew().unwrap();
+        drop(t);
+        let mut t = open();
+        for e in [waiting, credit, close] { t.hears(e, 0).unwrap(); }
+        assert_eq!(t.owes(&who), 981);
+        // No proof or paid leg is inferred from an empty replay.
+        for e in [Event::Awaiting { seq: 2 }, Event::Settled { next: 3 }, Event::Recovered { seq: 2 },
+                  Event::Credit { seq: 2, who, lamports: 999 }] {
+            t.hears(e, 0).unwrap();
+        }
+        assert_eq!(t.owes(&who), 981);
+        assert_eq!(made(&t).len(), 0);
+    }
+}
+
+/// A genuine transfer belongs to the accumulated balance. The missing
+/// batch's two 964-lamport credits alone cannot trigger a transfer.
+#[test]
+fn maker_gap_only_transfers_an_accumulated_threshold_once() {
+    let n = net();
+    let l = opened(&n);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Till::open(dir.path()).unwrap();
+    let pair = [[0x31; 32], [0x32; 32]];
+    let balances = || pair.map(|k| l.balance(&k).unwrap());
+    let mut t = open();
+    let close = [
+        Event::Credit { seq: 0, who: pair[0], lamports: 964 },
+        Event::Credit { seq: 0, who: pair[1], lamports: 964 },
+        Event::Recovered { seq: 0 },
+    ];
+    t.hears(Event::Awaiting { seq: 0 }, 0).unwrap();
+    t.hears(Event::Settled { next: 1 }, 0).unwrap();
+    for e in close { t.hears(e, 0).unwrap(); }
+    assert_eq!(pair.map(|k| t.owes(&k)), [964; 2]);
+    assert_eq!(t.pay(&l).unwrap(), 0);
+    assert_eq!(balances(), [0, 0]);
+    t.hears(Event::Credit { seq: 1, who: pair[0], lamports: LEAST - 964 }, 0).unwrap();
+    assert_eq!(t.pay(&l).unwrap(), 0);
+    t.hears(Event::Settled { next: 2 }, 0).unwrap();
+    assert_eq!(t.pay(&l).unwrap(), LEAST);
+    t.journal.lock().unwrap().anew().unwrap();
+    drop(t);
+    let mut t = open();
+    t.hears(Event::Awaiting { seq: 0 }, 0).unwrap();
+    for e in close { t.hears(e, 0).unwrap(); }
+    assert_eq!(pair.map(|k| t.owes(&k)), [0, 964]);
+    assert_eq!(t.account(&pair[0]), Account { earned: LEAST, paid: LEAST });
+    assert_eq!(t.pay(&l).unwrap(), 0);
+    assert_eq!(balances(), [LEAST, 0]);
+}
+
+/// This is the order a v6 journal could record while waiting for history.
+/// Replay the original choice, but freeze it against later live changes.
+#[test]
+fn maker_gap_reads_previous_proof_choices_before_and_after_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let direct = Task::Span { first: 0, last: 1 };
+    let root = Task::Root { first: 0, last: 1 };
+    let who = [3; 32];
+    let mut t = Till::open(dir.path()).unwrap();
+    for (task, by) in [(direct, who), (root, [4; 32])] {
+        t.hears(Event::Proved { task, by: Some(by) }, 0).unwrap();
+    }
+    t.hears(Event::Observed { next: 2, price: 17 }, 0).unwrap();
+    let mut frame = vec![];
+    Event::<Option<Address>>::Selected { task: direct }.write_bytes(&mut frame);
+    t.journal.lock().unwrap().log.append(&frame).unwrap();
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(LOGGED));
+    t.hears(Event::Selected { task: root }, 99).unwrap();
+    t.hears(Event::Awaiting { seq: 0 }, 99).unwrap();
+    assert_eq!(on_disk(dir.path()).len(), 4);
+    let later = Task::Alone(2);
+    t.hears(Event::Proved { task: later, by: Some(who) }, 0).unwrap();
+    t.hears(Event::Selected { task: later }, 0).unwrap();
+    assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(WITH_RECOVERY));
+    drop(t);
+    let t = Till::open(dir.path()).unwrap();
+    t.journal.lock().unwrap().anew().unwrap();
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.resolve(|first| { assert_eq!(first, 0); Ok(2) }).unwrap();
+    assert_eq!((t.owes(&who), t.owes(&[4; 32])), (17, 0));
+    t.hears(Event::Settled { next: 3 }, 11).unwrap();
+    assert_eq!(t.owes(&who), 28);
+}
+
+#[test]
+fn maker_gap_marks_the_reader_before_the_first_new_frame() {
+    for step in crate::durable::Step::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        earns(&mut t, 0, [9; 32], 13);
+        let gap = Event::Awaiting { seq: 1 };
+        let prior = made(&t);
+        t.journal.lock().unwrap().records.stop_after(step);
+        assert!(t.hears(gap, 0).is_err());
+        assert!(t.hears(gap, 0).is_err());
+        assert!(!on_disk(dir.path()).iter().any(|(e, _)| *e == gap));
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        assert_eq!(made(&t), prior);
+        assert_eq!(t.owes(&[9; 32]), 13);
+        t.hears(gap, 0).unwrap();
+        assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(WITH_RECOVERY));
+        assert_eq!(on_disk(dir.path()).last().unwrap().0, gap);
+        t.journal.lock().unwrap().anew().unwrap();
+        drop(t);
+        let t = Till::open(dir.path()).unwrap();
+        assert_eq!(t.owes(&[9; 32]), 13);
+        assert_eq!(made(&t).len(), 1);
+    }
+}
+
+#[test]
+fn maker_gap_pays_the_selected_span_when_a_shorter_retry_loses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Till::open(dir.path()).unwrap();
+    let direct = Task::Span { first: 0, last: 1 };
+    let root = Task::Root { first: 0, last: 1 };
+    for (task, who) in [(direct, 1), (root, 2), (Task::Alone(0), 3)] {
+        t.hears(Event::Proved { task, by: Some([who; 32]) }, 0).unwrap();
+    }
+    let (mut w, _wake) = t.recorder(11);
+    w.roots = true;
+    for e in [
+        Event::Selected { task: direct }, Event::GivenUp { first: 0, last: 1 },
+        Event::Selected { task: Task::Alone(0) }, Event::Awaiting { seq: 1 },
+        Event::Settled { next: 2 },
+    ] { w.record(e, None).unwrap(); }
+    drop(w);
+    t.journal.lock().unwrap().anew().unwrap();
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.resolve(|_| Ok(2)).unwrap();
+    assert_eq!([1, 2, 3].map(|n| t.owes(&[n; 32])), [11, 0, 0]);
+    t.journal.lock().unwrap().anew().unwrap();
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.hears(Event::Collected { seq: 1, lamports: 10 }, 99).unwrap();
+    t.hears(Event::Recovered { seq: 1 }, 99).unwrap();
+    assert_eq!([1, 2, 3].map(|n| t.owes(&[n; 32])), [13, 0, 0]);
+}
+
+#[test]
+fn maker_gap_keeps_the_full_settlement_budget_through_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut t = Till::open(dir.path()).unwrap();
+    for event in [
+        Event::Awaiting { seq: 1 }, Event::Awaiting { seq: 2 },
+        Event::Credit { seq: 0, who: [1; 32], lamports: u64::MAX - 1 },
+        Event::Settled { next: 3 },
+        Event::Credit { seq: 1, who: [2; 32], lamports: 1 }, Event::Recovered { seq: 1 },
+    ] { t.hears(event, 0).unwrap(); }
+    t.journal.lock().unwrap().anew().unwrap();
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.hears(Event::Credit { seq: 2, who: [3; 32], lamports: 1 }, 0).unwrap();
+    assert!(t.hears(Event::Recovered { seq: 2 }, 0).is_err());
+    assert_eq!([1, 2, 3].map(|n| t.owes(&[n; 32])), [u64::MAX - 1, 1, 0]);
+}
+
+#[test]
+fn maker_gap_replays_v6_replacements_before_adding_a_second_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let single = Task::Alone(0);
+    let span = Task::Span { first: 0, last: 1 };
+    let t = Till::open(dir.path()).unwrap();
+    for e in [
+        Event::Proved { task: single, by: Some([1; 32]) },
+        Event::Proved { task: span, by: Some([2; 32]) },
+        Event::Selected { task: single }, Event::Selected { task: span },
+        Event::GivenUp { first: 0, last: 1 }, Event::Selected { task: single },
+    ] {
+        let mut bytes = vec![];
+        e.write_bytes(&mut bytes);
+        t.journal.lock().unwrap().log.append(&bytes).unwrap();
+    }
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(LOGGED));
+    t.hears(Event::Proved { task: span, by: Some([3; 32]) }, 11).unwrap();
+    t.hears(Event::Selected { task: span }, 11).unwrap();
+    assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(WITH_RECOVERY));
+    drop(t);
+    let mut t = Till::open(dir.path()).unwrap();
+    t.hears(Event::Settled { next: 2 }, 11).unwrap();
+    assert_eq!([1, 2, 3].map(|i| t.owes(&[i; 32])), [0, 0, 11]);
+}
+
+#[test]
+fn maker_gap_a_crossing_submission_does_not_redirect_a_late_bonus() {
+    for delayed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        let tasks = [Task::Alone(0), Task::Span { first: 0, last: 1 }, Task::Span { first: 0, last: 2 }];
+        for (task, key) in tasks.into_iter().zip([1, 2, 3]) {
+            t.hears(Event::Proved { task, by: Some([key; 32]) }, 11).unwrap();
+        }
+        for task in [tasks[0], tasks[2]] { t.hears(Event::Selected { task }, 11).unwrap(); }
+        let fee = Event::Collected { seq: 0, lamports: 15 };
+        t.hears(if delayed { Event::Awaiting { seq: 0 } } else { fee }, 11).unwrap();
+        t.hears(Event::Settled { next: 2 }, 11).unwrap();
+        t.journal.lock().unwrap().anew().unwrap();
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        if delayed {
+            t.hears(fee, 99).unwrap();
+            t.hears(Event::Recovered { seq: 0 }, 99).unwrap();
+        }
+        assert_eq!([1, 2, 3].map(|i| t.owes(&[i; 32])), [0, 14, 0]);
+    }
+}
+
+#[test]
+fn maker_gap_upgrade_recovers_after_a_stop_during_log_replacement() {
+    for step in crate::durable::LogStep::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        earns(&mut t, 0, [1; 32], 19);
+        let waiting = Event::Awaiting { seq: 1 };
+        t.journal.lock().unwrap().log.stop_after(step);
+        assert!(t.hears(waiting, 0).is_err());
+        assert!(t.hears(waiting, 0).is_err());
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(waiting, 0).unwrap();
+        t.hears(Event::Settled { next: 2 }, 0).unwrap();
+        t.hears(Event::Credit { seq: 1, who: [1; 32], lamports: 964 }, 0).unwrap();
+        t.hears(Event::Recovered { seq: 1 }, 0).unwrap();
+        drop(t);
+        let t = Till::open(dir.path()).unwrap();
+        assert_eq!(t.owes(&[1; 32]), 983);
+        assert_eq!(made(&t).len(), 0);
+    }
+}
+
+/// A v6 frontier already past a batch carries no proof of an unpaid
+/// balance. Replaying a script cannot add another share for that batch.
+#[test]
+fn maker_gap_does_not_infer_debt_behind_a_previous_frontier() {
+    for frontier in [Event::Observed { next: 1, price: 7 }, Event::Settled { next: 1 }] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = Till::open(dir.path()).unwrap();
+        t.hears(frontier, 7).unwrap();
+        drop(t);
+        let mut t = Till::open(dir.path()).unwrap();
+        for e in [Event::Awaiting { seq: 0 }, Event::Credit { seq: 0, who: [1; 32], lamports: 964 },
+                  Event::Recovered { seq: 0 }] {
+            t.hears(e, 0).unwrap();
+        }
+        t.resolve(|_| panic!("a single boundary")).unwrap();
+        assert_eq!(t.owes(&[1; 32]), 0);
+        assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().as_deref(), Some(LOGGED));
+    }
 }

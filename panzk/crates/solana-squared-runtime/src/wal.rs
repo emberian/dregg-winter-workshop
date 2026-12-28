@@ -1076,10 +1076,20 @@ impl Wal {
         self.fails = if on { vec![Point::Appended] } else { vec![] };
     }
 
+    /// Before replacing any data needed to replay the current log, ensure
+    /// that the open file still describes the state on disk.
+    pub(crate) fn ensure_current(&self) -> Result<(), WalError> {
+        if self.unsure { Err(WalError::Unsure) } else { Ok(()) }
+    }
+
+    #[cfg(feature = "node-tests")]
+    #[doc(hidden)]
+    pub fn interrupt_after_rename(&mut self) {
+        self.fails = vec![Point::Renamed];
+    }
+
     fn append_now(&mut self, record: &WalRecord) -> Result<u64, WalError> {
-        if self.unsure {
-            return Err(WalError::Unsure);
-        }
+        self.ensure_current()?;
         let payload = record.to_bytes();
         if payload.len() > MAX_PAYLOAD {
             return Err(WalError::TooLarge(payload.len()));
@@ -1105,9 +1115,7 @@ impl Wal {
     }
 
     fn compact_now(&mut self, retained: &[WalRecord]) -> Result<(), WalError> {
-        if self.unsure {
-            return Err(WalError::Unsure);
-        }
+        self.ensure_current()?;
         // Under a key of its own: nothing that is left of the old log on the disk is a frame of the new one.
         let (tmp_path, key) = beside(&self.dir, retained)?;
         self.done(Point::Beside).map_err(|source| WalError::Io { path: tmp_path.clone(), source })?;

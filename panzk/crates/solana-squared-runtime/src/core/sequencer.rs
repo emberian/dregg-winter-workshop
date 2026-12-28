@@ -49,6 +49,8 @@ mod flow_evidence;
 #[path = "flow_recovery.rs"]
 mod flow_recovery;
 use flow_recovery::Replies;
+#[path = "maker_credits.rs"]
+mod maker_credits;
 #[path = "idle.rs"]
 mod idle;
 #[path = "settlers.rs"]
@@ -61,7 +63,7 @@ use super::{
 use crate::again::{After, Parts, Script};
 use crate::markets::MarketAct;
 use super::Checks;
-use crate::book::{NO_ROOM, PublicItem, envelope_of, again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
+use crate::book::{NO_ROOM, PublicItem, envelope_of, again_metered, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1_shown::Shown;
 use crate::slots::{self, slot_fees};
@@ -1054,8 +1056,8 @@ pub(super) struct Sequencer {
     owes: Owes,
     /// What was to be proved when a prover asked last, the most urgent first.
     wanted: Vec<Task>,
-    /// The first batch that L1 had not settled when the till was told last.
-    paid_to: Option<u64>,
+    /// Maker fees awaiting acknowledgement from the separate payment journal.
+    pending: maker_credits::Pending,
     sent: Option<Sent>,
     /// What L1 checks for this producer while others settle what is before it.
     ahead: crate::l1::Ahead,
@@ -1211,7 +1213,7 @@ fn read_beside(b: &[u8]) -> Option<(Beside, Replies)> {
 }
 
 /// The state that the log goes on from, and what is beside it.
-fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside, Replies), String> {
+fn restored(c: &mut Common, replay: &ReplayState, pending: &mut maker_credits::Pending) -> Result<(DeskState, Beside, Replies), String> {
     let mut state = c.genesis.as_ref().clone();
     let (mut by, mut previous_sum) = (Beside::default(), Replies::default());
     if let Some((seq, whole, b)) = &replay.base {
@@ -1226,7 +1228,10 @@ fn restored(c: &mut Common, replay: &ReplayState) -> Result<(DeskState, Beside, 
             return Err(format!("the log lacks batch {}", state.seq));
         }
         let script = Script::from_bytes(&s.script).ok_or("a script in the log that does not read")?;
-        state = again(&mut c.env, &state, &script, &super::Header::from_bytes(&s.header))?;
+        let header = super::Header::from_bytes(&s.header);
+        let (after, meter, _) = again_metered(&mut c.env, &state, &script, &header)?;
+        pending.restored(c, &header, replay.sequencer_preconfs.get(seq), &meter)?;
+        state = after;
         let (beside, replies) = read_beside(&s.beside).ok_or("the log does not read")?;
         by = beside;
         if replies.any() {
@@ -1290,7 +1295,12 @@ impl Sequencer {
             let house = load_ed25519_signing_key(dir.join("house.key")).ok();
             c.env.house = house.filter(|k| c.env.markets.as_ref().is_some_and(|m| m.house == k.verifying_key().to_bytes()));
         }
-        let (head, (last, light), previous_sum) = restored(c, &replay)?;
+        let mut pending = maker_credits::Pending::open(&cfg.wal_dir.join("maker-credits"), c.env.instance, me)?;
+        // A retained lock without its own record predates the captured
+        // policy. Never apply the new configuration to such an opening.
+        pending.locked_on_open = c.chain.as_ref().map_or(0, |k| k.locked());
+        let (head, (last, light), previous_sum) = restored(c, &replay, &mut pending)?;
+        pending.discard_uncommitted(head.seq)?;
         if let Some((header, cert, availability)) = light.filter(|l| l.0.post_state == head.ledger.commitment()) {
             c.show(View { header, cert, availability, state: Arc::new(head.clone()) });
         }
@@ -1370,7 +1380,7 @@ impl Sequencer {
             provers: BTreeMap::new(),
             owes: Owes::default(),
             wanted: vec![],
-            paid_to: None,
+            pending,
             sent: None,
             ahead: Default::default(),
             full: false,
@@ -1561,6 +1571,7 @@ impl Sequencer {
                 let since = by.iter().map(|b| b.since).min()?;
                 Some(json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": c.now_ms.saturating_sub(since) }))
             }).collect::<Vec<_>>(),
+            "maker_credits": self.pending.status(),
             "to_prove": self.wanted.iter().map(|t| json!({ "what": t.name(), "first": t.first(), "last": t.last() })).collect::<Vec<_>>(),
             "together": self.roots.as_ref().map(|r| {
                 let (joined, proved, proofs, root) = r.told();
@@ -2204,6 +2215,19 @@ impl Sequencer {
         let mut out = vec![];
         if c.now_ms.saturating_sub(self.keys_ms) >= c.retry_ms() {
             self.keys_ms = c.now_ms;
+            self.pending.refresh()?;
+            if let Some(seq) = self.pending.next_request(self.head.seq) {
+                if let Some(s) = self.published.get(seq).filter(|s| s.script.is_some())
+                    && let Ok(events) = self.recover_fees(c, &s)
+                {
+                    out.extend(events.into_iter().map(NodeEffect::Proofs));
+                    out.push(NodeEffect::LookAtL1);
+                } else {
+                    // The committee may already have retired this script.
+                    out.extend([BroadcastTarget::AllCommittee, BroadcastTarget::AllProducers]
+                        .map(|to| to_all(to, WireMsg::SampleDa { seq, include_full_data: true })));
+                }
+            }
             // A member that does not answer is no reason to keep places for clients that have gone.
             let (late, asks) = std::mem::take(&mut self.key_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.4) >= MOST_ASKED_MS || a.1 < self.head.seq);
             self.key_asks = asks;
@@ -3815,6 +3839,7 @@ impl Sequencer {
             let p = Proposal { round: blind.lane.round, blind, availability, public, shows, polka: None, lock: Some(lock) };
             self.keep_keys(c, &p.shows);
             let f = Self::flight(c, p, parsed, Some(block), waiting)?;
+            self.remember_lock(c, &f)?;
             if !empty {
                 out.push(to_all(BroadcastTarget::AllCommittee, f.p.locked(f.sealed.is_some())?));
             }
@@ -3951,6 +3976,10 @@ impl Sequencer {
         let mut out = vec![];
         if state.seq <= self.head.seq {
             return Ok(out);
+        }
+        if by.is_none() {
+            self.pending.before_advance(wal, self.head.seq)?;
+            self.remember_skipped(c, state.seq)?;
         }
         // What this node made and promised before is settled, or the batches after it would not be there. What it had begun to open is among what it has not seen.
         for (n, mut q) in std::mem::take(&mut self.behind) {
@@ -4137,6 +4166,7 @@ impl Sequencer {
 
     /// Open the locked batch when enough members have released it, and sequence it.
     fn try_open(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
+        self.remember_seal(c)?;
         let Some(f) = &self.flight else { return Ok(vec![]) };
         let lane = f.p.blind.lane;
         if self.stuck.is_some() || f.p.lock.is_none() || (f.p.blind.ticketed().next().is_some() && f.releases.len() < c.com.threshold) {
@@ -4320,37 +4350,13 @@ impl Sequencer {
 
     fn sequence(&mut self, c: &mut Common, wal: &mut Wal, a: Assembled, by: Opened) -> Result<Effects, String> {
         let (seq, digest) = (a.header.seq, digest_of(&a.header));
+        self.pending.before_advance(wal, seq)?;
         let f = self.flight.as_ref().ok_or("no flight")?;
         let var = f.waiting.iter().filter(|w| w.promised).map(|w| w.at_risk).sum();
         let promised = f.waiting.iter().any(|w| w.promised);
         let p = Preconf { instance: c.env.instance, slot: a.header.tip.slot, seq, digest };
         let mine = f.block.as_ref().is_none_or(|b| b.producer == self.me());
-        let fee_events = if let Some(seat_bps) = self.shares_fees.filter(|_| mine) {
-            let inside = a.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count() as u64;
-            // A draw of old fees and collection of new fees can occur in
-            // the same batch, even when the closing balance is smaller.
-            let fees = a.after.ledger.fees.checked_sub(a.meter.opening_fees).ok_or("fee balance fell after opening")?;
-            // Only the signers of the retained input seal earn that share.
-            // A plain batch has the lock certificate alone. Never substitute
-            // head count for an unknown producer table.
-            let weights = if c.chain.is_none() {
-                None
-            } else if let Some(sealed) = &f.sealed {
-                Some(sealed.seal.as_ref().ok_or("missing input seal for fee sharing")?.1.as_slice())
-            } else {
-                Some(f.lock_stakes.as_deref().ok_or("missing predecessor stake for the batch lock")?)
-            };
-            let child_fees = inside.checked_mul(PROOF_FEE).ok_or("child fee overflow")?;
-            let (_carrier, events) = prover_market::allocate(seq, fees, &a.meter, child_fees,
-                seat_bps, self.me(), &f.payees, weights)?;
-            events
-        } else if mine {
-            // A shared key publication costs the same even where the
-            // producer pays no part of its fees to external provers.
-            prover_market::credits(seq, &a.meter.refunds)
-        } else {
-            vec![]
-        };
+        let (fee_events, held) = if mine { self.opening_fees(c, &a)? } else { (vec![], None) };
         // A batch is its maker's to promise.
         let signature = if mine { self.preconf(wal, p, var, promised)? } else { [0; 64] };
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
@@ -4376,6 +4382,11 @@ impl Sequencer {
             proofs.push(hex::encode(w.finish()));
         }
         let release = Self::release_msg(&f.p.blind, &lock, None)?;
+        // The ledger can progress even if an enclosing handler loses
+        // every effect. Keep the complete allocation before that point.
+        let fee_events = if mine && a.meter.refunds.values().any(|&n| n > 0) {
+            self.pending.store(seq, digest, &fee_events, held)?
+        } else { fee_events };
         // From here to where it is among those behind nothing fails.
         let f = self.flight.take().expect("a flight");
         // The batch names its public part as it was locked. What the lock opened of it is beside, in the same bytes that the script has.
@@ -5296,6 +5307,7 @@ impl Sequencer {
         // that ended without its last steps. The batch may have been proposed again since the start, before L1 answered.
         let left = self.begun.take().is_some_and(|b| !b.contains(&l1.seq));
         let (next, frozen) = (l1.seq, l1.frozen);
+        self.pending.observe(next, self.head.seq)?;
         let submitted = self.sent.map(|s| s.first);
         let mut out = self.settled(c, wal)?;
         // What L1 checked early for a batch that another has settled is of no more use, and its rent comes back.
@@ -5303,14 +5315,11 @@ impl Sequencer {
         if let Some(l) = c.l1.as_ref().filter(|l| l.inbox == l.deposits_total_count) {
             self.custody_prefix = (l.inbox, l.inbox_chain);
         }
-        if self.paid_to != Some(next) {
-            self.paid_to = Some(next);
-            self.lent.retain(|t, _| t.first() >= next);
-            self.wanted.retain(|t| t.first() >= next);
-            out.push(NodeEffect::Proofs(prover_market::Event::Settled { next }));
-        }
+        self.lent.retain(|t, _| t.first() >= next);
+        self.wanted.retain(|t| t.first() >= next);
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
         self.drop_stale_blind(c, &mut out)?;
+        out.extend(self.pending.ready(next, self.head.seq)?.into_iter().map(NodeEffect::Proofs));
         after_proofs(out, self.push(c))
     }
 
@@ -5544,6 +5553,14 @@ impl Sequencer {
             WireMsg::ZeroLeakClearingReply { seq, batch_root_hex, roster, slot_idx, member, round, payload_hex, signature_hex } => {
                 self.on_zero_leak_reply(c, wal, from, seq, &batch_root_hex, &roster, slot_idx, member, round, &payload_hex, &signature_hex)
             }
+            WireMsg::PublishDaStrip { seq, script_hex: Some(_), .. }
+                if seq < self.head.seq && self.pending.wants(seq).is_some() => {
+                let s = Strip::read(&msg)?;
+                if s.header.seq != seq { return Err("wrong maker response number".into()); }
+                let mut out: Effects = self.recover_fees(c, &s)?.into_iter().map(NodeEffect::Proofs).collect();
+                out.push(NodeEffect::LookAtL1);
+                Ok(out)
+            }
             WireMsg::PublishDaStrip { seq, .. } if self.unseen(c) == Some(seq) => {
                 let s = Strip::read(&msg)?;
                 if s.header.post_state != self.head.ledger.commitment() {
@@ -5563,7 +5580,9 @@ impl Sequencer {
                     let mut out = c.begin_taking(&s, None)?;
                     if seq == self.head.seq && !c.is_taking() {
                         if s.script.is_some() {
-                            let state = c.made_again(&self.head, &s)?;
+                            let (state, meter, inside) = c.metered_again(&self.head, &s)?;
+                            self.pending.before_advance(wal, seq)?;
+                            out.extend(self.script_fees(c, &s, &state, &meter, inside)?.into_iter().map(NodeEffect::Proofs));
                             out.extend(self.jump(c, wal, state, Some(&s))?);
                         } else {
                             self.bare = Some(seq);

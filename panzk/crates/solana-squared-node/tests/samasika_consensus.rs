@@ -68,6 +68,8 @@ mod fast_clock;
 mod two_gear;
 #[path = "samasika/breaks.rs"]
 mod breaks;
+#[path = "samasika/refunds.rs"]
+mod refunds;
 #[path = "samasika/away.rs"]
 mod away;
 
@@ -262,12 +264,19 @@ impl Sim {
     }
 
     fn with_prover(dir: tempfile::TempDir, o: KeygenOptions, behind: Option<(u64, usize)>, prove: bool) -> Self {
+        Self::with_checkpoints(dir, o, behind, prove, None)
+    }
+
+    fn with_checkpoints(dir: tempfile::TempDir, o: KeygenOptions, behind: Option<(u64, usize)>, prove: bool, every: Option<std::num::NonZeroU64>) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let stakes = &o.producers;
         let t = Instant::now();
         let (made, prove) = storm::made(&o, prove);
         println!("keys and configurations: {:.2?}, L1 proof verification: {prove}", t.elapsed());
         let mut manifest = made.manifest.clone();
+        if let Some(every) = every {
+            manifest.whole_every = every;
+        }
         let mut accounts: Vec<(Root, Account)> = manifest.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
         for pk in (0..USERS).map(user).map(|u| address(&u)) {
             let v = VkAccount { vk: wide(&vk_of(&VkDesc::Signer(pk))), floor: None, commitment: wide(&PLAIN), port: vec![(0, 0)], nonce: 0 };
@@ -309,7 +318,11 @@ impl Sim {
         s
     }
 
-    fn up(&mut self, p: PeerId) {
+    fn open_node(&self, p: PeerId, wal_dir: std::path::PathBuf) -> NodeCore {
+        self.open_with_fees(p, wal_dir, false)
+    }
+
+    fn open_with_fees(&self, p: PeerId, wal_dir: std::path::PathBuf, share: bool) -> NodeCore {
         let path = match p {
             PeerId::Producer(i) => &self.made.producers[i as usize],
             PeerId::Committee(i) => &self.made.committee[i as usize],
@@ -317,9 +330,10 @@ impl Sim {
             PeerId::Watchtower(_) => &self.made.watchtower,
             _ => &self.made.light_client,
         };
-        let mut cfg = RoleConfig { wal_dir: self.dir.path().join(format!("{p:?}")), poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
+        let mut cfg = RoleConfig { wal_dir, poll_interval_ms: TICK, round_timeout_ms: ROUND_TIMEOUT_MS, ..RoleConfig::load(path).unwrap() };
         if matches!(p, PeerId::Producer(_)) {
             cfg.purse = self.purse;
+            cfg.provers_share_fees |= share;
         }
         // A producer takes the keys of the faucet and of the house from beside its own, and the key files of all are made in one directory. Here as on hosts of their own, the first alone has those two.
         if let (PeerId::Producer(1..), Some(own)) = (p, &mut cfg.secret_key_file) {
@@ -338,6 +352,11 @@ impl Sim {
         if let Some((_, how)) = self.bends.filter(|b| b.0 == p) {
             node.bends_its_batches(how);
         }
+        node
+    }
+
+    fn up(&mut self, p: PeerId) {
+        let node = self.open_node(p, self.dir.path().join(format!("{p:?}")));
         self.nodes.insert(p, Some(node));
         self.weather.starts(p, self.now);
         let l1 = self.seen(p);

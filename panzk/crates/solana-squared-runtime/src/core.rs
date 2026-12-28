@@ -1888,9 +1888,13 @@ impl Common {
 
     /// The state after the checked batch `s`, from the one before, by its script.
     fn made_again(&mut self, pre: &DeskState, s: &Strip) -> Result<DeskState, String> {
+        self.metered_again(pre, s).map(|(state, _, _)| state)
+    }
+
+    fn metered_again(&mut self, pre: &DeskState, s: &Strip) -> Result<(DeskState, crate::book::FeeMeter, u64), String> {
         let script = s.script.as_deref().and_then(Script::from_bytes).ok_or("a batch without its script")?;
-        let state = crate::book::again(&mut self.env, pre, &script, &s.header)?;
-        if state.made == s.after.made { Ok(state) } else { Err("another script than the one that the committee signed".into()) }
+        let replay = crate::book::again_metered(&mut self.env, pre, &script, &s.header)?;
+        if replay.0.made == s.after.made { Ok(replay) } else { Err("another script than the one that the committee signed".into()) }
     }
 
     /// The number of the last batch that L1 settled, as far as this node has seen.
@@ -2449,6 +2453,12 @@ pub struct NodeCore {
 }
 
 impl NodeCore {
+    /// The synchronous payment recorder has accepted every event through this frontier.
+    pub(crate) fn recorded_frontier(&mut self, end: u64) -> Result<(), String> {
+        if let Role::Sequencer(s) = &mut self.of { s.record_frontier(end)?; }
+        Ok(())
+    }
+
     /// Open or recover a `NodeCore` instance from its `RoleConfig` (replaying its disk [`Wal`]) and `NetworkManifest`.
     pub fn open(cfg: &RoleConfig, manifest: &NetworkManifest) -> Result<Self, String> {
         Self::open_from(cfg, manifest, |env| DeskState::genesis(env, manifest))
