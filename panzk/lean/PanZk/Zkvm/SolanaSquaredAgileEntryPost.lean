@@ -147,7 +147,7 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
     (z : V zero.id = 0#64) (hz : zero.id < n)
     (h0 : isInit.id < n) (h1 : isFund.id < n) (h2 : isDep.id < n)
     (h3 : isStep.id < n) (h4 : isRep.id < n) (h5 : isImp.id < n)
-    (hpb : impBy.Lt n) (hpp : impPrize.id < n)
+    (hib : initBy.Lt n) (hir : initRoot.Lt n) (hiw : initStew.Lt n) (hrb : repBy.Lt n) (hpb : impBy.Lt n) (hpp : impPrize.id < n)
     (hi : impl.Lt n) (hr : curRoot.Lt n) (hs0 : s.Lt n) (hw : steward.Lt n)
     (hr' : newRoot.Lt n) (hw' : newSteward.Lt n) (ht : tx.Lt n) (ha : at_.Lt n) (hk : me.Lt n) (hl : inst.Lt n)
     (hb : bountyAdd.id < n) (hd0 : dep0.id < n) (hd1 : dep1.id < n)
@@ -168,19 +168,23 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
         impl curRoot s steward newRoot newSteward tx at_ me inst bountyAdd dep0 dep1 stepG0 stepG1 stepIn0 stepIn1 confirm)
       (fun o _ _ => Selected H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impl.v V) (curRoot.v V)
         (steward.v V) (s.v V) (newRoot.v V) (newSteward.v V) (V stepG0.id) (V stepG1.id) (V stepIn0.id) (V stepIn1.id) ∧
-        (V s.d.id = 6#64 → Settled H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
+        ((V s.d.id = 5#64 ∨ V s.d.id = 6#64) → Settled H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
           (steward.v V) (V s.a.id - V impPrize.id) (V s.b.id) (V s.c.id) (0#64 - V impPrize.id) 0#64) ∧
+        (V s.d.id = 4#64 → Settled H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (repBy.v V) (newRoot.v V)
+          (steward.v V) (V s.a.id) (V s.b.id) (V s.c.id) 0#64 0#64) ∧
+        (V s.d.id = 0#64 → Settled H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (initBy.v V) (initRoot.v V)
+          (initStew.v V) 0#64 0#64 0#64 0#64 0#64) ∧
         C (recAt mem (mem (V o.id)).1) (spineWord mem (mem (V o.id)).2 1)) := by
   have ⟨_, _, _, _⟩ := hs0
   unfold finishM
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with b1 e1
-  bfrag muxRightD (by wlt) (by dlt) with b2 e2
-  bfrag muxRightD (by wlt) (by dlt) with b3 e3
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with b2 e2
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with b3 e3
   bstep keep ek
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with r er
-  bfrag muxRightD (by wlt) (by dlt) with r' er'
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with r' er'
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with w ew
-  bfrag muxRightD (by wlt) (by dlt) with w' ew'
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with w' ew'
   bstep sumB addB
   bstep subB es0
   bstep impB ib
@@ -215,28 +219,35 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
   have out : Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V)
       (b3.v V) (r'.v V) (w'.v V) (V b.id) (V u.id) (V v.id) (V g0.id) (V g1.id) :=
     ⟨⟨lb rfl, lu rfl, lv rfl⟩, by rw [pub.1]; exact eh, ⟨rfl, pub.2⟩⟩
-  have deferred : V s.d.id = 6#64 → Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
-      (steward.v V) (V s.a.id - V impPrize.id) (V s.b.id) (V s.c.id) (0#64 - V impPrize.id) 0#64 := by
-    intro k
-    have initOff : (V isInit.id).getLsbD 0 = false := by rw [k0, k]; decide
-    have repOff : (V isRep.id).getLsbD 0 = false := by rw [k4, k]; decide
-    have impOn : (V isImp.id).getLsbD 0 = true := by rw [k5, k]; decide
-    rw [e3 initOff, e2 repOff, e1, er' initOff, ew' initOff, er, ek, ew,
-      eb, fb, addB, ib, es0, eu, dx, add0, sx, ev, dy, add1, sy, eg0, eg01, eg00, ep, es1, eg1, eg10] at out
-    simp only [k0, k1, k2, k3, impOn, k, BitVec.getLsbD_or, bit_mask, z] at out
-    exact out
+  have moved : ((V s.d.id = 5#64 ∨ V s.d.id = 6#64) → Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
+          (steward.v V) (V s.a.id - V impPrize.id) (V s.b.id) (V s.c.id) (0#64 - V impPrize.id) 0#64) ∧
+        (V s.d.id = 4#64 → Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (repBy.v V) (newRoot.v V)
+          (steward.v V) (V s.a.id) (V s.b.id) (V s.c.id) 0#64 0#64) ∧
+        (V s.d.id = 0#64 → Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (initBy.v V) (initRoot.v V)
+          (initStew.v V) 0#64 0#64 0#64 0#64 0#64) := by
+    rw [e3, e2, e1, er', ew', er, ek, ew, eb, fb, addB, ib, es0, eu, dx, add0, sx, ev, dy, add1, sy, eg0, eg01, eg00, ep, es1, eg1, eg10] at out
+    refine ⟨fun k => ?_, fun k => ?_, fun k => ?_⟩
+    · have initOff : (V isInit.id).getLsbD 0 = false := by rw [k0]; rcases k with k | k <;> rw [k] <;> decide
+      have repOff : (V isRep.id).getLsbD 0 = false := by rw [k4]; rcases k with k | k <;> rw [k] <;> decide
+      have impOn : (V isImp.id).getLsbD 0 = true := by rw [k5]; rcases k with k | k <;> rw [k] <;> decide
+      rcases k with k | k <;>
+        (simp only [k1, k2, k3, initOff, repOff, impOn, k, BitVec.getLsbD_or, bit_mask, z] at out; exact out)
+    · have impOff : (V isImp.id).getLsbD 0 = false := by rw [k5, k]; decide
+      simp only [k0, k1, k2, k3, k4, impOff, k, BitVec.getLsbD_or, bit_mask, z] at out
+      exact out
+    · have impOff : (V isImp.id).getLsbD 0 = false := by rw [k5, k]; decide
+      simp only [k0, k1, k2, k3, k4, impOff, k, BitVec.getLsbD_or, bit_mask, z] at out
+      exact out
   have conf : C (recAt mem (mem (V ret.id)).1) (spineWord mem (mem (V ret.id)).2 1) := by
     rw [pub.1, pub.2 1 _ rfl]; exact conf
-  refine ⟨⟨⟨_, _, _, _, _, _, _, _, out⟩, ?_, ?_, ?_⟩, deferred, conf⟩
+  refine ⟨⟨⟨_, _, _, _, _, _, _, _, out⟩, ?_, ?_, ?_⟩, moved.1, moved.2.1, moved.2.2, conf⟩
   all_goals
     intro k
     change V s.d.id = _ at k
-    have initOff : (V isInit.id).getLsbD 0 = false := by rw [k0, k]; decide
-    have repOff : (V isRep.id).getLsbD 0 = false := by rw [k4, k]; decide
     have impOff : (V isImp.id).getLsbD 0 = false := by rw [k5, k]; decide
-    rw [e3 initOff, e2 repOff, e1, er' initOff, ew' initOff, er, ek, ew,
+    rw [e3, e2, e1, er', ew', er, ek, ew,
       eb, fb, addB, ib, eu, dx, add0, sx, ev, dy, add1, sy, eg0, eg01, eg00, ep, eg1, eg10] at out
-    simp only [k0, k1, k2, k3, impOff, k, BitVec.getLsbD_or, bit_mask, z] at out
+    simp only [k0, k1, k2, k3, k4, impOff, k, BitVec.getLsbD_or, bit_mask, z] at out
   · rw [ab k] at out
     exact out
   · rw [ad0 k, ad1 k] at out

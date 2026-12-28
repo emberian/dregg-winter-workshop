@@ -2,6 +2,7 @@
 import PanZk.Zkvm.SolanaSquaredAgileEntryIds
 import PanZk.Zkvm.SolanaSquaredAgileEntryPost
 import PanZk.Zkvm.SolanaSquaredAgileEntryStep
+import PanZk.Zkvm.SolanaSquaredAgileSignature
 
 /-!
 # What a successful run of region 19 checked
@@ -92,6 +93,10 @@ private theorem ignoreMask {x : W .u64} :
     SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (isZeroW x) (fun o m _ => n ≤ m ∧ o.id < m) := by
   exact ⟨fun _ _ _ _ _ _ => ⟨Nat.le_succ n, Nat.lt_succ_self n⟩⟩
 
+private theorem wordPair {p : W .consPtr} :
+    SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (consReadW p) (fun o m _ => n ≤ m ∧ o.1.id < m) :=
+  ⟨fun _ _ _ _ _ _ => ⟨Nat.le_add_right n 2, Nat.lt_succ_of_lt (Nat.lt_succ_self n)⟩⟩
+
 private theorem subBound {x y : W .u64} :
     SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (subW x y) (fun o m _ => o.id < m) :=
   ⟨fun _ _ _ _ _ _ => Nat.lt_succ_self n⟩
@@ -173,6 +178,11 @@ def Agreed (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (before after : Dg
   B mem 13 = chain (comp H) salt ∧ ChainIn (comp H) (asked Q) Dg.zero salt ∧ asked Q (B mem 13) Dg.zero ∧
     B mem 8 = chain (comp H) tx ∧ ChainIn (comp H) (asked Q) Dg.zero tx
 
+/-- The key at the root `steward` signed `ctx` once. The record at `ptr` has the place of its leaf, the salt and where the signature and the path are. -/
+def HolderSigned (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (steward : Dg) (ptr : Word) (ctx : Dg) : Prop :=
+  let record := recAt mem ptr
+  SigOk (comp H) (asked Q) steward record.a.toNat ctx ⟨record.b, Fold.blocksAt mem record.c sigChains⟩ (Fold.blocksAt mem record.d keyDepth)
+
 structure Took (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (sponge : SpongeRel) (cs : List Word) (ret : Word) : Prop where
   dictionary : ∃ V n, Executed mem sponge V n dictM ()
   terms : dgAt cs 4 = chain (comp H) (termBlocks mem) ∧ ChainIn (comp H) (asked Q) Dg.zero (termBlocks mem)
@@ -198,6 +208,18 @@ structure Took (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (sponge : Spon
       ((B mem 1).a - prize) (B mem 1).b (B mem 1).c (0#64 - prize) 0#64
   agreed : (B mem 1).d = 5#64 ∨ (B mem 1).d = 6#64 →
     Agreed H Q mem (dgAt cs 0) (recAt mem (mem ret).1) (spineWord mem (mem ret).2 1)
+  begun : (B mem 1).d = 0#64 → ∃ next codePtr rounds, ImplOpened H Q mem sponge (B mem 18).b next codePtr rounds ∧
+    Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11) (comp H next next) (B mem 15) (B mem 21) 0#64 0#64 0#64 0#64 0#64
+  replaced : (B mem 1).d = 4#64 → ∃ next codePtr rounds, ImplOpened H Q mem sponge (B mem 18).b next codePtr rounds ∧
+    HolderSigned H Q mem (B mem 2) (B mem 20).d (chain (comp H) [B mem 11, B mem 8, B mem 10, ⟨(B mem 9).a, (B mem 9).b, 0#64, 0#64⟩,
+      dgAt cs 0, recAt mem (mem ret).1]) ∧
+    Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11) (comp H next next) (B mem 15) (B mem 2)
+      (B mem 1).a (B mem 1).b (B mem 1).c 0#64 0#64
+  improved : (B mem 1).d = 5#64 → ∃ (next : Dg) (codePtr rounds prize : Word), ImplOpened H Q mem sponge (B mem 18).b next codePtr rounds ∧
+    rounds = 0#64 ∧ (∃ was now, InForce H Q mem sponge was ∧ StepsRead mem sponge codePtr now ∧ now.toNat < was.toNat ∧
+      prize.toNat = min ((B mem 4).c.toNat * (was.toNat - now.toNat)) (B mem 1).a.toNat) ∧
+    Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11) (comp H next next) (B mem 15) (B mem 2)
+      ((B mem 1).a - prize) (B mem 1).b (B mem 1).c (0#64 - prize) 0#64
 
 set_option maxHeartbeats 14500000 in
 set_option maxRecDepth 4096 in
@@ -247,6 +269,7 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
   rename DW.Lt ptrsA _ => pl
   rename DW.Lt ptrsC _ => pc
   rename DW.Lt swept _ => swl
+  rename DW.Lt idAst _ => idl
   have ⟨_, _, _, _⟩ := sl
   have := cl.b
   have := al.c
@@ -258,6 +281,8 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
   have := pc.a
   have := al.a
   have := swl.c
+  have := idl.d
+  have := al.b
   bfrag chainM_bwp hs _ (by dlt) (by dall) with terms et
   refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
   intro _ _ _ _ ⟨_, eqTerms⟩
@@ -315,8 +340,29 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
   bstep kCode zk
   refine SemBWP.step ignoreResult_bwp ?_
   intro _ _ _ _ _
-  refine SemBWP.step ignoreResult_bwp ?_
-  intro init _ _ _ _
+  refine SemBWP.step (withG_bwp (fun (o : DW × DW × DW) m => o.1.Lt m ∧ o.2.1.Lt m ∧ o.2.2.Lt m)
+    (fun o => ∃ next codePtr rounds, o.1.v V = comp H next next ∧ ImplOpened H Q mem sponge (V ptrsA.b.id) next codePtr rounds ∧
+      o.2.1.v V = newRoot.v V ∧ o.2.2.v V = newSteward.v V)
+    (by wlt) ?_) ?_
+  · intro _ _ _ _ _ _
+    refine SemBWP.step (openImplM_bwp hs z0 z1 (by wlt) (by wlt) (by wlt)) ?_
+    intro nxt _ _ _ ⟨_, ⟨_, _, _⟩, read⟩
+    iterate 4
+      refine SemBWP.step ignoreResult_bwp ?_
+      intro _ _ _ _ _
+      try dsimp only
+    refine SemBWP.step wordPair ?_
+    intro rp _ _ _ ⟨_, _⟩
+    bfrag readD_bwp (by wlt) with r0 _er0
+    refine SemBWP.step (sameD_bwp (by dlt) (by dlt)) ?_
+    intro _ _ _ _ ⟨_, isRoot⟩
+    iterate 14
+      refine SemBWP.step ignoreResult_bwp ?_
+      intro _ _ _ _ _
+      try dsimp only
+    bfrag hashD_bwp hs (by dlt) (by dlt) with both eb
+    exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt⟩, fun t => ⟨_, _, _, (eb t).1, read t, isRoot t, rfl⟩⟩
+  intro init _ _ _ ⟨_, ⟨_, _, _⟩, initFact⟩
   try dsimp only
   bstep bountyAdd ab
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
@@ -339,8 +385,38 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
       (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by dlt)) ?_
   intro st _ _ _ ⟨_, ⟨_, _, _, _⟩, ran⟩
   try dsimp only
-  refine SemBWP.step ignoreResult_bwp ?_
-  intro repBy _ _ _ _
+  refine SemBWP.step (withG_bwp DW.Lt
+    (fun o => ∃ next codePtr rounds, o.v V = comp H next next ∧ ImplOpened H Q mem sponge (V ptrsA.b.id) next codePtr rounds ∧
+      HolderSigned H Q mem (steward.v V) (V idAst.d.id) (chain (comp H) [inst.v V, tx.v V, me.v V, ⟨V at_.a.id, V at_.b.id, 0#64, 0#64⟩,
+        beforeCom.v V, chain (comp H) (heldBlocks (comp H next next) (newRoot.v V) (steward.v V) (V s.a.id) (V s.b.id) (V s.c.id))]))
+    (by wlt) ?_) ?_
+  · intro _ _ _ _ _ _
+    refine SemBWP.step (openImplM_bwp hs z0 z1 (by wlt) (by wlt) (by wlt)) ?_
+    intro nxt _ _ _ ⟨_, ⟨_, _, _⟩, read⟩
+    iterate 2
+      refine SemBWP.step ignoreResult_bwp ?_
+      intro _ _ _ _ _
+      try dsimp only
+    bfrag hashD_bwp hs (by dlt) (by dlt) with both eb
+    bfrag heldComM_bwp hs z0 (by wlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) with post ep
+    bfrag chainM_bwp hs _ (by dlt) (by dall) with ctx ec
+    refine SemBWP.step (bwp_hashReadW (by wlt)) ?_
+    rintro ⟨k, salt, sig, path⟩ _ _ _ ⟨_, _, _, _, _, rec, _⟩
+    try dsimp only at *
+    refine SemBWP.step (signedAgileM_at_bwp hs (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) z0) ?_
+    intro _ _ _ _ ⟨_, signed⟩
+    iterate 20
+      refine SemBWP.step ignoreResult_bwp ?_
+      intro _ _ _ _ _
+      try dsimp only
+    refine .pure fun _ _ _ => ⟨by omega, by dlt, fun t => ⟨_, _, _, (eb t).1, read t, ?_⟩⟩
+    have c := (ec t).1
+    simp only [List.map_cons, List.map_nil, dw0 z0, dwv, z0, (ep t).1, (eb t).1] at c
+    have sg := signed t
+    obtain ⟨r1, r2, r3, r4⟩ := rec t
+    rw [r1, r2, r3, r4, c] at sg
+    exact sg
+  intro repBy _ _ _ ⟨_, _, repFact⟩
   bfrag eqD_bwp (by dlt) (by dlt) with settled esame
   bstep differ edif
   bstep opensBy eop
@@ -355,8 +431,56 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
     exact .pure fun _ _ _ => ⟨by omega, by wlt, fun t => ⟨_, _, by rw [← same t]; exact read t, counted t⟩⟩
   intro pendingSteps _ _ _ ⟨_, _, pendingRead⟩
   bstep bySteps esb
-  refine SemBWP.step ignoreResult_bwp ?_
-  intro imp _ _ _ _
+  refine SemBWP.step (withG_bwp (fun (o : DW × W .u64) m => o.1.Lt m ∧ o.2.id < m)
+    (fun o => ∃ next codePtr rounds, o.1.v V = comp H next next ∧
+      ImplOpened H Q mem sponge (V ptrsA.b.id) next codePtr rounds ∧ rounds = 0#64 ∧
+      ∃ now, StepsRead mem sponge codePtr now ∧ now.toNat < (V bySteps.id).toNat ∧
+        (V o.2.id).toNat = min ((V cfg.c.id).toNat * ((V bySteps.id).toNat - now.toNat)) (V s.a.id).toNat)
+    (by wlt) ?_) ?_
+  · intro _ _ _ _ _ _
+    refine SemBWP.step (SemBWP.both (openImplM_bwp hs z0 z1 (by wlt) (by wlt) (by wlt)) (openSteps_bwp z0 (by wlt) (by wlt))) ?_
+    intro nxt _ _ _ ⟨⟨_, ⟨_, _, _⟩, read⟩, _, counted⟩
+    refine SemBWP.step ignoreResult_bwp ?_
+    intro _ _ _ _ _
+    refine SemBWP.step (SemBWP.of_semWP (wp_requireEqW (by wlt) (by wlt))) ?_
+    intro _ _ _ _ ⟨_, _, one⟩
+    refine SemBWP.step (SemBWP.of_semWP (wp_requireLtW (by wlt) (by wlt))) ?_
+    intro _ _ _ _ ⟨_, _, fewer⟩
+    bstep saved es
+    refine SemBWP.step (Contract.mulW_bwp (by wlt) (by wlt)) ?_
+    rintro ⟨lo, hi⟩ _ _ _ ⟨_, ⟨_, _⟩, product⟩
+    try dsimp only at *
+    bfrag isZeroW_bwp (by wlt) with small esm
+    bstep less el
+    bstep both eb
+    bstep prize ep
+    iterate 30
+      refine SemBWP.step ignoreResult_bwp ?_
+      intro _ _ _ _ _
+      try dsimp only
+    bfrag hashD_bwp hs (by dlt) (by dlt) with after ea
+    refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt⟩, fun t => ?_⟩
+    refine ⟨_, _, _, (ea t).1, read t, (one t).trans z0, V nxt.steps.id, counted t, fewer t, ?_⟩
+    have lt := fewer t
+    rw [es, BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; omega)] at product
+    change (V prize.id).toNat = _
+    rw [ep]
+    have big := (V s.a.id).isLt
+    by_cases c : (V both.id).getLsbD 0 = true
+    · rw [if_pos c]
+      rw [eb, BitVec.getLsbD_and, Bool.and_eq_true, el, esm, bit_mask, bit_mask, decide_eq_true_eq, decide_eq_true_eq] at c
+      rw [if_pos c.1] at product
+      have := c.2
+      omega
+    · rw [if_neg c]
+      rw [eb, BitVec.getLsbD_and, Bool.and_eq_true, el, esm, bit_mask, bit_mask, decide_eq_true_eq, decide_eq_true_eq] at c
+      by_cases h : V hi.id = 0#64
+      · rw [if_pos h] at product
+        have : ¬ (V lo.id).toNat < (V s.a.id).toNat := fun l => c ⟨h, l⟩
+        omega
+      · rw [if_neg h] at product
+        omega
+  intro imp _ _ _ ⟨_, ⟨_, _⟩, impFact⟩
   refine SemBWP.step (withG_bwp (fun (o : DW × W .u64) m => o.1.Lt m ∧ o.2.id < m)
     (fun o => ∃ next codePtr rounds, o.1.v V = comp H next (wrH.v V) ∧ V cfg.b.id = 1#64 ∧ newRoot.v V = curRoot.v V ∧
       ImplOpened H Q mem sponge (V ptrsA.b.id) next codePtr rounds ∧ rounds = 0#64 ∧
@@ -418,8 +542,8 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
       · rw [if_neg h] at product
         omega
   intro defd _ _ _ ⟨_, ⟨_, _⟩, defFact⟩
-  bfrag muxLeftD (by wlt) (by dlt) with paidBy epb
-  bfrag muxLeft (by wlt) (by wlt) with prize epp
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with paidBy epb
+  bstep prize epp
   try dsimp only
   have addB : V s.d.id = 1#64 → V bountyAdd.id = V at_.c.id := fun h => by rw [ab, k1, h]; rfl
   have add0 : V s.d.id = 2#64 → V dep0.id = V at_.c.id := fun h => by rw [ad0, k2, h]; rfl
@@ -442,7 +566,7 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
     init.1 init.2.1 init.2.2 repBy paidBy prize implH curRoot s steward newRoot newSteward tx at_ me inst
     bountyAdd dep0 dep1 st.1 st.2.1 st.2.2.1 st.2.2.2 confirm) _
   refine (finish_bwp hs z0 (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt)
-    (by dlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)
+    (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)
     (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) (by wlt) k0 k1 k2 k3 k4 paid addB add0 add1
     (C := fun held gain => (V isPaid.id).getLsbD 0 = true → Agreed H Q mem (wantBefore.v V) held gain) ?_).weaken ?_
   · intro m es' held gain le hheld hgain
@@ -480,7 +604,7 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
       rw [want]; by_cases h : (B mem 17).c = 0#64 <;> simp [h]
     rw [parties] at ew
     exact ⟨b13.symm.trans ((isSalt t).trans ec.1), ec.2, ed.2, b8.symm.trans ((isTx t).trans ew.1), ew.2⟩
-  intro ret _ _ _ ⟨out, outDef, outTx⟩
+  intro ret _ _ _ ⟨out, outPaid, outRep, outInit, outTx⟩
   have pre : (dwAt 2).v V = dgAt cs 0 := dw_cs hv 0 (by decide)
   have trm : (dwAt 6).v V = dgAt cs 4 := dw_cs hv 4 (by decide)
   have before := pre.symm.trans ((eqBefore rfl).trans ew)
@@ -494,7 +618,7 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
   simp only [List.map_cons, List.map_nil, dw0 z0] at et
   rw [b22, b23] at eh
   refine ⟨⟨_, _, dict rfl⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, eh.2, ⟨implH.v V, V curIm.codePtr.id,
-    V curIm.rounds.id, V st.1.id, V st.2.1.id, V st.2.2.1.id, V st.2.2.2.id, eh.1, ?_, ?_, ?_⟩, ?_, ?_⟩
+    V curIm.rounds.id, V st.1.id, V st.2.1.id, V st.2.2.1.id, V st.2.2.2.id, eh.1, ?_, ?_, ?_⟩, ?_, ?_, ?_, ?_, ?_⟩
   · rw [termBlocks, ← b3, ← b4, ← b5, ← b6, ← b7]
     exact ⟨trm.symm.trans ((eqTerms rfl).trans et.1), et.2⟩
   · rw [← b4]; exact store
@@ -531,8 +655,9 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
     change V s.d.id = 6#64 at h
     have on_ : (V isDef.id).getLsbD 0 = true := by rw [k6, h]; rfl
     obtain ⟨next, p, r, e, comm, sameRoot, read, one, now, counted, fewer, amount⟩ := defFact rfl on_
-    have settle := outDef h
-    rw [epb on_, e, epp on_, sameRoot] at settle
+    have settle := outPaid (.inr h)
+    rw [epb, on_, epp, on_, sameRoot] at settle
+    simp only [if_true, e] at settle
     refine ⟨next, p, r, V defd.2.id, ⟨?_, ?_, ?_, one, V bySteps.id, now, ?_, counted, fewer, ?_⟩, ?_⟩
     · rw [← b4]; exact comm
     · rw [← b15, ← b0]; exact sameRoot
@@ -559,6 +684,57 @@ theorem entry_bwp (hs : IsComp (comp H) (asked Q) sponge) {cs : List Word}
     change V s.d.id = 5#64 ∨ V s.d.id = 6#64 at h
     rw [← pre, eqBefore rfl]
     exact outTx (by rw [paid]; rcases h with h | h <;> rw [h] <;> rfl)
+  · rw [← b1]
+    intro h
+    change V s.d.id = 0#64 at h
+    obtain ⟨next, p, r, e, read, atRoot, atStew⟩ := initFact rfl (by rw [k0, h]; rfl)
+    have settle := outInit h
+    rw [e, atRoot, atStew] at settle
+    refine ⟨next, p, r, ?_, ?_⟩
+    · rw [← b18]; exact read
+    · rw [← b8, ← b9, ← b10, ← b11, ← b15, ← b21]
+      exact settle
+  · rw [← b1]
+    intro h
+    change V s.d.id = 4#64 at h
+    obtain ⟨next, p, r, e, read, signed⟩ := repFact rfl (by rw [k4, h]; rfl)
+    have settle := outRep h
+    rw [e] at settle
+    rw [← settle.held.1, ← noninit (by rw [h]; decide)] at signed
+    refine ⟨next, p, r, ?_, ?_, ?_⟩
+    · rw [← b18]; exact read
+    · rw [← b2, ← b20, ← b11, ← b8, ← b10, ← b9]
+      exact signed
+    · rw [← b8, ← b9, ← b10, ← b11, ← b15, ← b2]
+      exact settle
+  · rw [← b1]
+    intro h
+    change V s.d.id = 5#64 at h
+    have on_ : (V isImp.id).getLsbD 0 = true := by rw [k5, h]; rfl
+    have offD : (V isDef.id).getLsbD 0 = false := by rw [k6, h]; rfl
+    obtain ⟨next, p, r, e, read, one, now, counted, fewer, amount⟩ := impFact rfl on_
+    have settle := outPaid (.inl h)
+    rw [epb, offD, epp, offD] at settle
+    simp only [Bool.false_eq_true, if_false, e] at settle
+    refine ⟨next, p, r, V imp.2.id, ?_, one, ⟨V bySteps.id, now, ?_, counted, fewer, ?_⟩, ?_⟩
+    · rw [← b18]; exact read
+    · have paidOn : (V isPaid.id).getLsbD 0 = true := by rw [paid, h]; rfl
+      by_cases same : byH.v V = wrH.v V
+      · have off : (V opensBy.id).getLsbD 0 = false := by
+          rw [eop, BitVec.getLsbD_and, edif, BitVec.getLsbD_not, esame]; simp [same]
+        have all := openedAll rfl (enabled (by rw [h]; decide))
+        refine ⟨V ptrsA.a.id, V curIm.codePtr.id, V curIm.rounds.id, ?_, ?_⟩
+        · rw [← b22, same, ← written rfl (enabled (by rw [h]; decide))]; exact all.1
+        · rw [esb, off]; exact all.2
+      · have on' : (V opensBy.id).getLsbD 0 = true := by
+          rw [eop, BitVec.getLsbD_and, paidOn, edif, BitVec.getLsbD_not, esame]; simp [same]
+        obtain ⟨c, r', read', counted'⟩ := pendingRead rfl on'
+        refine ⟨V ptrsC.a.id, c, r', ?_, ?_⟩
+        · rw [← b22]; exact read'
+        · rw [esb, on']; exact counted'
+    · rw [← b4]; exact amount
+    · rw [← b8, ← b9, ← b10, ← b11, ← b15, ← b2]
+      exact settle
 
 /-- Region 19 on an accepted call must have run this program. All call
 evidence in the result uses the same scoped sponge as the parent. -/
