@@ -210,17 +210,16 @@ records. Deposits and later claims are separate. Fees exclude refundable rent.
 
 | Batches | Proof and statement (bytes) | Transactions | Compute units | Units per batch | Fees (lamports) |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 238,019 | 74 | 2,854,054 | 2,854,054 | 370,000 |
-| 8 | 237,731 | 74 | 2,880,188 | 360,023 | 370,000 |
-| 64 | 237,443 | 74 | 3,060,564 | 47,821 | 370,000 |
+| 1 | 237,379 | 73 | 2,849,479 | 2,849,479 | 365,000 |
+| 8 | 238,307 | 74 | 2,880,138 | 360,017 | 370,000 |
+| 64 | 235,971 | 74 | 3,061,153 | 47,830 | 370,000 |
 
 The eight batches include a pool swap closed by a separate proof and three
 exits. Each proof took 66 or 67 writes of up to 3,600 bytes. The number of paths
 shared in the proof varies between runs, so its size and the write count can
-change even for the same batch count. The row of 64 is from an earlier build of
-the same day. Verification takes about 2.83 million units at every size. What
-grows is the settlement call, by about 3,300 units for each consumed inbox
-record between 8 and 64 batches.
+change even for the same batch count. Verification takes about 2.83 million
+units at every size. What grows is the settlement call, by about 3,500 units for
+each consumed inbox record between 8 and 64 batches.
 
 ## A node went down
 
