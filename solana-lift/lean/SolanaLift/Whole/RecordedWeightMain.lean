@@ -6,6 +6,7 @@ import SolanaLift.Whole.RecordedWeightEmitA
 import SolanaLift.Whole.RecordedWeightEmitB
 import SolanaLift.Whole.RecordedWeightEmitC
 import SolanaLift.Whole.RecordedWeightEmitD
+import Dsig.Tooth
 
 /-!
 # Equality of the emitted weight with the reference schedule (`Weight.actual = Weight.expected`)
@@ -18,10 +19,9 @@ Combines:
 - `cubeL_val` and `batchL_val` (`RecordedWeightBatches`)
 - `Weigh.truthsH_closed` (`OpenWeight`)
 
-to prove `weight_actual_eq_expected : Weight.actual p cap I = Weight.expected p (circuitName p cap) I`
-for every `MultiPlan p`, eliminating `WeightMismatch` unconditionally and proving
-`multi_decoded_of_facts : collisionAt p cap I ∨ decoded p cap I` without any external
-`checkClose` or `OracleView.View.agrees` premise.
+The equality uses alignment, column bounds, loaded roots and the verifier's
+layout checks. With installation and accepted facts, the final product check
+then rules out a weight mismatch.
 -/
 
 namespace SolanaLift.LastProof.OpeningRun.Weight
@@ -583,8 +583,10 @@ theorem weight_actual_eq_expected_listed {p : Plan} (hp : ClosingFrame.Listed p)
     ⟨h1_s2, hcell_w1⟩ ⟨h0_s2, hcell_w0⟩
     hxb_s2 hcb.1 hbs_s2 ⟨hBw, hwN⟩ hbl_bat
   -- Step 4: assemble Weight.actual = Weight.expected!
-  have haddr : weightAddr p cap = w :=
-    (Sections.weightAddr_eq p cap (ClosingFrame.layout p hp)).trans hw_eq
+  have haddr : weightAddr p cap = w := by
+    have lay := ClosingFrame.layout p hp
+    rw [Sections.weightAddr_eq p cap lay, Sections.sentAddr_eq p cap lay]
+    exact hw_eq
   have htruths : Dsig.LastProof.truthsH p.k p.nch (eqTab u.alpha) p.cols c = Weigh.closedH p.k p.nch p.cols c X S := by
     rw [← hXall]
     exact Weigh.truthsH_closed (Front.fits p (ClosingFrame.layout p hp) name I bounds) X hwX hpX hrX S
@@ -658,9 +660,21 @@ theorem multi_decoded_of_facts {p : Plan} (hp : MultiPlan p) {cap : ByteArray} {
     collisionAt p cap I ∨ decoded p cap I :=
   listed_decoded_of_facts (listed_of_multi hp) bounds aligned loaded ok hf
 
+/-- A missing weight makes the final product check impossible. -/
+#tooth tooth_missing_weight : ∀ {p : Plan}, ClosingFrame.Listed p → ∀ (cap : ByteArray) (I : Bytes),
+    (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok →
+    (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts →
+    (beforeClose p cap I).elts (weightAddr p cap) ≠ none := by
+  intro p hp cap I ok hf missing
+  have he : ((beforeClose p cap I).elts (weightAddr p cap)).isSome = true :=
+    (emitted_product (ClosingFrame.layout p hp) ok hf).1.2.1
+  rw [missing] at he
+  cases he
+
 end SolanaLift.LastProof.OpeningRun.Weight
 
-#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.weight_actual_eq_expected_listed
+#assert_std_axioms SolanaLift.LastProof.OpeningRun.Weight.tooth_missing_weight
+  SolanaLift.LastProof.OpeningRun.Weight.weight_actual_eq_expected_listed
   SolanaLift.LastProof.OpeningRun.Weight.weight_actual_eq_expected
   SolanaLift.LastProof.OpeningRun.Weight.no_weight_mismatch_listed
   SolanaLift.LastProof.OpeningRun.Weight.no_weight_mismatch
