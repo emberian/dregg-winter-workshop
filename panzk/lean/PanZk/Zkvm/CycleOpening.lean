@@ -2,6 +2,7 @@
 import PanZk.Zkvm.CycleLeaves
 import Dsig.Sheetpan.RouteSound
 import PanZk.Zkvm.CycleVerifiedStep
+import Dsig.Spine.BinPcsMerge
 
 /-!
 # The query phase of a child's opening, draw by draw
@@ -158,6 +159,9 @@ def leafDigest (q st : Nat) : Bytes :=
   letI := Dsig.Emit.Duplex.Permutation.keccak
   if st = 0 then hashLeafGf (.turboShake 48) 0 (t.place q 0) (t.baseFiber q)
   else hashLeafExt (.turboShake 48) st (t.place q st) (fiber t.sched t.fib 8 q st)
+/-- The siblings that the path rows of draw `q` hold in the tree of stage `st`. -/
+def sibs (q st : Nat) : List Bytes :=
+  (List.range (height t.sched st)).map fun l => siblingAt t.tree (PathsSound.row t.sched 3 t.draws t.first st l q) (t.place q st) l
 /-- The one root of stage `st`: the table's own or the transcript's. -/
 def rootDigest (st : Nat) : Bytes :=
   if st = 0 then digestAt t.root t.rootAt else digestAt t.data (t.inner + 8 * (st - 1))
@@ -168,8 +172,8 @@ attribute [local instance] Dsig.Emit.Duplex.Permutation.keccak
 
 /-- **A draw of a child's opening.** -/
 theorem draw_opens (t : Slot) (h : t.Holds) (q : Nat) (hq : q < t.draws) :
-    (∀ st, st < 3 → ∃ sibs, rootFromOpening (.turboShake 48) st (height t.sched st)
-        [(t.place q st, t.leafDigest q st)] sibs = some (t.rootDigest st)) ∧
+    (∀ st, st < 3 → rootFromOpening (.turboShake 48) st (height t.sched st)
+        [(t.place q st, t.leafDigest q st)] (t.sibs q st) = some (t.rootDigest st)) ∧
     (∀ st, st < 3 → slotOf t.fib 8 q (foldAt st) =
       foldFiber (twBases t.sched.dom (t.sched.steps + 1)) t.coins (t.place q st) (t.sched.depth st) (t.sched.start st)
         (fiber t.sched t.fib 8 q st)) ∧
@@ -253,15 +257,44 @@ theorem draw_opens (t : Slot) (h : t.Holds) (q : Nat) (hq : q < t.draws) :
         have : t.route (q * 32 + (4 + 6 * st) + j) = t.data (t.inner + 8 * (st - 1) + j) := this
         rw [this]
     have path : rootFromOpening (.turboShake 48) st (height t.sched st)
-        [((t.route (q * 32 + (1 + st))).toNat, digestAt t.tree (32 * (t.inst + ([t.leaf 0, t.leaf 1, t.leaf 2].getD st 0 + q))))] _ =
+        [((t.route (q * 32 + (1 + st))).toNat, digestAt t.tree (32 * (t.inst + ([t.leaf 0, t.leaf 1, t.leaf 2].getD st 0 + q))))]
+        ((List.range (height t.sched st)).map fun l =>
+          siblingAt t.tree (PathsSound.row t.sched 3 t.draws t.first st l q) (t.route (q * 32 + (1 + st))).toNat l) =
       some (digestAt t.route (q * 32 + (4 + 6 * st))) := path
     rw [place st hst, ← dig, ← rt] at path
-    exact ⟨_, path⟩
+    exact path
   · have := f1 st hst
     rw [← idx st]; exact this
   · rw [← idx 0]; exact f2
   · rw [← idx 1]; exact f3
 
-#assert_std_axioms Slot.holds_of_check draw_opens
+/-- **The distinct leaves of a stage open at once.** Any nonempty strictly
+    increasing set of the draws' `(place, leaf digest)` pairs in stage `st` has a
+    merged opening (`BinPcsVerify.rootFromOpening`, what `queryPhase` checks)
+    that reaches the stage's root, or `hashNode` has a same-address collision
+    among the nodes of the draws' paths that the table holds. -/
+theorem stage_opens (t : Slot) (h : t.Holds) (st : Nat) (hst : st < 3) (L : List (Nat × Bytes)) (hne : L ≠ [])
+    (hinc : Dsig.Spine.BinPcsVerify.increasing (L.map (·.1)) = true)
+    (hL : ∀ p ∈ L, ∃ q, q < t.draws ∧ (t.place q st, t.leafDigest q st) = p) :
+    (∃ sibs, rootFromOpening (.turboShake 48) st (height t.sched st) L sibs = some (t.rootDigest st)) ∨
+      Dsig.Spine.BinPcsPaths.CollisionAmong (.turboShake 48) st ((List.range t.draws).flatMap fun q =>
+        (Dsig.Spine.BinPcsPaths.openingTree (height t.sched st) [(t.place q st, t.leafDigest q st)] (t.sibs q st)).nodes
+          (.turboShake 48) st (height t.sched st) 0) := by
+  have h64 : height t.sched st < 64 := by
+    have := h.known
+    simp only [Slot.sched]
+    rcases show t.sel = 0 ∨ t.sel = 1 by omega with e | e <;> rw [e] <;>
+      rcases show st = 0 ∨ st = 1 ∨ st = 2 by omega with rfl | rfl | rfl <;> decide
+  have m := Dsig.Spine.BinPcsMerge.draws_merge st (height t.sched st) h64 (t.rootDigest st)
+    ((List.range t.draws).map fun q => (t.place q st, t.leafDigest q st, t.sibs q st))
+    (fun x hx => by
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hx
+      exact (draw_opens t h q (List.mem_range.1 hq)).1 st hst)
+    L hne hinc (fun p hp => by
+      obtain ⟨q, hq, e⟩ := hL p hp
+      exact ⟨_, List.mem_map.2 ⟨q, List.mem_range.2 hq, rfl⟩, e⟩)
+  rwa [List.flatMap_map] at m
+
+#assert_std_axioms Slot.holds_of_check draw_opens stage_opens
 
 end PanZk.Zkvm.CycleOpening

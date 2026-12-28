@@ -327,7 +327,6 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-sheetpan/src/transition/prefix/standard_fft.rs", &["finish"], "lays out a Lean-emitted template"),
     ("dsig-sheetpan/src/transition/prefix/standard_target.rs", &["finish"], "lays out a Lean-emitted template"),
     ("dsig-sheetpan/src/transition/prefix/work.rs", &["apply", "base"], "lays out Lean-emitted templates"),
-    ("dsig-sheetpan/src/transition/wrap/sumcheck.rs", &["compile_pool"], "lays out a Lean-emitted template (`Dsig.Sheetpan.Forest`)"),
     ("dsig-slab/src/adjacent_link.rs", &["AdjacentLinkCo::prove_group"], "fixed inner products of the adjacent-row link argument"),
     ("dsig-slab/src/arx/tests.rs", &["the_positions_sumcheck_is_the_generic_one_on_padded_tables"], "test: the positions sum-check against the generic one"),
     ("dsig-slab/src/circuit.rs", &["row_poly"], "interpreter of the Lean-emitted binary gate table: weights the per-row selector bits of PanZk.Zkvm.BinaryCircuit.GateRow.rhs, authors no gate"),

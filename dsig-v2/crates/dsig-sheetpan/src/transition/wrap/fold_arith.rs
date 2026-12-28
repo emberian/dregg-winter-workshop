@@ -5,7 +5,7 @@
 //! supplies the transcript challenges at the words [`alpha`] and [`beta`].
 
 use super::pieces::{Rows, schedule};
-use crate::structured::{LinkRangeRule, RowBinExtRegion as Region};
+use crate::structured::RowBinExtRegion as Region;
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::BinExt;
 use dsig_slab::Layout;
@@ -21,6 +21,7 @@ pub(super) const FINAL_BITS: usize = 13;
 /// holds the fibers of all three trees. A 23-variable segment holds the
 /// first tree's alone in lanes of half the slots (`PathLayout::slot_vars`).
 pub(super) const SLOT_VARS: usize = 8;
+#[cfg(test)]
 const STRIDE: usize = SLOT_VARS + 3;
 const SHARED: usize = 127;
 
@@ -76,8 +77,8 @@ pub(super) const fn combined(n: usize) -> usize {
 /// segment, of 24 variables, receives the others' folds (from segments of
 /// 23 or 24) and the weights by links and holds
 /// `sum_i e_i fold_i` in slot [`combined`] of each draw's lane: the rows
-/// are `Dsig.Sheetpan.Forest.fibers`
-/// (`Dsig.Sheetpan.ForestSound.fibers_sound`). The fold is linear in the
+/// and links are `Dsig.Sheetpan.Pool.fibers`
+/// (`Dsig.Sheetpan.PoolSound.fibers_combined`). The fold is linear in the
 /// fiber, so this is the fold of the combined word's fiber.
 pub(super) fn combine(
     layout: &Layout,
@@ -94,48 +95,11 @@ pub(super) fn combine(
     {
         return Err("ThreeStage fiber combination shape".into());
     }
-    let lead = fibers[0];
-    let base = layout.word_range(lead).start;
-    let pairs: Vec<_> = (0..5).map(|j| (j, j)).collect();
-    for (i, &seg) in fibers.iter().enumerate().skip(1) {
-        let to = (OTHER + i - 1) * 8;
-        // 128 lanes of the segment's draws.
-        let stride = layout.segment(seg).vars - 13;
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: seg,
-            src_word_base: OUT[0] * 8,
-            src_stride_log: stride,
-            dst_seg: lead,
-            dst_word_base: to,
-            dst_stride_log: STRIDE,
-            count: draws,
-            word_pairs: pairs.clone(),
-        });
-        let from = layout.word_range(seg).start + OUT[0] * 8;
-        for q in 0..draws {
-            let a = from + (q << stride);
-            words.copy_within(a..a + 5, base + (q << STRIDE) + to);
-        }
-    }
-    let to = (SHARED << STRIDE) + WEIGHT * 8;
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: weights.0,
-        src_word_base: weights.1 * 8,
-        src_stride_log: 3,
-        dst_seg: lead,
-        dst_word_base: to,
-        dst_stride_log: 3,
-        count: n,
-        word_pairs: pairs,
-    });
-    let from = layout.word_range(weights.0).start + weights.1 * 8;
-    for i in 0..n {
-        words.copy_within(from + 8 * i..from + 8 * i + 5, base + to + 8 * i);
-    }
-    let params = [draws, n, SHARED, WEIGHT, OUT[0], OTHER, ACC].map(|x| x as u64);
-    crate::lean_piece::Template::decode(crate::lean_piece::FOREST_FIBERS)?
-        .piece(&params)?
-        .install(layout, &[lead], words, spec)
+    let mut ps = vec![draws, n, SHARED, WEIGHT, OUT[0], OTHER, ACC, weights.1 * 8];
+    // 128 lanes of each segment's draws.
+    ps.extend(fibers.iter().map(|&f| layout.segment(f).vars - 13));
+    let segs: Vec<_> = fibers.iter().copied().chain([weights.0]).collect();
+    Rows::PoolFibers.install(&ps, layout, &segs, words, spec)
 }
 
 /// Map a leaf's serialized payload word directly to its algebraic

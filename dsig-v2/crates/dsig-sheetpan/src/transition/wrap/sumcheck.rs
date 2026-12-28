@@ -6,9 +6,9 @@
 use super::pieces::Rows;
 use super::transcript::{Ports, origin};
 use crate::gadgets::{FinalMleTree, extract_ring_frob_factors};
-use crate::structured::{LinkRangeRule, RowBinExtRegion as Region};
+use crate::structured::RowBinExtRegion as Region;
 use crate::unified::UnifiedStepSpec;
-use crate::lean_piece::{FOREST_HEAD, OPENING_ROUNDS, Template, install_with};
+use crate::lean_piece::{OPENING_ROUNDS, Template, install_with};
 use dsig_binfield::{
     BinExt as E, GF2_64,
     pcs::{RingFrobCoeffs, powers_alpha},
@@ -35,28 +35,6 @@ const SHORT: FinalMleTree<9> = FinalMleTree {
     // Leave 1,024 contiguous slots for the full degree-512 FFT.
     fold_base: 2 * FinalMleTree::<9>::COEFF_LANES,
 };
-
-fn link(
-    spec: &mut UnifiedStepSpec,
-    a: SegId,
-    aw: usize,
-    sa: usize,
-    b: SegId,
-    bw: usize,
-    sb: usize,
-    n: usize,
-) {
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: a,
-        src_word_base: aw,
-        src_stride_log: sa,
-        dst_seg: b,
-        dst_word_base: bw,
-        dst_stride_log: sb,
-        count: n,
-        word_pairs: (0..5).map(|i| (i, i)).collect(),
-    });
-}
 
 // The cell of a table's sigma in its data segment.
 const SIGMA_OUT: usize = (SIGMA + 63) * 8 + 6;
@@ -342,20 +320,14 @@ pub fn compile_pool(
         let high = (i == 0).then_some(high);
         claim(layout, x.tape, x.data, t.lane_evals_word, t.eta_word, alpha, high, words, spec)?;
     }
-    // The other tables' sigmas, and every table's weight at the coins,
-    // which its weight segment computes below and links here.
+    // Every table's weight at the coins, which its weight segment computes
+    // below and `Pool.weightIn` compares with this cell.
     let d = layout.word_range(t.seg);
     let coins: Vec<_> = (0..word_vars)
         .map(|i| read(&words[d.clone()], t.alpha_word / 8 + 8 * i))
         .collect();
     let frob = RingFrobCoeffs::new(&powers_alpha(read(&words[d.clone()], alpha.1 / 8)));
     for (i, x) in tables.iter().enumerate() {
-        if i != 0 {
-            let sigma = 8 * SIGMA_OUT - origins[i];
-            let from = layout.word_range(x.data).start + sigma;
-            words.copy_within(from..from + 5, d.start + 8 * (PORT_SIGMA + i));
-            link(spec, x.data, sigma, 3, t.seg, 8 * (PORT_SIGMA + i), 3, 1);
-        }
         let weight = frob.eval(&coins, &x.point[6..], E::ONE);
         Region::write_slot(&mut words[d.clone()], 0, PORT_WEIGHT + i, 0, weight);
     }
@@ -374,10 +346,9 @@ pub fn compile_pool(
         let sigma = if i == 0 { SIGMA_OUT } else { PORT_SIGMA + i };
         params.extend([sigma, PORT_WEIGHT + i]);
     }
-    let params: Vec<u64> = params.into_iter().map(|x| x as u64).collect();
-    Template::decode(FOREST_HEAD)?
-        .piece(&params)?
-        .install(layout, &[t.seg], words, spec)?;
+    params.extend(origins.iter().map(|o| 8 * SIGMA_OUT - o));
+    let data: Vec<_> = tables.iter().map(|x| x.data).collect();
+    Rows::PoolHead.install(&params, layout, &data, words, spec)?;
     // `Dsig.Sheetpan.Forest.claimOut` and `weightOut`.
     let claim_k = HEAD + n + 2 * k - 2;
     let weights = HEAD + 2 * n + 2 * k - 3;
@@ -389,8 +360,7 @@ pub fn compile_pool(
     if coeff + 320 > PORT_SIGMA {
         return Err("opening scalar rows reach the table ports".into());
     }
-    words.copy_within(d.start + 8 * end..d.start + 8 * end + 5, d.start + 8 * PORT_END);
-    link(spec, t.seg, 8 * end, 3, t.seg, 8 * PORT_END, 3, 1);
+    Rows::PoolLast.install(&[end, PORT_END], layout, &[t.seg], words, spec)?;
     for x in &tables[1..] {
         arena(layout, x.data, t.lane_evals_word, x.point, x.value, None, words, spec)?;
     }
@@ -413,7 +383,8 @@ pub fn compile_pool(
         if words[from..from + 5] != words[to..to + 5] {
             return Err("a table's weight differs from its native evaluation".into());
         }
-        link(spec, x.weight, out, 3, t.seg, 8 * (PORT_WEIGHT + i), 3, 1);
+        let ps = [PORT_WEIGHT + i, schedule(word_vars)?];
+        Rows::PoolWeight.install(&ps, layout, &[x.weight, t.seg], words, spec)?;
     }
     Ok(weights)
 }
@@ -448,11 +419,6 @@ fn packed_weight(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
-    let schedule = match dim {
-        21 => 0,
-        22 => 1,
-        _ => return Err("unregistered opening dimension".into()),
-    };
     if coeff.0 != coins.0 {
         return Err("ring coefficients and coins in two segments".into());
     }
@@ -464,9 +430,19 @@ fn packed_weight(
         usize::from(close.is_some()),
         close.unwrap_or(0),
         SHORT.out_loc().0 * 64,
-        schedule,
+        schedule(dim)?,
     ];
     Rows::Weight.install(&ps, layout, &[seg, coins.0, point.0], words, spec)
+}
+
+// The number by which the templates name the schedule of an opening with
+// `dim` rounds (`Dsig.Sheetpan.Fibers.Sched.of`).
+fn schedule(dim: usize) -> Result<usize, String> {
+    match dim {
+        21 => Ok(0),
+        22 => Ok(1),
+        _ => Err("unregistered opening dimension".into()),
+    }
 }
 
 // The last eight slots of each lane of a weight segment are reserved for

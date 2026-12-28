@@ -75,10 +75,6 @@ pub const CARRY: &[u8] = include_bytes!("../descriptors/carry.spg");
 pub const CLAIMS_HEAD: &[u8] = include_bytes!("../descriptors/claims_head.spg");
 /// `Dsig.Sheetpan.Claims.tail`: the child's inner final equation.
 pub const CLAIMS_TAIL: &[u8] = include_bytes!("../descriptors/claims_tail.spg");
-/// `Dsig.Sheetpan.Forest.head`: the claim, index rounds and weights of one opening of several tables.
-pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
-/// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.
-pub const FOREST_FIBERS: &[u8] = include_bytes!("../descriptors/forest_fibers.spg");
 /// `Dsig.Sheetpan.Opening.rounds`: a table's lane fold against its value and the rounds of its opening.
 pub const OPENING_ROUNDS: &[u8] = include_bytes!("../descriptors/opening_rounds.spg");
 /// `Dsig.Sheetpan.Successor.boundary` binds the opening to the child root, point and value.

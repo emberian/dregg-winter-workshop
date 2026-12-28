@@ -4,6 +4,7 @@ import Dsig.Sheetpan.RingCoeffsSound
 import Dsig.Sheetpan.FinalValueSound
 import PanZk.Zkvm.CycleSigma
 import PanZk.Zkvm.CycleVerifiedStep
+import Dsig.Sheetpan.ClaimGo
 
 /-!
 # The sum-check of a child's opening of one table
@@ -212,6 +213,112 @@ theorem table_sumcheck (t : Table) (h : t.Holds) :
       rw [← f1, ← f2]; rfl
     rw [fw, fEq, cEq, zEq]
 
-#assert_std_axioms Table.holds_of_check table_sumcheck
+/-! ## The verifier's `sumcheckOk` -/
+
+set_option maxRecDepth 8000
+
+theorem packBits_congr : ∀ (m : Nat) {f g : Nat → Bool}, (∀ u, u < m → f u = g u) →
+    Dsig.Spine.packBits m f = Dsig.Spine.packBits m g
+  | 0, _, _, _ => rfl
+  | m + 1, f, g, h => by
+    simp only [Dsig.Spine.packBits]
+    rw [h 0 (by omega), packBits_congr m fun u hu => h (u + 1) (by omega)]
+
+theorem packedRow_congr {s s' : Nat → E} (h : ∀ u, u < 64 → s u = s' u) (k : Nat) : packedRow s k = packedRow s' k := by
+  have e : Dsig.Spine.packBits 64 (fun u => Dsig.Spine.extBit (s u) k) = Dsig.Spine.packBits 64 (fun u => Dsig.Spine.extBit (s' u) k) :=
+    packBits_congr 64 fun u hu => by rw [h u hu]
+  unfold packedRow
+  simp only [e]
+
+theorem drop_map_range {α : Type} (f : Nat → α) (a b : Nat) :
+    ((List.range (a + b)).map f).drop a = (List.range b).map fun k => f (a + k) := by
+  rw [List.range_add, List.map_append, List.drop_left' (by simp), List.map_map]
+  rfl
+
+/-- **The verifier's sum-check on a table.** A proof and coins that agree with
+    the table's cells (`hsum`, `hterm`, `hcoin`, `hbeta`, `hlanes`, `halpha`,
+    `hfin`, `hz`) pass `BinPcsVerify.sumcheckOk` at a row of the table's shape. -/
+theorem table_sumcheckOk (t : Table) (h : t.Holds) (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
+    (pf : Dsig.Spine.BinPcsVerify.Proof) (c : Dsig.Spine.BinPcsVerify.Coins) (z : List E) (v : E)
+    (htf : Dsig.Spine.BinPcsVerify.totalFolds r = t.foldRounds) (hfv : r.finalVars = 9)
+    (hlen : c.rs.length = t.dim)
+    (hsum : ∀ i, i < t.dim → pf.sumcheck.getD i (CommRingOps.zero, CommRingOps.zero) =
+      (t.cell (t.roundParams.getD (8 + 3 * i) 0), t.cell (t.roundParams.getD (9 + 3 * i) 0)))
+    (hterm : ∀ i, i < t.foldRounds → pf.terms.getD i (CommRingOps.zero, CommRingOps.zero) =
+      (t.cell (t.roundParams.getD (8 + 3 * t.dim + 3 * i) 0), t.cell (t.roundParams.getD (9 + 3 * t.dim + 3 * i) 0)))
+    (hcoin : ∀ i, i < t.dim → (c.rs.getD i (CommRingOps.zero, CommRingOps.zero)).1 = t.coinAt i)
+    (hbeta : ∀ i, i < t.foldRounds → (c.rs.getD i (CommRingOps.zero, CommRingOps.zero)).2 =
+      t.cell (t.roundParams.getD (10 + 3 * t.dim + 3 * i) 0))
+    (hlanes : ∀ u, u < 64 → Dsig.Spine.BinPcsVerify.laneEvalsOf pf 0 u = t.cell (t.lanes + u))
+    (halpha : c.alpha = t.cell t.alpha) (hfin : pf.final.take 512 = t.finals)
+    (hz : z.drop 6 = (List.range t.dim).map fun j => t.cell (t.point + 6 + j)) :
+    Dsig.Spine.BinPcsVerify.sumcheckOk r [(z, v)] pf c = true := by
+  obtain ⟨-, rounds⟩ := table_sumcheck t h
+  have hd : t.dim = t.foldRounds + 9 := rfl
+  have cv : ∀ k, OpeningSound.cv reading t.data t.roundParams k = t.cell (t.roundParams.getD k 0) := fun k => X_eq _ _
+  -- The rounds.
+  have hrounds : (c.rs.zipIdx 0).map (ClaimGo.round pf (Dsig.Spine.BinPcsVerify.totalFolds r)) =
+      (List.range t.dim).map (roundOf reading t.data t.roundParams) := by
+    apply List.ext_getElem (by simp [hlen])
+    intro i h1 h2
+    have hi : i < t.dim := by simpa using h2
+    have hx : c.rs[i]'(by simpa [hlen] using hi) = c.rs.getD i (CommRingOps.zero, CommRingOps.zero) := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem]; rfl
+    simp only [List.getElem_map, List.getElem_zipIdx, List.getElem_range, Nat.zero_add]
+    simp only [ClaimGo.round, roundOf, htf, hsum i hi, hx, hcoin i hi, cv]
+    have e1 : t.roundParams.getD 1 0 = t.dim := rfl
+    have e2 : t.roundParams.getD 2 0 = t.foldRounds := rfl
+    have ec : t.cell (t.roundParams.getD (10 + 3 * i) 0) = t.coinAt i := by
+      rw [h.coins i hi]; rfl
+    simp only [ForestSound.g, e1, e2, ec]
+    by_cases hf : i < t.foldRounds
+    · simp only [hf, ite_true, hterm i hf, hbeta i hf]
+    · simp only [hf, ite_false]
+  -- The coins as points.
+  have hrp : c.rs.map Prod.fst = (List.range t.dim).map t.coinAt := by
+    apply List.ext_getElem (by simp [hlen])
+    intro i h1 h2
+    have hi : i < t.dim := by simpa using h2
+    rw [List.getElem_map, List.getElem_map, List.getElem_range, ← hcoin i hi, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem]; rfl
+  -- One claim's sigma.
+  have hsig : Dsig.Spine.BinPcsVerify.sigmaOf pf [(z, v)].length c.eta c.alpha =
+      sigma 320 (fun k => (ofLimb0 (packedRow (fun u => t.cell (t.lanes + u)) k) : E)) (t.cell t.alpha) := by
+    unfold Dsig.Spine.BinPcsVerify.sigmaOf
+    rw [halpha, show 64 * Dsig.BinField.mExt.low.length = 320 from rfl]
+    refine congrArg (fun F => sigma 320 F (t.cell t.alpha)) (funext fun k => congrArg ofLimb0 (packedRow_congr (fun u hu => ?_) k))
+    simp only [List.length_singleton, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hu,
+      Option.map_some, Option.getD_some, Dsig.Spine.combinedProverLane, List.range_one, List.map_singleton,
+      Dsig.Spine.rlc, UniPoly.evalCoeffs, hlanes u hu]
+    show t.cell (t.lanes + u) + c.eta * 0 = _
+    grind
+  -- One claim's weight.
+  have hw : Dsig.Spine.BinPcsVerify.wEvalOf [(z, v)] c.eta c.alpha (c.rs.map Prod.fst) =
+      frobEval (frobCoeffs (powersAlpha (t.cell t.alpha))) ((List.range t.dim).map t.coinAt)
+        ((List.range t.dim).map fun j => t.cell (t.point + 6 + j)) 1 := by
+    have h1 : (1 : E) = CommRingOps.one := rfl
+    simp only [Dsig.Spine.BinPcsVerify.wEvalOf, List.foldl_cons, List.foldl_nil, halpha, hrp, hz, h1]
+    exact LawfulCommRing.zero_add _
+  -- The final value.
+  have hf : Dsig.Spine.BinPcsVerify.finalEvalOf r.finalVars pf.final
+      ((c.rs.map Prod.fst).drop (Dsig.Spine.BinPcsVerify.totalFolds r)) =
+      finalEvalOf 9 t.finals ((List.range 9).map fun k => t.coinAt (t.foldRounds + k)) := by
+    have hX : (c.rs.map Prod.fst).drop (Dsig.Spine.BinPcsVerify.totalFolds r) =
+        (List.range 9).map fun k => t.coinAt (t.foldRounds + k) := by
+      rw [hrp, htf]
+      exact drop_map_range t.coinAt t.foldRounds 9
+    have hl : t.finals.length = 512 := by simp [Table.finals]
+    have hT : pf.final.take (2 ^ 9) = t.finals.take (2 ^ 9) := by
+      rw [show (2 : Nat) ^ 9 = 512 from rfl, hfin, List.take_of_length_le (Nat.le_of_eq hl)]
+    rw [hfv, hX]
+    exact congrArg (fun l => Dsig.Spine.BinPcsVerify.mleEval (Dsig.Spine.BinPcsVerify.hcTransform l)
+      ((List.range 9).map fun k => t.coinAt (t.foldRounds + k))) hT
+  unfold Dsig.Spine.BinPcsVerify.sumcheckOk
+  refine decide_eq_true ?_
+  rw [ClaimGo.claimGo_sentAll, hrounds, hsig, rounds, hw, hf]
+  show _ = CommRingOps.mul _ _
+  exact Lean.Grind.CommRing.mul_comm _ _
+
+#assert_std_axioms Table.holds_of_check table_sumcheck table_sumcheckOk
 
 end PanZk.Zkvm.CycleSumcheck
