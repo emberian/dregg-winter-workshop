@@ -78,7 +78,7 @@ private theorem one {r : SRec} {prev : Dg} (hs : IsComp H Q sponge) (hp : IsPerm
     SameOrder mem P f r ∧ recAt mem r.ret = chainFrom H prev (fields mem r) ∧
       ChainIn H Q prev (fields mem r) := by
   obtain ⟨id, status, slot, count, anchors, sc, venue, desc, before⟩ := of_decide_eq_true ok
-  have v := spend_region (has_of spendBook 10 (by decide) spend_ids spendId spendRegion rfl) hs hp run id status
+  have v := spend_region (has_of spendBook 12 (by decide) spend_ids spendId spendRegion rfl) hs hp run id status
   refine ⟨?_, before ▸ v.digest, before ▸ v.queried⟩
   refine ⟨slot ▸ v.valid, (r.carry.getD 1 0#64).isLt, count ▸ v.inRange.1,
     count ▸ v.inRange.2, ?_, ?_, ?_⟩

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredPool5FlowClearOrders
 import PanZk.Zkvm.SolanaSquaredPool5LegLemmas
 import PanZk.WitnessedCall.ValueCommitGadgets
 
@@ -28,48 +29,8 @@ open PanZk.Zkvm.SolanaSquared.Pool5Leg
 
 set_option autoImplicit false
 
-def spendId : Nat := 9
-
-def bindingM (sc venue : DW) (expiry : Wire) (ct : DW) : SemM DW :=
-  hash32FramedM "solana-squared.flow-order/v2" [(32, sc.wires), (32, venue.wires), (8, [expiry]), (32, ct.wires)]
-
 def binding (P : Permutation) (sc venue : Dg) (expiry : Word) (ct : Dg) : Dg :=
   hash32FramedSpec P "solana-squared.flow-order/v2" [(32, sc.words), (32, venue.words), (8, [expiry]), (32, ct.words)]
-
-def spendProg : SemM Wire := do
-  let base : Wire := ⟨2⟩
-  let expiry : Wire := ⟨3⟩
-  let slot : Wire := ⟨4⟩
-  let idx : Wire := ⟨5⟩
-  let count : Wire := ⟨6⟩
-  let anchors : Wire := ⟨7⟩
-  let sc := dwAt 8
-  let venue := dwAt 12
-  let ct := dwAt 16
-  let desc := dwAt 20
-  let prev := dwAt 24
-  let zero ← k 0
-  let z : DW := ⟨zero, zero, zero, zero⟩
-  requireLtW zero base
-  requireLeW slot expiry
-  requireLtW idx count
-  requireLeW count (← k 256)
-  neZeroD desc z
-  let ctx ← bindingM sc venue expiry ct
-  let out ← childM base
-  sameD desc (← fourM (fun i => wordM out (0 + i)) 0)
-  let anchor ← fourM (fun i => wordM out (nameWords + i)) 0
-  sameD anchor (← readD (← anchors +w (← shlW idx 1)))
-  sameD sc (← fourM (fun i => wordM out (nameWords + i)) 4)
-  let escrow ← fourM (fun i => wordM out (nameWords + i)) 16
-  let fee ← fourM (fun i => wordM out (nameWords + i)) 24
-  neZeroD escrow z
-  sameD z (← fourM (fun i => wordM out (nameWords + i)) 28)
-  requireEqW zero (← wordM out (nameWords + 32))
-  sameD ctx (← fourM (fun i => wordM out (nameWords + i)) 33)
-  sameD ctx (← fourM (fun i => wordM out (nameWords + i)) 37)
-  let next ← chainM prev [escrow, ct, fee]
-  return (← allocD next).fromHashPtr
 
 def window (mem : Heap) (base : Word) := heapStream mem (base + (mem (base + 4#64)).2)
 
@@ -189,8 +150,6 @@ theorem spendProg_bwp (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (hn : 28 �
     digest := hret.trans hnxt.1
     queried := hnxt.2 }
 
-def spendRegion := SemM.regionC spendId "flow_clear_spend" 1 26 spendProg
-
 theorem spend_region {B : SemBook} {r : SRec} (inst : TransparentMachine.Installed B spendId spendRegion)
     (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (run : BookSem B mem sponge r)
     (id : r.region = BitVec.ofNat 64 spendId) (ok : r.status = 0#64) :
@@ -209,22 +168,17 @@ theorem spend_region {B : SemBook} {r : SRec} (inst : TransparentMachine.Install
     ← h 0 (by decide), ← h 1 (by decide), ← h 2 (by decide), ← h 3 (by decide), ← h 4 (by decide), ← h 5 (by decide)]
   exact spendProg_bwp hs hp (by decide)
 
-/-- A verifier and a spend region. Deliberately has no state ABI. -/
-def spendBook : SemBook where
-  name := "flow_clear_order"
-  hashKind := .turboShake12
-  rootMode := .arenaHashPtr
-  srcs := machineBook.srcs ++ [spendRegion]
-
-theorem spend_ids : spendBook.srcs.map (·.regionId) = List.range 10 := by
+theorem spend_ids : spendBook.srcs.map (·.regionId) = List.range 12 := by
   show (machineBook.srcs ++ _).map (·.regionId) = _
   rw [List.map_append, ids]
   obtain ⟨e, _, _, _⟩ := semRegionC_no_slots spendId "flow_clear_spend" 1 26 spendProg
-  simp only [List.map_cons, List.map_nil, spendRegion, e]
+  obtain ⟨e10, _, _, _⟩ := semRegionC_no_slots ordersId "flow_orders" 1 8 ordersProg
+  obtain ⟨e11, _, _, _⟩ := semRegionC_no_slots walkId "flow_orders_walk" 1 18 walkProg
+  simp only [List.map_cons, List.map_nil, spendRegion, ordersRegion, walkRegion, e, e10, e11]
   rfl
 
 theorem spend_installed : IsMachine spendBook := by
-  have h := has_of spendBook 10 (by decide) spend_ids
+  have h := has_of spendBook 12 (by decide) spend_ids
   exact ⟨h 0 _ rfl, h 1 _ rfl, h 2 _ rfl, h 3 _ rfl, h 4 _ rfl, h 5 _ rfl, h 6 _ rfl, h 7 _ rfl, h 8 _ rfl⟩
 
 /-- From an accepted record in the concrete book, recover the actual
@@ -241,7 +195,7 @@ theorem spend_verified {r : SRec} {dom : UInt8} {D : List Word} {c : Transparent
       ∃ S : Streams, IsProof child S ∧ HidingVerified c p
         ((List.range child.stated.length).map fun j => (window mem base (nameWords + j)).toNat) S := by
   intro base
-  have h := spend_region (has_of spendBook 10 (by decide) spend_ids spendId spendRegion rfl) hs hp run id ok
+  have h := spend_region (has_of spendBook 12 (by decide) spend_ids spendId spendRegion rfl) hs hp run id ok
   rcases called_proof spend_installed h.even h.low h.call (h.descriptor.1.trans pin) child hD with bad | ⟨S, proof, words⟩
   · exact .inl bad
   have e : ((List.range child.stated.length).map fun j => (window mem base (nameWords + j)).toNat) =
