@@ -35,6 +35,7 @@ fn hash(v: &Value) -> [u8; 32] {
 }
 
 struct Renew {
+    instance: [u8; 32],
     spend: Spend,
     public: [u64; 37],
     context: [u8; 32],
@@ -53,7 +54,7 @@ impl Renew {
             "ciphertext_hex": r["ciphertext"], "body_hex": r["body"], "sealed_hex": r["sealed"],
         })).collect();
         let packet = json!({
-            "version": 1, "instance": hex(&INSTANCE), "account": hex(&ACCOUNT),
+            "version": 1, "instance": hex(&self.instance), "account": hex(&ACCOUNT),
             "leaves": self.leaves.map(|cm| hex(&cm)), "records": records,
             "spend": hex(&self.spend.to_bytes()), "after_root": hex(&self.after_root),
             "start": self.start().as_slice(), "state": expected.state,
@@ -71,11 +72,15 @@ impl Renew {
 }
 
 fn authorized_renew() -> Renew {
-    let start = Instant::now();
-    let pins = json!({
+    authorized_at(json!({
         "bridge": hex(&[97; 32]), "vault": hex(&[8; 32]),
         "chain": hex(&[11; 50]), "instance": hex(&INSTANCE),
-    });
+    }), Value::Null, json!("standard128"))
+}
+
+fn authorized_at(pins: Value, exit: Value, profile: Value) -> Renew {
+    let start = Instant::now();
+    let instance = hash(&pins["instance"]);
     open(&mut [9; 32]);
     let to = wallet("address", json!({ "nonce": "99" })).unwrap()["address"].clone();
     open(&mut [7; 32]);
@@ -95,8 +100,8 @@ fn authorized_renew() -> Renew {
     }
     let mut pool = json!({
         "account": hex(&ACCOUNT), "asset": MASP_ASSET.to_string(), "pool": hex(&[0; 50]),
-        "slack": ["0", "0"], "floor": "1", "epochSlots": "16", "exit": Value::Null,
-        "profile": "standard128", "leaves": leaves.map(|cm| hex(&cm)),
+        "slack": ["0", "0"], "floor": "1", "epochSlots": "16", "exit": exit,
+        "profile": profile, "leaves": leaves.map(|cm| hex(&cm)),
         "spent": [], "records": records, "recordsWhole": true,
     });
     let request = |amount: &str| json!({ "shieldedPay": {
@@ -104,6 +109,7 @@ fn authorized_renew() -> Renew {
     }});
     let review = wallet("review", json!({ "request": request("650"), "pins": pins })).unwrap();
     assert!(review["refused"].is_null() && !review["shown"].is_null(), "{review}");
+    assert!(review["effects"].as_array().unwrap().iter().any(|e| e["label"] == "Fee" && e["text"] == "none"));
     let authorize = |req| wallet("authorize", json!({
         "request": req, "pins": pins, "shown": review["shown"], "random": hex(&[41; 32]),
     }));
@@ -123,7 +129,7 @@ fn authorized_renew() -> Renew {
     assert_eq!(job.circuit, *spend_circuit().digest50());
     assert_eq!(hex(&job.circuit), "fe0ad5383a727871400019b9721c29404b45be486e968082a9f71ca0b97e6c262d89a32655c06ddfb14f12e5a360478f74df");
     let work = &job.spending;
-    let domain = scope(&words(&INSTANCE), &words(&ACCOUNT));
+    let domain = scope(&words(&instance), &words(&ACCOUNT));
     let context = renew_binding(&domain);
     assert_eq!((work.scope, work.binding, work.out), (domain, context, 0));
     assert_eq!((work.at, work.root), (1, tree.root()));
@@ -179,7 +185,7 @@ fn authorized_renew() -> Renew {
     }
     eprintln!("D12 renewed notes root={}", hex(&tree.root()));
     let records = pool["records"].as_array().unwrap().clone();
-    Renew { spend, public, context, leaves, records, after_root: tree.root() }
+    Renew { instance, spend, public, context, leaves, records, after_root: tree.root() }
 }
 
 #[test]
@@ -255,13 +261,35 @@ fn d12_expanded_base_and_one_step() {
 }
 
 fn exercise_cycle(expanded: bool) {
+    let renew = authorized_renew();
+    let got = verify_cycle(&renew, expanded);
+    assert_eq!(got.digest, EXPECTED_DIGEST);
+    if expanded {
+        renew.export("SSQ_RENEW_EXPANDED_FIXTURE", &got);
+        // The fixed vector names a Step instance. A generated vault has a
+        // different one. Review and prove a fresh payment under its pins.
+        if let Some(path) = std::env::var_os("SSQ_MASP_PARENT_PINS") {
+            let mut parent: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(hash(&parent["account"]), ACCOUNT);
+            let second = authorized_at(parent["pins"].take(), parent["exit"].take(), parent["profile"].take());
+            assert_ne!(second.instance, renew.instance);
+            assert_eq!(second.leaves, renew.leaves);
+            assert_ne!(second.spend.to_bytes(), renew.spend.to_bytes());
+            let checked = verify_cycle(&second, true);
+            assert_ne!(checked.digest, got.digest);
+            second.export("SSQ_RENEW_PARENT_FIXTURE", &checked);
+        }
+    } else {
+        renew.export("SSQ_RENEW_CYCLE_FIXTURE", &got);
+    }
+}
+
+fn verify_cycle(renew: &Renew, expanded: bool) -> dsig_sheetpan::transition::prefix::Accepted {
     use dsig_sheetpan::machine_leaf::Registration;
 
-    let renew = authorized_renew();
     let start = renew.start();
     let Proven::Machine(proof) = &renew.spend.proof else { panic!("expected Machine") };
     let (step, join, trace, expected) = step::renew_step(&start);
-    assert_eq!(expected.digest, EXPECTED_DIGEST);
     let registration = Registration::new(spend_circuit()).unwrap();
     let t = Instant::now();
     let record = |public: &[u64], context: &[u8; 32]| {
@@ -365,10 +393,6 @@ fn exercise_cycle(expanded: bool) {
         let refused = tree.verify([0; 5], &bad).expect_err("accepted a changed path sibling");
         assert_eq!(refused, dsig_sheetpan::StepError::Verifier("Coprocessor(OuterFinal)".into()));
         eprintln!("D12 Machine sibling refusal {refused:?}");
-        renew.export("SSQ_RENEW_EXPANDED_FIXTURE", &got);
-    } else {
-        // Give the paired runtime test the same wire whose statement led to
-        // this decision. No Cycle receipt is passed as a ledger proof.
-        renew.export("SSQ_RENEW_CYCLE_FIXTURE", &got);
     }
+    got
 }

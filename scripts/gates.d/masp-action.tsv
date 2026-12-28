@@ -1,0 +1,2 @@
+masp-action	solana-squared-runtime	lib	-	book::tests::masp_action::wallet_renewal_closes_on_registered_account	heavy	DSIG_THREADS=8 RAYON_NUM_THREADS=8	--ignored --exact --nocapture --test-threads=1
+masp-action	solana-squared-runtime	lib	-	book::tests::masp_action::masp_registration_omits_single_asset_escape_pins	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--exact --nocapture --test-threads=1

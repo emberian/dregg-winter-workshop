@@ -16,6 +16,7 @@ mod flow_collect;
 mod flow_orders_tests;
 mod locked_generated;
 mod locked_tests;
+mod masp_action;
 mod note_box_tests;
 mod private_lane;
 mod proved_tests;
