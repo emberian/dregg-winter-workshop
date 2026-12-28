@@ -19,8 +19,7 @@ import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, 
 import { flowPin } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { type CallAccount, callMessage, programPrice } from "./programs.ts";
-import { steps } from "../../src/batch.ts";
-import { evidence, transactions } from "./tape.ts";
+import { evidence, steps, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
 
