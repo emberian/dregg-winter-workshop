@@ -390,3 +390,78 @@ async fn upstream_busy_cannot_reopen_a_delegated_order() {
     assert!(!definite_refusal(&ordinary, public));
     assert_eq!(ordinary.status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+/// Two queued orders can give identical status histories even though only
+/// one core sent a response. Neither path warrants another submission.
+/// Exercise the packet and both receipt stores, without simulating payment.
+#[tokio::test]
+async fn two_received_orders_can_go_unknown_and_later_resolve_independently() {
+    async fn poll(packet: &mut Packet, gateway: &Desk, producer: &Desk) -> Observation {
+        let id = lookup(&serde_json::to_vec(&json!({"receipt":packet.receipt})).unwrap()).unwrap();
+        let (inner, query) = gateway.gateway_query(id).unwrap();
+        let (code, v) = read(producer.progress(inner).answer(inner)).await;
+        let reply = read(forwarded(id, inner, StatusCode::from_u16(code).unwrap(), v.to_string().into())).await;
+        packet.step(|path, bytes| {
+            assert_eq!(path, STATUS, "a status check attempted to submit an order");
+            assert_eq!(bytes, query.as_ref());
+            Some(reply)
+        })
+    }
+
+    let gateway = Desk::default();
+    let producer = Desk::default();
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut other = body();
+    other["until"] = json!("2");
+    let mut pair = vec![];
+    for order in [body(), other] {
+        let mut packet = Packet::new(&VAULT, &order);
+        let (id, public, queued) = submit(&producer, &tx, &order);
+        gateway.bind_gateway(id, id);
+        let response = read(queued.answer(id)).await;
+        assert_eq!(packet.step(|path, bytes| {
+            assert_eq!(path, "/swap");
+            assert_eq!(key(&VAULT, path, bytes), id);
+            Some(response)
+        }), Observation::Received);
+        for _ in 0..3 {
+            assert_eq!(poll(&mut packet, &gateway, &producer).await, Observation::Received);
+        }
+        pair.push((packet, public));
+    }
+    assert_ne!(pair[0].1, pair[1].1);
+    let CoreCmd::Rpc { reply: lost, .. } = rx.try_recv().unwrap() else { panic!() };
+    let CoreCmd::Rpc { reply, .. } = rx.try_recv().unwrap() else { panic!() };
+    drop(lost);
+    super::super::Listener { tx: reply, gossiped: true }.answer(RpcResponse::Err("local refusal".into()));
+    for (packet, _) in &mut pair {
+        assert_eq!(poll(packet, &gateway, &producer).await, Observation::Unknown);
+    }
+    let saved = tempfile::tempdir().unwrap();
+    let restart = |desk: Desk, name: &str| {
+        let dir = saved.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        desk.snapshot(VAULT).unwrap().write(&dir).unwrap();
+        drop(desk);
+        Desk::open(&dir, VAULT)
+    };
+    let (gateway, producer) = (restart(gateway, "gateway"), restart(producer, "producer"));
+    for (packet, _) in &mut pair {
+        // Match the observed poll count without depending on a wall clock.
+        for _ in 1..223 {
+            assert_eq!(poll(packet, &gateway, &producer).await, Observation::Unknown);
+        }
+        assert!(packet.sent());
+    }
+    assert!(rx.try_recv().is_err());
+
+    // Only an exact late callback can resolve its own side of the pair.
+    let result = json!({"waits":false,"met":false});
+    producer.included(pair[1].1, 19, &result);
+    assert_eq!(poll(&mut pair[0].0, &gateway, &producer).await, Observation::Unknown);
+    assert_eq!(poll(&mut pair[1].0, &gateway, &producer).await, Observation::Included { seq: 19, result });
+    let paid = json!({"money":"01".repeat(32),"goods":"02".repeat(32)});
+    producer.included(pair[0].1, 21, &paid);
+    assert_eq!(poll(&mut pair[0].0, &gateway, &producer).await, Observation::Included { seq: 21, result: paid });
+    assert!(rx.try_recv().is_err());
+}
