@@ -456,6 +456,9 @@ test("the list keeps what the wallet has to find again", () => {
   const recent = Array.from({ length: 30 }, (_, i) => old({ seq: String(i) }));
   const stay = [{ offer }, { link }, { exit }, { leaving }, { hall }].map(old), go = [{}, { offer: { ...offer, gone: true } }, { link: { ...link, taken: true } }, { exit: { ...exit, claimed: true } }, { hall: { ...hall, taken: true } }].map(old);
   assert.deepEqual(kept([...recent, ...go, ...stay]), [...recent, ...stay]);
+  const order = old({ publicOrder: { amount: "100" } }), earlier = old({ publicOrder: { amount: "50" } });
+  assert.deepEqual(kept([...recent, order, earlier]), [...recent, order]);
+  assert.deepEqual(kept([order, ...recent, earlier]), [order, ...recent.slice(0, 29)]);
 });
 
 test("a wallet asks a node for the notes since its last look, and has all of them", async () => {
@@ -632,6 +635,45 @@ test("a closed page preserves uncertainty and a failed read alone is not a submi
   wallet.network = async () => { throw new Error("no pinned network"); };
   await assert.rejects(ledger.take(SEED), /no pinned network/);
   assert.equal((await ledger.activity())[0].status, "failed");
+});
+
+test("a public order records a miss, a refusal or an uncertain payout, never a fresh quote", async t => {
+  const net = { batches: 2, state: { slot: "9" } }, pool = "44".repeat(32);
+  const { ledger, wallet } = played(net);
+  wallet.network = async () => ({ ...network, proved: true });
+  const read = globalThis.fetch;
+  t.after(() => { globalThis.fetch = read; });
+  const send = () => ledger.trade(null, false, 100n, 50n);
+  const last = async () => (await new Ledger(wallet, {}).activity()).find(e => e.publicOrder);
+  let posts = 0;
+  wallet.approve = async ({ update }) => ({ auth: ["aa".repeat(16)], change: null, until: String(update.until) });
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/markets") return Response.json({ ok: { ...net.state, asset: "1", books: [], clmm: { address: pool, proofMode: "l1_proof" } } });
+    if (path !== "/market") return read(url, init);
+    posts++;
+    if (posts === 2) return Response.json({ error: "venue is closed" }, { status: 400 });
+    net.state.slot = String(Number(net.state.slot) + 1);
+    net.batches++;
+    if (posts === 4) net.state.commitment = "not the signed state";
+    return Response.json({ ok: posts === 1 ? { paid: "0", filled: false } : { paid: posts === 3 ? "1" : "70", filled: true } });
+  };
+  const miss = await send();
+  assert.match(miss.detail, /^Not filled.*minimum/);
+  assert.deepEqual(await last(), miss);
+  await assert.rejects(send(), /venue is closed/);
+  assert.equal((await last()).status, "failed");
+  assert.match((await last()).detail, /venue is closed/);
+  await assert.rejects(send(), /unconfirmed.*payout/);
+  assert.equal((await last()).status, "unconfirmed");
+  await assert.rejects(send(), /unconfirmed.*state/);
+  const uncertain = await last();
+  assert.equal(uncertain.status, "unconfirmed");
+  net.state.commitment = "s";
+  wallet.approve = async () => { throw Error("cancelled"); };
+  await assert.rejects(send(), /cancelled/);
+  assert.deepEqual(await last(), uncertain);
+  assert.equal(posts, 4);
 });
 
 // What a front or a light client says of an action that a node had before it went away (`lost` in solana-squared-node/src/upstream.rs), and where the next node was given the same bytes and refuses them.
@@ -953,7 +995,9 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     const net = { batches: 2, state: { slot: "9" } };
     const { wallet } = played(net);
     wallet.network = async () => ({ ...network, proved: true, oneTime: true });
-    const submitted = [], approved = [];
+    const submitted = [], approved = [], seen = [];
+    const publicOrder = { venue: withChange ? "book" : "clmm", address: withChange ? bookAddr : clmmAddr, sell: false, amount: "100", asset: "1" };
+    const reopen = () => new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
     wallet.approve = async req => {
       approved.push(req);
       return {
@@ -978,6 +1022,10 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
         return Response.json({ ok: { seq: net.batches - 1, promised: true } });
       }
       if (p === "/market") {
+        const [interrupted] = await reopen().activity();
+        assert.deepEqual(interrupted.publicOrder, publicOrder);
+        assert.equal(interrupted.status, "unconfirmed");
+        assert.match(interrupted.detail, /Check the account/);
         submitted.push({ path: p, body: JSON.parse(init.body) });
         net.batches++;
         net.state.slot = String(Number(net.state.slot) + 1);
@@ -985,9 +1033,14 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       }
       return baseFetch(url, init);
     };
-    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }), {
+      onPublicOrder: e => seen.push([e.id, e.status]),
+    });
     const limit = withChange ? 999n : (21n << 64n) + 13n;
     const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n, limit);
+    assert.deepEqual(entry.publicOrder, publicOrder);
+    assert.deepEqual(seen, [[entry.id, "working"], [entry.id, "done"]]);
+    assert.deepEqual((await reopen().activity())[0], entry);
     assert.deepEqual(approved[0].update.what.order.limit, withChange ? [999n, 0n] : [13n, 21n]);
     assert.equal(entry.detail, "Filled: 250 units of asset 1.");
     assert.equal(approved.length, 1);
@@ -1041,6 +1094,10 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     };
     const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
     await assert.rejects(ledger.trade(null, false, 100n, 50n), /Submission unconfirmed\..*up to slot \d+/);
+    const [lost] = await new Ledger(wallet, new Names(async () => { throw new Error("no names"); })).activity();
+    assert.equal(lost.publicOrder.address, clmmAddr);
+    assert.equal(lost.status, "unconfirmed");
+    assert.match(lost.detail, /up to slot \d+/);
     assert.equal(calls, 2, "restored wallet rotates key first, then approves order at the new nonce");
   }
 
@@ -2776,6 +2833,7 @@ for (const book of [
     net.final = true;
     const [done] = (await reopen().overview()).activity;
     assert.deepEqual([done.status, done.seq, done.moved, done.venuePayment.settled], ["done", "4", String(-book.cost - 5000n), true]);
+    assert.deepEqual(done.publicOrder, book.paid ? { venue: "book", address: venue, asset, amount: String(book.give), sell: book.sell } : undefined);
     assert.ok(done.detail.includes(`${-book.cost} lamports and ${-book.amount} units of asset ${asset}`));
     assert.ok(done.detail.includes("5000 lamports"));
     if (!book.paid) assert.ok(done.detail.includes("#" + id));

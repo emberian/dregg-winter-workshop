@@ -33,7 +33,7 @@ const venueProofs = (desk: Desk) => desk.all.venueProofs ?? desk.chain.state()?.
 const canActOn = (desk: Desk, venue: string, address: string, target: VenueStatus) =>
   marketReady(desk.chain, desk.all, venue, address, target);
 
-export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.Element }) {
+export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.Element; otherTabs?: JSX.Element }) {
   const [selected, setTab] = createSignal("trade");
   const tab = () => selected() === "dealer" && (!market() || "curve" in market()!.of.shape) ? "trade" : selected();
   const market = () => p.all.claims.find(m => m.of.address === p.claim);
@@ -48,6 +48,7 @@ export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.El
       <button type="button" aria-pressed={tab() === "margin"} onClick={() => setTab("margin")}>Portfolio margin</button>
     </nav></Show>
     <div hidden={tab() !== "trade"}>{p.children}</div>
+    <Show when={tab() !== "trade"}>{p.otherTabs}</Show>
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>
       <Show when={tab() === "dealer" && market()}>{m => <Dealer desk={p} market={m()} />}</Show>
       <Show when={tab() === "depth"}><div class="columns"><Ladder desk={p} /><Show when={p.all.darkLadder?.backed && canActOn(p, "darkLadder", p.all.darkLadder.address, p.all.darkLadder)}><Sweep desk={p} /></Show></div></Show>

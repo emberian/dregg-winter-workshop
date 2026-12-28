@@ -215,6 +215,78 @@ try {
       check("removing that floor leaves the pool available", !btn("Place the order").disabled);
       dispose();
 
+      // The batch arrives before the light client. The new pool price and
+      // the next draft must never be used to reconstruct the previous fill.
+      {
+        nextSlot("14");
+        const [light, follow] = createSignal("14"), [activity, publish] = createSignal([]);
+        const settled = { ...publicChain,
+          light: () => ({ postState: "state" + light(), seq: String(Number(light()) - 1) }),
+          state: () => ({ ...publicChain.state(), light: "00" }),
+          node: () => ({
+            markets: async () => {
+              const m = snapshot();
+              m.autopoieticVenues = [{}]; // show the other desk tabs
+              m.sharedMinimum = { quote: "1", base: "1" };
+              if (slot() === "15") m.clmm.sqrtPrice = String(unit * 8n / 3n);
+              return m;
+            },
+            marketQuote: async () => ({ pays: "66", crosses: 1, proofSteps: 1 }),
+          }),
+        };
+        const { plainly } = await import("/src/format.ts");
+        const [owner, leave] = createSignal(publicSession.me());
+        const visitor = { ...publicSession, me: owner, act: async run => plainly((await run(ledger)).detail, "1"),
+          view: () => owner() && { ...publicSession.view(), activity: activity() } };
+        const open = (kind, address) => render(() => Markets({ chain: settled, session: visitor, kind, address, at: "", tools: () => null }), root);
+        let sent = 0;
+        ledger = { ...ledger, trade: async (book, sell, give, least, limit, pin) => {
+          const entry = { id: String(++sent), status: "done", detail: "Filled: 67 units of asset 1.", seq: "14",
+            publicOrder: { venue: book ? "book" : "clmm", address: pin.address, sell, amount: String(give), asset: pin.asset } };
+          publish([entry, ...activity()]);
+          return entry;
+        } };
+        dispose = open("clmm", pool); await tick();
+        const initial = give().value, insufficient = root.innerText.includes("Not enough SOL");
+        input(give(), "0.000000501");
+        const estimate = () => el('[aria-label="Estimated receipt"]').textContent;
+        const quoted = estimate();
+        btn("Place the order").click(); await tick();
+        check("one pool order sent", sent === 1);
+        nextSlot("15"); await tick();
+        check("the draft stays inert until the new batch is checked", give().value === "0.000000501" && btn("Place the order").disabled);
+        follow("15"); await tick();
+        check("a fresh estimate replaces the old quote", quoted === "0.000066" && estimate() !== quoted && estimate() !== "–");
+        const filled = "Filled: 0.000067 tUSD.";
+        const answer = () => el('.form .go .outcome')?.innerText;
+        check("the batch changes the quote but keeps the actual fill", answer() === filled);
+        input(give(), "0.0000004");
+        check("editing a new order keeps the previous answer", answer() === filled && el(".form .go").innerText.includes("0.000000501 SOL"));
+        check("the first amount fits after fees", !insufficient && (!initial || Number(initial) <= 0.000000501));
+        el(".desk-tabs button:nth-child(2)").click();
+        check("the last fill is visible on the price ladder", root.innerText.includes(filled));
+        el(".desk-tabs button:first-child").click();
+        check("returning to trade keeps the draft", give().value === "0.0000004" && answer() === filled);
+        dispose();
+        const last = structuredClone(activity()[0]);
+        publish([{ status: "done", detail: "Something else." }, last]);
+        dispose = open("book", book); await tick();
+        check("a fresh book page identifies the last pool order", answer() === filled && !!el('.go a[href^="#/markets/clmm/"]'));
+        input(give(), "0.000000501");
+        check("another order can be placed before a pending entry arrives", !btn("Place the order").disabled);
+        const update = (status, detail) => publish([{ id: "2", status, detail, publicOrder: { ...last.publicOrder, address: book, venue: "book" } }, last]);
+        update("working", "");
+        btn("Place the order").click(); await tick();
+        check("a pending order replaces the fill and cannot be sent twice", !root.innerText.includes(filled) && /Waiting/.test(answer()) && btn("Place the order").disabled && sent === 1);
+        update("unconfirmed", "Check the account before trying again.");
+        check("a lost answer remains uncertain", el(".form .go .outcome").dataset.is === "unconfirmed" && answer().includes("Check the account"));
+        update("done", "Not filled. The price was past your limit.");
+        check("the wallet's reason replaces uncertainty", answer() === "Not filled. The price was past your limit.");
+        leave(undefined);
+        check("leaving the account removes the outcome without resending", !root.innerText.includes("past your limit") && sent === 1);
+        dispose();
+      }
+
       // The wallet links by order number. Slot zero is reused by another
       // maker while this page is open. Never collect that replacement.
       const owner = "cd".repeat(32), other = "cc".repeat(32), redeemed = [];

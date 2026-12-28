@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { watchChange } from "./kept-settlement.mjs";
 import { directoryProof } from "../src/lib/directory_proof.ts";
+import { token } from "../src/format.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 as name58, unbase58 } from "./l1-fault.mjs";
@@ -128,7 +129,20 @@ async function person(who) {
     assert.deepEqual([venue?.proofMode, ok.proofMode ?? "l1_proof"], ["l1_proof", "l1_proof"]);
     assert.equal(act.signer_pubkey_hex, "", "the order is signed with the account's one-time key");
     assert.ok(BigInt(ok.paid) > 0n);
-    return { waited: p.waited, paid: ok.paid, says: await out.innerText() };
+    const says = await out.innerText();
+    assert.equal(says, "Filled: " + token(ok.paid) + ".");
+    assert.equal(await form.getByLabel("Give", { exact: true }).inputValue(), give);
+    // Discard the running wallet and form. The same receipt must come
+    // back from this account's Activity without sending another order.
+    let posts = 0;
+    const count = req => { if (req.method() === "POST" && req.url().endsWith("/market")) posts++; };
+    page.on("request", count);
+    await page.reload();
+    await out.waitFor({ timeout: T });
+    assert.equal(await out.innerText(), says);
+    assert.equal(posts, 0);
+    page.off("request", count);
+    return { waited: p.waited, paid: ok.paid, says };
   };
   p.withdraw = async (amount, text, to) => {
     await p.go("you/pay");

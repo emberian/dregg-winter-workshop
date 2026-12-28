@@ -516,7 +516,7 @@ export const Outcome = (p: { of: Doing }) => {
     </p>
   );
 };
-export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean }) {
+export function Go(p: { of: Doing; name: string; busy?: string | undefined; quiet?: boolean; disabled?: boolean; children?: JSX.Element }) {
   return (
     <div class="go">
       <button
@@ -528,7 +528,7 @@ export function Go(p: { of: Doing; name: string; busy?: string | undefined; quie
       >
         {p.of.state().is === "busy" ? (p.busy ?? "Working…") : p.name}
       </button>
-      <Outcome of={p.of} />
+      {p.children ?? <Outcome of={p.of} />}
     </div>
   );
 }

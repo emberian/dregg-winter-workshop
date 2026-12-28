@@ -115,6 +115,8 @@ type Remembered = string | { name: string; scope: string };
 export type Entry = {
   lease?: Lease | undefined;
   venuePayment?: VenuePayment | undefined;
+  /** A public taker order, recorded before POST. The quote is never a receipt. */
+  publicOrder?: { venue: "clmm" | "book"; address: string; sell: boolean; amount: string; asset: string };
   id: string; at: number; title: string; status: "working" | "done" | "failed" | "unconfirmed"; detail: string;
   /** The batch that has it. */
   seq?: string | undefined;
@@ -305,10 +307,13 @@ export async function atItsNonce<T>(next: () => Promise<string>, after: (slot: s
 /** Batches after an action was handed in that may have it: each signature of a payment is good for so many slots, and it is signed once, once more when its last slot is over, and again when the
  *  account went on. */
 const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
-/** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
- *  nobody opened, deposits in the hall, an offer that a batch may still fill, and lamports locked for a payment on another chain. */
-export const kept = (l: Entry[]): Entry[] =>
-  l.filter((e, i) => i < 30 || (e.lease && (e.status === "working" || e.status === "unconfirmed")) || (e.venuePayment && !e.venuePayment.settled) || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
+/** Activity is newest first. A late answer updates its own row in place. */
+export const latestOrder = (entries: Entry[]) => entries.find((e): e is Entry & Required<Pick<Entry, "publicOrder">> => !!e.publicOrder);
+/** Keep the last thirty, the last public order, and older actions the wallet still has to follow. */
+export function kept(l: Entry[]): Entry[] {
+  const last = latestOrder(l);
+  return l.filter((e, i) => i < 30 || e === last || (e.lease && (e.status === "working" || e.status === "unconfirmed")) || (e.venuePayment && !e.venuePayment.settled) || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
+}
 
 /** Lamports in the account of a link by what `payment` finds there: `null` where no batch ever paid them. Only the seed gets them back, so while nobody can say, they are there. */
 export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: string) => Promise<string | null>): Promise<bigint | null> {
@@ -361,6 +366,8 @@ const queued = (entry: Enqueued): Partial<Entry> => ({
 });
 
 export type LedgerOptions = {
+  /** Let the open page show a journal write without waiting for a balance read. */
+  onPublicOrder?: (entry: Entry) => void;
   /** For tests alone: sign acts on venues that no proof covers. */
   allowUnprovedVenues?: boolean;
 };
@@ -737,6 +744,9 @@ export class Ledger {
       if (saved && change.venuePayment && (saved.tx !== change.venuePayment.tx || (!change.venuePayment.header && BigInt(saved.from) > BigInt(change.venuePayment.from)))) return;
       if (at < 0) l.unshift({ id, at: Date.now(), title: "", status: "working", detail: "", ...change }); else l[at] = { ...l[at]!, ...change };
       await this.#lists.set("activity", kept(l));
+      const order = latestOrder(l);
+      // A view's rendering errors must not turn a successful write into a failed submission.
+      if (order?.id === id && this.#options.onPublicOrder) queueMicrotask(() => this.#options.onPublicOrder?.(order));
     };
     // Separate tabs can otherwise overwrite each other's pending claims.
     const done = this.#writes.then(async () => {
@@ -2153,6 +2163,12 @@ export class Ledger {
         throw new Error("Quote comparisons require a proof-settled network.");
       const comparison = reviewed?.floor
         ? await compareOrders(this.wallet.core, node, before, m, reviewed, reviewed.floor, sell, amount, least, limit, FEE) : undefined;
+      // A refused quote or cancelled wallet prompt must leave the last sent order in place.
+      const sending = () => this.#note(id, { publicOrder: {
+        venue: book === null ? "clmm" : "book", address: venue, sell, amount: String(amount), asset: m.asset,
+      } });
+      const action = { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: limit === undefined ? null : String(limit) };
+      let what: Record<string, unknown>;
       if (book && selected?.house === false) {
         if (limit === undefined) throw new Error("Give a price limit for the offer.");
         const paid = comparison && reviewed ? reviewed.pays : selected.shared
@@ -2161,28 +2177,23 @@ export class Ledger {
         if (reviewed && paid !== reviewed.pays) throw new Error("The book quote changed. Review the order again.");
         if (paid < least) throw new Error("That offer does not pay your minimum.");
         const slip: BookSlip = [sell ? 3n : 2n, amount, least, paid, limit, 0n, 0n, 0n];
-        const action = { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: String(limit) };
         if (selected.shared) return this.#postBook(id, node, n, venue, m.asset, slip, action, before,
           comparison ? comparison.minimum + comparison.gain :
-            " Minimum on a fill was " + least + (sell ? " lamports." : " units of asset " + m.asset + "."));
-        const got = await this.#signedVenue<{ paid: string; filled?: boolean; proof?: VenueProof }>(node, n,
-          { listing: { market: venue, asset: m.asset, slip } }, action, { checkedAt });
-        const { seq } = await this.#at(node, n, before.slot);
-        return { seq, ...(got.proof && { proof: got.proof }), detail: (got.filled === false || BigInt(got.paid) === 0n ? "The offer did not fill." : `Filled for ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.`) + (comparison?.minimum ?? "") };
+            " Minimum on a fill was " + least + (sell ? " lamports." : " units of asset " + m.asset + "."), sending);
+        what = { listing: { market: venue, asset: m.asset, slip } };
+      } else {
+        what = { order: { market: venue, asset: m.asset, sell, amount, least, limit: limit === undefined ? null : [BigInt.asUintN(64, limit), limit >> 64n] } };
       }
-      const got = await this.#tradeOneTime(node, n, venue, m.asset, sell, amount, least, limit, checkedAt);
-      const { seq } = await this.#at(node, n, before.slot);
-      const filled = got.filled ?? (BigInt(got.paid) > 0n && BigInt(got.paid) >= least);
-      const detail = filled ? `Filled: ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` : "Not filled: the price was past your limit. Only the fee was paid.";
+      const got = await this.#signedVenue<{ paid: string; filled?: boolean; proof?: VenueProof }>(node, n, what, action, { checkedAt, sending });
+      // The node already took the order. Neither an inconsistent payout nor a lost state read is a refusal.
+      const paid = typeof got?.paid === "string" && /^\d{1,20}$/.test(got.paid) ? BigInt(got.paid) : undefined;
+      if (paid === undefined || paid >= 1n << 64n || (got.filled !== undefined && got.filled !== (paid > 0n)) ||
+          (paid > 0n && paid < least)) throw new Unconfirmed("The order's payout is unclear.");
+      const { seq } = await this.#at(node, n, before.slot).catch(e => { throw unconfirmed(e) ? e : new Unconfirmed(said(e)); });
+      const detail = paid > 0n ? `Filled: ${paid} ${sell ? "lamports" : "units of asset " + m.asset}.`
+        : "Not filled. The venue could not meet your minimum for the full order. Only the fee was paid.";
       return { seq, ...(got.proof && { proof: got.proof }), detail: detail + (comparison?.minimum ?? "") };
     });
-  }
-
-  /** Sign and submit a taker order (`step::orders::Order`) under the account's one-time key, rolling the key first via `change_key` when needed. */
-  async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint, limit?: bigint, checkedAt?: NodeState): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
-    const what = { order: { market: venue, asset, sell, amount, least, limit: limit === undefined ? null : [BigInt.asUintN(64, limit), limit >> 64n] } };
-    const order = { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: limit === undefined ? null : String(limit) };
-    return this.#signedVenue(node, n, what, order, { checkedAt });
   }
 
   async #signedVenue<T>(
@@ -2190,7 +2201,7 @@ export class Ledger {
     n: Network,
     what: Record<string, unknown>,
     action: Record<string, unknown>,
-    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean; beforeOrder?: BeforeOrder; checkedAt?: NodeState | undefined } = {},
+    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean; beforeOrder?: BeforeOrder; checkedAt?: NodeState | undefined; sending?: (() => Promise<void>) | undefined } = {},
   ): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -2271,6 +2282,7 @@ export class Ledger {
               !signed.auth[0] || !/^[0-9a-f]{64}$/.test(signed.tx)) throw new Error("The wallet did not sign this order.");
           await opts.beforeOrder(here, signed.to, key, signed.tx, leg.nonce, signed.until);
         }
+        if (sends === 1 && opts.sending) await opts.sending();
         try { return await node.market<T>(act); } catch (e) {
           if (e instanceof Unanswered) throw new Unconfirmed(`This order may still fill in any batch up to slot ${signed.until} — wait until after slot ${signed.until} before placing another order.`);
           if (full(e) && sends < 4) { await this.#after(node, slot); continue; }
@@ -2438,13 +2450,13 @@ export class Ledger {
     });
   }
 
-  #postBook(id: string, node: Node, n: Network, venue: string, asset: string, slip: BookSlip, action: Record<string, unknown>, checkedAt: NodeState, comparison = "") {
+  #postBook(id: string, node: Node, n: Network, venue: string, asset: string, slip: BookSlip, action: Record<string, unknown>, checkedAt: NodeState, comparison = "", sending?: () => Promise<void>) {
     if (!n.oneTime || n.proved === false) throw new Error("Shared book settlement is unavailable.");
     const { what, cost, movement, detail } = bookOrder(venue, asset, slip, FEE);
     const issuer = " Shared book " + base58(venue) + " at slot " + checkedAt.slot + ".";
     return this.#postPayment(id, node, n, venue, cost, detail + issuer + comparison, async beforeOrder => {
       // A reply (even proof: true) cannot establish a fill or its batch.
-      await this.#signedVenue(node, n, what, action, { beforeOrder, checkedAt });
+      await this.#signedVenue(node, n, what, action, { beforeOrder, checkedAt, sending });
     }, movement);
   }
 

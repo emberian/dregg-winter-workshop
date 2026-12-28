@@ -7,7 +7,7 @@ import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
-import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
+import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, latestOrder, stillIn } from "../wallet-ext/src/ledger";
 import { addressGate } from "./lib/own_account";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
@@ -117,6 +117,10 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
 export function createSession(chain: Chain) {
   const [me, setMe] = createSignal<Me>(), [elsewhere, setElsewhere] = createSignal<string>();
   const [view, setView] = createSignal<Overview>(), [trouble, setTrouble] = createSignal<string>();
+  // The sealed journal can answer while overview is waiting for the network.
+  // Replace the same entry in Activity, keeping other actions in their original order.
+  const withOrder = (activity: Entry[], order: Entry) => activity.some(e => e.id === order.id)
+    ? activity.map(e => e.id === order.id ? order : e) : [order, ...activity];
   const [saved, setSaved] = createSignal(localStorage.getItem(SAVED));
   const [showing, setShowing] = createSignal(false), [opening, setOpening] = createSignal(true);
   /** The last admission that left the wallet, for a door or beside a spend. */
@@ -209,7 +213,11 @@ export function createSession(chain: Chain) {
     names = core ? new NamingClient(network, { keeper: local, still, address: of.address,
       prefix: placeOf(network.vault, of.address) + (local ? "" : "beside/") }) : undefined;
     const who = core ? party(w, core, network, of, showing, local, setHanded, lists(network.vault), still) : undefined;
-    ledger = who && names ? new Ledger(who, names) : undefined;
+    const connected = ledger = who && names ? new Ledger(who, names, {
+      onPublicOrder(order) {
+        if (still() && ledger === connected) setView(v => v && { ...v, activity: withOrder(v.activity, order) });
+      },
+    }) : undefined;
     const trees = w.features["solanasquared:oneTime"];
     const devices = ports = who ? new Ports({ core: who.core, lists: who.lists, network: who.network, pins: who.pins, approve: who.approve,
       portDevice: async () => hex(await trees.device(account)), portDevices: () => trees.devices(account) }) : undefined;
@@ -300,7 +308,7 @@ export function createSession(chain: Chain) {
         // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
         if (showing() && !keeper && !(await w.features["standard:connect"].connect({ silent: true })).accounts.length) return;
         if (!active()) return;
-        const linksBefore = linksGeneration;
+        const linksBefore = linksGeneration, activityBefore = view()?.activity;
         const now = await l.overview({ checkLinks: wantedLinks() });
         if (!active()) return;
         // Keep the last good reading only within this session.
@@ -312,7 +320,9 @@ export function createSession(chain: Chain) {
         }
         const there = good(now.account);
         if (there && since() === undefined) setSince(Number(there.seq));
-        setView({ ...now, account: kept("account"), solana: kept("solana"), links }); setTrouble(had && bad(now.account));
+        const order = had && activityBefore !== had.activity && latestOrder(had.activity);
+        const activity = order ? withOrder(now.activity, order) : now.activity;
+        setView({ ...now, account: kept("account"), solana: kept("solana"), links, activity }); setTrouble(had && bad(now.account));
         if (linksGeneration !== linksBefore) void refreshLinks();
         if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
         const nextWait = now.waiting.reduce<number | undefined>((soon, w) =>

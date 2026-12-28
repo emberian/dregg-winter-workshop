@@ -3,7 +3,7 @@
 import { For, type JSX, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { inWorker, type Prove } from "../../wallet-ext/src/prover";
-import { TOKEN, base58, count, decimal, ms, said, short, sol, some, token, units } from "../format";
+import { TOKEN, base58, count, decimal, ms, plainly, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, priceOf, quoteCombinatorialHallLocal } from "../quoting";
 import { ORDER_FEE, captureFloor, priceWithFloor, publicQuotes, type PublicQuote, type QuoteFloor } from "../lib/public_quotes";
@@ -11,9 +11,9 @@ import { canOpenBook, publicHallReady } from "../../wallet-ext/src/readiness";
 import { actionMethod, marketReady } from "../lib/settlement";
 import type { Session } from "../session";
 import { collection, offerReturns } from "../../wallet-ext/src/book-receipt";
-import { checkResult } from "../../wallet-ext/src/ledger";
+import { checkResult, latestOrder } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
-import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
+import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Outcome as ActionOutcome, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
 import { hallLink, matchesHall } from "../lib/partition_open";
 import { isPortfolioMarket } from "../../wallet-ext/src/portfolio";
 import { ClaimsView } from "./claims";
@@ -112,7 +112,9 @@ export function Markets(p: {
       try { return { owner, list: await session.ledger().goods() }; } catch { return { owner, list: undefined }; }
     });
   const holdings = () => goods.latest?.owner === wallet() ? goods.latest?.list ?? [] : [];
+  const lastOrder = () => (kind === "clmm" || kind === "book") && <LastOrder session={session} />;
   return <>
+    <Show when={!m() || !available(m()!)}>{lastOrder()}</Show>
     <Show when={bad(result())}>{error => <p class="banner" role="alert">
       Could not load markets. {error()}{" "}
       <button type="button" class="text" disabled={all.loading} onClick={() => void refetch()}>Try again</button>
@@ -169,7 +171,7 @@ export function Markets(p: {
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
-        <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined}
+        <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} otherTabs={lastOrder()} claim={kind === "claims" ? address : undefined}
           hallRoute={kind === "claims" && at.startsWith("hall/") ? at : undefined} refreshing={refreshing()} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
@@ -492,7 +494,7 @@ function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; 
   const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
-      <Show when={opened()}>
+      <Show when={opened()} fallback={<LastOrder session={p.session} />}>
         <Order check={check} chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={null} mid={now()} />
       </Show>
       <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} across fixed liquidity. Prices are in SOL per {TOKEN}.</>}>
@@ -511,11 +513,30 @@ function PoolView(p: { fresh: boolean; chain: Chain; session: Session; of: All; 
  * came of the order: it takes none without a current quote. */
 const onceOpen = (p: { closed: boolean }) => createMemo<boolean>(was => was || !p.closed, false);
 
+/** The most recent public order in this wallet's Activity, even if its
+ * original quote, selected offer or entire venue has since disappeared. */
+const lastPublicOrder = (session: Session) => session.me() && latestOrder(session.view()?.activity ?? []);
+function LastOrder(p: { session: Session }) {
+  return <Show when={lastPublicOrder(p.session)}>{entry => {
+    const order = () => entry().publicOrder, address = () => base58(order().address);
+    return <div aria-label="Last public order" role="group">
+      <small>Last order · {order().sell ? token(order().amount) : sol(order().amount)} to{" "}
+        <a href={"#/markets/" + order().venue + "/" + address()}>{order().venue === "clmm" ? "pool" : "book"} {short(address())}</a>
+        <Show when={entry().seq}>{seq => <> · As of <a href={"#/network/batch/" + seq()}>batch {seq()}</a></>}</Show>
+        <Show when={entry().status === "unconfirmed"}> · <strong>Unconfirmed</strong></Show>
+      </small>
+      <p class="outcome" data-is={entry().status} role={entry().status === "failed" ? "alert" : "status"}>
+        {entry().status === "working" ? "Sending order. Waiting for the batch…" : plainly(entry().detail, order().asset)}
+      </p>
+    </div>;
+  }}</Show>;
+}
+
 /** One public order. Only an explicit review changes the selected venue. */
 function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boolean; fresh: boolean; all: All; book: string | null; mid: bigint; offer?: All["books"][number]["slots"][number] | undefined }) {
   const initial = p.book ?? p.all.clmm.address, asset = p.all.asset;
   const [sell, setSell] = createSignal(p.offer ? !p.offer.ask : false);
-  const [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5");
+  const [amount, setAmount] = createSignal(""), [slack, setSlack] = createSignal("0.5");
   const [limit, setLimit] = createSignal(p.offer && !p.all.books.find(b => b.address === p.book)?.takersOnly
     ? decimal(BigInt(p.offer.price), 9).replaceAll(",", "") : "");
   const [setting, setSetting] = createSignal(!!p.offer);
@@ -585,10 +606,17 @@ function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boo
         (answer.proofSteps !== null && answer.proofSteps !== fill.steps)) {
       throw new Error("The order or quote changed. Review it again.");
     }
-    return p.session.act(x => x.trade(book, input.sell, input.give, price.least, fill.bound, {
-      kind: r.kind, sell: input.sell, give: input.give, ...(saved && { floor: saved.floor }),
-      anchor: network.anchor, commitment: state.commitment, slot: m.slot, asset, feeParts: m.feeParts, address, pays: fill.pays,
-    }));
+    const prior = lastPublicOrder(p.session)?.id;
+    try {
+      await p.session.actEntry(x => x.trade(book, input.sell, input.give, price.least, fill.bound, {
+        kind: r.kind, sell: input.sell, give: input.give, ...(saved && { floor: saved.floor }),
+        anchor: network.anchor, commitment: state.commitment, slot: m.slot, asset, feeParts: m.feeParts, address, pays: fill.pays,
+      }));
+    } catch (e) {
+      // Only pre-submission errors belong to the draft. Once sent, Activity
+      // records even a refusal or a lost reply, and can revise it later.
+      if (mounted && p.session.me() && ledger === p.session.ledger() && lastPublicOrder(p.session)?.id === prior) throw e;
+    }
   });
   const choose = (r: PublicQuote) => {
     if (!r.fill || !quotes().includes(r) || go.state().is === "busy") return;
@@ -658,9 +686,13 @@ function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boo
         <Show when={terms()}>{price => <p>A full fill must pay at least <strong>{out(price().least)}</strong>. No price is reserved.</p>}</Show>
       </>}</Show>
       <Show when={expired() && q()}><p role="status">The snapshot changed. <button type="button" class="text" onClick={() => choose(row()!)}>Review current quote</button></p></Show>
-      <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}>
+      <Show when={p.ready} fallback={<><LastOrder session={p.session} /><p class="empty"><a href="#/you">Open your account</a> first.</p></>}>
         <Show when={q() && funds()}><p class="fine" role="status">{funds()}</p></Show>
-        <Go of={go} disabled={blocked() || expired() || !!funds()} name="Place the order" busy="Waiting for the batch…" />
+        <Go of={go} disabled={blocked() || expired() || !!funds() || lastPublicOrder(p.session)?.status === "working"}
+          name="Place the order" busy="Placing the order…">
+          <LastOrder session={p.session} />
+        </Go>
+        <ActionOutcome of={go} />
       </Show>
       <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
     </div>
@@ -701,8 +733,8 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
         <a href={url()}>View the book</a>
       </Panel>
     </Show>
-    <Show when={opened() && receipt() === undefined}>
-      <Show when={!p.at || offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
+    <Show when={opened() && receipt() === undefined} fallback={<LastOrder session={p.session} />}>
+      <Show when={!p.at || offer()} fallback={<><LastOrder session={p.session} /><p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p></>}>
         <Order check={check} chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={book().address} offer={offer()} mid={mid()} />
       </Show>
     </Show>
