@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Index, Match, Show, Switch, createSignal } from "solid-js";
 import { type Receipt, unconfirmed } from "../../wallet-ext/src/node";
+import { ReflexBuilder } from "./reflex_builder";
 import { available, directNode } from "../lib/action_outcome";
 import type { Chain } from "../chain";
 import { base58, said, size, sol } from "../format";
@@ -219,23 +220,26 @@ export function NewApp(p: { chain: Chain; kind: string }) {
   const choices = () => ({ ...create, treasury: p.chain.runs().provenTreasuries ? "treasury_open" as const : create.treasury });
   const action = () => Object.hasOwn(create, p.kind) ? choices()[p.kind as keyof typeof create] : undefined;
   const descriptions = {
-    agent_create: "Set spending limits and an initial mind.",
+    agent_create: "Set up grants, split payments, relays or a recurring payment.",
     agile_create: "Choose an account’s rules and initial verifier.",
     bounty_create: "Reward a cheaper circuit under the same rules.",
     treasury_open: "Set a permanent payment rule and pay finders for cheaper verifiers.",
     treasury_create: "Require owner approval and a permanent spending policy.",
     across_instances: "",
   };
-  return <div class="narrow">
+  return <div class={action() === "agent_create" ? "reflex-page" : "narrow"}>
     <nav class="crumbs"><a href="#/apps">Apps</a>
       <Show when={action() && p.kind !== "across"}><a href="#/apps/new">New account</a></Show>
     </nav>
     <h1>{action() ? titles[action()!] : "Create an app account"}</h1>
     <Show when={action()} keyed fallback={<ul class="rows-plain"><For each={Object.entries(choices()).filter(([k, a]) => k !== "across" && available(p.chain, a))}>{([k, a]) =>
       <li><a href={"#/apps/" + k + "/new"}>{titles[a]}</a><p class="fine">{descriptions[a]}</p></li>
-    }</For></ul>}>{kind => <Panel title="Prepare request" note="Use the public bytes from your program or prover. Never paste a private key.">
-      <ActionForm chain={p.chain} kind={kind} />
-    </Panel>}</Show>
+    }</For></ul>}>{kind => <>
+      <Show when={kind === "agent_create"}><ReflexBuilder chain={p.chain} /></Show>
+      <Panel title={kind === "agent_create" ? "Encoded agent request" : "Prepare request"} note="Use the public bytes from your program or prover. Never paste a private key.">
+        <ActionForm chain={p.chain} kind={kind} />
+      </Panel>
+    </>}</Show>
   </div>;
 }
 

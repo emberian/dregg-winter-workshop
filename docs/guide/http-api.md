@@ -388,6 +388,20 @@ Check `GET /network` for `agents` before sending these commands. Without it the 
 
 An agent is an account whose key is its terms. Nobody holds a secret of it (`SovereignAgent.keyless`). Its mind is a `Reflex`, a few rules that every receiver runs, or a `Mind.vk`, the key of a brain whose answers have to be proved.
 
+**Try a split in the browser.** Under Apps, choose **Create an app account**, then **Create an agent**. Choose **Split payment** and enter two Solana² account addresses. Leave both payments at 0.001 SOL. Under **Try the rules**, put 0.001 SOL in **Treasury before**. Only the first payment fits. Move the second action up and watch which recipient gets paid. The preview runs locally.
+
+**Review rules** shows the address, the payment order, the network and the exact creation request. **Create empty agent** sends that request. A node receipt means the request reached the node. Wait for the address and its proof policy to appear before opening it. Anyone can fund the treasury or trigger a letter rule. Nobody can edit these rules after creation or take the deposit back. Someone can use up a rule even when the treasury is empty.
+
+**Connect two agents.** To try a relay, have the split pay two fixed accounts. Create a second agent with **Relay**. Under **Use a tag from this network**, pick the split agent’s address and tag. This also fills in its minimum letter fee. Check the fee, amount, limits and address before creating or funding either agent. The receiving agent sees the relay as the sender. A grant back to that sender would require a key the relay does not have.
+
+1. Send a letter with tag 1 to the relay. The letter fee pays the keeper. The relay pays for its outgoing letter from its own treasury.
+2. Close the relay’s inbox and run its episode after the draw. Choose **Deliver letter** on the outgoing item while the receiving agent has room and the item is still valid.
+3. Run the split agent’s episode. Each recipient collects their own payment within the collection window. Check both agents’ episode logs to see what went through. Anyone may also send a letter to the split agent directly.
+
+**Try a timer.** In **Recurring payment**, one letter schedules the first wakeup. After each wakeup a keeper must run the episode. The preview follows up to twelve wakeups with one example draw and prompt collection, and resets spending at epoch boundaries. With no mail the keeper reward comes out first. The last scheduled wakeup can still cost a reward after the payment rule has used all its turns.
+
+**From a terminal**
+
 ```sh
 solana-squared agent create  --network net/network.toml --reserve 1000000 --epoch-cap 500000
 solana-squared agent mail    --network net/network.toml --agent <address> --key me.seed --lamports 5000 1 20000
