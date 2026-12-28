@@ -169,7 +169,24 @@ def batch_timeout(batch, maximum=45 * 60):
     return ["timeout", "-k", "10", str(seconds)]
 
 
-def build(jobs, old, logs, opts, broken):
+def lake_call(d, args, remaining, maximum=45 * 60, **kwargs):
+    """Spend one batch budget per project, including failure probes and lazy
+    builds on cache misses. Only count time actually spent running Lake."""
+    prefix = []
+    if remaining is not None:
+        seconds = remaining.setdefault(d, min(45 * 60, max(1, int(os.getenv("EMIT_BATCH_SECONDS", 45 * 60)))))
+        if seconds < 0.01:
+            return 124
+        prefix = batch_timeout(True, min(maximum, seconds))
+    start = time.monotonic()
+    try:
+        return subprocess.call([*prefix, "lake", "build", *args], cwd=d, env=lake_env(), **kwargs)
+    finally:
+        if remaining is not None:
+            remaining[d] -= time.monotonic() - start
+
+
+def build(jobs, old, logs, opts, broken, remaining):
     records, pending, checked = {}, {}, set()
     for j in jobs.values():
         for d, exe in executables(j):
@@ -184,7 +201,7 @@ def build(jobs, old, logs, opts, broken):
     if not opts.no_build:
         for d, names in pending.items():
             try:
-                compile_exes(d, sorted(names), logs, opts.batch)
+                compile_exes(d, sorted(names), logs, remaining)
             except RuntimeError as e:
                 if not opts.batch:
                     raise
@@ -192,8 +209,8 @@ def build(jobs, old, logs, opts, broken):
                 # A failed project build may still have built other executables.
                 # Lake alone decides which ones are usable, never file existence.
                 for exe in sorted(names):
-                    if subprocess.run([*batch_timeout(opts.batch, 120), "lake", "build", "--no-build", "-q", exe], cwd=d, env=lake_env(),
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                    if lake_call(d, ["--no-build", "-q", exe], remaining, 120,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
                         broken.add((d, exe))
             for exe in names:
                 if (d, exe) not in broken:
@@ -211,11 +228,11 @@ def lake_env():
     return {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
 
 
-def compile_exes(d, names, logs, batch=False):
+def compile_exes(d, names, logs, remaining):
     log = logs / (d.replace("/", "_") + ".build")
     say(f"lake build {' '.join(names)} in {d}")
     with log.open("ab") as f:
-        rc = subprocess.call([*batch_timeout(batch), "lake", "build", "--log-level=error", *names], cwd=d, env=lake_env(), stdout=f, stderr=subprocess.STDOUT)
+        rc = lake_call(d, ["--log-level=error", *names], remaining, stdout=f, stderr=subprocess.STDOUT)
     if rc:
         reason = "timed out" if rc == 124 else "failed"
         raise RuntimeError(f"lake build {reason} in {d} (log {log})\n{log.read_text(errors='replace')[-1500:]}")
@@ -738,7 +755,8 @@ def emit(opts, stage):
     # are the same does not run it again and goes on without it. Until 2026-12-27 one red recorder held the pool's base at one commit for two hours,
     # and a base that had it would have stopped every cargo there.
     known, red, keys = old.get("red", {}) if opts.workspace else {}, set(), {}
-    records, checked = build(jobs, old.get("lake", {}), logs, opts, broken)
+    remaining = {} if opts.batch else None
+    records, checked = build(jobs, old.get("lake", {}), logs, opts, broken, remaining)
     results, entries = {}, {}
     building = threading.Lock()
     sbf = threading.Lock()
@@ -790,7 +808,7 @@ def emit(opts, stage):
                     for d, exe in executables(job):
                         ident = f"{d}:{exe}"
                         if ident not in checked:
-                            compile_exes(d, [exe], logs, opts.batch)
+                            compile_exes(d, [exe], logs, remaining)
                             current = lake_record(d, exe)
                             records[ident] = current
                             checked.add(ident)

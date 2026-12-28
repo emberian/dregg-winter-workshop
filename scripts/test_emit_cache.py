@@ -366,18 +366,35 @@ mod tests {
         self.assertEqual((self.root / "reader/gen/foreign").read_text(), "unowned")
 
     @unittest.skipUnless(sys.platform == "linux", "integrator host")
+    def test_probes_and_late_builds_share_one_project_budget(self):
+        import emit_cache as E
+        from unittest.mock import patch
+        now, calls, remaining = [0], [], {}
+        def run(cmd, cwd, **kw):
+            calls.append((cwd, float(cmd[3])))
+            now[0] += 2690 if len(calls) == 1 else 10
+            return 1
+        with patch.object(E.subprocess, "call", side_effect=run), patch.object(E.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.dict(os.environ, EMIT_BATCH_SECONDS="2700"):
+            self.assertEqual(E.lake_call("one", ["a"], remaining), 1)
+            self.assertEqual(E.lake_call("one", ["--no-build", "b"], remaining, 120), 1)
+            self.assertEqual(E.lake_call("one", ["late"], remaining), 124)
+            self.assertEqual(E.lake_call("two", ["c"], remaining), 1)
+        self.assertEqual(calls, [("one", 2700), ("one", 10), ("two", 2700)])
+
     def test_stuck_project_and_producer_do_not_block_an_independent_output(self):
         self.write("scripts/artifacts.tsv",
                    "x/stuck\tlean\tlean\twriter\t@OUT@/reader/a\treader/a\t1\t-\n"
                    "x/slow\tcmd\t.\tsleep 30 && echo late >\t@OUT@/reader/b\treader/b\t1\t-\n"
                    "x/ok\tcmd\t.\techo good >\t@OUT@/reader/c\treader/c\t1\t-\n")
-        lake = self.write("bin/lake", "#!/bin/sh\ncase \"$*\" in *--no-build*) exit 1;; esac\nsleep 30\n")
+        lake = self.write("bin/lake", "#!/bin/sh\ncase \"$*\" in *--no-build*) touch ../unexpected-probe;; esac\nsleep 30\n")
         lake.chmod(0o755)
         self.env.update(EMIT_BATCH_SECONDS="1", PATH=str(lake.parent) + os.pathsep + self.env["PATH"])
         start = time.monotonic()
         output = self.call("--batch", rc=1)
         self.assertLess(time.monotonic() - start, 25)
         self.assertIn("lake build timed out", output)
+        self.assertFalse((self.root / "unexpected-probe").exists())
         report = json.loads((self.root / "target/emit-all/pass.json").read_bytes())[0]
         self.assertEqual(report["failed"], ["x/slow", "x/stuck"])
         self.assertEqual(report["completed"], ["x/ok"])
