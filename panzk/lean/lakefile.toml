@@ -91,6 +91,11 @@ root = "GeneralVenueEmit"
 name = "ssq-closing-emit"
 root = "SsqClosingEmit"
 
+# Candidate public trade receipt, separate from the installed orders key.
+[[lean_exe]]
+name = "ssq-order-receipt-emit"
+root = "SsqOrderReceiptEmit"
+
 # One move of a contract with a bounty: `lake exe ssq-contract-emit <panzk-zkvm/artifacts/sem_vm>`.
 [[lean_exe]]
 name = "ssq-contract-emit"
