@@ -218,7 +218,7 @@ struct HeldBack {
 /// Stake certificates name the state *after* batch seq. A custody
 /// receipt needs no separate stake statement. Queue indices are counts.
 fn certified_wait(
-    seq: u64,
+    (first, last): (u64, u64),
     stake: Option<(bool, Option<u64>)>,
     inbox: u64,
     required: u64,
@@ -226,20 +226,20 @@ fn certified_wait(
 ) -> String {
     if let Some((present, recorded)) = stake {
         if !present {
-            return format!("waiting for the stake certificate after batch {seq}");
+            return format!("waiting for the stake certificate after batch {last}");
         }
-        if recorded.is_none_or(|n| n <= seq) {
-            return format!("waiting to see the stake certificate after batch {seq} on Solana");
+        if recorded.is_none_or(|n| n <= last) {
+            return format!("waiting to see the stake certificate after batch {last} on Solana");
         }
     }
     if required > inbox {
         return format!("the batch covers {inbox} queue entries and Solana requires {required}");
     }
     for task in jobs {
-        if !matches!(task, Task::Committee(_)) && (task.first()..=task.last()).contains(&seq) {
+        if !matches!(task, Task::Committee(_)) && (task.first()..=task.last()).contains(&first) {
             let kind = if matches!(task, Task::Alone(_)) { "settlement" } else { task.name() };
             return if task.first() == task.last() {
-                format!("a prover holds the {kind} job for batch {seq}")
+                format!("a prover holds the {kind} job for batch {first}")
             } else {
                 format!("a prover holds the {kind} job for batches {} through {}", task.first(), task.last())
             };
@@ -831,6 +831,12 @@ impl Lent {
 
     fn has(&self, id: u32) -> bool {
         self.of(id).is_some()
+    }
+
+    // Expiry in the scheduler runs on the next poll. A read of status
+    // cannot rely on another worker showing up to clear an old lease.
+    fn active(&self, now: u64) -> impl Iterator<Item = Lease> + '_ {
+        self.own.iter().chain(&self.beside).filter(move |l| l.until > now).copied()
     }
 
     /// Whether somebody works at it.
@@ -1547,9 +1553,10 @@ impl Sequencer {
                 }))
             },
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
-            "proving": self.lent.iter().filter(|l| l.1.is_lent()).map(|(t, l)| {
-                let by: Vec<Lease> = l.own.iter().chain(&l.beside).copied().collect();
-                json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": by.iter().map(|b| c.now_ms.saturating_sub(b.since)).max() })
+            "proving": self.lent.iter().filter_map(|(t, l)| {
+                let by: Vec<_> = l.active(c.now_ms).collect();
+                let since = by.iter().map(|b| b.since).min()?;
+                Some(json!({ "what": t.name(), "first": t.first(), "last": t.last(), "provers": by.iter().map(|b| b.to).collect::<Vec<_>>(), "for_ms": c.now_ms.saturating_sub(since) }))
             }).collect::<Vec<_>>(),
             "to_prove": self.wanted.iter().map(|t| json!({ "what": t.name(), "first": t.first(), "last": t.last() })).collect::<Vec<_>>(),
             "together": self.roots.as_ref().map(|r| {
@@ -1563,27 +1570,50 @@ impl Sequencer {
         })
     }
 
+    /// The displayed sequence is the first outstanding batch. A grouped
+    /// proof uses the *last* header for the inbox and the stake warrant.
+    fn after_certificate(&self, c: &Common, first: u64, q: &Sequenced) -> String {
+        let vault = c.l1.as_ref();
+        if vault.is_some_and(|v| v.frozen) {
+            return "the vault is frozen".into();
+        }
+        let jobs = self.lent.iter().filter(|(_, l)| l.active(c.now_ms).next().is_some()).map(|(&task, _)| task);
+        if c.manifest.execution.custody_room() {
+            let Some(quorum) = c.quorum_at(first).ok().flatten() else {
+                return "the settlement committee is unknown".into();
+            };
+            let joint = self.joint.as_ref().filter(|j| j.first == first);
+            let approved = joint.map_or_else(|| q.approved(&quorum), |j| j.approval(&quorum).is_some());
+            if !approved {
+                return "waiting for committee approval of the custody settlement".into();
+            }
+            return certified_wait((first, first), None, 0, 0, jobs);
+        }
+
+        let required = vault.filter(|v| v.seq == first).map_or(0, |v| v.asks(c.l1_slot));
+        let last = self.sent.filter(|s| s.first == first).map(|s| s.last)
+            .or_else(|| self.direct_span(c, first, required).map(|(s, _)| s.last))
+            .or_else(|| self.roots.as_ref()?.ready(first).map(|r| r.last))
+            .unwrap_or(first);
+        let Some(end) = self.behind.get(&last) else {
+            return "L1 has not settled it".into();
+        };
+        if end.cert.is_none() {
+            return format!("waiting for committee signatures on batch {last}");
+        }
+        let stake = c.finals.as_ref().filter(|_| c.manifest.custody.is_none()).map(|f| {
+            (last.checked_add(1).and_then(|n| f.certified(n)).is_some(), c.final_on_l1().map(|tip| tip.number))
+        });
+        certified_wait((first, last), stake, end.a.header.inbox, required, jobs)
+    }
+
     /// The first batch that L1 has not settled, for how long none was, and what it waits for. Null when there is none.
     fn standing(&self, c: &Common) -> Value {
         let said = |seq: u64, why: String| json!({ "seq": seq, "for_ms": c.now_ms.saturating_sub(self.moved_ms), "stuck": self.stuck.is_some(), "why": why });
         if let Some((seq, q)) = self.behind.first_key_value() {
             let quorum = c.com.roster.quorum;
             return said(*seq, match (&q.settled, &q.cert, &q.refused) {
-                (_, Some(_), _) => {
-                    let vault = c.l1.as_ref();
-                    if vault.is_some_and(|v| v.frozen) {
-                        return said(*seq, "the vault is frozen".into());
-                    }
-                    // Match Common::warrant. A header signature by itself
-                    // does not say where the stake certificate has reached.
-                    let stake = c.finals.as_ref().filter(|_| c.manifest.custody.is_none()).map(|f| {
-                        (seq.checked_add(1).and_then(|n| f.certified(n)).is_some(), c.final_on_l1().map(|tip| tip.number))
-                    });
-                    let required = vault.filter(|v| v.seq == *seq && !c.manifest.execution.custody_room())
-                        .map_or(0, |v| v.asks(c.l1_slot));
-                    let jobs = self.lent.iter().filter(|(_, l)| l.is_lent()).map(|(&task, _)| task);
-                    certified_wait(*seq, stake, q.a.header.inbox, required, jobs)
-                },
+                (_, Some(_), _) => self.after_certificate(c, *seq, q),
                 (None, None, Some((n, why))) => format!("{n} proofs of it were refused, the last one because: {why}"),
                 (None, None, None) => "no prover has proved it".into(),
                 (Some(_), None, _) => format!("{} members have signed its header, of {quorum}", q.signatures.len()),
@@ -5169,6 +5199,16 @@ impl Sequencer {
         self.behind.range(first..=last).any(|(_, q)| q.a.proofs.iter().any(|p| !matches!(p, Proof::Signed { .. })))
     }
 
+    /// Use the same span selection for status and submission.
+    fn direct_span(&self, c: &Common, first: u64, asks: u64) -> Option<(&idle::Span, bool)> {
+        let s = self.idle.at(first)?;
+        let warrant = |n: u64| self.behind.get(&n).and_then(|q| c.warrant(n, q.cert.as_ref()?));
+        // Nobody waits for a run that cannot be sent yet, if the batch's own proof is there and L1 takes it by itself.
+        let alone = self.behind.get(&first).is_some_and(|q| q.l1_proof.is_some() && asks <= q.a.header.inbox);
+        let ready = s.words.is_some() && warrant(s.last).is_some() && c.now_ms >= s.due && self.behind.get(&s.last).is_some_and(|q| asks <= q.a.header.inbox);
+        (ready || !alone).then_some((s, ready))
+    }
+
     /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
     /// producers when that takes too long.
     fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64, Option<Task>)>, String> {
@@ -5178,12 +5218,9 @@ impl Sequencer {
         }
         let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
         let asks = c.l1.as_ref().map_or(0, |l| l.asks(c.l1_slot));
-        // Nobody waits for a run that cannot be sent yet, if the batch's own proof is there and L1 takes it by itself.
-        let alone = self.behind.get(&first).is_some_and(|q| q.l1_proof.is_some() && asks <= q.a.header.inbox);
-        let sends = |s: &idle::Span| s.words.is_some() && warrant(s.last).is_some() && c.now_ms >= s.due && self.behind.get(&s.last).is_some_and(|q| asks <= q.a.header.inbox);
-        if let Some(s) = self.idle.at(first).filter(|s| sends(s) || !alone) {
+        if let Some((s, ready)) = self.direct_span(c, first, asks) {
             let last = s.last;
-            let (true, Some(words), Some(cert), Some(q)) = (sends(s), &s.words, warrant(last), self.behind.get(&last)) else { return Ok(None) };
+            let (true, Some(words), Some(cert), Some(q)) = (ready, &s.words, warrant(last), self.behind.get(&last)) else { return Ok(None) };
             let [vk_words, book_words] = super::vault_key(&c.manifest)?;
             let action = L1Action::SettleTrustlessProof {
                 header: q.a.header,
@@ -5754,7 +5791,7 @@ mod apart {
     #[test]
     fn certified_wait_separates_stake_queue_and_proof_progress() {
         use super::{Task, certified_wait};
-        let wait = |stake, required| certified_wait(7, stake, 12, required, [
+        let wait = |stake, required| certified_wait((7, 7), stake, 12, required, [
             Task::Committee(7), Task::Alone(8), Task::Child(7),
         ].into_iter());
         assert_eq!(wait(Some((false, Some(8))), 12), "waiting for the stake certificate after batch 7");
@@ -5765,9 +5802,14 @@ mod apart {
         assert_eq!(wait(ready, 13), "the batch covers 12 queue entries and Solana requires 13");
         assert_eq!(wait(ready, 12), "a prover holds the child job for batch 7");
         assert_eq!(wait(None, 0), wait(ready, 12));
-        assert_eq!(certified_wait(7, None, 0, 0, [Task::Span { first: 6, last: 9 }].into_iter()),
+        let span = Task::Span { first: 7, last: 8 };
+        assert_eq!(certified_wait((7, 8), ready, 13, 13, [span].into_iter()),
+            "waiting to see the stake certificate after batch 8 on Solana");
+        assert_eq!(certified_wait((7, 8), Some((true, Some(9))), 13, 13, [span].into_iter()),
+            "a prover holds the span job for batches 7 through 8");
+        assert_eq!(certified_wait((7, 7), None, 0, 0, [Task::Span { first: 6, last: 9 }].into_iter()),
             "a prover holds the span job for batches 6 through 9");
-        assert_eq!(certified_wait(7, None, 0, 0, [Task::Committee(7), Task::Alone(8)].into_iter()),
+        assert_eq!(certified_wait((7, 7), None, 0, 0, [Task::Committee(7), Task::Alone(8)].into_iter()),
             "L1 has not settled it");
     }
 

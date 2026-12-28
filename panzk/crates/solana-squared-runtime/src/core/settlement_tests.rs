@@ -360,6 +360,7 @@ mod custody {
             let out = b.nodes.get_mut(&maker).unwrap().handle(NodeIn::Net { from: worker, msg }).unwrap();
             assert!(out.iter().any(|e| matches!(e, NodeEffect::Send { to, msg: WireMsg::ProverJobAssigned { job: None } } if *to == worker)));
             assert!(b.approval(0).is_none(), "a missing signature counted");
+            assert_eq!(b.nodes[&maker].status()["standing"]["why"], "waiting for committee approval of the custody settlement");
             assert!(b.custody.is_empty(), "prover ran without approval");
             assert!(b.submissions.is_empty(), "L1 requests before approval: {:?}", b.submissions);
             assert_eq!(b.l1.head().unwrap(), before);
@@ -376,6 +377,16 @@ mod custody {
         let original = b.lost_reply.take().unwrap();
         b.queue.push_back((maker, NodeIn::Net { from: PeerId::Committee(1), msg: original }));
         b.until("the approved batch at its prover", |b| !b.custody.is_empty());
+        let node = b.nodes.get_mut(&maker).unwrap();
+        let active = "a prover holds the settlement job for batch 0";
+        assert_eq!(node.status()["standing"]["why"], active);
+        let now = node.common.now_ms;
+        // Do not poll: the old entry is still in the lease table.
+        node.common.now_ms = now + 86_400_000;
+        let expired = node.status();
+        node.common.now_ms = now;
+        assert_ne!(expired["standing"]["why"], active);
+        assert_eq!(expired["proving"], serde_json::json!([]));
         assert_eq!(b.custody.len(), 1);
         let job = b.custody.pop().unwrap();
         let job: ProverJob = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
@@ -430,6 +441,7 @@ mod custody {
             b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
         }
         b.until("a joint approval at the prover", |b| !b.custody.is_empty());
+        assert_eq!(b.nodes[&maker].status()["standing"]["why"], "a prover holds the span job for batches 0 through 1");
         assert_eq!(b.custody.len(), 1);
         for i in 0..3 {
             assert!(b.spans.iter().any(|(key, _)| *key == (i, 0, 1)));

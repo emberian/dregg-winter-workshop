@@ -95,6 +95,9 @@ SOLANA_SQUARED_L1_RPC_URL=<other endpoint> solana-squared vault --manifest netwo
 | `no prover has proved it` | Is a prover up, and does it have memory? It logs each job. Start another with `solana-squared prove`: any key will do |
 | `… proofs of it were refused, the last one because …` | The prover is of another build. `check` on its configuration compares the keys |
 | `… members have signed its header, of …` | Members are away. Bring them back with their logs |
+| `waiting for committee approval of the custody settlement` | The header is certified. Check the signatures on the selected settlement in `settlements_signed` or the span request. A header signature alone cannot release the custody job. |
+| `the settlement committee is unknown` | Check the handover and the node’s progress in the current epoch. |
+| `waiting for committee signatures on batch …` | Check the committee at the last batch of the selected span. |
 | `waiting for the stake certificate after batch …` | Check which producers are online and how much stake they represent. A committee signature alone cannot advance this vault. |
 | `waiting to see the stake certificate … on Solana` | The producer has the certificate locally. Compare its final block with the vault’s recorded certificate and check the connection to Solana. |
 | `the batch covers … queue entries …` | Compare the two counts. A settlement must cover the later entries too. Check the direct span or recursive proof in progress. |
