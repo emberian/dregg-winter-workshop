@@ -217,7 +217,7 @@ try {
     await reader.page.locator(`button[title="${stranger.solana}"]`).first().waitFor({ timeout: T });
     await stranger.shot("3-name");
     await reader.shot("3-name-found");
-    step("name", { waited, name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
+    step("name", { waited, handle: name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
   }
 
   const house = first.books.find(b => b.house);
