@@ -938,7 +938,7 @@ fn proves_universal_room_and_fits_closing() {
         ),
     ];
 
-    let mut joined_v = None;
+    let mut observed = Vec::new();
     for (i, (label, exec)) in cases.into_iter().enumerate() {
         let started = std::time::Instant::now();
         let proof =
@@ -951,14 +951,15 @@ fn proves_universal_room_and_fits_closing() {
             "{label}: proof_bytes={} verifier={cost:?}",
             proof.proof.to_bytes().len()
         );
-        joined_v = Some(cost);
+        observed.push((label, cost));
     }
-    let joined_v = joined_v.unwrap();
 
     let first = fold::room("open").unwrap().full().unwrap();
     let (one, _) = first.prove_child("open", [4; 32]).unwrap();
     let step_v = observe(&base_dir, &base_dir.join("open"), &one.proof);
-    assert!(pair("sbpf-evidence+open", &joined_v, &step_v));
+    for (label, cost) in &observed {
+        assert!(pair(&format!("{label}+open"), cost, &step_v));
+    }
 
     let keys = fold::Keys::read(&base_dir).unwrap();
     let small_b = fold::room("small").unwrap().full().unwrap();
@@ -971,7 +972,9 @@ fn proves_universal_room_and_fits_closing() {
         .prove_child(&s_inst, &keys, &[&s1, &s2], [7; 32])
         .unwrap();
     let fold_v = observe(&base_dir, &base_dir.join("fold"), &folded.proof);
-    assert!(pair("sbpf-evidence+fold", &joined_v, &fold_v));
+    for (label, cost) in &observed {
+        assert!(pair(&format!("{label}+fold"), cost, &fold_v));
+    }
 }
 
 /// What a stretch of so many runs costs to prove, half of them the counter's and half `TransferChecked`, in a room of just its own counts.
@@ -1011,26 +1014,44 @@ fn observe(verifier_dir: &Path, desc_dir: &Path, p: &LastWireProof) -> SemTileCo
     SemTileCounts::of(&exec)
 }
 
+/// The two child verifiers share the first nine regions of the closing book.
+/// This checks their combined cost. The full closing also runs its own regions.
 fn pair(label: &str, a: &SemTileCounts, b: &SemTileCounts) -> bool {
-    let cap = closing::room();
-    let sums: Vec<_> = a
-        .activations
-        .iter()
-        .zip(&b.activations)
-        .map(|(x, y)| x + y)
-        .collect();
-    let arena = a.arena_words + b.arena_words;
-    let fits = sums
-        .iter()
-        .zip(&cap.activations)
-        .all(|(x, y)| x <= y)
-        && arena <= cap.arena_words;
-    println!(
-        "{label}: pair_acts={sums:?} cap_acts={:?} arena={arena}/{} fits={fits}",
-        &cap.activations[..sums.len()],
-        cap.arena_words
-    );
+    const REGIONS: usize = 9;
+    let mut cap = closing::room();
+    cap.activations.truncate(REGIONS);
+    if a.activations.len() != REGIONS || b.activations.len() != REGIONS {
+        return false;
+    }
+    let Some(activations) = a.activations.iter().zip(&b.activations)
+        .map(|(x, y)| x.checked_add(*y)).collect::<Option<Vec<_>>>()
+    else { return false };
+    let Some(arena_words) = a.arena_words.checked_add(b.arena_words) else { return false };
+    let Some(hash_ops) = a.hash_ops.checked_add(b.hash_ops) else { return false };
+    let total = SemTileCounts { activations, arena_words, hash_ops };
+    let fits = total.fits(&cap);
+    println!("{label}: verifier pair {total:?}, capacity {cap:?}, fits={fits}");
     fits
+}
+
+#[test]
+fn verifier_pair_checks_every_limit_and_width() {
+    let empty = || SemTileCounts { activations: vec![0; 9], arena_words: 0, hash_ops: 0 };
+    let mut full = closing::room();
+    full.activations.truncate(9);
+    assert!(pair("exact", &full, &empty()));
+    for i in 0..9 {
+        let mut extra = empty();
+        extra.activations[i] = 1;
+        assert!(!pair("extra region row", &full, &extra));
+    }
+    assert!(!pair("extra hash", &full, &SemTileCounts { hash_ops: 1, ..empty() }));
+    assert!(!pair("extra word", &full, &SemTileCounts { arena_words: 1, ..empty() }));
+    for n in [8, 10] {
+        let wrong = SemTileCounts { activations: vec![0; n], ..empty() };
+        assert!(!pair("wrong width", &wrong, &empty()));
+        assert!(!pair("same wrong width", &wrong, &wrong));
+    }
 }
 
 /// Build a valid deployable sBPF v0 ELF whose `.text` begins at `sh_addr = sh_offset = 0x120`

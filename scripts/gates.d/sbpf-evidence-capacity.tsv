@@ -1,0 +1,2 @@
+sbpf-evidence-capacity	panzk-zkvm	test:sbpf_evidence_book	-	verifier_pair_checks_every_limit_and_width	light	-	--exact
+sbpf-evidence-capacity	panzk-zkvm	test:sbpf_evidence_book	-	proves_universal_room_and_fits_closing	heavy	GATE_GB=32	--ignored --exact --nocapture
