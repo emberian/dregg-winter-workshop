@@ -4,7 +4,7 @@
 //!
 //! Unlike the legacy committee-checked `Proof::AgileFirst` / `Proof::Agile` path, every lifecycle
 //! transition (`Init`, `Fund`, `Deposit`, `Step`, `Replace`, `Improve`) is proved inside the
-//! 20-region `solana_squared_agile` SemVM book (`StateAbi ⟨4, 17⟩`, `ProvenKey::bound_vk()`):
+//! 22-region `solana_squared_agile` SemVM book (`StateAbi ⟨4, 17⟩`, `ProvenKey::bound_vk()`):
 //!
 //! * `Init`, `Replace`, and `Improve` recursively verify multi-shard `ZoleanCertDag` proofs
 //!   (`AdmitsVerifier`, `Migrates`, finder-named `ParetoEquiv ∧ finder = finder`) via
@@ -1139,46 +1139,47 @@ impl AgileLeg<'_> {
     }
 }
 
-/// Room for transparent `zkLeanSemBook` shard proofs (`zolean-agile-shard`).
+/// Room for transparent `zkLeanSemBook` shard proofs (`zolean-agile-shard`): what the largest certificate of the agile cones takes, a region at a time, up to a power of two.
+/// `all_agile_zolean_shards_fit_room` prints what they take and refuses a room that one of them does not fit.
 pub fn zolean_shard_room() -> (SemTileCounts, LastOpening) {
     let mut activations = vec![
         1,       // R_0 root
         1 << 11, // R_1 merkle_climb
         1 << 8,  // R_2 merkle_open
         1 << 4,  // R_3 bus_port_chain
-        1 << 16, // R_4 check_table
+        1 << 17, // R_4 check_table
         1 << 8,  // R_5 check_lvl
         1 << 10, // R_6 check_expr_leaf
-        1 << 15, // R_7 check_expr_node
-        1 << 13, // R_8 cite_ctx
-        1 << 14, // R_9 eq_struct
-        1 << 15, // R_10 cong_subst_app
-        1 << 13, // R_11 bind_iota
-        1 << 17, // R_12 open_ent
-        1 << 16, // R_13 prem
+        1 << 16, // R_7 check_expr_node
+        20_480,  // R_8 cite_ctx
+        1 << 16, // R_9 eq_struct
+        1 << 17, // R_10 cong_subst_app
+        1 << 15, // R_11 bind_iota
+        1 << 19, // R_12 open_ent
+        1 << 19, // R_13 prem
     ];
     activations.resize(zklean_semvm_program().regions().len(), 0);
     // R_24 port_tree when shard has bus ports
     if activations.len() > 24 {
         activations[24] = 1 << 4;
     }
-    (SemTileCounts { activations, arena_words: 1 << 22, hash_ops: 1 << 16 }, FOLD_OPENING)
+    (SemTileCounts { activations, arena_words: 1 << 23, hash_ops: 1 << 17 }, FOLD_OPENING)
 }
+
+/// The most certificates that one move brings: an improvement's, one of the admission and five of the equivalence.
+const UPGRADE_CHILDREN: usize = 6;
+/// The lanes of the regions 0 to 8 for one proof of the shape [`ZOLEAN_SHARD_SHAPE`]. The full lifecycle's test prints what each move takes.
+const CHILD: [usize; 9] = [1, 16_128, 1_280, 4_288, 11, 24_448, 99_328, 1_152, 4];
+
+/// Products of 256-bit words and of 64-bit words in one move. Each lane of these ties every product's words to the multiplier, which whoever checks the proof reads, so there are few.
+const PRODUCTS: (usize, usize) = (8, 64);
 
 /// Room sizes for `[agile-step, agile-upgrade]`.
 pub fn room(shape: &str) -> (SemTileCounts, LastOpening) {
     if shape == UPGRADE_SHAPE {
-        let mut a = vec![0; 20];
-        // Transparent child verifier (0..8) for up to 7 shard proofs (`admits` 2 + `pareto` 5)
-        a[0] = 8;
-        a[1] = 16;
-        a[2] = 64;
-        a[3] = 64;
-        a[4] = 128;
-        a[5] = 256;
-        a[6] = 1_024;
-        a[7] = 12_288;
-        a[8] = 32;
+        let mut a = vec![0; 22];
+        // The verifier of children (0..8), as [`super::fold::fold_room`] has it for two.
+        a[..9].copy_from_slice(&CHILD.map(|n| n * UPGRADE_CHILDREN));
         // Sig + climb (holder signature on Replace)
         a[9] = 32;
         a[10] = 64;
@@ -1192,9 +1193,10 @@ pub fn room(shape: &str) -> (SemTileCounts, LastOpening) {
         a[17] = 64;
         a[18] = 16;
         a[19] = 1;
-        (SemTileCounts { activations: a, arena_words: 1 << 21, hash_ops: 1 << 15 }, FOLD_OPENING)
+        (a[20], a[21]) = PRODUCTS;
+        (SemTileCounts { activations: a, arena_words: 1 << 23, hash_ops: 1 << 15 }, FOLD_OPENING)
     } else {
-        let mut a = vec![0; 20];
+        let mut a = vec![0; 22];
         a[9] = 32;
         a[10] = 64;
         a[11] = 256;
@@ -1204,6 +1206,7 @@ pub fn room(shape: &str) -> (SemTileCounts, LastOpening) {
         a[15] = 256;
         a[16] = 128;
         a[19] = 1;
+        (a[20], a[21]) = PRODUCTS;
         (SemTileCounts { activations: a, arena_words: 1 << 18, hash_ops: 1 << 13 }, FOLD_OPENING)
     }
 }
@@ -1217,14 +1220,14 @@ struct ShardSpec {
     export: bool,
 }
 
+/// The certificates' theorems, each in one proof with whatever it needs that is not imported. A theorem is a proof of its own where two do not fit
+/// [`zolean_shard_room`] together, since every proof is one more that an upgrade checks ([`UPGRADE_CHILDREN`]).
 const SHARDS: &[ShardSpec] = &[
-    ShardSpec { id: "direct_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.direct_admitted", imports: &[], export: true },
-    ShardSpec { id: "direct", decl: "PanZk.ZkLean.AgileVerifier.Export.direct", imports: &["direct_admitted"], export: false },
+    ShardSpec { id: "direct", decl: "PanZk.ZkLean.AgileVerifier.Export.direct", imports: &[], export: false },
     ShardSpec { id: "tree_admitted", decl: "PanZk.ZkLean.AgileVerifier.Proofs.tree_admitted", imports: &[], export: true },
-    ShardSpec { id: "tree", decl: "PanZk.ZkLean.AgileVerifier.Export.tree", imports: &["tree_admitted"], export: false },
+    ShardSpec { id: "tree", decl: "PanZk.ZkLean.AgileVerifier.Export.tree", imports: &[], export: false },
     ShardSpec { id: "fold_sound", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_sound", imports: &[], export: true },
-    ShardSpec { id: "fold_complete", decl: "PanZk.ZkLean.AgileVerifier.Proofs.fold_complete", imports: &[], export: true },
-    ShardSpec { id: "fold", decl: "PanZk.ZkLean.AgileVerifier.Export.fold", imports: &["tree_admitted", "fold_sound", "fold_complete"], export: false },
+    ShardSpec { id: "fold", decl: "PanZk.ZkLean.AgileVerifier.Export.fold", imports: &["tree_admitted", "fold_sound"], export: false },
     ShardSpec { id: "migrate_a_b", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_a_b", imports: &[], export: false },
     ShardSpec { id: "migrate_b_a", decl: "PanZk.ZkLean.AgileVerifier.Proofs.migrate_b_a", imports: &[], export: false },
     ShardSpec { id: "migrate_same", decl: "PanZk.ZkLean.AgileVerifier.Export.migrate_same", imports: &[], export: false },
@@ -1515,6 +1518,7 @@ mod tests {
         let mut max_acts = vec![0usize; room.activations.len()];
         let mut max_arena = 0usize;
         let mut max_hash = 0usize;
+        let mut over = Vec::new();
         for target in ["direct", "tree", "fold", "migrate_same", "migrate_a_b", "migrate_b_a", "pareto_a_b", "pareto_b_a"] {
             let (env, wits) = compile_agile_shard_witnesses(&dir, target, &finder)
                 .unwrap_or_else(|e| panic!("compile {target}: {e}"));
@@ -1528,15 +1532,16 @@ mod tests {
                 max_arena = max_arena.max(c.arena_words);
                 max_hash = max_hash.max(c.hash_ops);
                 if !c.fits(&room) {
-                    panic!(
-                        "shard {target}[{i}] exceeds zolean_shard_room:\n  got:  acts={:?} arena={} hash={}\n  room: acts={:?} arena={} hash={}",
-                        c.activations, c.arena_words, c.hash_ops,
-                        room.activations, room.arena_words, room.hash_ops,
-                    );
+                    over.push(format!("{target}[{i}] acts={:?} arena={} hash={}", c.activations, c.arena_words, c.hash_ops));
                 }
             }
         }
-        eprintln!("ALL AGILE SHARDS FIT! max acts={max_acts:?} arena={max_arena} hash={max_hash}");
+        let most = format!(
+            "most:  acts={max_acts:?} arena={max_arena} hash={max_hash}\nroom:  acts={:?} arena={} hash={}",
+            room.activations, room.arena_words, room.hash_ops,
+        );
+        eprintln!("{most}");
+        assert!(over.is_empty(), "certificates larger than zolean_shard_room:\n{}\n{most}", over.join("\n"));
     }
 
     /// Execute and prove the full `ClosingBook` lane-18 agile lifecycle (`Init` -> `Fund` ->
@@ -1610,7 +1615,7 @@ mod tests {
             (after, gains, exec)
         };
 
-        // 1. Init (2-shard `direct` DAG)
+        // 1. Init (`direct`)
         let s0 = vec![ZERO, ZERO, holder.vk()];
         let init_act = AgileMove::Init { first: chain(), state: s0.clone(), steward: holder.vk(), admits: direct_dag };
         let p0 = Place { tx: [10; 4], nonce, slot: 1, key: me, inst };
@@ -1635,7 +1640,7 @@ mod tests {
         held = h1;
         nonce += 1;
 
-        // 3. Improve `chain -> tree` (2-shard `tree` + 5-shard finder-named `pareto_a_b` = 7 shards!)
+        // 3. Improve `chain -> tree` (`tree`, and `pareto_a_b` with the finder in its goal by five certificates)
         let new_state = vec![holder.vk(), ZERO, ZERO];
         let new_root = eval_pure_tm(&new_state, &tree().com).unwrap();
         let imp_act = AgileMove::Improve {
@@ -1688,7 +1693,7 @@ mod tests {
         held = h2;
         nonce += 1;
 
-        // 4. Replace `tree -> fold` (4-shard `fold` + 1-shard `migrate_same` = 5 shards!)
+        // 4. Replace `tree -> fold` (three certificates of `fold`, and `migrate_same`)
         let rep_after = AgileHeld { by: fold(), root: held.root, ..held.clone() };
         let rep_tx = [13; 4];
         let rep_ctx = step_context(inst, rep_tx, me, nonce, 4, 0, 0, held.commitment().unwrap(), rep_after.commitment().unwrap());

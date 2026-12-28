@@ -15,7 +15,7 @@ The account's key is a `ProvenKey::bound_vk()` (`StateAbi ⟨4, 17⟩`, ClosingB
 two shapes of this book (`agile-step` and `agile-upgrade`) and the hash of its `Terms` (including
 the pinned `AgileVerifierEnv` root/depth and the descriptor digest of a `zkLeanSemBook` shard proof).
 
-## Architecture (20 regions, 0..19)
+## Architecture (22 regions, 0..21)
 
 * `0..8`: `TransparentMachine.machineBook.srcs` (`childM`) — verifies each `LastWireProof` shard of
   a sharded `ZoleanCertDag` (`DRGLINK/BUS/v1`) recursively in O(1) steps per shard.
@@ -32,6 +32,9 @@ the pinned `AgileVerifierEnv` root/depth and the descriptor digest of a `zkLeanS
   `AdmitsVerifier`, `Migrates`, and finder-named `ParetoEquiv ∧ finder = finder`.
 * `19`: `entryProg` dispatching `Init` (0), `Fund` (1), `Deposit` (2), `Step` (3), `Replace` (4),
   and `Improve` (5) under `StateAbi ⟨4, 17⟩`.
+* `20..21`: the products of 256-bit and of 64-bit words. A proof ties the four words of each product of a lane to the multiplier
+  one by one, in every lane that the region has room for, whether the lane multiplies or not. So the interpreter and the AST
+  have none of their own and call these, which need a lane for each product alone.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Agile
@@ -60,6 +63,22 @@ def auxLoopId  : Nat := 16
 def busPortId  : Nat := 17
 def checkDagId : Nat := 18
 def entryId    : Nat := 19
+def mul256Id   : Nat := 20
+def mul64Id    : Nat := 21
+
+/-- The product of two words, low and high (region `mul64Id`). -/
+def mul64M (a b : W .u64) : SemM (W .u64 × W .u64) := do
+  let k ← constW (BitVec.ofNat 64 mul64Id)
+  let r ← callW k a b
+  consReadW r.toConsPtr
+
+/-- `21`: the two words of `arg0 * arg1`. -/
+def mul64Prog : SemM (W .u64) := do
+  let a ← arg0W
+  let b ← arg1W
+  let m ← ProofFission.Book.mulW a b
+  let c ← consAllocW m.1 m.2
+  pure c.fromConsPtr
 
 /-- The first word of the salt that the counterparty account signs on `Improve`: `SSQPORT1`. -/
 def portTag : Word := 0x3154524f50515353#64
@@ -406,7 +425,7 @@ def astProg : SemM (W .u64) := do
       let bn ← bitsHashM c1 one ⟨aux, zero, zero, zero⟩
       let h1 ← appM (← constK .codeLoop) bn
       let h ← appM h1 hc
-      let m ← ProofFission.Book.mulW aux sc
+      let m ← mul64M aux sc
       requireEqW m.2 zero
       let st ← m.1 +w one
       pure (h, st))
@@ -550,9 +569,14 @@ def mul256M (zero : W .u64) (x y : DW) : SemM DW := do
   requireEqW c3 zero
   pure ⟨p00.1, l1, l2, l3⟩
 
+/-- `20`: the checked product of the two carried words. -/
+def mul256Prog : SemM (W .u64) := do
+  let zero ← constW 0#64
+  let r ← allocD (← mul256M zero (dwAt 2) (dwAt 6))
+  pure r.fromHashPtr
+
 /-- `op64` for opcodes `0..7` (`add, sub, mulLo, mulHi, lt, xor, and, or`); traps on `8..12`. -/
 def alu64M (zero one : W .u64) (o a b : W .u64) : SemM DW := do
-  let m ← ProofFission.Book.mulW a b
   let lt ← muxW (← a <w b) one zero
   let r0 ← a +w b
   let r1 ← a -w b
@@ -570,6 +594,7 @@ def alu64M (zero one : W .u64) (o a b : W .u64) : SemM DW := do
   let high ← ltW (← constW 12#64) o
   let ok ← orAllW is0 [is1, is2, is3, is4, is5, is6, is7, high]
   requireW ok
+  let m ← withGuard (← is2 ||w is3) (mul64M a b)
   let out ←
     muxW is0 r0 (←
     muxW is1 r1 (←
@@ -645,7 +670,9 @@ def evalTmProg : SemM (W .u64) := do
       muxD (← okT &&w okI) v z)
     let vHash ← withGuard isHash (hashD va vb)
     let vAdd ← withGuard isAdd (add256M ⟨tb, hpIn, zero, one⟩ va vb)
-    let vMul ← withGuard isMul (mul256M zero va vb)
+    let vMul ← withGuard isMul (do
+      let k ← constW (BitVec.ofNat 64 mul256Id)
+      readD (← callW k zero zero (va.wires ++ vb.wires)))
     let vOp ← withGuard isOp (do
       let mask8 ← constW 255#64
       let o ← aux &&w mask8
@@ -1494,14 +1521,16 @@ def auxLoopSrc  : SemSrc := SemM.regionC auxLoopId  "ssq_agile_loop"  1 4 auxLoo
 def busPortSrc  : SemSrc := SemM.regionC busPortId  "ssq_agile_bus"   1 0 busPortProg
 def checkDagSrc : SemSrc := SemM.regionC checkDagId "ssq_agile_dag"   1 0 checkDagProg
 def entrySrc    : SemSrc := SemM.regionC entryId    "ssq_agile"       1 8 entryProg
+def mul256Src   : SemSrc := SemM.regionC mul256Id   "ssq_agile_mul"   1 8 mul256Prog
+def mul64Src    : SemSrc := SemM.regionC mul64Id    "ssq_agile_mul64" 1 0 mul64Prog
 
-/-- **The 20-region book of an agile-verifier account** (`0..8` transparent child verifier,
-`9..19` agile machine + sharded `.zolean` DAG verifier + entry). -/
+/-- **The 22-region book of an agile-verifier account** (`0..8` transparent child verifier,
+`9..19` agile machine + sharded `.zolean` DAG verifier + entry, `20..21` products). -/
 def agileBook : SemBook :=
   { name := "solana_squared_agile", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := PanZk.Zkvm.TransparentMachine.machineBook.srcs ++
       [climbSrc, sigSrc, bitsSrc, natSrc, astSrc, evalTmSrc, evalCodeSrc, auxLoopSrc,
-       busPortSrc, checkDagSrc, entrySrc] }
+       busPortSrc, checkDagSrc, entrySrc, mul256Src, mul64Src] }
 
 /-- `StateAbi ⟨4, 17⟩` matching `ClosingBook` lane 18 (`BOUND`). -/
 def agileAbi : StateAbi := ⟨4, 17⟩

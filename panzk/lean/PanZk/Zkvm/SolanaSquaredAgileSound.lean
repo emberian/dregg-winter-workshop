@@ -9,7 +9,7 @@ import Dsig.Tactics.StdAxioms
 
 Establishes:
 1. Exact region-ID partition of `PanZk.Zkvm.SolanaSquared.Agile.agileBook` (`0..8`
-   `TransparentMachine.machineBook` plus the 11 agile regions `9..19`), `agileBook_ids_lt`, and
+   `TransparentMachine.machineBook` plus the 13 agile regions `9..21`), `agileBook_ids_lt`, and
    uniqueness of `entrySrc` at `entryId = 19`.
 2. `Flat` closure of all 33 `Agile.K` dictionary terms and all `AgileVerifierEnv` AST and goal
    expressions (`tmE`, `fmE`, `codeE`, `tmsE`, `portsE`, `lblsE`, `goalE`, `goalMigratesE`,
@@ -111,8 +111,10 @@ theorem auxLoopSrc_id  : auxLoopSrc.regionId  = auxLoopId  := by rw [auxLoopSrc_
 theorem busPortSrc_id  : busPortSrc.regionId  = busPortId  := by rw [busPortSrc_def];  exact region_id _ _ _ _ _
 theorem checkDagSrc_id : checkDagSrc.regionId = checkDagId := by rw [checkDagSrc_def]; exact region_id _ _ _ _ _
 theorem entrySrc_id    : entrySrc.regionId    = entryId    := by rw [entrySrc_def];    exact region_id _ _ _ _ _
+theorem mul256Src_id   : mul256Src.regionId   = mul256Id   := by unfold mul256Src;   exact region_id _ _ _ _ _
+theorem mul64Src_id    : mul64Src.regionId    = mul64Id    := by unfold mul64Src;    exact region_id _ _ _ _ _
 
-theorem agileBook_region_count : agileBook.srcs.length = 20 := rfl
+theorem agileBook_region_count : agileBook.srcs.length = 22 := rfl
 
 theorem agileBook_abi_lane18 : agileAbi = ⟨4, 17⟩ := rfl
 
@@ -120,12 +122,12 @@ theorem dict_disjoint_from_header :
     2 * 22 + 2 ≤ dict ∧ dict + 2 * (plain.length + 1) ≤ 132 := by decide
 
 /-- Every source in `agileBook` is either one of `TransparentMachine.machineBook`'s 9 regions
-(`0..8`) or one of the 11 agile regions (`9..19`). -/
+(`0..8`) or one of the 13 agile regions (`9..21`). -/
 theorem agileBook_cases {src : SemSrc} (h : src ∈ agileBook.srcs) :
     src ∈ PanZk.Zkvm.TransparentMachine.machineBook.srcs ∨
     src = climbSrc ∨ src = sigSrc ∨ src = bitsSrc ∨ src = natSrc ∨ src = astSrc ∨
     src = evalTmSrc ∨ src = evalCodeSrc ∨ src = auxLoopSrc ∨ src = busPortSrc ∨
-    src = checkDagSrc ∨ src = entrySrc := by
+    src = checkDagSrc ∨ src = entrySrc ∨ src = mul256Src ∨ src = mul64Src := by
   rcases List.mem_append.1 h with hm | ha
   · exact .inl hm
   · simp only [List.mem_cons, List.not_mem_nil, or_false] at ha
@@ -135,7 +137,7 @@ theorem agileBook_cases {src : SemSrc} (h : src ∈ agileBook.srcs) :
   K.flat flat_tm flat_fm flat_code flat_tms flat_ports flat_lbls
   flat_goalE flat_goalMigratesE flat_goalParetoE
   climbSrc_id sigSrc_id bitsSrc_id natSrc_id astSrc_id
-  evalTmSrc_id evalCodeSrc_id auxLoopSrc_id busPortSrc_id checkDagSrc_id entrySrc_id
+  evalTmSrc_id evalCodeSrc_id auxLoopSrc_id busPortSrc_id checkDagSrc_id entrySrc_id mul256Src_id mul64Src_id
   agileBook_region_count agileBook_abi_lane18 dict_disjoint_from_header agileBook_cases
 
 end PanZk.Zkvm.SolanaSquared.Agile
