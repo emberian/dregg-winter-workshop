@@ -16,7 +16,8 @@ import { type DealerQuote, type Fill, Q62, dealerGrid, dealerHull, densityQ62, f
 import { actionFee, bearerAction, type BearerOrder, type BearerQuote, checkBearer, endowOrder, liveOpening, lpOrder, readGauge, relayerBountyOrder, type GaugeReply, followedHeads, gaugeAt, tickGaugeOrder, venuePrizeAction, venueSnapshot } from "../lib/venue";
 import { Bar, Choice, Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Rows, bad, doing, good } from "../ui";
 
-type Desk = {
+export type Desk = {
+  hallRoute?: string | undefined; refreshing?: boolean;
   chain: Chain; all: Markets;
   claim: string | undefined; refresh: () => void;
   /** The visitor's wallet, which signs what the ledger's plain legs can say. */
@@ -935,7 +936,7 @@ export function Margin(p: { desk: Desk; hideCovers?: boolean }) {
     return detail;
   });
   return <>
-    <PortfolioPlanner all={p.desk.all} claim={p.desk.claim} />
+    <PortfolioPlanner desk={p.desk} />
     <Panel class="market-desk margin-desk" title="Cross-Market Portfolio Margin" side={<small>{active().length} of 8 markets · bands4 collars</small>}>
     <Show when={!p.hideCovers && p.desk.all.polytopeCovers}>{covers =>
       <Rows each={covers()} by={v => v.escrow}>{v => <Cover desk={p.desk} cover={v} />}</Rows>

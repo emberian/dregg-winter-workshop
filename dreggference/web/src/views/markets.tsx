@@ -162,7 +162,8 @@ export function Markets(p: {
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
-        <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
+        <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined}
+          hallRoute={kind === "claims" && at.startsWith("hall/") ? at : undefined} refreshing={refreshing()} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
             <HallView chain={chain} session={session} of={x()} closed={closed()} ready={!!ready()} at={at} />

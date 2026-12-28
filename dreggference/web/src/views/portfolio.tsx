@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Index, Show, createMemo, createSignal } from "solid-js";
-import type { Markets } from "../../wallet-ext/src/node";
-import { LIMIT, planPair, portfolioMarkets, units, type PortfolioPlan, type RangeMarket } from "../../wallet-ext/src/portfolio";
+import type { Desk } from "./market_instruments";
+import { matchesHall } from "../lib/partition_open";
+import { Funding, Positions, portfolioOwner } from "./portfolio_actions";
+import { planPair, portfolioMarkets, units, type PortfolioPlan, type RangeMarket } from "../../wallet-ext/src/portfolio";
 import { base58, count, said, short, sol } from "../format";
 import { Choice, Copy, Facts, Field, Panel, bad, good } from "../ui";
 
@@ -9,7 +11,7 @@ function position(m: RangeMarket | undefined, high: boolean): { address: string;
   return { address: m?.address ?? "", values: m?.legs.map((_, i) => i === (high ? m.legs.length - 1 : 0) ? "-1" : "0") ?? [] };
 }
 
-function Results(p: { plan: PortfolioPlan }) {
+function Results(p: { plan: PortfolioPlan; desk: Desk; owner: string | undefined }) {
   const plan = () => p.plan;
   const [reserve, select] = createSignal("final"), [page, turn] = createSignal(0);
   const prompt = () => reserve() === "prompt";
@@ -53,19 +55,18 @@ function Results(p: { plan: PortfolioPlan }) {
         <Facts of={m.legs.map((name, j) => [(i() ? "B · " : "A · ") + name, count(plan().failure[i()]![j]!) + " lamports"])} />
       }</For>
     </details>
-    <p class="notice" role="status">{!plan().markets.every(m => m.issuer)
-      ? "Planning only. Funding requires two public issuers. A private claim market cannot stand in for one."
-      : prompt() ? "Prompt cover is for comparison only. Public portfolios settle after both outcomes."
-      : !posted() ? "No shortfall to fund."
-      : posted() >= LIMIT ? "This reserve exceeds the ledger limit."
-      : "Planning only. Funding needs proof capacity for this pair and a checked wallet request."}</p>
+    <Funding plan={plan()} desk={p.desk} owner={p.owner} prompt={prompt()} />
   </>;
 }
 
-export function PortfolioPlanner(p: { all: Markets; claim: string | undefined }) {
-  const markets = createMemo(() => portfolioMarkets(p.all));
-  const initial = markets().find(m => m.issuer && m.issuer.basisOf === p.claim) ?? markets()[0];
-  const other = markets().find(m => m.address !== initial?.address && m.rule === initial?.rule) ??
+export function PortfolioPlanner(p: { desk: Desk }) {
+  const markets = createMemo(() => portfolioMarkets(p.desk.all));
+  const owner = portfolioOwner(p.desk);
+  const initial = p.desk.hallRoute
+    ? markets().find(m => m.issuer?.basisOf === p.desk.claim && m.issuer?.hall && matchesHall(p.desk.hallRoute!, m.issuer.hall.address))
+    : markets().find(m => m.issuer && m.issuer.basisOf === p.desk.claim) ??
+      markets().find(m => m.address === p.desk.claim) ?? (p.desk.claim ? undefined : markets()[0]);
+  const other = !initial ? undefined : markets().find(m => m.address !== initial?.address && m.rule === initial?.rule) ??
     markets().find(m => m.address !== initial?.address);
   // Store only public identities and the visitor's input. Refresh terms from
   // the snapshot and never replace an absent selection with a different one.
@@ -77,7 +78,9 @@ export function PortfolioPlanner(p: { all: Markets; claim: string | undefined })
     try { return planPair([a, b], [rows()[0]!.values.map(units), rows()[1]!.values.map(units)]); }
     catch (e) { return { error: said(e) }; }
   });
-  return <Panel class="market-desk margin-desk" title="Plan a two-market payout" side={<small>Local preview</small>}>
+  return <>
+    <Positions desk={p.desk} owner={owner()} />
+    <Panel class="market-desk margin-desk" title="Plan a two-market payout" side={<small>Amounts in SOL</small>}>
     <Show when={markets().length >= 2} fallback={<p class="empty">Two open range markets are needed for a local comparison. This node lists {markets().length} with usable terms.</p>}>
       <p>Enter negative units to pay on an outcome, positive units to offset payments, or zero to leave it out. These entries don’t buy or sell claims.</p>
       <div class="desk-split">
@@ -113,9 +116,9 @@ export function PortfolioPlanner(p: { all: Markets; claim: string | undefined })
         </div>
         <div>
           <Show when={bad(result())}>{e => <p role="alert">{e()}</p>}</Show>
-          <Show when={good(result())}>{v => <Results plan={v()} />}</Show>
+          <Show when={good(result())}>{v => <Results plan={v()} desk={p.desk} owner={owner()} />}</Show>
         </div>
       </div>
     </Show>
-  </Panel>;
+  </Panel></>;
 }
