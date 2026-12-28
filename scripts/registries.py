@@ -83,6 +83,22 @@ def workspace(root, registry):
     return combine(texts, registry)
 
 
+def batch_blobs(repo, ids):
+    """Read blobs in request order, including repeated object IDs.
+
+    With two pipes, Git can block writing the first large reply while Python
+    is still writing IDs on macOS. Finish the small request before starting
+    Git so only the reply needs a pipe.
+    """
+    lane = os.environ.get("SWARM_LANE")
+    scratch = Path.home() / "claude-tmp" / lane if lane else None
+    with tempfile.TemporaryFile(dir=scratch if scratch and scratch.is_dir() else None) as request:
+        request.writelines(oid + b"\n" for oid in ids)
+        request.seek(0)
+        return io.BytesIO(subprocess.check_output(
+            ["git", "-C", str(repo), "cat-file", "--batch"], stdin=request, stderr=subprocess.PIPE))
+
+
 def at(repo, rev, registry):
     """Read both forms at one revision. Two Git calls even for 1000 pieces."""
     cmd = ["git", "-C", str(repo)]
@@ -95,7 +111,7 @@ def at(repo, rev, registry):
                 ids[path.decode()] = meta.split()[2]
     if not ids:
         return ""
-    data = io.BytesIO(subprocess.check_output([*cmd, "cat-file", "--batch"], stderr=subprocess.PIPE, input=b"".join(i + b"\n" for i in ids.values())))
+    data = batch_blobs(repo, ids.values())
     texts = {}
     for f in ids:
         header = data.readline().split()

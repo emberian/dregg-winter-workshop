@@ -229,6 +229,38 @@ class Candidate(unittest.TestCase):
         self.assertTrue(overlay['app/.gitignore'].startswith('local\n'))
         self.assertTrue(overlay['app/.gitignore'].endswith('/value\n'))
 
+    def test_large_blob_batch_reads_after_all_requests_are_ready(self):
+        import registries as r
+        # More input than a small pipe holds, with a large first reply.
+        # Check the transport before spawning Git so a regression fails
+        # immediately even on a system where the two writes would block.
+        big = '# ' + 'x' * 131072 + '\n'
+        self.write(GATES, big)
+        part = 'scripts/gates.d/chunk.tsv'
+        self.write(part, '# one\n')
+        git('add', '--', GATES, part)
+        tree = Tree(git('write-tree').decode().strip())
+        files = {f'src/{i:04}.rs': tree.files[part] for i in range(1000)}
+        files['src/0000.rs'] = tree.files[GATES]
+        tree.files.update(files)
+        run = subprocess.run
+        sizes = []
+
+        def checked(cmd, *args, **kwargs):
+            if cmd[-2:] == ['cat-file', '--batch']:
+                request = kwargs.get('stdin')
+                self.assertIsNotNone(request)
+                self.assertEqual(request.tell(), 0)
+                sizes.append(len(request.readlines()))
+                request.seek(0)
+            return run(cmd, *args, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=checked):
+            texts = tree.texts(reversed(files))
+            self.assertEqual(r.at('.', tree.commit, GATES), big + '# one\n')
+        self.assertEqual(sizes, [1000, 2])
+        self.assertEqual(texts, {f: big if f == 'src/0000.rs' else '# one\n' for f in files})
+
     def test_truncated_registry_blob_stops_the_reader(self):
         import registries as r
         tree = b'100644 blob abc\tscripts/gates.d/test.tsv\0'

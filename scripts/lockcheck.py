@@ -20,6 +20,7 @@ import posixpath as path
 import re
 import subprocess
 import sys
+import tempfile
 
 try:
     import tomllib
@@ -29,8 +30,15 @@ except ImportError:
 
 def git(*args, data=None):
     # Even a partial clone must not fetch a missing object on demand.
-    return subprocess.check_output(["git", *args], input=data,
-                                   env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL=""))
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    if data is None:
+        return subprocess.check_output(["git", *args], env=env)
+    # This file also runs alone under python -I in a bare checkout. As in
+    # registries.batch_blobs, never pipe a list of IDs against a pipe of blobs.
+    with tempfile.TemporaryFile() as request:
+        request.write(data)
+        request.seek(0)
+        return subprocess.check_output(["git", *args], stdin=request, env=env)
 
 
 def files(rev, root_only):

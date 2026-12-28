@@ -3,7 +3,6 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath as Path
-import io
 import os
 import re
 import shlex
@@ -38,8 +37,12 @@ class Tree:
 
     def texts(self, paths):
         names = sorted(set(paths) & self.files.keys())
-        ids = ''.join(self.files[f][1] + '\n' for f in names)
-        stream = io.BytesIO(git('cat-file', '--batch', data=ids.encode()))
+        if not names:
+            return {}
+        try:
+            stream = registries.batch_blobs('.', (self.files[f][1].encode() for f in names))
+        except subprocess.CalledProcessError as e:
+            raise ValueError((e.stderr or e.output).decode(errors='replace').strip() or 'git cat-file failed') from e
         out = {}
         for f in names:
             size = int(stream.readline().split()[2])
