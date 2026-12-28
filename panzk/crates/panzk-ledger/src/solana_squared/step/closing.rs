@@ -31,6 +31,7 @@ pub mod custom_collection;
 pub mod directory;
 pub mod credential_door;
 pub mod cpi;
+pub mod flow_collect;
 pub mod masp;
 pub mod payword;
 pub mod reverse_order;

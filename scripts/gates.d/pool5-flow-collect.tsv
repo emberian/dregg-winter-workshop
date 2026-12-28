@@ -1,0 +1,1 @@
+pool5-flow-collect	panzk-ledger	lib	-	solana_squared::step::closing::flow_collect::tests::	heavy	GATE_GB=36 DSIG_THREADS=4 RAYON_NUM_THREADS=4 RUST_MIN_STACK=67108864	--nocapture --test-threads=1
