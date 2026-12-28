@@ -280,6 +280,8 @@ try {
         check("a pending order replaces the fill and cannot be sent twice", !root.innerText.includes(filled) && /Waiting/.test(answer()) && btn("Place the order").disabled && sent === 1);
         update("unconfirmed", "Check the account before trying again.");
         check("a lost answer remains uncertain", el(".form .go .outcome").dataset.is === "unconfirmed" && answer().includes("Check the account"));
+        check("a new submission is explicitly a separate order", !btn("Place the order") && !!btn("Place a separate order") &&
+          root.innerText.includes("may still fill") && sent === 1);
         update("done", "Not filled. The price was past your limit.");
         check("the wallet's reason replaces uncertainty", answer() === "Not filled. The price was past your limit.");
         leave(undefined);

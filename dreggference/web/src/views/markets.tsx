@@ -637,6 +637,7 @@ function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boo
   };
   const turn = () => { const got = q()?.pays; setSell(!sell()); setLimit(""); if (got) setAmount(decimal(got, sell() ? 6 : 9).replaceAll(",", "")); };
   const original = () => (review()?.address ?? initial) === initial;
+  const previous = () => lastPublicOrder(p.session)?.status;
   return <Panel title={original() ? (p.book === null ? "Trade with the pool" : "Trade with this book") : "Review public order"}
     note={row()?.venue === "clmm" ? "Orders are public. The pool’s liquidity is fixed." : "Orders are public. The best price fills first, then the oldest offer at that price."}>
     <Show when={original() && p.offer}>{s => <p class="note">Selected offer {s().ask ? "sells" : "buys"} {token(s().qty)} at {sol(s().price)} each. Your order trades against the entire book.</p>}</Show>
@@ -688,8 +689,11 @@ function Order(p: { check: BookCheck; chain: Chain; session: Session; ready: boo
       <Show when={expired() && q()}><p role="status">The snapshot changed. <button type="button" class="text" onClick={() => choose(row()!)}>Review current quote</button></p></Show>
       <Show when={p.ready} fallback={<><LastOrder session={p.session} /><p class="empty"><a href="#/you">Open your account</a> first.</p></>}>
         <Show when={q() && funds()}><p class="fine" role="status">{funds()}</p></Show>
-        <Go of={go} disabled={blocked() || expired() || !!funds() || lastPublicOrder(p.session)?.status === "working"}
-          name="Place the order" busy="Placing the order…">
+        <Show when={previous() === "unconfirmed"}>
+          <p class="fine" role="status">Your last order may still fill. A new order would be a separate trade.</p>
+        </Show>
+        <Go of={go} disabled={blocked() || expired() || !!funds() || previous() === "working"}
+          name={previous() === "unconfirmed" ? "Place a separate order" : "Place the order"} busy="Placing the order…">
           <LastOrder session={p.session} />
         </Go>
         <ActionOutcome of={go} />

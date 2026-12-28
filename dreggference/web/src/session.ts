@@ -7,7 +7,7 @@ import walletStyle from "../wallet-ext/style.css?raw";
 import type { Core, Review } from "../wallet-ext/src/core";
 import { type Act, type Credential, type CredentialSummary, Doors, type Policy, type Presented, type Standing } from "../wallet-ext/src/credentials";
 import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "../wallet-ext/src/embedded";
-import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, latestOrder, stillIn } from "../wallet-ext/src/ledger";
+import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { addressGate } from "./lib/own_account";
 import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
@@ -320,8 +320,12 @@ export function createSession(chain: Chain) {
         }
         const there = good(now.account);
         if (there && since() === undefined) setSince(Number(there.seq));
-        const order = had && activityBefore !== had.activity && latestOrder(had.activity);
-        const activity = order ? withOrder(now.activity, order) : now.activity;
+        // More than one order can finish during a slow read. withOrder
+        // replaces only the entry that changed. Replay those writes oldest
+        // first so an earlier pending snapshot cannot undo either answer.
+        const changed = had && activityBefore !== had.activity
+          ? had.activity.filter(e => e.publicOrder && !activityBefore?.includes(e)) : [];
+        const activity = changed.reduceRight(withOrder, now.activity);
         setView({ ...now, account: kept("account"), solana: kept("solana"), links, activity }); setTrouble(had && bad(now.account));
         if (linksGeneration !== linksBefore) void refreshLinks();
         if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
