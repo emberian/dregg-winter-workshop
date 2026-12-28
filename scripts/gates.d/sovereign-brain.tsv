@@ -1,1 +1,2 @@
 sovereign-brain-book	panzk-ledger	lib	-	solana_squared::agent::brain_book::tests::	heavy	GATE_GB=20	--test-threads=1 --nocapture
+sovereign-brain-l1	panzk-zkvm	test:solana_squared_e2e	devnet	agent_brain::agent_mind_vk_rebalancer_settles_on_litesvm_l1_proof_vault	heavy	GATE_GB=32	--nocapture

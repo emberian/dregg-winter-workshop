@@ -2989,6 +2989,8 @@ mod span;
 mod staking;
 #[path = "solana_squared_l1/treasury.rs"]
 mod treasury;
+#[path = "solana_squared_l1/agent_brain.rs"]
+mod agent_brain;
 
 // --- Claims L1 establishes itself ---
 
