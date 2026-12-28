@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SovereignBook.Moves
+import PanZk.Zkvm.AgentFulfilBookBound
+import PanZk.Zkvm.AgentFulfilBookFacts
 
 /-! # Deleting a call by index and paying its keeper
 
@@ -101,5 +103,55 @@ theorem fulfil_of_deleted_call {H : Comp} {Q : Asked} {mem : Heap} {T : Terms}
   obtain ⟨owes, erased⟩ := find_erase_at matchD b.good.apart hd
   simp [step, Move.gain, answer, Agent.owes, owes, erased, room]
 
-#assert_std_axioms fulfil_of_deleted_call
+open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
+
+/-- A successful deletion call authenticates its index and remainder without
+assuming contracts for any HTTPS reader or for the enclosing entry. -/
+theorem deletion_run {H : Comp} {Q : Asked} {mem : Heap} {sp : SpongeRel} {r : SRec}
+    (hs : IsComp H Q sp) (hd : BookSem book mem sp r)
+    (hr : r.region = 29#64) (ok : r.status = 0#64) :
+    withoutC H Q mem r.arg0 r.arg1 r.carry r.ret := by
+  let K : BookContracts book := fun i =>
+    if i = 29 then withoutC H Q else fun _ _ _ _ _ => True
+  have all : ∀ src ∈ book.srcs, RegionSatisfiesContract book sp K src := by
+    intro src hm
+    by_cases h : src.regionId = 29
+    · have hw : withoutSrc ∈ book.srcs := List.mem_append_right _ (List.mem_cons_self ..)
+      have eq := uniqueRegionIds_eq_of_bv agentFulfil_unique src hm withoutSrc hw
+        (by rw [h, withoutSrc, PublicHttps.regionC_id]; rfl)
+      rw [eq]
+      exact Sovereign.Book.without_region_at ridWithout "agent_fulfil_without" (by decide) hs K rfl
+    · intro m a b fuel cs rs hc status env
+      simp only [K, if_neg h]
+  have result := prove_sembook_all_records book (uniqueRegionIds_lt agentFulfil_unique)
+    sp K all mem r hd ok
+  rw [hr] at result
+  exact result
+
+/-- On the call made at the zero accumulator with the opened due, the actual
+region-29 execution gives the dues commitment of the semantic fulfil move. -/
+theorem fulfil_of_deletion_run {H : Comp} {Q : Asked} {mem : Heap} {T : Terms}
+    {s : Agent Reflex} (b : Before H Q mem T s) {r : SRec} {sp : SpongeRel}
+    (hs : IsComp H Q sp) (hd : BookSem book mem sp r)
+    (hr : r.region = 29#64) (ok : r.status = 0#64)
+    {i : Word} (lt : i.toNat < r.arg1.toNat)
+    (q : ChainIn H Q Dg.zero (dueCells mem))
+    (carry : r.carry = [i] ++ Dg.zero.words ++ Dg.zero.words ++ (chain H (dueCells mem)).words)
+    (tag : (cellD mem (cX 0)).a = 3#64) (room : s.inbox.length < T.room) :
+    ∃ d ask, s.dues[i.toNat]? = some d ∧ d.way = .call ask ∧
+      ∀ (host : Host Reflex) (receipt : List UInt8) (keeper : Key) (words : List Nat) (slot : Nat),
+        host.answers receipt = some ⟨d.to, ask, keeper, words⟩ →
+        ∃ t, step host T slot s (.fulfil keeper receipt) = some t ∧
+          newD mem 7 = duesD H t.dues ∧ DuesIn H Q t.dues ∧
+          (Move.fulfil keeper receipt).gain host T s = -((d.lamports - T.reply d.lamports : Nat) : Int) := by
+  have deletion := deletion_run hs hd hr ok
+  rw [carry] at deletion
+  obtain ⟨d, ask, atIndex, _, call, root, known, stepOf⟩ :=
+    fulfil_of_deleted_call b lt q deletion tag room
+  refine ⟨d, ask, atIndex, call, ?_⟩
+  intro host receipt keeper words slot accepted
+  obtain ⟨eq, gain⟩ := stepOf host receipt keeper words slot accepted
+  exact ⟨_, eq, root, known, gain⟩
+
+#assert_std_axioms fulfil_of_deleted_call deletion_run fulfil_of_deletion_run
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
