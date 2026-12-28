@@ -23,10 +23,10 @@ in the arena that it checks piece by piece with region `29` (`piecesM`): against
 
 **How the public request is bound.** The request never enters the arena as TLS records. The 387 signed bytes
 carry `template` at offset 126, which for one request without private ranges is
-`Keccak-256("pqtlsn/request-template" ‖ be32 len ‖ request ‖ be32 0)` (`pqtlsn_wire::template`,
-`digest::template_digest`). The agent book takes that digest from its pinned `PublicCall`. This entry
-recomputes it: it lays the preimage with the request `GET path HTTP/1.1 … Connection: close … ` of
-`(origin, handle)` in the arena, hashes it with region `2`, and requires the 32 bytes to be the statement's bytes `126 .. 158`.
+`Keccak-256("pqtlsn/request-template" ‖ be32 len ‖ request ‖ be32 0)`. The agent checks this digest against
+the pinned template in `PublicCall::new` (panzk-ledger, solana_squared/agent/fulfil.rs). Here the entry
+builds the request for `(origin, handle)`, including the `Connection: close` header, hashes the template
+with region `2`, and checks it against bytes `126 .. 158` of the signed statement.
 
 What the entry does, in order (`webEntryM`):
 
