@@ -48,6 +48,16 @@ private def Frame (pre : Bytes) (val saw : Word) : Prop :=
   (saw = 0#64 ∧ Lines pre none) ∨
   ((saw = 2#64 ∨ saw = 3#64) ∧ Lines pre (some (decimal val.toNat)))
 
+/-- Closing the status line starts a header list without either framing
+header. The LF is provisional until the phase-2 guard checks it. -/
+private theorem status_frame {s : Carry} {pos : Word} {r : Bytes}
+    (p : s.phase = 1#64) (z : s.saw = 0#64) (pr : r.all isPrint = true) :
+    let next := advance pos 13#64 s
+    next.phase = 2#64 ∧
+      Frame (ascii "HTTP/1.1 200 " ++ r ++ [13] ++ [10]) next.val next.saw := by
+  refine ⟨by simp [advance, p], .inl ⟨by simp [advance, field, p, z], ?_⟩⟩
+  exact ⟨r, [], by simp [List.append_assoc], pr, by simp, rfl, rfl⟩
+
 private structure Other (n : Bytes) : Prop where
   nonempty : n ≠ []
   token : n.all isTchar = true
@@ -182,6 +192,34 @@ private inductive Scan (s : Carry) : Bytes → Prop where
       (o : Other n) (pr : v.all isPrint = true) : Scan s (pre ++ n ++ [58, 32] ++ v)
   | last {pre : Bytes} (p : s.phase = 6#64) (f : Frame pre s.val s.saw) : Scan s (pre ++ [13])
 
+/-- The LF guard and carry reset put both name matchers at the same
+column of the new line. -/
+private theorem Checked.begin_name {pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) (p : s.phase = 2#64) :
+    let next := advance pos b s
+    b = 10#64 ∧ next.phase = 3#64 ∧ next.col.toNat = 0 ∧
+      Tracks next.cl (ascii "content-length") [] ∧
+      Tracks next.te (ascii "transfer-encoding") [] := by
+  exact ⟨h.lf p, by simp [advance, p], by simp [advance, p],
+    by simp [Tracks, advance, p, lower], by simp [Tracks, advance, p, lower]⟩
+
+/-- After the mandatory space the accumulator denotes the empty digit
+prefix, still requiring a digit even for a zero-length body. -/
+private theorem Checked.begin_digits {pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) (p : s.phase = 7#64) (start : s.saw = 1#64) (z : s.val = 0#64) :
+    let next := advance pos b s
+    b = 32#64 ∧ next.phase = 4#64 ∧ Digits [] next.val next.saw := by
+  exact ⟨h.spCL p, by simp [advance, p], rfl,
+    .inl ⟨by simp [advance, field, p, start], by simp [advance, field, p, z], rfl⟩⟩
+
+/-- A non-CR in the length field has passed both the decimal and
+accumulator guards. The zero tag cannot admit another digit. -/
+private theorem Checked.next_digit {pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) (p : s.phase = 4#64) (ne : b ≠ 13#64) :
+    digit b ∧ s.val.toNat < 1000000 ∧ (s.saw = 1#64 ∨ s.saw = 3#64) := by
+  obtain ⟨dig, can⟩ := (h.canonical p).resolve_left ne
+  exact ⟨dig, h.small ⟨p, dig⟩, can⟩
+
 private theorem name_step {pre n : Bytes} {pos len b : Word} {s : Carry}
     (size : pos.toNat = (pre ++ n).length) (h : Checked pos len b s)
     (p : s.phase = 3#64) (f : Frame pre s.val s.saw)
@@ -255,32 +293,29 @@ private theorem Scan.step {pre : Bytes} {pos len b : Word} {s : Carry} (hs : Sca
   | @reason r p z pr =>
     rcases h.reason p with hcr | valid
     · subst b
-      refine .lf (by simp [advance, p]) (.inl ⟨by simp [advance, field, p, z], ?_⟩)
-      exact ⟨r, [], by simp [List.append_assoc], pr, by simp, rfl, rfl⟩
+      obtain ⟨next, frame⟩ := status_frame (pos := pos) p z pr
+      exact .lf next frame
     · have ne : b ≠ 13#64 := by intro e; subst b; contradiction
       rw [List.append_assoc]
       exact .reason (by simp [advance, p, ne]) (by simp [advance, field, p, z]) (by simp [pr, valid])
   | @lf pre p f =>
-    have e := h.lf p
+    obtain ⟨e, next, col, cl, te⟩ := h.begin_name p
     subst b
     rw [← List.append_nil (pre ++ [(10#64).toNat])]
-    exact .name (by simp [advance, p]) (by simpa [advance, field, p] using f)
-      rfl (by simp [advance, p]) (by simp [Tracks, advance, p, lower])
-      (by simp [Tracks, advance, p, lower])
+    exact .name next (by simpa [advance, field, p] using f) rfl col cl te
   | name p f tok col cl te => exact name_step size h p f tok col cl te
   | @spaceCL pre n p start z f =>
-    have e := h.spCL p
+    obtain ⟨e, next, ds⟩ := h.begin_digits p start z
     subst b
     rw [List.append_assoc, ← List.append_nil ((pre ++ n) ++ ([58] ++ [(32#64).toNat]))]
-    exact .length (by simp [advance, p]) f
-      ⟨rfl, .inl ⟨by simp [advance, field, p, start], by simp [advance, field, p, z], rfl⟩⟩
+    exact .length next f ds
   | @spaceOther pre n p f o =>
     have e := h.spOther p
     subst b
     rw [List.append_assoc, ← List.append_nil ((pre ++ n) ++ ([58] ++ [(32#64).toNat]))]
     exact .value (by simp [advance, p]) (by simpa [advance, field, p] using f) o rfl
   | @length pre n ds p f d =>
-    rcases h.canonical p with cr | ⟨dig, can⟩
+    by_cases cr : b = 13#64
     · subst b
       have saw := h.digits ⟨p, rfl⟩
       have finished : ds = decimal s.val.toNat := by
@@ -292,10 +327,10 @@ private theorem Scan.step {pre : Bytes} {pos len b : Word} {s : Carry} (hs : Sca
       have no : ¬ digit 13#64 := by decide
       refine .lf (by simp [advance, p]) (.inr ⟨by simpa [done, advance, field, p, no] using saw, ?_⟩)
       simpa [advance, field, p, no, f.cl, Option.or, finished, List.append_assoc] using next
-    · have ne : b ≠ 13#64 := by intro e; subst b; exact (by decide : ¬digit 13#64) dig
+    · obtain ⟨dig, small, can⟩ := h.next_digit p cr
       rw [List.append_assoc]
-      exact .length (by simp [advance, p, ne]) f
-        (by simpa [advance, field, p, dig] using d.snoc (h.small ⟨p, dig⟩) dig can)
+      exact .length (by simp [advance, p, cr]) f
+        (by simpa [advance, field, p, dig] using d.snoc small dig can)
   | @value pre n v p f o pr =>
     rcases h.value p with cr | valid
     · subst b
@@ -324,31 +359,45 @@ def Parsed (mem : Heap) (base len ret : Word) : Prop :=
     resp.status = 200 ∧ resp.body = (streamBytes mem base 0 len.toNat).drop ret.toNat ∧
     resp.body = streamBytes mem base ret.toNat (len.toNat - ret.toNat)
 
+private theorem Checked.successor {pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) : (pos + 1#64).toNat = pos.toNat + 1 := by
+  have room := h.room
+  have hi := len.isLt
+  exact Resp.toNat_add_lt pos 1#64 (by rw [show (1#64).toNat = 1 by rfl]; omega)
+
+/-- The position is absolute. A checked read extends the prefix in the
+original heap by exactly the byte supplied to the phase transition. -/
+private theorem Checked.prefix_eq {mem : Heap} {base pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) (byte : b.toNat = streamByte mem base pos.toNat) :
+    streamBytes mem base 0 (pos + 1#64).toNat =
+      streamBytes mem base 0 pos.toNat ++ [b.toNat] := by
+  rw [h.successor, Text.streamBytes_add, Nat.zero_add, byte]
+  simp [streamBytes]
+
+/-- At the final LF, room for the byte rules out a wrapped total.
+The remaining natural length is exactly the accumulated decimal. -/
+private theorem Checked.body_length {pos len b : Word} {s : Carry}
+    (h : Checked pos len b s) (last : s.phase = 6#64) :
+    b = 10#64 ∧ done s ∧ (pos + 1#64).toNat ≤ len.toNat ∧
+      s.val.toNat = len.toNat - (pos + 1#64).toNat := by
+  have bound : (pos + 1#64).toNat ≤ len.toNat := by rw [h.successor]; exact h.room
+  refine ⟨h.last last, h.sawCL last, bound, ?_⟩
+  have hv := s.val.isLt
+  have eq := congrArg BitVec.toNat (h.total last)
+  rw [BitVec.toNat_add] at eq
+  omega
+
 private theorem Run.parsed {mem : Heap} {base len ret pos : Word} {s : Carry}
     (run : Run mem base len ret pos s) (hs : Scan s (streamBytes mem base 0 pos.toNat)) :
     Parsed mem base len ret := by
   induction run with
   | @step pos b s byte h _ stop ih =>
-    have room := h.room
-    have hi := len.isLt
-    have inc : (pos + 1#64).toNat = pos.toNat + 1 :=
-      Resp.toNat_add_lt pos 1#64 (by rw [show (1#64).toNat = 1 by rfl]; omega)
-    have pre : streamBytes mem base 0 (pos + 1#64).toNat =
-        streamBytes mem base 0 pos.toNat ++ [b.toNat] := by
-      rw [inc, Text.streamBytes_add, Nat.zero_add, byte]
-      simp [streamBytes]
+    have pre := h.prefix_eq byte
     by_cases last : s.phase = 6#64
     · have endPos := stop last
-      have bound : ret.toNat ≤ len.toNat := by rw [endPos, inc]; omega
-      -- pos + 1 ≤ len forces the modular difference len - (pos + 1)
-      -- to be the natural difference, even for a stream near 2^64.
-      have val : s.val.toNat = len.toNat - ret.toNat := by
-        have eq := congrArg BitVec.toNat (h.total last)
-        rw [BitVec.toNat_add, inc] at eq
-        have hv := s.val.isLt
-        rw [endPos, inc]
-        omega
-      obtain ⟨head, e, lines⟩ := hs.finish last (h.sawCL last)
+      obtain ⟨lf, completed, bound, val⟩ := h.body_length last
+      rw [← endPos] at bound val
+      obtain ⟨head, e, lines⟩ := hs.finish last completed
       obtain ⟨r, headers, enc, hr, hok, ht, hc⟩ := lines
       let body := streamBytes mem base ret.toNat (len.toNat - ret.toNat)
       have length : s.val.toNat = body.length := by unfold body; rw [val, streamBytes_length]
@@ -357,7 +406,7 @@ private theorem Run.parsed {mem : Heap} {base len ret pos : Word} {s : Carry}
         have whole := Text.streamBytes_add mem base 0 ret.toNat (len.toNat - ret.toNat)
         rw [Nat.add_sub_of_le bound, Nat.zero_add] at whole
         have first : streamBytes mem base 0 ret.toNat = head ++ [13, 10] := by
-          rw [endPos, pre, e, h.last last, List.append_assoc]
+          rw [endPos, pre, e, lf, List.append_assoc]
           rfl
         rw [whole, first]
       refine ⟨bound, ⟨200, headers, body⟩, ?_, rfl, ?_, rfl⟩
@@ -368,6 +417,18 @@ private theorem Run.parsed {mem : Heap} {base len ret pos : Word} {s : Carry}
       rw [pre]
       exact hs.step (streamBytes_length ..).symm h last
 
+/-- A nonterminal invocation necessarily reads a checked byte and
+makes the adjacent call on the same stream with the computed carry. -/
+private theorem checked_next {mem : Heap} {pos len ret : Word} {cs : List Word}
+    (run : runC mem pos len cs ret) (more : (unpack cs).phase ≠ 6#64) :
+    ∃ b : Word, streamBytes mem (cs.getD 0 0#64) 0 (pos + 1#64).toNat =
+        streamBytes mem (cs.getD 0 0#64) 0 pos.toNat ++ [b.toNat] ∧
+      Checked pos len b (unpack cs) ∧
+      Run mem (cs.getD 0 0#64) len ret (pos + 1#64) (advance pos b (unpack cs)) := by
+  unfold runC at run
+  cases run with
+  | step byte h next _ => exact ⟨_, h.prefix_eq byte, h, next more⟩
+
 /-- The two entry programs start at zero with six cleared carry words.
 Only the phase and the length tag need to be zero. -/
 theorem runC_parsed {mem : Heap} {pos len ret : Word} {cs : List Word}
@@ -375,7 +436,15 @@ theorem runC_parsed {mem : Heap} {pos len ret : Word} {cs : List Word}
     (phase : cs.getD 1 0#64 = 0#64) (saw : cs.getD 5 0#64 = 0#64) :
     Parsed mem (cs.getD 0 0#64) len ret := by
   subst pos
-  exact Run.parsed run (.status phase saw (by change 0 < 13; decide) rfl)
+  have more : (unpack cs).phase ≠ 6#64 := by
+    change cs.getD 1 0#64 ≠ 6#64
+    rw [phase]
+    decide
+  obtain ⟨b, pre, h, rest⟩ := checked_next run more
+  have initial : Scan (unpack cs) [] := .status phase saw (by decide) rfl
+  apply rest.parsed
+  rw [pre]
+  exact initial.step (pos := 0#64) rfl h more
 
 #assert_std_axioms runC_parsed
 
