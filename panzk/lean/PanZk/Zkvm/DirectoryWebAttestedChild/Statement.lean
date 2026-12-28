@@ -120,13 +120,8 @@ def webNameKey (origin handle : List UInt8) (tag : D50) : D50 :=
   clampOpenDomain (ts12Perm50 keccakP12Perm 0x1F (strBytes "DRGNAME/WEB/LOCATOR/v1" ++
     dgBytes (webIdentity origin handle) ++ d50Bytes tag))
 
-#guard hexBytes [0x6c, 0xdd, 0x09] == ascii "6cdd09"
-#guard (challengeRaw ⟨1#64, 2#64, 3#64, 4#64, 5#64, 6#64, 7#64⟩).length == 66
--- The challenge of fifty `0x4d` bytes, as `DirectoryWebAttested.webChallenge` and the Rust `web_challenge` give it.
-#guard challengeRaw ⟨0x4d4d4d4d4d4d4d4d#64, 0x4d4d4d4d4d4d4d4d#64, 0x4d4d4d4d4d4d4d4d#64, 0x4d4d4d4d4d4d4d4d#64,
-    0x4d4d4d4d4d4d4d4d#64, 0x4d4d4d4d4d4d4d4d#64, 0x4d4d#64⟩ ==
-  34 :: webChallenge (List.replicate 50 0x4d) ++ [34]
-#guard ofU8 (strBytes "DRGNAME/WEB/IDENTITY/v1") == ascii "DRGNAME/WEB/IDENTITY/v1"
+-- The executable challenge vector and its equivalence proof are in
+-- DirectoryWebAttestedChild.ChallengeVector.
 
 /-! ## The relation -/
 
