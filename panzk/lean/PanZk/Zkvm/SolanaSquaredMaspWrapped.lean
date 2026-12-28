@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.BoundStateTrace
 import PanZk.Zkvm.SolanaSquaredClosingBound
-import PanZk.Zkvm.SolanaSquaredMaspLegReceiver
+import PanZk.Zkvm.BankedSpendBooks
 
 /-!
 # From a checked bound wrapper to a D12 MASP receipt
@@ -128,6 +128,8 @@ theorem inner_at_claim (parent : AtClaim x (terms inner vk D) wm wr)
   exact List.map_congr_left fun i hi =>
     (child.outs i (List.mem_range.mp hi)).trans (fw.outputs i (List.mem_range.mp hi))
 
+/-- The same inner run gives the D12 accounting alternatives and the
+fixed-table bounds for any input selected from the first commitment. -/
 def Receipt (x : Claim) (vk : Dg) (D : List Word) (c : TransparentHiding.Circuit) (spend : Child)
     (mem : Heap) (r : SRec) : Prop :=
   AtClaim x (args vk D) mem r ∧ Published mem 0 0 [] r.ret ∧
@@ -139,7 +141,9 @@ def Receipt (x : Claim) (vk : Dg) (D : List Word) (c : TransparentHiding.Circuit
   ((∃ w o leg, (pool5SpendBanked 12).Sat (publicWords mem) w ∧
       Accounted (d := 12) (keccakPerm 12) mem o leg ∧
       (∀ a, total a [o.out₀, o.out₁, o.out₂] = PanZk.Pool.NoteLedger.taken a [o.in₀, o.in₁]) ∧
-      (mem 16#64).1.toNat + 3 < 4 ^ initialDepth) ∨ ReceiverException mem vk D c spend)
+      (mem 16#64).1.toNat + 3 < 4 ^ initialDepth) ∨ ReceiverException mem vk D c spend) ∧
+  ∀ input : Dsig.Spine.BinPcsVerify.Bytes → BankedSpendReceiver.TableWords,
+    FixedAccounting mem vk D c spend input
 
 private theorem receipt_of_run {st : Nat → Word}
     (child : Realized book 9 st mem r) (place : AtClaim x (args vk D) mem r)
@@ -157,7 +161,8 @@ private theorem receipt_of_run {st : Nat → Word}
   refine ⟨place, pub, pub.1.symm.trans place.post, eq, op, guards.1, guards.2,
     tx, congrArg (fun xs : List Word => xs.getD 7 0#64) eq,
     congrArg (fun xs : List Word => xs.getD 8 0#64) eq, key,
-    congrArg (fun xs => dgAt xs 13) eq, bound, ?_⟩
+    congrArg (fun xs => dgAt xs 13) eq, bound, ?_,
+    fun input => (fixed_accounting child.run child.region child.ok place.pin checked input).2.2⟩
   rcases result with ⟨w, o, leg, sat, accounted, balance, room⟩ | bad
   · refine .inl ⟨w, o, leg, sat, accounted, fun a => ?_, room⟩
     have e := balance a
