@@ -266,6 +266,7 @@ fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_co
     assert_eq!(n.acts(vec![alice_vote])[0].as_ref().unwrap()["tally"], json!([1, 0]));
 
     // D3: pre-signed Bob Word STILL lands cleanly despite Alice's interleaved vote!
+    assert_eq!(n.acts(vec![pre_signed_bob_word])[0].as_ref().unwrap()["era"], json!(TODAY.to_string()));
 
     // D5: Bob prepares a vote against Bob's root, then Carol's already-enrolled word lands at issuer_nonce + 1.
     let bob_old = n.held(1, BOB);
