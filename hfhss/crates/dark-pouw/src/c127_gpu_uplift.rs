@@ -17,8 +17,8 @@ use crate::c127_ctct_lora::{KsKey, RVecCt, DEG_W};
 use crate::c127_gpu::{dev32_to_mont64, mont32_of, mont64_to_dev32, pw32, DVec32, DevRKey32, DevWeights, GpuFhe};
 use crate::partial_uplift::{
     coeff_to_slot_w_diagonals, cts_w_diag_scale, embed_subring, eval_w_const_poly, expand_subring_a,
-    public_subgaussian_round_factor, CoeffToSlotWPlan, IngressCiphertext1Limb, PartialUpliftServer, SubringIngress1Limb,
-    WrapStripSpec,
+    promote_meta, public_subgaussian_round_factor, CoeffToSlotWPlan, IngressCiphertext1Limb, PartialUpliftServer,
+    SubringIngress1Limb, WrapStripSpec, ANGLE_RADIX, P12_GUARD,
 };
 use crate::single_server_fhe::GatedFfnWeights;
 use std::collections::BTreeMap;
@@ -811,6 +811,24 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         Ok(out)
     }
 
+    fn promote(&self, g: &mut GpuFhe<'_>, x: &DevCt, multiplier: i64) -> Result<DevCt, String> {
+        let mut out = self.drop_to(g, x, x.level())?;
+        self.scale_int_in_place(g, &out, multiplier as i128)?;
+        out.meta = promote_meta(x.meta, multiplier);
+        Ok(out)
+    }
+
+    /// Device counterpart of `PartialUpliftServer::reflected` for compensated squares.
+    fn reflected(&self, g: &mut GpuFhe<'_>, x: &DevCt, y: &DevCt, ratio: i64) -> Result<DevCt, String> {
+        let neg_y = self.promote(g, y, -ratio)?;
+        assert_eq!(x.meta.scale, neg_y.meta.scale);
+        let twice = self.add(g, x, x)?;
+        let out = self.add(g, &twice, &neg_y)?;
+        self.free_ct(g, twice);
+        self.free_ct(g, neg_y);
+        Ok(out)
+    }
+
     /// `T_next = 2 a b - sub` (or `2 a b - 1`) of the Chebyshev ladder in `eval_wrap_strip`.
     fn cheb_step(&self, g: &mut GpuFhe<'_>, a: &DevCt, b: &DevCt, sub: Option<&DevCt>) -> Result<DevCt, String> {
         let lv = a.level().min(b.level());
@@ -860,6 +878,8 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
                 let mut t_ct = self.add_bias(g, x_copy, shift)?;
                 t_ct.meta.slot_msg_bound = 1.02;
                 let n_terms = cheb_even_coeffs.len();
+                let guarded = n_terms == 7 && *squarings >= 3;
+                let mut coarse = None;
                 let mut c_ct = if n_terms == 4 {
                     let (d0, d2, d4, d6) = (cheb_even_coeffs[0], cheb_even_coeffs[1], cheb_even_coeffs[2], cheb_even_coeffs[3]);
                     let t2 = self.cheb_step(g, &t_ct, &t_ct, None)?;
@@ -880,17 +900,36 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
                     out
                 } else {
                     let mut basis: Vec<Option<DevCt>> = (0..n_terms).map(|_| None).collect();
-                    basis[1] = Some(self.cheb_step(g, &t_ct, &t_ct, None)?);
-                    if n_terms > 2 {
-                        let b1 = basis[1].as_ref().unwrap();
-                        basis[2] = Some(self.cheb_step(g, b1, b1, None)?);
-                    }
-                    if n_terms > 3 {
-                        basis[3] = Some(self.cheb_step(g, basis[1].as_ref().unwrap(), basis[2].as_ref().unwrap(), basis[1].as_ref())?);
-                    }
-                    if n_terms > 4 {
-                        let b2 = basis[2].as_ref().unwrap();
-                        basis[4] = Some(self.cheb_step(g, b2, b2, None)?);
+                    if guarded {
+                        let t2 = self.cheb_step(g, &t_ct, &t_ct, None)?;
+                        let lifted = self.promote(g, &t_ct, P12_GUARD)?;
+                        let hi2 = self.cheb_step(g, &lifted, &t_ct, None)?;
+                        self.free_ct(g, lifted);
+                        let t4 = self.cheb_step(g, &t2, &t2, None)?;
+                        let r2 = self.reflected(g, &hi2, &t2, P12_GUARD)?;
+                        let hi4 = self.cheb_step(g, &r2, &t2, None)?;
+                        self.free_ct(g, r2);
+                        self.free_ct(g, t2);
+                        basis[3] = Some(self.cheb_step(g, &hi2, &hi4, Some(&hi2))?);
+                        let r4 = self.reflected(g, &hi4, &t4, P12_GUARD)?;
+                        basis[4] = Some(self.cheb_step(g, &r4, &t4, None)?);
+                        self.free_ct(g, r4);
+                        self.free_ct(g, t4);
+                        basis[1] = Some(hi2);
+                        basis[2] = Some(hi4);
+                    } else {
+                        basis[1] = Some(self.cheb_step(g, &t_ct, &t_ct, None)?);
+                        if n_terms > 2 {
+                            let b1 = basis[1].as_ref().unwrap();
+                            basis[2] = Some(self.cheb_step(g, b1, b1, None)?);
+                        }
+                        if n_terms > 3 {
+                            basis[3] = Some(self.cheb_step(g, basis[1].as_ref().unwrap(), basis[2].as_ref().unwrap(), basis[1].as_ref())?);
+                        }
+                        if n_terms > 4 {
+                            let b2 = basis[2].as_ref().unwrap();
+                            basis[4] = Some(self.cheb_step(g, b2, b2, None)?);
+                        }
                     }
                     if n_terms > 5 {
                         basis[5] = Some(self.cheb_step(g, basis[1].as_ref().unwrap(), basis[4].as_ref().unwrap(), basis[3].as_ref())?);
@@ -901,33 +940,40 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
                     let min_lvl = (1..n_terms).map(|idx| basis[idx].as_ref().unwrap().level()).min().unwrap();
                     let q_comb = ring.pr[min_lvl - 1].p as f64;
                     let ref_scale = basis[1].as_ref().unwrap().meta.scale;
-                    let len = x_slot.b[0].len;
-                    let b_acc: Result<Vec<DVec32>, String> = (0..min_lvl).map(|_| g.zeros32(len)).collect();
-                    let a_acc: Result<Vec<DVec32>, String> = (0..min_lvl).map(|_| g.zeros32(len)).collect();
-                    let (b_acc, a_acc) = (b_acc?, a_acc?);
-                    let mut terms: Vec<(CtMeta, f64)> = Vec::new();
-                    for (idx, &dj) in cheb_even_coeffs.iter().enumerate().skip(1) {
-                        if dj.abs() <= 1e-12 {
-                            continue;
+                    let combine = |g: &mut GpuFhe<'_>, ref_scale: f64| -> Result<DevCt, String> {
+                        let len = x_slot.b[0].len;
+                        let b_acc: Result<Vec<DVec32>, String> = (0..min_lvl).map(|_| g.zeros32(len)).collect();
+                        let a_acc: Result<Vec<DVec32>, String> = (0..min_lvl).map(|_| g.zeros32(len)).collect();
+                        let (b_acc, a_acc) = (b_acc?, a_acc?);
+                        let mut terms: Vec<(CtMeta, f64)> = Vec::new();
+                        for (idx, &dj) in cheb_even_coeffs.iter().enumerate().skip(1) {
+                            if dj.abs() <= 1e-12 {
+                                continue;
+                            }
+                            let pj = self.drop_to(g, basis[idx].as_ref().unwrap(), min_lvl)?;
+                            let s_j = (dj * (ref_scale * q_comb / pj.meta.scale)).round() as i128;
+                            let sf = s_j.unsigned_abs().max(1) as f64;
+                            for j in 0..min_lvl {
+                                let c = int_mont32(s_j, ring.pr[j].p);
+                                g.pw32("cheb_comb32", pw32::MULADD_C, &b_acc[j], Some(&pj.b[j]), None, j, j, 0, c, 0)?;
+                                g.pw32("cheb_comb32", pw32::MULADD_C, &a_acc[j], Some(&pj.a[j]), None, j, j, 0, c, 0)?;
+                            }
+                            terms.push((pj.meta, sf));
+                            self.free_ct(g, pj);
                         }
-                        let pj = self.drop_to(g, basis[idx].as_ref().unwrap(), min_lvl)?;
-                        let s_j = (dj * (ref_scale * q_comb / pj.meta.scale)).round() as i128;
-                        let sf = s_j.unsigned_abs().max(1) as f64;
-                        for j in 0..min_lvl {
-                            let c = int_mont32(s_j, ring.pr[j].p);
-                            g.pw32("cheb_comb32", pw32::MULADD_C, &b_acc[j], Some(&pj.b[j]), None, j, j, 0, c, 0)?;
-                            g.pw32("cheb_comb32", pw32::MULADD_C, &a_acc[j], Some(&pj.a[j]), None, j, j, 0, c, 0)?;
-                        }
-                        terms.push((pj.meta, sf));
-                        self.free_ct(g, pj);
+                        let meta = srv.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.meta.seq_len, ref_scale * q_comb, 1.05, s_can);
+                        let out = self.rescale_owned(g, DevCt { b: b_acc, a: a_acc, meta })?;
+                        let mut out = self.add_bias(g, out, cheb_even_coeffs[0])?;
+                        out.meta.slot_msg_bound = 1.02;
+                        Ok(out)
+                    };
+                    if guarded {
+                        coarse = Some(combine(g, ref_scale / (P12_GUARD * ANGLE_RADIX) as f64)?);
                     }
+                    let out = combine(g, ref_scale)?;
                     for b in basis.into_iter().flatten() {
                         self.free_ct(g, b);
                     }
-                    let meta = srv.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.meta.seq_len, ref_scale * q_comb, 1.05, s_can);
-                    let out = self.rescale_owned(g, DevCt { b: b_acc, a: a_acc, meta })?;
-                    let mut out = self.add_bias(g, out, cheb_even_coeffs[0])?;
-                    out.meta.slot_msg_bound = 1.02;
                     out
                 };
                 self.free_ct(g, t_ct);
@@ -935,7 +981,21 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
                 let exact_int_gain = (gap_denom / (2.0 * PI)).round();
                 let is_exact_int = (gap_denom / (2.0 * PI) - exact_int_gain).abs() < 1e-9 && exact_int_gain >= 1.0;
                 for s_idx in 0..*squarings {
-                    let sq = self.bilinear(g, &c_ct, &c_ct)?;
+                    let sq = if let Some(low) = coarse.take() {
+                        let ratio = if s_idx == 0 { P12_GUARD * ANGLE_RADIX } else { P12_GUARD };
+                        let lhs = self.reflected(g, &c_ct, &low, ratio)?;
+                        if s_idx == 0 {
+                            let lifted = self.promote(g, &low, ANGLE_RADIX)?;
+                            coarse = Some(self.cheb_step(g, &lifted, &low, None)?);
+                            self.free_ct(g, lifted);
+                        }
+                        let sq = self.bilinear(g, &lhs, &low)?;
+                        self.free_ct(g, lhs);
+                        self.free_ct(g, low);
+                        sq
+                    } else {
+                        self.bilinear(g, &c_ct, &c_ct)?
+                    };
                     let next = if s_idx + 1 < *squarings {
                         let two_sq = self.add(g, &sq, &sq)?;
                         self.free_ct(g, sq);

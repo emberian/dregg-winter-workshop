@@ -1214,6 +1214,24 @@ pub fn cts_w_diag_scale(n: usize, q0: u64, spec: &WrapStripSpec) -> f64 {
     1.0 / ((n as f64) * (q0 as f64) * spec.input_div_factor())
 }
 
+// P12's first rounded square feeds the whole Chebyshev recurrence, then up to six
+// double angles. Keep six guard bits through the basis and weighted sum. Return
+// three bits per angle for two angles, so later layers see the original scale.
+pub(crate) const ANGLE_RADIX: i64 = 8;
+pub(crate) const P12_GUARD: i64 = ANGLE_RADIX * ANGLE_RADIX;
+
+/// Multiply residues and scale by the same integer magnitude. A negative
+/// multiplier also negates the value. Both error fields are in scaled units.
+pub(crate) fn promote_meta(x: CtMeta, multiplier: i64) -> CtMeta {
+    let factor = multiplier.unsigned_abs() as f64;
+    CtMeta {
+        scale: x.scale * factor,
+        slot_err_bound: x.slot_err_bound * factor,
+        err_bound: x.err_bound * factor,
+        ..x
+    }
+}
+
 /// Untrusted single-server evaluator supporting Gap-Rich 1-Limb Ingress Uplift (`ModRaise -> KS ->
 /// Trace_X -> CoeffToSlot_W -> EvalWrapStrip`), 1-Scalar `RMSNorm` Refresh, and 1-Limb Egress `ModSwitch`.
 pub struct PartialUpliftServer<'r> {
@@ -1775,6 +1793,29 @@ impl<'r> PartialUpliftServer<'r> {
         self.eval_wrap_strip(&x_slot, spec, ct.gap_denom)
     }
 
+    fn promote(&self, x: &CkksChannelCt, multiplier: i64) -> CkksChannelCt {
+        let mut ct = x.ct.clone();
+        for (j, (a, b)) in ct.a.iter_mut().zip(&mut ct.b).enumerate() {
+            let pr = &self.eng.ring.pr[j];
+            let m = pr.from_i64(multiplier);
+            for v in a.iter_mut().chain(b) {
+                *v = pr.ctx().mul(*v, m);
+            }
+        }
+        ct.seed_a = None;
+        CkksChannelCt::with_meta(ct, promote_meta(x.meta(), multiplier))
+    }
+
+    /// For two roundings x and y of the same value, y(2x - y) = x² - (x - y)².
+    /// Pair this factor with y. The product keeps x's precision to first order,
+    /// with only one copy of its guard bits in the product scale.
+    fn reflected(&self, x: &CkksChannelCt, y: &CkksChannelCt, ratio: i64) -> Result<CkksChannelCt, String> {
+        let neg_y = self.promote(y, -ratio);
+        assert_eq!(x.scale, neg_y.scale);
+        let twice = self.eng.try_add_channels(x, x)?;
+        self.eng.try_add_channels(&twice, &neg_y)
+    }
+
     /// Low-degree `EvalWrapStrip` of `CoeffToSlot_W` output `x_slot` (slots `x / div_r`, `x = Delta_in m / q_0 + I`):
     /// `(gap_denom / 2 pi) sin(2 pi x)`, which is `m` on the gap-rich intervals.
     pub fn eval_wrap_strip(&self, x_slot: &CkksChannelCt, spec: &WrapStripSpec, gap_denom: f64) -> Result<CkksChannelCt, String> {
@@ -1821,6 +1862,8 @@ impl<'r> PartialUpliftServer<'r> {
                 };
 
                 let n_terms = cheb_even_coeffs.len();
+                let guarded = n_terms == 7 && *squarings >= 3;
+                let mut coarse = None;
                 // Exact 3-limb factored Chebyshev `P_6(t) = d_0 + (d_2 - d_6) T_2 + T_4 * (d_4 + 2 d_6 T_2)`
                 // when `d0 == 6` (`n_terms == 4`): saves 1 full RNS limb (`17 -> 14 -> 10` after 4 squarings)!
                 let mut c_ct = if n_terms == 4 {
@@ -1849,22 +1892,35 @@ impl<'r> PartialUpliftServer<'r> {
                     out
                 } else {
                     let mut basis: Vec<Option<CkksChannelCt>> = vec![None; n_terms];
-                    // Depth 1: `T_2 = 2 t^2 - 1`.
-                    let t2 = cheb_step(&t_ct, &t_ct, None)?;
-                    basis[1] = Some(t2);
-                    // Depth 2: `T_4 = 2 T_2^2 - 1`.
-                    if n_terms > 2 {
-                        let t4 = cheb_step(basis[1].as_ref().unwrap(), basis[1].as_ref().unwrap(), None)?;
-                        basis[2] = Some(t4);
-                    }
-                    // Depth 3: `T_6 = 2 T_2 T_4 - T_2` and `T_8 = 2 T_4^2 - 1` in parallel!
-                    if n_terms > 3 {
-                        let t6 = cheb_step(basis[1].as_ref().unwrap(), basis[2].as_ref().unwrap(), basis[1].as_ref())?;
-                        basis[3] = Some(t6);
-                    }
-                    if n_terms > 4 {
-                        let t8 = cheb_step(basis[2].as_ref().unwrap(), basis[2].as_ref().unwrap(), None)?;
-                        basis[4] = Some(t8);
+                    // For P12, round T2 and T4 at both scales. The mixed squares
+                    // keep T2, T4 and T8 at 64x so even T12 needs at most 64²x.
+                    if guarded {
+                        let t2 = cheb_step(&t_ct, &t_ct, None)?;
+                        let hi2 = cheb_step(&self.promote(&t_ct, P12_GUARD), &t_ct, None)?;
+                        let t4 = cheb_step(&t2, &t2, None)?;
+                        let hi4 = cheb_step(&self.reflected(&hi2, &t2, P12_GUARD)?, &t2, None)?;
+                        basis[3] = Some(cheb_step(&hi2, &hi4, Some(&hi2))?);
+                        basis[4] = Some(cheb_step(&self.reflected(&hi4, &t4, P12_GUARD)?, &t4, None)?);
+                        basis[1] = Some(hi2);
+                        basis[2] = Some(hi4);
+                    } else {
+                        // Depth 1: `T_2 = 2 t^2 - 1`.
+                        let t2 = cheb_step(&t_ct, &t_ct, None)?;
+                        basis[1] = Some(t2);
+                        // Depth 2: `T_4 = 2 T_2^2 - 1`.
+                        if n_terms > 2 {
+                            let t4 = cheb_step(basis[1].as_ref().unwrap(), basis[1].as_ref().unwrap(), None)?;
+                            basis[2] = Some(t4);
+                        }
+                        // Depth 3: `T_6 = 2 T_2 T_4 - T_2` and `T_8 = 2 T_4^2 - 1` in parallel!
+                        if n_terms > 3 {
+                            let t6 = cheb_step(basis[1].as_ref().unwrap(), basis[2].as_ref().unwrap(), basis[1].as_ref())?;
+                            basis[3] = Some(t6);
+                        }
+                        if n_terms > 4 {
+                            let t8 = cheb_step(basis[2].as_ref().unwrap(), basis[2].as_ref().unwrap(), None)?;
+                            basis[4] = Some(t8);
+                        }
                     }
                     // Depth 4 (only for `d0 >= 10`): `T_10 = 2 T_2 T_8 - T_6`, `T_12 = 2 T_4 T_8 - T_4`!
                     if n_terms > 5 {
@@ -1882,48 +1938,65 @@ impl<'r> PartialUpliftServer<'r> {
                         .unwrap();
                     let q_comb = ring.pr[min_lvl - 1].p as f64;
                     let ref_scale = basis[1].as_ref().unwrap().scale;
-                    let mut b_acc = vec![vec![0u64; k * rl]; min_lvl];
-                    let mut a_acc = vec![vec![0u64; k * rl]; min_lvl];
-                    let mut terms: Vec<(CtMeta, f64)> = Vec::new();
-                    for idx in 1..n_terms {
-                        let dj = cheb_even_coeffs[idx];
-                        if dj.abs() <= 1e-12 {
-                            continue;
-                        }
-                        let pj = self.eng.drop_level_to(basis[idx].as_ref().unwrap(), min_lvl);
-                        let s_j = (dj * (ref_scale * q_comb / pj.scale)).round() as i128;
-                        let sf = s_j.unsigned_abs().max(1) as f64;
-                        for j in 0..min_lvl {
-                            let pr = &ring.pr[j];
-                            let sm = pr.from_i128(s_j);
-                            for i in 0..k * rl {
-                                let tb = pr.ctx().mul(pj.ct.b[j][i], sm);
-                                let sb = b_acc[j][i] + tb;
-                                b_acc[j][i] = if sb >= pr.p { sb - pr.p } else { sb };
-                                let ta = pr.ctx().mul(pj.ct.a[j][i], sm);
-                                let sa = a_acc[j][i] + ta;
-                                a_acc[j][i] = if sa >= pr.p { sa - pr.p } else { sa };
+                    let combine = |ref_scale: f64| {
+                        let mut b_acc = vec![vec![0u64; k * rl]; min_lvl];
+                        let mut a_acc = vec![vec![0u64; k * rl]; min_lvl];
+                        let mut terms: Vec<(CtMeta, f64)> = Vec::new();
+                        for idx in 1..n_terms {
+                            let dj = cheb_even_coeffs[idx];
+                            if dj.abs() <= 1e-12 {
+                                continue;
                             }
+                            let pj = self.eng.drop_level_to(basis[idx].as_ref().unwrap(), min_lvl);
+                            let s_j = (dj * (ref_scale * q_comb / pj.scale)).round() as i128;
+                            let sf = s_j.unsigned_abs().max(1) as f64;
+                            for j in 0..min_lvl {
+                                let pr = &ring.pr[j];
+                                let sm = pr.from_i128(s_j);
+                                for i in 0..k * rl {
+                                    let tb = pr.ctx().mul(pj.ct.b[j][i], sm);
+                                    let sb = b_acc[j][i] + tb;
+                                    b_acc[j][i] = if sb >= pr.p { sb - pr.p } else { sb };
+                                    let ta = pr.ctx().mul(pj.ct.a[j][i], sm);
+                                    let sa = a_acc[j][i] + ta;
+                                    a_acc[j][i] = if sa >= pr.p { sa - pr.p } else { sa };
+                                }
+                            }
+                            terms.push((pj.meta(), sf));
                         }
-                        terms.push((pj.meta(), sf));
+                        let comb_raw = CkksChannelCt::with_meta(
+                            RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
+                            self.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.seq_len, ref_scale * q_comb, 1.05, s_can),
+                        );
+                        let mut out = self.eng.rescale_limbs_owned(comb_raw, 1);
+                        out = self.eng.add_bias_plain(&out, &vec![cheb_even_coeffs[0]; k]);
+                        out.slot_msg_bound = 1.02;
+                        out
+                    };
+                    // The companion rounding is at 1/8 of the unguarded scale.
+                    if guarded {
+                        coarse = Some(combine(ref_scale / (P12_GUARD * ANGLE_RADIX) as f64));
                     }
-                    let comb_raw = CkksChannelCt::with_meta(
-                        RVecCt { k, b: b_acc, a: a_acc, seed_a: None },
-                        self.lin_comb_raw_meta(&terms, k, min_lvl, t_ct.seq_len, ref_scale * q_comb, 1.05, s_can),
-                    );
-                    let mut out = self.eng.rescale_limbs_owned(comb_raw, 1);
-                    out = self.eng.add_bias_plain(&out, &vec![cheb_even_coeffs[0]; k]);
-                    out.slot_msg_bound = 1.02;
-                    out
+                    combine(ref_scale)
                 };
 
                 // `r` double-angle squarings `c <- 2 c^2 - 1` (`r` depths total, `|c| <= 1.02` invariant!).
-                // On the final squaring, since `gap_denom = 10 * pi`, `(gap_denom / (2 pi)) * (2 c^2 - 1) = 10 c^2 - 5`
-                // uses an EXACT integer multiplier (`10`) with **ZERO scale loss** (`scale` stays `~2^30`)!
+                // The default gap of 8π gives 8 c² - 4 on the last step, with no change of scale.
                 let exact_int_gain = (gap_denom / (2.0 * PI)).round();
                 let is_exact_int = (gap_denom / (2.0 * PI) - exact_int_gain).abs() < 1e-9 && exact_int_gain >= 1.0;
                 for s_idx in 0..*squarings {
-                    let sq = self.eng.bilinear_gate(&c_ct, &c_ct, &self.keys.ckks);
+                    // Relative to the usual scale, (64, 1/8) gives 8, then
+                    // (8, 1/8) gives 1. Every path drops one limb per step.
+                    let sq = if let Some(low) = coarse.take() {
+                        let ratio = if s_idx == 0 { P12_GUARD * ANGLE_RADIX } else { P12_GUARD };
+                        let lhs = self.reflected(&c_ct, &low, ratio)?;
+                        if s_idx == 0 {
+                            coarse = Some(cheb_step(&self.promote(&low, ANGLE_RADIX), &low, None)?);
+                        }
+                        self.eng.bilinear_gate(&lhs, &low, &self.keys.ckks)
+                    } else {
+                        self.eng.bilinear_gate(&c_ct, &c_ct, &self.keys.ckks)
+                    };
                     if s_idx + 1 < *squarings {
                         let two_sq = self.eng.try_add_channels(&sq, &sq)?;
                         let mut next = self.eng.add_bias_plain(&two_sq, &vec![-1.0; k]);
@@ -2908,12 +2981,28 @@ mod tests {
             let out = server.uplift_subring_to_fast30(&ct, &spec).unwrap();
             let got = eng.try_decrypt_channels(&client.sk_dense, &out).unwrap();
             let x_slot = server.coeff_to_slot_w(&cur, keys.cts_plan, cts_w_diag_scale(n_sub, ct.q0, &spec)).unwrap();
+            assert_eq!(out.level(), x_slot.level() - spec.mul_depth());
+            // Reconstruct the unguarded P12 scale from the original single-limb schedule.
+            // The linear combination targets T2's scale, then each square drops one prime.
+            if let WrapStripSpec::CosDoubleAngle { squarings, cheb_even_coeffs, .. } = &spec {
+                if cheb_even_coeffs.len() == 7 {
+                    let t2_scale = x_slot.scale * x_slot.scale / ring.pr[x_slot.level() - 1].p as f64;
+                    let start = out.level() + *squarings;
+                    let q_comb = ring.pr[start].p as f64;
+                    let mut scale = t2_scale * q_comb / q_comb;
+                    for j in (out.level()..start).rev() {
+                        scale = scale * scale / ring.pr[j].p as f64;
+                    }
+                    assert_eq!(out.scale, scale);
+                }
+            }
             let clear: Vec<f64> = eng
                 .try_decrypt_channels(&client.sk_dense, &x_slot)
                 .unwrap()
                 .iter()
                 .map(|x| GAP_FULL_DENOM * spec.eval_clear(x * spec.input_div_factor()))
                 .collect();
+            assert!(got.iter().chain(&clear).all(|v| v.is_finite()));
             let noise = AccuracyMetrics::compute(&got, &clear);
             let acc = AccuracyMetrics::compute(&got, &want);
             println!("K = {}: against the clear polynomial {noise:?}, against the activations {acc:?}", spec.max_wrap());
