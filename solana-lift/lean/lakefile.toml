@@ -228,3 +228,8 @@ root = "SolanaDeployedRuns"
 [[lean_exe]]
 name = "solana-trjitt-mapped-test"
 root = "SolanaTrjittMappedTest"
+
+# Recheck the registered Shield span's public Rust vector in Lean.
+[[lean_exe]]
+name = "custody-shield-vector"
+root = "CustodyShieldVector"
