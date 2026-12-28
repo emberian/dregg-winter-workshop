@@ -16,6 +16,8 @@ use crate::places::{EMPTY, LEVELS, place};
 #[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 pub mod outbox;
 #[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
+pub mod stage;
+#[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 mod reader;
 #[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 pub use reader::{Accounts, Kept};
