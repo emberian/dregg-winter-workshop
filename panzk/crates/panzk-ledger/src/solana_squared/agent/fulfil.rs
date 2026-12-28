@@ -840,6 +840,13 @@ pub fn room() -> &'static SemTileCounts {
     static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
     ROOM.get_or_init(|| {
         let mut n = SemTileCounts::of(&reference_execution().expect("reference AgentFulfilBook run"));
+        // Quorum.signature gives SampleInBall 264 bytes. ballProg consumes
+        // one per invocation, including rejected bytes. A different message
+        // can therefore need more activations even for a shorter response.
+        // The quorum sub-book starts at region 1 (ball 12, signature 16).
+        const BALL: usize = 1 + 12;
+        const SIGNATURE: usize = 1 + 16;
+        n.activations[BALL] = 264 * n.activations[SIGNATURE];
         for x in n.activations.iter_mut() {
             *x = (*x).max(1);
         }

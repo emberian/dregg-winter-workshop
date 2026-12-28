@@ -72,7 +72,16 @@ fn agent_fulfil_book_runs_public_quorum_call_with_zero_cats() {
     assert_eq!(after.inbox[0].sender, leg.witness.call.digest().unwrap());
     assert_eq!(after.inbox[0].fee, 5_000);
     assert_eq!(after.inbox[0].words, answer_words(b"187.42"));
-    assert!(SemTileCounts::of(&exec).fits(room()));
+    let counts = SemTileCounts::of(&exec);
+    assert!(counts.fits(room()), "trace {counts:?} exceeds {:?}", room());
+    // Changing the message changes the number of sample bytes rejected.
+    // Reserve both signatures' full budget, even for this shorter path.
+    assert_eq!(counts.activations[17], 2);
+    let mut full = counts.clone();
+    full.activations[13] = 2 * 264;
+    assert!(full.fits(room()));
+    full.activations[13] += 1;
+    assert!(!full.fits(room()));
 
     // Verify `AgentFulfilBook` raw-arena tamper refusals directly on the SemVM interpreter.
     let prog = book();
