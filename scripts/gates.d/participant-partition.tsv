@@ -1,0 +1,1 @@
+participant-partition	solana-squared-runtime	lib	-	book::tests::proved_tests::partition_creation::	heavy	GATE_GB=26	--nocapture

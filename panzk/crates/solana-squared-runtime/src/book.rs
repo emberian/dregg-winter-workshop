@@ -690,7 +690,7 @@ impl Env {
                 }
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } } => Err("the batch proof covers takers only. Maker quotes cannot settle here".into()),
-            MempoolAction::Market { act: MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } }
+            MempoolAction::Market { act: MarketAct::OpenPartition { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } }
                 if self.proved && self.venues && self.markets.as_ref().is_some_and(|e| e.bearer_shapes.is_some()) => Ok(()),
             MempoolAction::Market { act: MarketAct::DealerFill { signer_pubkey_hex, .. } }
                 if self.proved && self.venues && signer_pubkey_hex.is_empty() && self.markets.as_ref().is_some_and(|e| e.dealer_shape.is_some()) => Ok(()),

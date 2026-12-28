@@ -24,6 +24,7 @@ pub(crate) mod cohort;
 pub mod gauge;
 pub mod funded;
 pub mod ranges;
+pub mod creation;
 mod proved;
 mod shared;
 pub use proved::bearer;
@@ -773,7 +774,7 @@ impl Markets {
             }
         }
         let venues = if header & (1 << 29) != 0 { gauge::read(e, r)? } else { BTreeMap::new() };
-        let bearer = if header & (1 << 28) != 0 { bearer::read(r, claims.len())? } else { BTreeMap::new() };
+        let bearer = if header & (1 << 28) != 0 { bearer::read(r, creation::MAX_PARTITIONS)? } else { BTreeMap::new() };
         // Refuse snapshots carrying retired queued orders or an unfunded result.
         let root_last = if r.is_empty() { None } else {
             if r.u32()? != 0 { return None; }
@@ -1201,7 +1202,8 @@ pub enum MarketAct {
     },
     /// All owners authorize this complete, funded batch in the quoted slot.
     RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize, signatures: Vec<String> },
-    /// One kind of public bearer claim bought from or returned to a bound dealer.
+    /// Create an empty binary issuer and hall on an already enrolled reporter feed.
+    OpenPartition { terms: creation::Terms },
     PublishFeed { issuer: Root, pair: usize, value: u64, signatures: [String; 2] },
     ResolveFeed { issuer: Root, number: u64 },
     VenueOrder { order: bearer::Order, signature_hex: String },
@@ -1232,6 +1234,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         MarketAct::Order { owner_key, .. }
         | MarketAct::Quote { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
+        MarketAct::OpenPartition { .. } => vec![],
         MarketAct::PublishFeed { issuer, .. } | MarketAct::ResolveFeed { issuer, .. } => vec![*issuer],
         MarketAct::VenueOrder { order, .. } => std::iter::once(order.owner_key).chain(order.home()).collect(),
         MarketAct::DealerFill { owner_key, market, .. } => vec![*owner_key, *market],
@@ -1467,6 +1470,7 @@ impl Work {
                 m.root_last = Some(plan.settle(self, signatures)?);
                 result
             }
+            MarketAct::OpenPartition { terms } => creation::open(self, env, e, &mut m, terms)?,
             MarketAct::Claims { of } => self.claims(env, e, &mut m, of)?,
         };
         self.state.markets = Some(m);
@@ -1833,6 +1837,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "venue", rename_all = "snake_case")]
 pub enum MarketQuote {
+    OpenPartition { terms: creation::Terms },
     PublishFeed { issuer: Root, pair: usize, value: u64 },
     VenueOrder { order: bearer::Order },
     Clmm { sell: bool, amount: String },
@@ -1935,6 +1940,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
         MarketQuote::ClaimNotes { .. } | MarketQuote::Standings { .. } => Err("whoever keeps the batches has a market's notes".into()),
+        MarketQuote::OpenPartition { terms } => creation::quote(env, e, m, &state.ledger, terms),
         MarketQuote::PublishFeed { issuer, pair, value } => bearer::publication_quote(env, e, m, &state.ledger, *issuer, *pair, *value),
         MarketQuote::VenueOrder { order } => bearer::quote(env, m, &state.ledger, order),
         MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),

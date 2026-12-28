@@ -497,6 +497,8 @@ pub mod bearer {
 
     #[derive(Clone, Debug, PartialEq, Eq, Default)]
     pub struct Opening {
+        /// Absent for the original manifest issuers.
+        pub terms: Option<creation::Terms>,
         pub value: Option<u64>,
         pub observation: Vec<u8>,
         pub issuer: partition::State,
@@ -555,14 +557,7 @@ pub mod bearer {
                 || !used.insert(anchor.address()) {
                 return Err("expected a distinct single-observation binary feed in the resolution window".into());
             }
-            let vk = partition::registration(&key, part)?.bound_vk();
-            let initial = partition::State::default().commitment(&key)?;
-            let issuer = home_of(&vk, None, &initial, source[0]);
-            let b = hall::BatchKey { issuer, q: key.q, lot: 1, closes: key.opens, deadline: key.deadline };
-            let v = b.registration(batch)?.bound_vk();
-            let first = hall::State::default().commitment(&b)?;
-            let hall = Some((home_of(&v, None, &first, 0), b));
-            out.push(Listing { source, issuer, hall, vk, anchor, key });
+            out.push(creation::listing(source, key, anchor, part, batch)?);
         }
         Ok(out)
     }
@@ -629,7 +624,7 @@ pub mod bearer {
     }
 
     pub fn backed(e: &MarketsEnv, l: &Ledger, m: &Markets) -> bool {
-        listings(e, &m.claims).is_ok_and(|xs| xs.len() == m.bearer.len() &&
+        creation::all(e, m).is_ok_and(|xs| xs.len() == m.bearer.len() &&
             xs.iter().all(|x| keyed(e, l, m, x))) &&
             (e.bearer_shapes.is_none() || crate::demo_seed::market_seed::venue(e).is_ok_and(|genesis| {
                 let at = lp_home(e, &genesis);
@@ -638,9 +633,12 @@ pub mod bearer {
     }
 
     pub fn write(w: &mut BinWriter, all: &Openings) {
-        w.u32(all.len() as u32);
+        // Unextended manifest-only snapshots keep their original bytes.
+        let extended = all.values().any(|x| x.terms.is_some());
+        w.u32(all.len() as u32 | (u32::from(extended) << 31));
         for (at, x) in all {
             w.root(at);
+            if extended { w.opt(x.terms.as_ref(), |w, t| t.write(w)); }
             w.opt(x.value.as_ref(), |w, v| w.u64(*v));
             w.bytes(&x.observation);
             w.u64(x.issuer.sets);
@@ -660,13 +658,16 @@ pub mod bearer {
     }
 
     pub fn read(r: &mut BinReader<'_>, max: usize) -> Option<Openings> {
-        let n = r.u32()? as usize;
+        let header = r.u32()?;
+        let extended = header >> 31 != 0;
+        let n = (header & 0x7fff_ffff) as usize;
         if n == 0 || n > max { return None; }
         let mut all = Openings::new();
         let bit = |r: &mut BinReader<'_>| match r.u8()? { 0 => Some(false), 1 => Some(true), _ => None };
         for _ in 0..n {
             let at = r.root()?;
             if all.last_key_value().is_some_and(|(prev, _)| *prev >= at) { return None; }
+            let terms = if extended { r.opt(creation::Terms::read)? } else { None };
             let value = r.opt(|r| r.u64())?;
             let observation = r.slice(1 << 16)?.to_vec();
             if value.is_none() && !observation.is_empty() { return None; }
@@ -685,8 +686,9 @@ pub mod bearer {
                 rows.push((order, bit(r)?, r.root()?));
             }
             let hall = hall::State::restore(cleared, rows)?;
-            all.insert(at, Opening { issuer: partition::State { sets, prices }, hall, value, observation });
+            all.insert(at, Opening { terms, issuer: partition::State { sets, prices }, hall, value, observation });
         }
+        if extended && all.values().all(|x| x.terms.is_none()) { return None; }
         Some(all)
     }
 
@@ -705,7 +707,14 @@ pub mod bearer {
                     "singleBatch":true,"maxOrders":hall::ORDERS,"cleared":record.hall.cleared(),"orders":rows,"proofMode":mode})
             });
             let Basis::Ranges { cuts } = &x.key.basis else { return None };
-            Some(json!({"address":at(&x.issuer),"basisOf":at(&x.source),"name":source.of.name,
+            let participant = record.terms.is_some();
+            let (name, legs) = if participant {
+                (format!("Reported value at slot {} ≥ {}", x.anchor.time, cuts[0]),
+                    vec!["Below".to_string(), "At or above".to_string()])
+            } else { (source.of.name.clone(), source.of.legs.clone()) };
+            Some(json!({"address":at(&x.issuer),"basisOf":at(&x.source),"name":name,
+                "participantOpened":participant,"opens":dec(x.key.opens),
+                "failurePrices":panzk_zkvm::solana_squared::partition_key::even(2,x.key.q).into_iter().map(dec).collect::<Vec<_>>(),
                 "cut":dec(cuts[0]),
                 "resolution": if record.issuer.prices.is_some() { "resolved" } else if ledger.slot >= x.key.deadline
                     || (record.value.is_none() && ledger.slot >= x.anchor.time) { "equal_split_at_deadline" }
@@ -714,8 +723,8 @@ pub mod bearer {
                 "trust":"Two of these three reporters sign in the publication slot. If publication or resolution misses its window, the set splits equally at the deadline, rounded to whole lamports.",
                 "feed":{"address":at(&x.anchor.address()),"time":dec(x.anchor.time),"reporters":x.anchor.reporters.iter().map(at).collect::<Vec<_>>(),
                     "value":record.value.map(dec),"rule":"two_of_three"} ,
-                "legs":source.of.legs,"q":dec(source.market.key.q),"sets":dec(record.issuer.sets),
-                "deadline":dec(source.market.key.deadline),"prices":record.issuer.prices.as_ref().map(|p|p.iter().copied().map(dec).collect::<Vec<_>>()),
+                "legs":legs,"q":dec(x.key.q),"sets":dec(record.issuer.sets),
+                "deadline":dec(x.key.deadline),"prices":record.issuer.prices.as_ref().map(|p|p.iter().copied().map(dec).collect::<Vec<_>>()),
                 "hall":hall,"proofMode":mode,"l1Proved":env.proved}))
         }).collect()
     }
@@ -773,7 +782,7 @@ pub mod bearer {
             m.venues.insert(home, Arc::new(next));
             (0, p.run, p.place, p.moves, p.rights, salt, order.number)
         } else {
-            let x = listings(e, &m.claims)?.into_iter().find(|x| x.issuer == home || x.hall.as_ref().is_some_and(|h| h.0 == home))
+            let x = creation::all(e, m)?.into_iter().find(|x| x.issuer == home || x.hall.as_ref().is_some_and(|h| h.0 == home))
                 .ok_or("unknown bearer account")?;
             if !keyed(e, ledger, m, &x) { return Err("stale bearer opening".into()); }
             let state = m.bearer.get_mut(&x.issuer).ok_or("missing bearer opening")?;
@@ -918,7 +927,7 @@ pub mod bearer {
     }
 
     pub fn visible(e: &MarketsEnv, m: &Markets) -> Vec<Listing> {
-        listings(e, &m.claims).unwrap_or_else(|err| {
+        creation::all(e, m).unwrap_or_else(|err| {
             eprintln!("invalid bearer market configuration: {err}");
             vec![]
         })
@@ -929,7 +938,7 @@ pub mod bearer {
     pub fn follow(env: &Env, m: &mut Markets, ledger: &Ledger) -> Result<Option<u64>, String> {
         let Some(e) = &env.markets else { return Ok(None) };
         let mut first = None;
-        for x in listings(e, &m.claims)? {
+        for x in creation::all(e, m)? {
             let s = m.bearer.get_mut(&x.issuer).ok_or("missing partition")?;
             let Some(value) = s.value else { continue };
             let time = x.anchor.time;
@@ -951,7 +960,7 @@ pub mod bearer {
     }
 
     fn listed(env: &Env, e: &MarketsEnv, m: &Markets, ledger: &Ledger, issuer: Root) -> Result<Listing, String> {
-        let x = listings(e, &m.claims)?.into_iter().find(|x| x.issuer == issuer).ok_or("no bearer issuer")?;
+        let x = creation::all(e, m)?.into_iter().find(|x| x.issuer == issuer).ok_or("no bearer issuer")?;
         if !env.proved || !env.venues || !keyed(e, ledger, m, &x) { return Err("unregistered feed".into()); }
         Ok(x)
     }
@@ -999,7 +1008,14 @@ pub mod bearer {
                         if sig.nonce != a.nonce { return Err("stale reporter signature".into()); }
                         legs.push(leg(key, narrow(&a.commitment).ok_or("reporter opening")?, 0, (NATIVE, 0), Auth::Signed(sig)));
                     }
-                    state.value = Some(*value);
+                    // The transaction updates a single anchor. Every issuer
+                    // referencing it must see that identical publication.
+                    for sibling in creation::all(e, &m)? {
+                        if sibling.anchor.address() == anchor.key {
+                            let opening = m.bearer.get_mut(&sibling.issuer).ok_or("missing partition")?;
+                            if opening.value.replace(*value).is_some() { return Err("feed already published".into()); }
+                        }
+                    }
                     (p.salt, legs, vec![(3, p.run)], json!({"published":dec(*value)}))
                 }
                 MarketAct::ResolveFeed { number, .. } => {

@@ -10,6 +10,9 @@ use super::*;
 use crate::core::{Inside, inside, is_taken_in, taken_in};
 use crate::l1_shown::Shown as OnL1;
 
+#[path = "partition_creation.rs"]
+mod partition_creation;
+
 /// Two public accounts under one-time keys, on a network that settles by proofs. The first paid for a private note.
 struct Street {
     t: Two,
