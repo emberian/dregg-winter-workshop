@@ -5,13 +5,14 @@
 
 use super::*;
 use super::answered::{DirectoryOpening, advance};
+use crate::verifier_machine::Descriptor;
 use crate::mldsa44_book::{Refusal44, refusal44};
 use crate::solana_squared::oblivious_directory_account::{
     Action, Directory, Judge, Mode, No, NotarylessJudge, ReceiptRoster, Refusal, Registration,
     GLOBAL_REGISTER_CONTEXT, RECEIPT_SIGN_CONTEXT, SPUB_REGISTER_CONTEXT, SSEC_REGISTER_CONTEXT,
 };
 use crate::solana_squared::step::closing::directory::{
-    DirectoryMeta, Frame, Pins, authority_root, dir_authority,
+    DirectoryMeta, Frame, Pins, Request, authority_root, dir_authority,
 };
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN};
 
@@ -88,6 +89,37 @@ fn bad_certificate(
     None
 }
 
+/// Header for the non-deployed outer receiver. The descriptor in the
+/// request must be the pin compiled into that book. Constructing the
+/// header grants no authority to accept the claim.
+pub struct Receiver {
+    request: Request,
+    words: [u64; 20],
+}
+
+impl Receiver {
+    pub fn request(&self) -> Request {
+        self.request
+    }
+
+    /// Supply the transparent verifier with the actual child streams.
+    /// The outer verifier checks the compiled pin and the full request
+    /// again. No native success flag is carried into its arena.
+    pub fn arena(&self, descriptor: &Descriptor, proof: &LastWireProof) -> Result<Vec<u64>, StepError> {
+        let st = &proof.statement;
+        if descriptor.digest() != self.request.descriptor || st.args != self.request.config
+            || st.pre_root != self.request.pre || st.settled_root != self.request.post
+            || st.outcome != SemOutcome::Ok
+        {
+            return Err(StepError::Shape("mismatched answer receipt"));
+        }
+        proof.verify()?;
+        let mut arena = self.words.to_vec();
+        arena[0] = descriptor.append_main_block(&mut arena, &proof.streams()?)?;
+        Ok(arena)
+    }
+}
+
 pub struct Answer {
     pub directory: Directory,
     pub meta: DirectoryMeta,
@@ -125,6 +157,34 @@ impl Answer {
             moves: Moves::lamports(-(amount as i64)), auth: Auth::Claimed,
         });
         Ok(tx)
+    }
+
+    /// Bind the child to the directory immediately before the leg. The
+    /// independently pinned receiver descriptor is never read from a proof.
+    /// This is the heap and request of Lean DirectoryAnswer.receiverM.
+    pub fn receiver(&self, batch: &Batch, claim: &Claim, pin: Root) -> Result<Receiver, StepError> {
+        let tx = self.transaction()?;
+        let leg = &tx.legs[0];
+        let ledger = batch.ledger();
+        let held = ledger.get(&leg.key).and_then(|a| a.as_vk()).ok_or(StepError::Refused)?;
+        let pre = narrow(&held.commitment).ok_or(StepError::Refused)?;
+        if pin == ZERO || *claim != (Claim::Leg {
+            tx: tx.digest(), key: leg.key, commitment: leg.commitment, moves: leg.moves.clone(),
+            before: pre, vk: narrow(&held.vk).ok_or(StepError::Refused)?, nonce: held.nonce, slot: ledger.slot,
+        }) {
+            return Err(StepError::Shape("answer does not match the claimed directory leg"));
+        }
+        let (to, amount) = tx.exits.first().map_or((ZERO, 0), |x| (x.to, x.n));
+        let instance = *batch.instance();
+        let at = [held.nonce, ledger.slot, amount, u64::from_le_bytes(*b"SSQANSR1")];
+        let request = Request {
+            descriptor: pin, config: self.frame.config,
+            pre: chain_from(pre, &[instance, tx.salt, to, at]), post: leg.commitment,
+        };
+        let mut words = [0; 20];
+        words[..4].copy_from_slice(&[0, amount, held.nonce, ledger.slot]);
+        words[4..].copy_from_slice([leg.commitment, instance, tx.salt, to].as_flattened());
+        Ok(Receiver { request, words })
     }
 
     /// The price, completion slot and receipt keys come from the verified
@@ -203,6 +263,16 @@ mod tests {
         let mut tx = answer.transaction().unwrap();
         let mut unshown = batch.clone();
         unshown.transaction(&tx).unwrap();
+        let claim = &unshown.claims()[0];
+        let receiver = answer.receiver(&batch, claim, [1; 4]).unwrap();
+        assert_eq!(receiver.request().post, answer.frame.commitment());
+        assert_eq!(receiver.words[1], r.amount);
+        assert_eq!(receiver.words[16..], tx.exits[0].to);
+        assert!(answer.receiver(&batch, claim, ZERO).is_err());
+        let mut changed = claim.clone();
+        let Claim::Leg { moves, .. } = &mut changed else { unreachable!() };
+        *moves = Moves::lamports(0);
+        assert!(answer.receiver(&batch, &changed, [1; 4]).is_err());
         assert!(Closed::new(unshown, instance, &[]).is_err());
         let leg = &tx.legs[0];
         let signed = batch.leg_digest(&tx.digest(), &dir, &leg.commitment, &leg.moves).unwrap();
