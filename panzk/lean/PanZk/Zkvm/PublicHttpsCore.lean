@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.PublicHttpsProgram
 import PanZk.Zkvm.FpPcsLinkSound
+import PanZk.WitnessedCall.QuorumFacts
 import PanZk.Zkvm.MlDsaBook.Sponge
 import PanZk.WitnessedCall.RecordChunk
 import PanZk.Zkvm.SemBookFactsCache
@@ -22,6 +23,7 @@ open PanZk.Zkvm.FpPcsLink (shifted unmoved relocate relocatable checks region re
 open PanZk.Zkvm.MlDsaBook (IsPerm spongeC)
 open PanZk.Zkvm.SolanaSquared.Book (Word Dg Comp Asked IsComp dgAt)
 open PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
+open PanZk.WitnessedCall.Quorum (quorumBook_anchors_ok)
 open PanZk.WitnessedCall.RecordBook (Hash8 spongeOf rootC recordBook recordBook_sound)
 
 set_option autoImplicit false
@@ -107,6 +109,10 @@ theorem bookSem_mono_sponge {b : SemBook} {mem : Heap} {s₁ s₂ : SpongeRel}
     | hash ins n => exact ⟨ho.1, h _ ho.2⟩
     | _ => exact ho
 
+theorem regionC_id {α : SemTy} (rid : Nat) (name : String) (cost nc : Nat) (m : SemM (W α)) :
+    (SemM.regionC rid name cost nc m).regionId = rid := by
+  rw [(semRegionC_no_slots rid name cost nc m).1]
+
 structure HasPublicHttps (big : SemBook) (wordsDgCell : Nat) : Prop where
   onlyQuorum : ∀ s ∈ big.srcs, 1 ≤ s.regionId % 2 ^ 64 → s.regionId % 2 ^ 64 < 19 →
     s ∈ relocate ridQuorum PanZk.WitnessedCall.Quorum.book
@@ -150,6 +156,12 @@ private theorem moved_carry {big b : SemBook} {offset target len : Nat}
     rw [hrid] at he
     exact (hc.trans hnc).trans (of_decide_eq_true (List.all_eq_true.mp shape s hs) he)
 
+/-- Region `1` (relocated `Quorum.entry`), carried `[base]`: the entry contract
+over `shifted mem base`. Matches `DirectoryWebChild.quorumAtC`. -/
+def quorumAtC (entry : RegionContract) : RegionContract := fun mem n t cs ret =>
+  (cs.getD 0 0#64).getLsbD 0 = false →
+    entry (shifted mem (cs.getD 0 0#64)) n t [] ret
+
 /-- Region `2` (relocated `MlDsaBook.spongeSrc`), carried `28 words ++ [base]`: `MlDsaBook.spongeC`
 over `shifted mem base`. Matches `DirectoryWebChild.spongeAtC`. -/
 def spongeAtC : RegionContract := fun mem p n cs ret =>
@@ -161,6 +173,75 @@ over `shifted mem base`. Matches `DirectoryWebChild.recordAtC`. -/
 def recordAtC (H : Comp) : RegionContract := fun mem a0 a1 cs ret =>
   (cs.getD 0 0#64).getLsbD 0 = false →
     rootC (H8Of H) (shifted mem (cs.getD 0 0#64)) a0 a1 [] ret
+
+/-- Prove the inner quorum book once. Its entry and its Keccak sponge
+are the two exported calls. -/
+structure QuorumProofs (sponge : SpongeRel) (entry : RegionContract) where
+  K : BookContracts PanZk.WitnessedCall.Quorum.book
+  root : K 0 = entry
+  hash : K 1 = spongeC
+  regions : ∀ src ∈ PanZk.WitnessedCall.Quorum.book.srcs,
+    RegionSatisfiesContract PanZk.WitnessedCall.Quorum.book sponge K src
+
+theorem quorumAt_sound {big : SemBook} {wordsDgCell : Nat} (hb : HasPublicHttps big wordsDgCell)
+    {sponge : SpongeRel} {entry : RegionContract} (pr : QuorumProofs sponge entry)
+    {mem : Heap} {r : SRec} (hder : BookSem big mem sponge r)
+    (hreg : r.region = BitVec.ofNat 64 ridQuorum) (hok : r.status = 0#64) :
+    quorumAtC entry mem r.arg0 r.arg1 r.carry r.ret := by
+  intro heven
+  have hlen : r.carry.length = 1 :=
+    moved_carry (target := 1) hb.quorumMoves hb.onlyQuorum (by decide) (by decide +kernel)
+      hder (by rw [hreg]; rfl)
+  rcases r with ⟨reg, a0, a1, fIn, ret, fOut, st, cs⟩
+  cases cs with
+  | nil => simp at hlen
+  | cons base tl =>
+    cases tl with
+    | cons _ _ => simp at hlen
+    | nil =>
+      dsimp only at hreg hok heven ⊢
+      subst hreg; subst hok
+      have hsub := relocate_entry PanZk.WitnessedCall.Quorum.book big ridQuorum hb.quorumMoves
+        hb.onlyQuorum (by decide) (by decide) mem sponge a0 a1 fIn ret fOut 0#64 base hder heven
+      rw [← pr.root]
+      exact prove_sembook_sound PanZk.WitnessedCall.Quorum.book 0 quorumBook_anchors_ok
+        sponge pr.K pr.regions _ _ hsub rfl rfl
+
+theorem spongeAt_sound {big : SemBook} {wordsDgCell : Nat} (hb : HasPublicHttps big wordsDgCell)
+    {sponge : SpongeRel} {entry : RegionContract} (pr : QuorumProofs sponge entry)
+    {mem : Heap} {r : SRec} (hder : BookSem big mem sponge r)
+    (hreg : r.region = BitVec.ofNat 64 ridSponge) (hok : r.status = 0#64) :
+    spongeAtC mem r.arg0 r.arg1 r.carry r.ret := by
+  intro heven
+  have hlen : r.carry.length = 29 :=
+    moved_carry (target := 2) hb.quorumMoves hb.onlyQuorum (by decide) (by decide +kernel)
+      hder (by rw [hreg]; rfl)
+  have hlast : r.carry.getLastD 0#64 = r.carry.getD 28 0#64 := by
+    rw [List.getLastD_eq_getLast?, List.getLast?_eq_getElem?, List.getD_eq_getElem?_getD, hlen]
+  have hsub := relocate_sound PanZk.WitnessedCall.Quorum.book big ridQuorum hb.quorumMoves
+    hb.onlyQuorum (by decide) mem sponge r hder (by rw [hreg]; decide) (by rw [hlast]; exact heven)
+  have hu : checkUniqueRegionIds PanZk.WitnessedCall.Quorum.book = true := by
+    have hwf := PanZk.WitnessedCall.Quorum.quorumBook_anchors_ok
+    simp only [checkBookAnchors, Bool.and_eq_true] at hwf
+    exact hwf.1.1.1.1.2
+  have hsc := prove_sembook_all_records PanZk.WitnessedCall.Quorum.book (uniqueRegionIds_lt hu)
+    sponge pr.K pr.regions
+    (shifted mem (r.carry.getLastD 0#64)) (unmoved ridQuorum r) hsub hok
+  have hreg1 : (unmoved ridQuorum r).region.toNat = 1 := by
+    change (r.region - BitVec.ofNat 64 ridQuorum).toNat = 1
+    rw [hreg]; rfl
+  rw [hreg1, pr.hash] at hsc
+  change spongeC (shifted mem (r.carry.getLastD 0#64)) r.arg0 r.arg1 r.carry.dropLast r.ret at hsc
+  rw [hlast] at hsc
+  -- `spongeC` reads only indices `0..27`, which match between `r.carry.dropLast` and `r.carry`
+  intro hne
+  have hrun := hsc hne
+  have hget : ∀ i, i < 28 → r.carry.dropLast.getD i 0#64 = r.carry.getD i 0#64 := fun i hi => by
+    rw [List.dropLast_eq_take, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD,
+      List.getElem?_take_of_lt (by omega)]
+  obtain ⟨st, hst0, hstk⟩ := hrun
+  refine ⟨st, fun i hi => (hst0 i hi).trans (hget i (by omega)), ?_⟩
+  simpa only [hget 25 (by decide), hget 26 (by decide), hget 27 (by decide)] using hstk
 
 theorem recordAt_sound {big : SemBook} {wordsDgCell : Nat} (hb : HasPublicHttps big wordsDgCell)
     {H : Comp} {Q : Asked} {sponge : SpongeRel} (hs : IsComp H Q sponge)
@@ -184,5 +265,6 @@ theorem recordAt_sound {big : SemBook} {wordsDgCell : Nat} (hb : HasPublicHttps 
         hb.onlyRecord (by decide) (by decide) mem sponge a0 a1 fIn ret fOut 0#64 base hder heven
       exact recordBook_sound (H8Of H) (shifted mem base) _ (bookSem_mono_sponge (isComp_le_spongeOf hs) hsub) rfl rfl
 
-#assert_std_axioms readLinearD_bwp recordAt_sound
+#assert_std_axioms readLinearD_bwp quorumAt_sound spongeAt_sound recordAt_sound
+
 end PanZk.Zkvm.SolanaSquared.PublicHttps
