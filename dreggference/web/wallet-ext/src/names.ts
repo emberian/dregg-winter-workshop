@@ -24,6 +24,27 @@ export type Book = { digest: string; snapshot: string };
 const random = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const V2_EVAL = "/names/v2/blind-eval";
 
+// A hiding proof's wire length varies. Keep both directions fixed all the
+// way to the seat. Byte 51 reserves bit zero for the gateway's hop.
+const LOOKUP_BYTES = 512 * 1024, ANSWER_BYTES = 400 * 1024;
+function lookupRequest(committee: Uint8Array, seat: number, request: Uint8Array): Uint8Array {
+  if (committee.length !== 50 || !request.length || request.length > LOOKUP_BYTES - 4) throw new Error("Invalid lookup request.");
+  const out = new Uint8Array(52 + LOOKUP_BYTES);
+  out.set(committee);
+  out[50] = seat;
+  out[51] = 2;
+  new DataView(out.buffer).setUint32(52, request.length, true);
+  out.set(request, 56);
+  return out;
+}
+
+function lookupAnswer(frame: Uint8Array): Uint8Array {
+  if (frame.length !== ANSWER_BYTES) throw new Error("Invalid lookup answer size.");
+  const n = new DataView(frame.buffer, frame.byteOffset, 4).getUint32(0, true);
+  if (!n || n > ANSWER_BYTES - 4 || frame.subarray(4 + n).some(b => b !== 0)) throw new Error("Invalid lookup answer padding.");
+  return frame.subarray(4, 4 + n);
+}
+
 type V2Terms = { committee: string; total: number; threshold: number };
 type V2Opened =
   | { step: "absent" }
@@ -190,7 +211,7 @@ export class Names {
         )).blob;
         const responses = await Promise.all(seats.map(async id => {
           try {
-            const r = await this.#octets(node, V2_EVAL, concat([committeePin, Uint8Array.of(id, 0), request]));
+            const r = lookupAnswer(await this.#octets(node, V2_EVAL, lookupRequest(committeePin, id, request)));
             if (!framedShare(r, id)) throw new Error();
             return r;
           } catch {

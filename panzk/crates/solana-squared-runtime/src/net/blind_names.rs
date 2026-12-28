@@ -16,6 +16,78 @@ pub(crate) const EVAL_BYTES: usize = 52 + MAX_ISSUE_BYTES;
 /// a seat's receipt for an issuance, is shorter.
 pub(crate) const REPLY_BYTES: usize = MAX_SHARE_BYTES;
 
+// Byte 51 is the hop (bit 0) and the fixed-size lookup flag (bit 1).
+// Carry the entire padded request through the gateway. Only the chosen
+// seat removes the framing, before the ordinary metered evaluation.
+const LOOKUP: u8 = 2;
+const LOOKUP_BYTES: usize = 512 * 1024;
+const ANSWER_BYTES: usize = 400 * 1024;
+const _: () = {
+    assert!(LOOKUP_BYTES >= 4 + oblivious_naming::toprf::MAX_REQUEST_BYTES);
+    assert!(EVAL_BYTES >= 52 + LOOKUP_BYTES);
+    assert!(ANSWER_BYTES >= 4 + REPLY_BYTES);
+};
+
+fn unframe(bytes: &[u8], size: usize, limit: usize) -> Option<&[u8]> {
+    if bytes.len() != size {
+        return None;
+    }
+    let (head, body) = bytes.split_at_checked(4)?;
+    let n = u32::from_le_bytes(head.try_into().ok()?) as usize;
+    let (payload, padding) = body.split_at_checked(n)?;
+    (n > 0 && n <= limit && padding.iter().all(|&b| b == 0)).then_some(payload)
+}
+
+fn lookup_request(bytes: &[u8]) -> Option<&[u8]> {
+    unframe(bytes, LOOKUP_BYTES, oblivious_naming::toprf::MAX_REQUEST_BYTES)
+        .filter(|b| b.starts_with(b"DRGBLD04"))
+}
+
+fn lookup_answer(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > REPLY_BYTES {
+        return None;
+    }
+    let mut reply = vec![0; ANSWER_BYTES];
+    reply[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    reply[4..4 + payload.len()].copy_from_slice(payload);
+    Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_frames_keep_the_proof_and_require_canonical_padding() {
+        let mut frame = vec![0; LOOKUP_BYTES];
+        for n in [8usize, 333523, 335667, oblivious_naming::toprf::MAX_REQUEST_BYTES] {
+            frame[..4].copy_from_slice(&(n as u32).to_le_bytes());
+            frame[4..12].copy_from_slice(b"DRGBLD04");
+            assert_eq!(lookup_request(&frame), Some(&frame[4..4+n]));
+        }
+        assert!(lookup_request(&frame[1..]).is_none());
+        frame[4..12].copy_from_slice(b"DRGISS04");
+        assert!(lookup_request(&frame).is_none());
+        frame[4..12].copy_from_slice(b"DRGBLD04");
+        frame[LOOKUP_BYTES - 1] = 1;
+        assert!(lookup_request(&frame).is_none());
+        frame[LOOKUP_BYTES - 1] = 0;
+        frame[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(lookup_request(&frame).is_none());
+
+        for n in [1, 53450, REPLY_BYTES] {
+            let raw = vec![17; n];
+            let mut answer = lookup_answer(&raw).unwrap();
+            assert_eq!(answer.len(), ANSWER_BYTES);
+            assert_eq!(unframe(&answer, ANSWER_BYTES, REPLY_BYTES), Some(raw.as_slice()));
+            answer[ANSWER_BYTES - 1] = 1;
+            assert!(unframe(&answer, ANSWER_BYTES, REPLY_BYTES).is_none());
+        }
+        assert!(lookup_answer(&[]).is_none());
+        assert!(lookup_answer(&vec![0; REPLY_BYTES + 1]).is_none());
+    }
+}
+
 pub(crate) fn limit(path: &str) -> Option<usize> {
     match path {
         PROFILE => Some(1024),
@@ -104,14 +176,29 @@ impl Server {
         {
             return Err(bad());
         }
+        let padded = path == EVAL && body[51] & LOOKUP != 0;
+        if padded && body.len() != 52 + LOOKUP_BYTES {
+            return Err(bad());
+        }
         // Hop 1 is terminal. Even a cyclic routing configuration stops here.
-        if path == EVAL && body[51] == 1 {
+        if path == EVAL && body[51] & !LOOKUP == 1 {
             let local = self.local_names.clone().ok_or_else(missing)?;
             let permit = local.evaluation.clone().try_acquire_owned().map_err(|_| busy())?;
             local.check_view(&view).map_err(|_| bad())?;
             return aside(move || {
                 let _permit = permit;
-                local.public_blind(u16::from(body[50]), &pin, &body[52..])
+                let bytes = &body[52..];
+                let message = if padded {
+                    lookup_request(bytes).ok_or("invalid lookup frame")?
+                } else {
+                    bytes
+                };
+                let answer = local.public_blind(u16::from(body[50]), &pin, message)?;
+                if padded {
+                    lookup_answer(&answer).ok_or_else(|| "invalid lookup answer".to_string())
+                } else {
+                    Ok(answer)
+                }
             })
             .await?
             .map(octets)
@@ -198,13 +285,13 @@ impl Server {
             .map(octets)
             .ok_or_else(bad);
         }
-        if body[51] != 0 {
+        if body[51] & !LOOKUP != 0 {
             return Err(bad());
         }
         let url = g.routes.get(usize::from(body[50])).ok_or_else(bad)?;
         let _permit = g.seats[usize::from(body[50])].try_acquire().map_err(|_| busy())?;
         let mut body = body;
-        body[51] = 1;
+        body[51] |= 1;
         let mut r = g
             .http
             .post(format!("{url}{EVAL}"))
@@ -215,12 +302,16 @@ impl Server {
         if !r.status().is_success() {
             return Err(bad());
         }
+        let limit = if padded { ANSWER_BYTES } else { REPLY_BYTES };
         let mut reply = Vec::new();
         while let Some(part) = r.chunk().await.map_err(|_| missing())? {
-            if reply.len() + part.len() > REPLY_BYTES {
+            if reply.len() + part.len() > limit {
                 return Err(bad());
             }
             reply.extend_from_slice(&part);
+        }
+        if padded && unframe(&reply, ANSWER_BYTES, REPLY_BYTES).is_none() {
+            return Err(bad());
         }
         Ok(octets(reply))
     }

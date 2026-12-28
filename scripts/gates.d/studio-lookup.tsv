@@ -1,0 +1,1 @@
+studio-lookup	solana-squared-runtime	lib	-	net::blind_names::tests::lookup_frames_keep_the_proof_and_require_canonical_padding	light	-	--exact --nocapture

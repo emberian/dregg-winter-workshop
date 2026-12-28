@@ -28,7 +28,7 @@ function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function makeFixture({ snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1, lyingSeat = -1, staleFirstSnap = false, staleFirstAsk = false, opened = null, walked = null } = {}) {
+function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1, lyingSeat = -1, staleFirstSnap = false, staleFirstAsk = false, opened = null, walked = null } = {}) {
   const snapPin = sha256Hex(snapshotBytes);
   const net = { instance: INSTANCE, anchor: ANCHOR };
   const baseView = {
@@ -72,14 +72,22 @@ function makeFixture({ snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1,
       if (path === "/names/v2/blind-eval") {
         assert.equal(Buffer.from(body.slice(0, 50)).toString("hex"), COMMITTEE);
         const seatId = body[50];
-        assert.equal(body[51], 0);
+        assert.equal(body[51], 2);
+        assert.equal(body.length, 52 + 512 * 1024);
+        assert.equal(new DataView(body.buffer, body.byteOffset).getUint32(52, true), 10);
+        assert.equal(new TextDecoder().decode(body.subarray(56, 66)), "DRGBLD04ab");
+        assert.ok(body.subarray(66).every(b => b === 0));
         if (seatId === failSeat) throw new Error("seat offline");
         const reply = new Uint8Array(SHARE_HEAD + STUB_PROOF);
         reply[8] = seatId;
         reply[9] = 0;
         new DataView(reply.buffer).setUint32(SHARE_HEAD - 4, STUB_PROOF, true);
         if (seatId === lyingSeat) reply[10] = 0xee; // well-framed corrupt share
-        return reply;
+        const frame = new Uint8Array(400 * 1024);
+        new DataView(frame.buffer).setUint32(0, reply.length, true);
+        frame.set(reply, 4);
+        if (badPadding) frame[frame.length - 1] = 1;
+        return frame;
       }
       if (path === "/names/v2/ask/" + snapPin) {
         askCalls++;
@@ -118,7 +126,7 @@ function makeFixture({ snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1,
         deskSeen.push({ begin: req.v2.begin, blob });
         assert.equal(req.v2.begin.pin, snapPin);
         assert.deepEqual(blob, snapshotBytes);
-        return { ok: { step: "blind" }, blob: Uint8Array.of(5, 6) };
+        return { ok: { step: "blind" }, blob: new TextEncoder().encode("DRGBLD04ab") };
       }
       if (req.v2 === "unblind") {
         deskSeen.push({ unblindLen: blob.length });
@@ -300,4 +308,12 @@ test("names.wasm takes a directory only under the account's state, and a snapsho
   };
   await assert.rejects(new Names(loadDesk).find("alice", { call: () => ({ commitment: state }) }, node, { instance: INSTANCE, anchor: ANCHOR }), /does not check/);
   assert.deepEqual(hits, ["names", "params"]);
+});
+
+test("a padded lookup rejects nonzero trailing bytes before unblinding", async () => {
+  const f = makeFixture({ badPadding: true });
+  const names = new Names(async () => f.desk);
+  await assert.rejects(names.find("alice", f.core, f.node, f.net));
+  assert.ok(f.calls.includes("POST /names/v2/blind-eval"));
+  assert.ok(!f.deskSeen.some(x => x.unblindLen));
 });
