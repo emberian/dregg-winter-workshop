@@ -757,7 +757,14 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     assert_eq!(refused.results[0].as_ref().unwrap_err(), UNSIGNED);
     assert!(refused.batch.claims().is_empty());
 
-    let sign_sweep = |s: &Street, i: usize, delta_lots: i64, salt: Root| -> MempoolAction {
+    // Sign the actual transfer once. In the same slot and draft, a limit
+    // one lamport too tight must leave the exact-price order admissible.
+    let bounded_sweep = |s: &mut Street, i: usize, delta_lots: i64, salt: Root| {
+        let quote = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::DarkLadder { delta_lots }).unwrap();
+        let net = quote["netQuoteIntoVault"].as_str().unwrap().parse::<i128>().unwrap();
+        let buy = delta_lots > 0;
+        let limit = u64::try_from(if buy { net } else { -net }).unwrap();
+        assert!(limit > 0);
         let m = s.t.state.markets.as_ref().unwrap();
         let (_, lamports_delta, tokens_delta, _) = DarkLadderLeg {
             key: e.dark_ladder_key,
@@ -775,16 +782,27 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
         let moves = Moves { lamports: owner_lamports, asset: if t_d == 0 { NATIVE } else { e.asset }, amount: -t_d };
         let leg = Claim::Leg { tx, key: owner_key, commitment: PLAIN, moves, before: PLAIN, vk: s.keys[i].vk(), nonce, slot };
         let sig = s.keys[i].sign(nonce, &leg.digest(&s.t.member.inst).unwrap()).unwrap();
-        MempoolAction::Market { act: MarketAct::DarkLadderSweep {
+        let signature_hex = hex::encode(sig.to_bytes());
+        let order = |bound| MempoolAction::Market { act: MarketAct::DarkLadderSweep {
             owner_key, signer_pubkey_hex: String::new(), delta_lots,
-            max_quote: None, min_quote: None, salt, fee: FEE,
-            signature_hex: hex::encode(sig.to_bytes()),
-        } }
+            max_quote: buy.then_some(bound), min_quote: (!buy).then_some(bound), salt, fee: FEE,
+            signature_hex: signature_hex.clone(),
+        } };
+        let (too_tight, reason) = if buy {
+            (limit - 1, "dark ladder sweep quote exceeds max_quote")
+        } else {
+            (limit + 1, "dark ladder sweep payout below min_quote")
+        };
+        let mut draft = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
+        assert_eq!(draft.offer(&mut s.t.sequencer, order(too_tight).into()).unwrap_err(), reason);
+        assert!(draft.items().is_empty());
+        draft.offer(&mut s.t.sequencer, order(limit).into()).unwrap();
+        (order(limit), net)
     };
 
     // Forward sweep (+2 base lots) closes under ClosingBook lane 18 (`Proof::Proven`).
     let before_has = s.has(1);
-    let forward = sign_sweep(&s, 1, 2, [0x41; 4]);
+    let (forward, cost) = bounded_sweep(&mut s, 1, 2, [0x41; 4]);
     let a = s.t.batch(&[], vec![forward.clone()], &[]);
     assert!(a.results[0].is_ok(), "{:?}", a.results);
     let res = a.results[0].as_ref().unwrap();
@@ -793,6 +811,7 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     assert_eq!(res["cursorAfter"], 2);
     assert_eq!(res["certValid"], true);
     let paid_quote: i128 = res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
+    assert_eq!(paid_quote, cost);
     let got_lots: i128 = res["netBaseOut"].as_str().unwrap().parse().unwrap();
     assert!(paid_quote > 0 && got_lots == 2, "paid_quote={paid_quote} got_lots={got_lots}");
     assert_eq!(s.has(1), [before_has[0] - paid_quote - i128::from(FEE), before_has[1] + got_lots * i128::from(e.dark_ladder_key.lot_size)]);
@@ -891,33 +910,15 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     // Reverse sweep (-1 base lot) returns quote lamports under the same bound proof path,
     // and replaying the spent forward sweep fails closed.
     let mid_has = s.has(1);
-    let quote = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::DarkLadder { delta_lots: -1 }).unwrap();
-    let payout = -quote["netQuoteIntoVault"].as_str().unwrap().parse::<i128>().unwrap();
-    assert!(payout > 0);
-    let reverse = sign_sweep(&s, 1, -1, [0x42; 4]);
-    let sell = |floor: i128| {
-        let mut order = reverse.clone();
-        let MempoolAction::Market { act: MarketAct::DarkLadderSweep { min_quote, .. } } = &mut order else { unreachable!() };
-        *min_quote = Some(u64::try_from(floor).unwrap());
-        order
-    };
-    // Same signed transfer and slot. Raising the minimum by one lamport
-    // must refuse the order before it can move the cursor or spend the key.
-    {
-        let mut draft = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
-        let err = draft.offer(&mut s.t.sequencer, sell(payout + 1).into()).unwrap_err();
-        assert_eq!(err, "dark ladder sweep payout below min_quote");
-        assert!(draft.items().is_empty());
-        draft.offer(&mut s.t.sequencer, sell(payout).into()).unwrap();
-    }
-    let b = s.t.batch(&[], vec![sell(payout)], &[]);
+    let (reverse, proceeds) = bounded_sweep(&mut s, 1, -1, [0x42; 4]);
+    let b = s.t.batch(&[], vec![reverse], &[]);
     assert!(b.results[0].is_ok(), "{:?}", b.results);
     let b_res = b.results[0].as_ref().unwrap();
     assert_eq!(b_res["proofMode"], "l1_proof");
     assert_eq!(b_res["cursorBefore"], 2);
     assert_eq!(b_res["cursorAfter"], 1);
     let rev_quote: i128 = b_res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
-    assert_eq!(rev_quote, -payout);
+    assert_eq!(rev_quote, proceeds);
     assert_eq!(s.has(1), [mid_has[0] - rev_quote - i128::from(FEE), mid_has[1] - i128::from(e.dark_ladder_key.lot_size)]);
     all_shown(&mut s.t.member, b.batch.claims(), &b.proofs).unwrap();
     assert!(OnL1::of(&s.t.member, b.batch.claims(), &b.proofs).unwrap().is_none());
