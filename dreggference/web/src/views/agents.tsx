@@ -4,6 +4,7 @@ import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import { type Agent, type AgentAct, type AgentBeacon, type AgentLetter, U64 } from "../../wallet-ext/src/node";
 import { agentProof, describeAgentBeacon } from "../lib/agent_proof";
 import { TEXT, type Deposit, agentReady, collectPublic, collectionIssue, confirmDeposit, grantResults, letterOf, letterTag, readLetter, reviewDeposit } from "../lib/agent_actions";
+import { copyRules, relayTags } from "../lib/reflex_copy";
 import { describeWords, dueWords, reflexView } from "../lib/agent_reflex_view";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
@@ -174,7 +175,9 @@ function Circuit(p: { a: Agent; proved: boolean; settled: boolean | undefined; n
         ["Beacon root holders", beacon()!.holdersLabel] as [string, JSX.Element],
       ] : []),
     ]} />
-    <p class="fine">No one holds a spending key. The agent can schedule a new program. Its spending limits still apply.</p>
+    <p class="fine">No one holds a spending key. {p.proved && p.a.mind.is === "reflex"
+      ? "These rules stay at this address. Create a separate agent to use different rules."
+      : "If the agent changes its program, its spending limits still apply."}</p>
     <Show when={beacon()?.singleRootWarning}>{w => <p class="fine">{w()}</p>}</Show>
     <Show when={beacon()?.multiRootNote}>{n => <p class="fine">{n()}</p>}</Show>
     <details><summary>Program identifiers</summary>
@@ -244,10 +247,16 @@ function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | und
   </>;
 }
 
-function Rules(p: { a: Agent; chosen: bigint | undefined; choose: (tag: string) => void }) {
+function Rules(p: { a: Agent; beacon: AgentBeacon | undefined; chosen: bigint | undefined; choose: (tag: string) => void }) {
   const rules = createMemo(() => {
     const m = p.a.mind;
     return reflexView(p.a)?.rules ?? (m.is === "reflex" ? m.rules.map(r => ({ ...r, odds: BigInt(r.odds) })) : []);
+  });
+  const source = () => base58(p.a.address);
+  const editable = createMemo(() => {
+    if (!p.beacon) return;
+    try { return relayTags(p.a, copyRules(p.a, p.beacon)); }
+    catch { return; } // Another reflex dialect is still readable.
   });
   return <Panel title="Active rules" note="The first matching rule with uses left that passes the draw runs. Letters run in order, followed by any wake-up.">
     <ol class="rows-plain"><For each={rules()} fallback={<li>No rules installed.</li>}>{(r, i) => {
@@ -258,8 +267,15 @@ function Rules(p: { a: Agent; chosen: bigint | undefined; choose: (tag: string) 
         {p.a.memory[i()] ?? "0"} of {r.times} uses
         <For each={r.does}>{act => <p class="fine">{act}</p>}</For>
         {tag !== null && <button type="button" aria-pressed={tag === String(p.chosen)} onClick={() => p.choose(tag)}>Use tag {tag}</button>}
+        <Show when={tag !== null && editable()?.includes(tag)}>
+          <p><a href={"#/apps/agent/new/relay/" + source() + "/" + tag}>Schedule letters to tag {tag}</a></p>
+        </Show>
       </li>;
     }}</For></ol>
+    <Show when={editable()}>
+      <a href={"#/apps/agent/new/copy/" + source()}>Edit a copy of these rules</a>
+      <p class="fine">Start a separate agent with the same limits and recipients. Its treasury starts empty.</p>
+    </Show>
   </Panel>;
 }
 
@@ -458,7 +474,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
           <p class="fine">Episode {(BigInt(a().episodes) + 1n).toString()}{a().wake_at != null ? " · Wake scheduled for slot " + a().wake_at : ""}</p>
           {now()}
         </Panel>
-        <Show when={reflex()}><Rules a={a()} chosen={tag()} choose={t => { setTagInput(t); send.clear(); }} /></Show>
+        <Show when={reflex()}><Rules a={a()} beacon={proved() ? chain.agentBeacon?.() : undefined} chosen={tag()} choose={t => { setTagInput(t); send.clear(); }} /></Show>
         <Circuit a={a()} proved={proved()} settled={settled()} networkBeacon={chain.agentBeacon?.()} />
       </div>
     </div>

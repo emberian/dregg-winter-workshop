@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template } from "../src/lib/reflex.ts";
+import { copyRules, draftFromAgent, relayTags } from "../src/lib/reflex_copy.ts";
 import { reflexHome } from "../src/lib/reflex_home.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
 
@@ -106,4 +107,74 @@ test("timer follows lifetime uses across epoch changes and charges a final empty
   assert.match(schedule(plan, first, 250n).stop, /slot 290/);
   p.rules[0].actions[0].after = "4294967297";
   assert.throws(() => compileRules(p), /Wake delay/);
+});
+
+function snapshot(p) {
+  const { draft } = reflexRequest(p, beacon, "77");
+  const memory = p.rules.map(() => "2");
+  const agent = {
+    address: addr, terms_hex: draft.terms_hex,
+    agent_hex: draft.mind_hex + words(memory.length, ...memory, 5, 0, 0, 4000000, 3, 99999, 0, 0, 0, 0, 0),
+    epoch_slots: p.epoch, epoch_cap: "10000000", least_fee: "5000", bounty: "5000", lapse: "3600", reserve: "0",
+    mind: { is: "reflex", rules: p.rules.map(r => ({ tag: r.tag, times: r.times, odds: Number(r.odds), does: r.actions.map(() => "text only") })) },
+    dues: [], memory, treasury: "4000000", spent: "99999", episodes: "5",
+  };
+  const state = { l1Proved: true, agents: [agent], venueProofs: [
+    { address: addr, venue: "agent", proofMode: "l1_proof", l1Proved: true },
+  ] };
+  return { draft, agent, state };
+}
+
+test("edit a public program without inheriting funds, queued state, counters or the instance number", () => {
+  const p = template("Grants");
+  const huge = "18446744073709551615";
+  p.rules = [
+    { ...ruleOf(huge, actionOf("request")), times: huge },
+    ruleOf("1", { kind: "write", tag: huge, to: root, fee: "0.000012345", request: "0.009" }, actionOf("wake")),
+    ruleOf(null, { kind: "send", amount: "1073741824.000000001", to: addr }),
+  ];
+  const { state, draft } = snapshot(p);
+  const { policy } = draftFromAgent("copy/" + base58(addr), state, beacon);
+  assert.deepEqual(reflexRequest(policy, beacon, "79").draft, { ...draft, number: "79" });
+  assert.equal(policy.rules[0].times, huge);
+  assert.equal(policy.rules[1].actions[0].tag, huge);
+  assert.ok(!("memory" in policy) && !("treasury" in policy));
+  assert.equal(preview(compileRules(policy), sample).index, 1);
+});
+
+test("scheduled relay uses the public tagged target and pays only its fee", () => {
+  const p = template("Split payment");
+  p.rules[0].actions[0].to = addr;
+  p.rules[0].actions[1].to = root;
+  p.rules[0].tag = "9";
+  const { agent, state } = snapshot(p);
+  const path = "relay/" + base58(addr) + "/9";
+  const result = draftFromAgent(path, state, beacon);
+  const plan = compileRules(result.policy);
+  const check = schedule(plan, { ...sample, slot: "150" });
+  const wake = check.rows[1];
+  assert.equal(wake.slot, 250n);
+  assert.equal(wake.step.spent, 10000n);
+  assert.deepEqual(wake.step.results[0].action, { kind: "write", recipient: addr, tag: 9n, request: 0n, amount: 5000n });
+  agent.memory[0] = "10";
+  assert.throws(() => draftFromAgent(path, state, beacon), /active tag/);
+  p.rules.push(ruleOf("9", actionOf("grant")));
+  assert.deepEqual(relayTags(snapshot(p).agent, p), []);
+});
+
+test("no copy if the network, terms, public program or proof policy disagree", () => {
+  const { agent, state } = snapshot(template("Grants"));
+  const load = (s = state) => draftFromAgent("copy/" + base58(addr), s, beacon);
+  assert.throws(() => load({ ...state, venueProofs: [] }), /proof policy/);
+  assert.throws(() => load({ ...state, agents: [agent, agent] }), /proof policy/);
+  assert.throws(() => draftFromAgent("copy/" + base58(addr) + "/1", state, beacon));
+  assert.throws(() => copyRules(agent, { depth: 22, roots: [addr] }), /exactly/);
+  assert.throws(() => copyRules({ ...agent, reserve: "1000" }, beacon), /exactly/);
+  assert.throws(() => copyRules({ ...agent, agent_hex: "00" }, beacon));
+  assert.throws(() => copyRules({ ...agent, agent_hex: agent.agent_hex + "00" }, beacon));
+  assert.throws(() => copyRules({ ...agent, agent_hex: agent.agent_hex.replace(words(256), words(7)) }, beacon));
+  // A payment read from word 4 cannot be represented as a request from word 1.
+  const w = snapshot({ ...template("Grants"), rules: [ruleOf("1", actionOf("request"))] });
+  const altered = w.draft.mind_hex.slice(0, -16) + le(4) + w.agent.agent_hex.slice(w.draft.mind_hex.length);
+  assert.throws(() => copyRules({ ...w.agent, agent_hex: altered }, beacon), /outside this editor/);
 });

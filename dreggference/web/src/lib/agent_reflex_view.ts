@@ -4,7 +4,10 @@ import { Reader, base58 } from "../../wallet-ext/src/wire.ts";
 
 type Due = Agent["dues"][number];
 export type RuleView = { tag: string | null; odds: bigint; times: string; does: string[] };
-type ReflexView = { rules: RuleView[]; letters: (string[] | null)[] };
+export type Instruction =
+  | { kind: "wake"; after: bigint }
+  | { kind: "pay" | "send" | "write"; to: string | null; words: string[]; fromWord: boolean; n: bigint };
+type ReflexView = { simple: boolean; mindHex: string; rules: (RuleView & { actions: Instruction[] })[]; letters: (string[] | null)[] };
 
 /** Rust agent::shown omits Write words from the rule text and reports due
  * words as JSON numbers. Read the exact words from Agent::to_bytes for
@@ -25,23 +28,18 @@ export function reflexView(a: Agent): ReflexView | undefined {
       if (r.hex(18) !== "00".repeat(18)) throw new Error("Outside a ledger address.");
       return address;
     };
-    function act() {
+    function act(): Instruction {
       const kind = index(3);
-      if (kind === 3) {
-        const delay = r.u64();
-        return "Wake " + (delay > 1n << 32n ? 1n << 32n : delay) + " slots after the cut";
-      }
-      const to = index(1) ? base58(key()) : "the sender";
-      const payload = kind === 2 ? words() : undefined;
-      const fromWord = index(1), n = r.u64();
-      const amount = !fromWord ? n + " lamports" : n === 1n ? "the requested amount" : "the lamports in word " + n;
-      if (payload) return "Write to " + to + " with " + describeWords(payload) + " and a fee of " + amount;
-      return kind === 0 ? "Pay " + amount + " to " + to + " here" : "Send " + amount + " to " + to + " on Solana";
+      if (kind === 3) return { kind: "wake", after: r.u64() };
+      return { kind: kind === 0 ? "pay" : kind === 1 ? "send" : "write",
+        to: index(1) ? base58(key()) : null, words: kind === 2 ? words() : [], fromWord: !!index(1), n: r.u64() };
     }
     index(0); // Mind::Reflex
-    const rules = list(8, () => ({
-      tag: index(1) ? String(r.u64()) : null, odds: r.u64(), times: String(r.u64()), does: list(3, act),
-    }));
+    const rules = list(8, () => {
+      const tag = index(1) ? String(r.u64()) : null, odds = r.u64(), times = String(r.u64()), actions = list(3, act);
+      return { tag, odds, times, actions, does: actions.map(describe) };
+    });
+    const mindHex = a.agent_hex.slice(0, 2 * r.at);
     const reported = a.mind.rules;
     if (reported.length !== rules.length || rules.some((rule, i) => {
       const row = reported[i]!;
@@ -70,11 +68,22 @@ export function reflexView(a: Agent): ReflexView | undefined {
       const row = a.dues[i]!;
       return d.way !== row.way || d.to !== row.to || d.lamports !== row.lamports || d.last_slot !== row.last_slot;
     })) return;
-    return { rules, letters: letters.map(d => d.words) };
+    // The simple editor only rebuilds immutable reflexes, with no pending
+    // mind, asset vaults or asset dues. Reading other agents still works.
+    const simple = r.left === 24 && r.u64() === 0n && r.u64() === 0n && r.u64() === 0n;
+    return { simple, mindHex, rules, letters: letters.map(d => d.words) };
   } catch {
     // Other minds and older nodes still have their ordinary rule summaries.
     return;
   }
+}
+
+function describe(a: Instruction) {
+  if (a.kind === "wake") return "Wake " + (a.after > 1n << 32n ? 1n << 32n : a.after) + " slots after the cut";
+  const to = a.to ?? "the sender";
+  const amount = !a.fromWord ? a.n + " lamports" : a.n === 1n ? "the requested amount" : "the lamports in word " + a.n;
+  if (a.kind === "write") return "Write to " + to + " with " + describeWords(a.words) + " and a fee of " + amount;
+  return a.kind === "pay" ? "Pay " + amount + " to " + to + " here" : "Send " + amount + " to " + to + " on Solana";
 }
 
 export function dueWords(due: Due, place: number, view?: ReflexView): string[] | undefined {

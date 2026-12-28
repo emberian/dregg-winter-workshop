@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { For, Index, Show, createMemo, createSignal } from "solid-js";
+import { For, Index, Show, createMemo, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { base58, count, decimal, said, sol } from "../format";
 import { Copy, CopyButton, Facts, Field, Panel } from "../ui";
@@ -7,6 +7,7 @@ import { agentProof, describeAgentBeacon, parseAgentBeacon } from "../lib/agent_
 import { available } from "../lib/action_outcome";
 import { unconfirmed } from "../../wallet-ext/src/node";
 import { snapshotMethod } from "../../wallet-ext/src/readiness";
+import { draftFromAgent } from "../lib/reflex_copy";
 import { reflexHome } from "../lib/reflex_home";
 import { TEMPLATES, actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template,
   type Action, type Plan, type Policy, type Rule } from "../lib/reflex";
@@ -303,10 +304,39 @@ function ReviewRules(p: { chain: Chain; review: Prepared; edit: () => void }) {
   </section>;
 }
 
+type Source = ReturnType<typeof draftFromAgent>;
+
+// Keep the draft still while new batches and account counters arrive. Changing
+// the requested source starts over. Never default a failed import to a grant.
 export function ReflexBuilder(p: { chain: Chain }) {
-  const [policy, setPolicy] = createSignal(template("Grants")), [number, setNumber] = createSignal(fresh());
+  const read = () => location.hash.match(/^#\/?apps\/agent\/new\/(.+)$/)?.[1];
+  const [source, setSource] = createSignal(read());
+  const changed = () => setSource(read());
+  addEventListener("hashchange", changed);
+  onCleanup(() => removeEventListener("hashchange", changed));
+  return <Show when={source()} keyed fallback={<Editor chain={p.chain} />}>{path =>
+    <Show when={!!p.chain.state() && !!p.chain.agentBeacon()} fallback={<p>Waiting for the network’s agent rules…</p>}>
+      <FromAgent chain={p.chain} path={path} />
+    </Show>
+  }</Show>;
+}
+
+function FromAgent(p: { chain: Chain; path: string }) {
+  let source: Source;
+  try { source = draftFromAgent(p.path, p.chain.state()!, p.chain.agentBeacon()!); }
+  catch (e) {
+    return <Panel title="Cannot load the rules"><p role="alert">{said(e)}</p>
+      <a href="#/apps/agent/new">Start from an example</a></Panel>;
+  }
+  return <Editor chain={p.chain} source={source} />;
+}
+
+function Editor(p: { chain: Chain; source?: Source }) {
+  const [origin, setOrigin] = createSignal(p.source);
+  const fromNetwork = p.chain.network();
+  const [policy, setPolicy] = createSignal(p.source?.policy ?? template("Grants")), [number, setNumber] = createSignal(fresh());
   const [preset, setPreset] = createSignal<typeof TEMPLATES[number]>("Grants");
-  const [edited, setEdited] = createSignal(false), [busy, setBusy] = createSignal(false);
+  const [edited, setEdited] = createSignal(!!p.source), [busy, setBusy] = createSignal(false);
   const [review, setReview] = createSignal<Prepared>(), [error, setError] = createSignal("");
   function update(change: Partial<Policy>) {
     setPolicy(old => ({ ...old, ...change }));
@@ -314,7 +344,7 @@ export function ReflexBuilder(p: { chain: Chain }) {
   }
   function choose(name: typeof TEMPLATES[number]) {
     if (edited() && !confirm("Replace your current rules and limits with the " + name + " example?")) return;
-    setPolicy(template(name)); setEdited(false); setPreset(name); setError(""); setNumber(fresh());
+    setOrigin(undefined); setPolicy(template(name)); setEdited(false); setPreset(name); setError(""); setNumber(fresh());
   }
   const limit = (key: Exclude<keyof Policy, "rules">, label: string, unit = "SOL") =>
     <Field name={label} numeric unit={unit} value={policy()[key]} set={v => update({ [key]: v })} />;
@@ -324,6 +354,13 @@ export function ReflexBuilder(p: { chain: Chain }) {
     setBusy(true); setError("");
     try {
       const { beacon, shape, roots } = await inspect(p.chain, network, url);
+      const src = origin();
+      if (src) {
+        if (network !== fromNetwork) throw new Error("Reopen the original agent on the selected network.");
+        const current = draftFromAgent(src.path, p.chain.state()!, roots);
+        if (JSON.stringify(current.policy) !== JSON.stringify(src.policy))
+          throw new Error("The source rules changed. Open the original agent again.");
+      }
       const proposal = reflexRequest(policy(), roots, number());
       const { terms_hex, mind_hex } = proposal.draft;
       const home = reflexHome(terms_hex, mind_hex, BigInt(number()), shape);
@@ -335,7 +372,16 @@ export function ReflexBuilder(p: { chain: Chain }) {
   return <Panel title="Build a rule-based agent" class="reflex-builder">
     <div data-reflex-builder>
       <Show when={review()} keyed fallback={<fieldset class="form reflex-edit" disabled={busy()}>
-        <p>Choose an example, then set what the agent can spend and who gets paid. You can try the rules here for free.</p>
+        <Show when={origin()} keyed fallback={<p>Choose an example, then set what the agent can spend and who gets paid. You can try the rules here for free.</p>}>
+          {src => <div class="reflex-summary">
+            <strong>{src.tag === undefined ? "Independent copy" : "Scheduled relay"}</strong>
+            <p>{src.tag === undefined ?
+              "The node supplied the original limits and recipients. Uses start over. Check every recipient before creating your agent." :
+              "In this example a letter with tag 1 starts the timer. On each wakeup this new agent can pay to deliver tag " + src.tag +
+              " to the original agent. A keeper runs the episodes and someone must deliver each letter. Check the fee and remaining uses."}</p>
+            <a href={"#/apps/agent/" + base58(src.id)}>View original agent {base58(src.id)}</a>
+          </div>}
+        </Show>
         <div class="actions"><For each={TEMPLATES}>{name =>
           <button type="button" aria-pressed={preset() === name && !edited()} onClick={() => choose(name)}>{name}</button>
         }</For></div>

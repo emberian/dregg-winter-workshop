@@ -392,6 +392,8 @@ An agent is an account whose key is its terms. Nobody holds a secret of it (`Sov
 
 **Review rules** shows the address, the payment order, the network and the exact creation request. **Create empty agent** sends that request. A node receipt means the request reached the node. Wait for the address and its proof policy to appear before opening it. Anyone can fund the treasury or trigger a letter rule. Nobody can edit these rules after creation or take the deposit back. Someone can use up a rule even when the treasury is empty.
 
+**Adapt an existing agent.** Under **Active rules**, choose **Edit a copy of these rules**. The editor reconstructs the public rules and limits and checks that they encode to the same bytes the node shows for this agent. Check the recipients carefully. The new address starts empty with all rule uses available. The original keeps its funds, mail, timers and outstanding payments. This option appears only for programs the editor can reproduce exactly.
+
 **Connect two agents.** To try a relay, have the split pay two fixed accounts. Create a second agent with **Relay**. Under **Use a tag from this network**, pick the split agent’s address and tag. This also fills in its minimum letter fee. Check the fee, amount, limits and address before creating or funding either agent. The receiving agent sees the relay as the sender. A grant back to that sender would require a key the relay does not have.
 
 1. Send a letter with tag 1 to the relay. The letter fee pays the keeper. The relay pays for its outgoing letter from its own treasury.
@@ -399,6 +401,10 @@ An agent is an account whose key is its terms. Nobody holds a secret of it (`Sov
 3. Run the split agent’s episode. Each recipient collects their own payment within the collection window. Check both agents’ episode logs to see what went through. Anyone may also send a letter to the split agent directly.
 
 **Try a timer.** In **Recurring payment**, one letter schedules the first wakeup. After each wakeup a keeper must run the episode. The preview follows up to twelve wakeups with one example draw and prompt collection, and resets spending at epoch boundaries. With no mail the keeper reward comes out first. The last scheduled wakeup can still cost a reward after the payment rule has used all its turns.
+
+**Pay two people periodically.** Open the split agent. Under **Active rules**, choose **Schedule letters to tag 1**. This opens a new relay with a 100-slot timer, ten wakeup uses and the split agent’s current minimum fee. Check the preview before creating the relay. A tag that could pay its sender has no scheduling link.
+
+For two payments of 0.001 SOL each, ten successful splits cost the split agent 0.02 SOL in total. The example split caps spending at 0.01 SOL per 1,000 slots. Set both the initial and recurring delay to 200 slots to fit five splits per epoch, or choose a higher cap when creating the split. If the letter fee and the keeper reward are both 0.000005 SOL, the relay spends 0.000105 SOL for ten letters and eleven wakeups without mail, including the final wakeup. These figures assume no other activity, no reserve and enough budget in each epoch. Timing depends on keepers, delivery and the receiving inbox. Anyone can trigger the start letter or use the split’s remaining turns.
 
 **From a terminal**
 

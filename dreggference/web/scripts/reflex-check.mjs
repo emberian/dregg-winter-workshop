@@ -11,11 +11,17 @@ import { reflexHome } from "../src/lib/reflex_home.ts";
 
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright");
 const net = JSON.parse(readFileSync(new URL("network.json", import.meta.url), "utf8"));
-// The recorded descriptor mixes bridge ids from two runs. Use one synthetic direct exit.
-if (net.escape?.direct) net.escape.verifier = net.bridge;
+if (net.escape?.direct) assert.equal(net.escape.verifier, net.bridge);
 const state = { l1Proved: true, batches: "0", slot: "0", commitment: "25".repeat(32),
   of: null, pool: null, window: [], contracts: [], agents: [], cells: [], venueProofs: [] };
 const target = "af".repeat(32);
+// Public Agent::to_bytes with a nonzero use count and no pending items.
+const exposed = (draft, used = 0) => {
+  const tail = Buffer.alloc(13 * 8);
+  tail.writeBigUInt64LE(1n); // memory length
+  tail.writeBigUInt64LE(BigInt(used), 8);
+  return { terms_hex: draft.terms_hex, agent_hex: draft.mind_hex + tail.toString("hex") };
+};
 const empty = { next: null, cut: null, inbox: [], dues: [], last: null, held: "0", treasury: "0", reserve: "0",
   spent: "0", epoch: "0", spent_epoch: "0", epoch_slots: "1000", epoch_cap: "10000000", bounty: "5000", lapse: "3600",
   episodes: "0", wake_at: null, next_mind: null, beacon: net.agentBeacon, room: 8, words: 16 };
@@ -109,7 +115,7 @@ try {
   assert.deepEqual(calls, [{ path: "/submit", raw: request.body }]);
   const link = builder.getByRole("link", { name: /Open agent/ });
   assert.equal(await link.count(), 0);
-  state.agents.push({ ...empty, address: home, least_fee: "5000", memory: ["0"],
+  state.agents.push({ ...empty, ...exposed(draft, 5), address: home, least_fee: "5000", memory: ["5"],
     mind: { is: "reflex", digest: "79".repeat(50), rules: [{ tag: "1", odds: 256, times: "10", does: ["pay the sender"] }] } });
   state.batches = "1"; status.certified_seq = 0;
   await builder.getByText(/Waiting for the node to show its proof policy/).waitFor();
@@ -121,9 +127,38 @@ try {
   await link.click();
   await page.getByRole("region", { name: "Fund this agent" }).waitFor();
   await page.getByLabel(/Letter tag/).waitFor();
-  assert.equal(calls.length, 1);
+  assert.equal(await page.getByRole("link", { name: /Schedule letters/ }).count(), 0);
+  await page.getByRole("link", { name: "Edit a copy of these rules" }).click();
+  await builder.getByText("Independent copy").waitFor();
+  assert.equal(await builder.getByLabel(/Lifetime uses/).inputValue(), "10");
+  await builder.locator("summary").first().click();
+  const copyNumber = "42";
+  await builder.getByLabel(/Instance number/).fill(copyNumber);
+  await button("Review rules").click();
+  assert.equal(await builder.locator("[data-reflex-address]").innerText(),
+    base58(reflexHome(draft.terms_hex, draft.mind_hex, BigInt(copyNumber), net.agentShape)));
+  await fit();
+  const split = template("Split payment");
+  split.rules[0].actions[0].to = first;
+  split.rules[0].actions[1].to = second;
+  split.rules[0].tag = "9";
+  const next = reflexRequest(split, net.agentBeacon, "3").draft;
+  const id = reflexHome(next.terms_hex, next.mind_hex, 3n, net.agentShape);
+  state.agents.push({ ...empty, ...exposed(next), address: id, least_fee: "5000", memory: ["0"],
+    mind: { is: "reflex", digest: "ab".repeat(50), rules: [{ tag: "9", odds: 256, times: "10", does: ["pay A", "pay B"] }] } });
+  state.venueProofs.push({ venue: "agent", address: id, l1Proved: true, proofMode: "l1_proof" });
+  state.batches = "3"; status.certified_seq = 2;
+  await page.goto(origin + "/#/apps/agent/" + base58(id));
+  await page.getByRole("link", { name: "Schedule letters to tag 9" }).click();
+  await builder.getByText("Scheduled relay").waitFor();
+  assert.equal(await builder.getByLabel(/Agent address/).inputValue(), base58(id));
+  assert.equal(await builder.getByLabel(/Tag to send/).inputValue(), "9");
+  await fit();
+  await button("Review rules").click();
+  await builder.getByText(/Write to .* with tag 9/).waitFor();
+  assert.equal(calls.length, 1, "inspecting, copying and scheduling did not submit anything");
   assert.deepEqual(errors, []);
-  console.log("PASS mobile rules, split order, recurring, relay, grant address, shape change, exact request and account policy");
+  console.log("PASS mobile + desktop rules, exact request, policy handoff, independent copy and scheduled relay");
 } catch (e) {
   console.error(errors, reads, (await page.locator("body").innerText()).slice(-1500));
   if (await page.getByText("Offline", { exact: true }).count()) {
