@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solana_squared_wire::launchpad as wire;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -244,13 +244,34 @@ fn marker(home: &Root) -> Root {
     words(&hash32(b"ssq/launchpad/directory/v1", &[&bytes(home)]))
 }
 
+/// The launchpad's own key, and it together with the marker of every place that a launch can have. Both follow from the registry alone.
+struct Names {
+    program: Root,
+    reserved: BTreeSet<Root>,
+}
+
+/// Every action asks for them, and a network has one registry for as long as it lives.
+fn names(env: &Env) -> Result<Arc<Names>, String> {
+    static OF: Mutex<BTreeMap<(Root, u64), Arc<Names>>> = Mutex::new(BTreeMap::new());
+    let r = registry(env)?;
+    let mut of = OF.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(of.entry((r.notes, r.epoch_slots)).or_insert_with(|| {
+        let program = r.key().bound_vk();
+        let reserved = (0..VENUES).map(|n| marker(&r.home(n))).chain([program]).collect();
+        Arc::new(Names { program, reserved })
+    }).clone())
+}
+
+/// The key that the accounts of launches are under.
+pub(crate) fn program(env: &Env) -> Result<Root, String> {
+    names(env).map(|n| n.program)
+}
+
 impl Directory {
     /// A generic create or program call must not initialize a launch account
     /// outside the script that also supplies its durable opening.
     pub(crate) fn reserved(env: &Env, vk: &Root) -> bool {
-        registry(env).is_ok_and(|r| {
-            r.key().bound_vk() == *vk || (0..VENUES).any(|n| marker(&r.home(n)) == *vk)
-        })
+        names(env).is_ok_and(|n| n.reserved.contains(vk))
     }
 
     /// Whether the account at `k`, which is under the program, is as this

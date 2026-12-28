@@ -6958,8 +6958,7 @@ fn tried_with<R, T: Clone>(
         let r = f(env, next, input)?;
         // The append still has its rollback snapshot here. An indirect call
         // may have created an account without going through the HTTP surface.
-        if let Ok(of) = launchpad::registry(env) {
-            let of = of.key().bound_vk();
+        if let Ok(of) = launchpad::program(env) {
             let homes: BTreeSet<Root> = next.batch.claims().iter().filter_map(|c| match c { Claim::Leg { vk, key, .. } if *vk == of => Some(*key), _ => None }).collect();
             if !homes.iter().all(|k| next.state.launchpad.opens(next.batch.ledger(), k)) {
                 return Err("a launch account moved outside the launchpad".into());

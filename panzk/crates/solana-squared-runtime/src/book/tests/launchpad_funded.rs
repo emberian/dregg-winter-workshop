@@ -413,3 +413,24 @@ fn a_launch_is_funded_traded_and_left_across_a_restart() {
             .expect("wallet can spend each new leaf");
     }
 }
+
+/// Every action of anybody asks whether an address is the launchpad's, and more than once. Its descriptor is 900 KB. Whoever hashes it for each of them
+/// brings a network of fifty people almost to a stand: 6 batches in the time in which 129 go. So a thousand questions cost less than ten hashes.
+#[test]
+fn an_ordinary_action_does_not_pay_for_the_launchpad() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { max_seqs: 16, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let env = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
+    let vk = vk_of(&VkDesc::Signer([7; 32]));
+    assert!(launchpad::Directory::reserved(&env, &registry(&env).unwrap().key().bound_vk()) && !launchpad::Directory::reserved(&env, &vk));
+    let took = |f: &dyn Fn()| {
+        let t = std::time::Instant::now();
+        f();
+        t.elapsed()
+    };
+    let shape = crate::core::installed(panzk_zkvm::solana_squared::step::closing::launchpad::NAME).unwrap();
+    let hash = (0..3).map(|_| took(&|| drop(std::hint::black_box(shape.digest())))).min().unwrap();
+    let asked = took(&|| (0..1000).for_each(|_| assert!(!launchpad::Directory::reserved(&env, std::hint::black_box(&vk)))));
+    println!("one hash {hash:?}, a thousand questions {asked:?}");
+    assert!(asked < hash * 10, "a thousand questions took {asked:?}, and one hash of the descriptor {hash:?}");
+}
