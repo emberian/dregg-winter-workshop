@@ -36,6 +36,60 @@ fn prove_and_check(m: &NetworkManifest, a: &Assembled, path: &str) {
     assert!(verify(&proof, &claim).is_err());
 }
 
+fn signed_lease(t: &mut Two, keys_dir: &std::path::Path) -> (Setup, Root, [u8; 50], MempoolAction) {
+    let (setup, action) = configure(t, keys_dir);
+    let payer_keys = Keys::new([0x31; 32]);
+    let payer = home_of(&payer_keys.vk(), None, &PLAIN, 0);
+    let create = MempoolAction::CreateAccount {
+        vk: payer_keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None,
+    };
+    let setup_batch = t.batch(&[], vec![action], &[]);
+    assert!(setup_batch.results[0].is_ok());
+    assert_eq!(legs(&setup_batch)[0].1.kind(), Kind::Seal);
+    let fund = t.batch(&[(address_of(&payer), 10_000_000)], vec![create], &[]);
+    assert!(fund.results[0].is_ok());
+    let (key, name) = paid_registration(t, keys_dir, &setup, "alice", &payer_keys, payer);
+    (setup, payer, key, name)
+}
+
+#[test]
+fn ordinary_paid_edit_positions_and_refusals() {
+    use crate::core::{SPAN_ROOM, directory_proofs::next_edit, inside, plan, tree_keys};
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
+        pool: false, tickets: 8, seats: 20, producers: vec![30, 25, 20, 15, 10],
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let mut t = Two::proof(&made.manifest, dir.path());
+    assert!(!t.sequencer.bound_names.direct_clock);
+    let (setup, _, key, name) = signed_lease(&mut t, &made.keys_dir);
+    let a = t.batch(&[], vec![name], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert_eq!(a.after.names.v2.machine.entry(&key).unwrap().seq, 1);
+    let lease = setup.lease.unwrap();
+    assert_eq!((a.exits.len(), a.exits[0].recipient, a.exits[0].amount), (1, lease.treasury, lease.lamports));
+    let legs = legs(&a);
+    assert_eq!(legs.iter().map(|(i, w)| (*i, w.kind())).collect::<Vec<_>>(),
+        [(0, Kind::Edit), (1, Kind::Edit), (2, Kind::Seal)]);
+    let keys = tree_keys().unwrap();
+    let mut shown = taken_in(&a.proofs).collect::<Vec<_>>();
+    let plan = plan::preflight(inside(&shown).unwrap(), &a.tape.inst, &a.tape.claims, SPAN_ROOM, &keys).unwrap();
+    let (index, register) = next_edit(0, legs[0].1, plan.steps.get(1)).unwrap();
+    assert_eq!(index, 1);
+    assert!(std::ptr::eq(register, legs[1].1));
+    assert!(next_edit(1, register, plan.steps.get(2)).is_none());
+    assert!(next_edit(0, legs[0].1, None).is_none());
+    // The same keys and slot cannot justify swapped or repeated claims.
+    let clock = shown[0].1;
+    shown[0].1 = shown[1].1;
+    shown[1].1 = clock;
+    assert!(plan::preflight(inside(&shown).unwrap(), &a.tape.inst, &a.tape.claims, SPAN_ROOM, &keys).is_err());
+    shown[0] = shown[1];
+    assert!(plan::preflight(inside(&shown).unwrap(), &a.tape.inst, &a.tape.claims, SPAN_ROOM, &keys).is_err());
+}
+
 #[test]
 #[ignore = "private directory key, two recursive paid proofs; see directory-clock.tsv"]
 fn paid_name_same_claims_and_roots() {
@@ -49,19 +103,8 @@ fn paid_name_same_claims_and_roots() {
     let made = crate::cli::generate_clock_cluster_configs(&opts).unwrap();
     let m = &made.manifest;
     let mut t = Two::proof(m, dir.path());
-    let (setup, action) = configure(&t, &made.keys_dir);
+    let (setup, payer, key, name) = signed_lease(&mut t, &made.keys_dir);
     let lease = setup.lease.as_ref().unwrap();
-    let payer_keys = Keys::new([0x31; 32]);
-    let payer = home_of(&payer_keys.vk(), None, &PLAIN, 0);
-    let create = MempoolAction::CreateAccount {
-        vk: payer_keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None,
-    };
-    let setup_batch = t.batch(&[], vec![action], &[]);
-    assert!(setup_batch.results[0].is_ok());
-    assert_eq!(legs(&setup_batch)[0].1.kind(), Kind::Seal);
-    let fund = t.batch(&[(address_of(&payer), 10_000_000)], vec![create], &[]);
-    assert!(fund.results[0].is_ok());
-    let (key, name) = paid_registration(&t, &made.keys_dir, &setup, "alice", &payer_keys, payer);
     let before = t.state.clone();
     assert_eq!(before.names.v2.machine.queue_indices(), (0, 0));
     assert!(before.names.v2.bound_meta_slot < before.names.v2.machine.slot());

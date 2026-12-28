@@ -1,0 +1,1 @@
+directory-schedule	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::clock::ordinary_paid_edit_positions_and_refusals core::directory_proofs::tests::	light	RUST_MIN_STACK=16777216	--test-threads=1 --nocapture

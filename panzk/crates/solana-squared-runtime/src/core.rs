@@ -29,6 +29,7 @@
 mod bodies;
 mod committee;
 mod custody;
+pub(crate) mod directory_proofs;
 pub(crate) use custody::{artifacts as custody_dir, custody_files};
 pub(crate) mod executions;
 mod joint;
@@ -3725,7 +3726,8 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     let mut trades = traded.into_iter().enumerate();
     // Every companion and prefix is the result of the preceding planned
     // closing. Keep the seed ranges for programs, trades and children disjoint.
-    for item in inside {
+    let mut ahead: Option<(usize, Result<closing::ProgramCall, String>)> = None;
+    for (index, item) in inside.iter().enumerate() {
         match *item {
             Inside::Traded { .. } | Inside::Cleared { .. } => {
                 let (n, (first, count, authorizations, last, tx, leg)) = trades.next().ok_or("missing trade")?;
@@ -3760,11 +3762,40 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                 program_seed += 2;
                 left.drain(place..place + issue.count());
             }
-            Inside::Program(at, _) | Inside::Door(at, _) | Inside::Directory(at, _) | Inside::Agent(at, _) => {
+            Inside::Directory(at, work) => {
+                let place = left.binary_search(&at).map_err(|_| "missing program claim")?;
+                let of = claim(at)?;
+                let close = |call: closing::ProgramCall| -> Result<fold::Child, String> {
+                    call.check_node(&tape.inst, of)?;
+                    let mut closes = vec![Closes::Left; left.len()];
+                    closes[place] = Closes::Transmitted(of, &call);
+                    on_device(gpu, || closing::closing_book().prove_child(
+                        &tape.inst, &keys, &span, &closes, seed(program_seed),
+                    ))?.map_err(why)
+                };
+                let current = || close(on_device(gpu, || work.prove(of))??);
+                span = if let Some((expected, call)) = ahead.take() {
+                    if expected != at { return Err("out of order directory proof".into()); }
+                    close(call?)?
+                } else if let Some((other, next)) = directory_proofs::next_edit(at, work, inside.get(index + 1)) {
+                    let next_claim = claim(other)?;
+                    let (closed, ready) = directory_proofs::schedule(gpu, current, || next.prove(next_claim));
+                    // Keep the original error, claim and seed order even if
+                    // the second proof finished (or failed) first.
+                    let child = closed?;
+                    ahead = ready.map(|call| (other, call));
+                    child
+                } else {
+                    current()?
+                };
+                program_seed += 1;
+                left.remove(place);
+            }
+            Inside::Program(at, _) | Inside::Door(at, _) | Inside::Agent(at, _) => {
                 let place = left.binary_search(&at).map_err(|_| "missing program claim")?;
                 let of = claim(at)?;
                 let mut closes = vec![Closes::Left; left.len()];
-                let (door, named, agent);
+                let (door, agent);
                 closes[place] = match *item {
                     Inside::Program(_, call) => Closes::Transmitted(of, call),
                     Inside::Door(_, work) => {
@@ -3774,11 +3805,6 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                         }
                         door.check_node(&tape.inst, of)?;
                         Closes::Transmitted(of, &door)
-                    }
-                    Inside::Directory(_, work) => {
-                        named = on_device(gpu, || work.prove(of))??;
-                        named.check_node(&tape.inst, of)?;
-                        Closes::Transmitted(of, &named)
                     }
                     Inside::Agent(_, leg) => {
                         let (shape, own) = (agent_descriptor()?, seed(program_seed));
