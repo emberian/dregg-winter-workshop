@@ -539,6 +539,65 @@ impl Words {
             let by = root(zeta.len().trailing_zeros() as usize + 2);
             zeta.extend(zeta.clone().iter().map(|z| mul(*z, by)));
         }
+        let finish = |x: u32, b: usize, below: &mut [Factor], block: &mut [Line], leaves: &mut [[u8; 32]]| {
+            factors(&zeta, low, mul(x, pow(root(log), reversed(b, high) as u64)), below);
+            let flat = flat(block);
+            for (from, by, _) in self.parts() {
+                let part = unsafe { flat.as_mut_ptr().add(from) };
+                let there = Places { at: part, by };
+                unsafe { transformed(on, by, Places { at: part, by }, there, there, false, low, below) };
+            }
+            let flat = &*flat;
+            // Half `h` of the blocks of the message of row `c`: the part it is in, and where.
+            let whole = self.words / LINE * 2;
+            let half = |c: usize, h: usize| {
+                let by = if h < whole || self.words % LINE > 8 { LINE } else { 8 };
+                &flat[((h / 2 * LINE) << low) + c * by + h % 2 * 8..][..8]
+            };
+            crate::hash::scattered(|c, h| half(c, h).as_ptr().cast(), 4 * self.words, leaves);
+        };
+
+        // A late opening round can have 16,384 cosets of only 128 points.
+        // Share the two parallel passes across nearby cosets, keeping the
+        // intermediate lines in cache. Large transforms still stream one at a time.
+        let stride = lines << high;
+        const LOCAL_LINES: usize = (16 << 20) / size_of::<Line>();
+        let batch = (LOCAL_LINES / stride).min(1 << (d - log));
+        if batch > 1 && high != 0 {
+            // SAFETY: column q of coset j writes only line q of each of its
+            // blocks. The second pass reads exactly the initialized cosets.
+            let mut half: Buf<Line> = unsafe { arena::uninit(stride * batch) };
+            for (group, leaves) in leaves.chunks_mut(dim * batch).enumerate() {
+                let clock = std::time::Instant::now();
+                let count = leaves.len() / dim;
+                let half = &mut half[..count * stride];
+                let shifts: Vec<_> = (0..count).map(|j| pow(root(d), (group * batch + j) as u64)).collect();
+                let mut above = vec![Factor::default(); count << high];
+                for (f, &x) in above.chunks_exact_mut(1 << high).zip(&shifts) {
+                    factors(&zeta, high, pow(x, 1 << low), f);
+                }
+                let to = Shared(half.as_mut_ptr());
+                (0..count * lines).into_par_iter().for_each_init(
+                    || vec![NOTHING; 1 << high],
+                    |column, i| unsafe {
+                        let (j, q) = (i / lines, i % lines);
+                        let from = Places { at: self.columns[q << high..].as_ptr().cast(), by: LINE };
+                        let within = Places { at: column.as_mut_ptr().cast(), by: LINE };
+                        let out = Places { at: to.at(j * stride + q).cast(), by: lines * LINE };
+                        transformed(on, LINE, from, within, out, false, high, &above[j << high..]);
+                    },
+                );
+                spent[0] += clock.elapsed().as_secs_f64();
+                let clock = std::time::Instant::now();
+                half.par_chunks_exact_mut(lines).zip(leaves.par_chunks_exact_mut(1 << low)).enumerate().for_each_init(
+                    || vec![Factor::default(); 1 << low],
+                    |below, (i, (block, leaves))| finish(shifts[i >> high], i % (1 << high), below, block, leaves),
+                );
+                spent[1] += clock.elapsed().as_secs_f64();
+            }
+            return leaves;
+        }
+
         // SAFETY: the first half of a coset's depths writes line `q` of block `b` for each, and the second reads what it wrote.
         let mut half: Buf<Line> = unsafe { arena::uninit(lines << high) };
         for (j, leaves) in leaves.chunks_exact_mut(dim).enumerate() {
@@ -564,23 +623,7 @@ impl Words {
             let clock = std::time::Instant::now();
             half.par_chunks_exact_mut(lines).zip(leaves.par_chunks_exact_mut(1 << low)).enumerate().for_each_init(
                 || vec![Factor::default(); 1 << low],
-                |below, (b, (block, leaves))| {
-                    factors(&zeta, low, mul(x, pow(root(log), reversed(b, high) as u64)), below);
-                    let flat = flat(block);
-                    for (from, by, _) in self.parts() {
-                        let part = unsafe { flat.as_mut_ptr().add(from) };
-                        let there = Places { at: part, by };
-                        unsafe { transformed(on, by, Places { at: part, by }, there, there, false, low, below) };
-                    }
-                    let flat = &*flat;
-                    // Half `h` of the blocks of the message of row `c`: the part it is in, and where.
-                    let whole = self.words / LINE * 2;
-                    let half = |c: usize, h: usize| {
-                        let by = if h < whole || self.words % LINE > 8 { LINE } else { 8 };
-                        &flat[((h / 2 * LINE) << low) + c * by + h % 2 * 8..][..8]
-                    };
-                    crate::hash::scattered(|c, h| half(c, h).as_ptr().cast(), 4 * self.words, leaves);
-                },
+                |below, (b, (block, leaves))| finish(x, b, below, block, leaves),
             );
             spent[1] += clock.elapsed().as_secs_f64();
         }
@@ -636,7 +679,8 @@ mod tests {
 
     #[test]
     fn a_leaf_is_the_digest_of_the_words_at_its_point() {
-        for (log, d) in [(1usize, 2usize), (2, 4), (3, 3), (5, 7), (8, 9), (11, 12)] {
+        // At (7, 16) the 96-word case spans a full batch and a short tail.
+        for (log, d) in [(1usize, 2usize), (2, 4), (3, 3), (5, 7), (7, 16), (8, 9), (11, 12)] {
             for words in [1usize, 8, 10, 16, 22, 26, 54, 96] {
                 let entry = |w: usize, j: usize| (((w * 7919 + j + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as u32 % P;
                 let code = Words::new(words, log, |j, out| out.iter_mut().enumerate().for_each(|(w, o)| *o = entry(w, j)));
