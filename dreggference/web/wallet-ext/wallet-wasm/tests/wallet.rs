@@ -1096,8 +1096,21 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let sr = review(&settle_req);
     assert_eq!(sr["refused"], Value::Null, "{sr}");
     assert!(text_of(&sr).contains("Receives money"));
-    let ss = sign(&settle_req, &sr["shown"]).unwrap();
+    // A saved order and the certified clearing suffice for the owner after
+    // restart. Neither a stale review nor another wallet can take its place.
+    lock();
+    assert!(sign(&settle_req, &sr["shown"]).unwrap_err().contains("locked"));
+    open(&mut [8; 32]);
+    assert!(sign(&settle_req, &sr["shown"]).unwrap_err().contains("no matching pending payout"));
+    assert!(take_job().is_none());
+    lock();
+    me();
+    let reopened = review(&settle_req);
+    assert_eq!(reopened, sr);
+    let ss = sign(&settle_req, &reopened["shown"]).unwrap();
     let settle_job = take_job().expect("self-settle job");
+    assert!(settle_job.starts_with(b"SSQSELF1"));
+    assert!(take_job().is_none());
     let settle_parts = unframe(&solana2_prover::prove(&settle_job).unwrap());
     assert_eq!(settle_parts.len(), 6);
     let settle_proof = dsig_slab::slab_circuit::SlabCircuitProof::from_bytes(&settle_parts[5]).unwrap();
