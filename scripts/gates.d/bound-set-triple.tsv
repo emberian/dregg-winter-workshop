@@ -1,0 +1,1 @@
+bound-set-triple	solana-squared-runtime	lib	-	l1::way_out::recovered::tests::bound_set::credit_exit_and_collection_settle_together	heavy	GATE_GB=48 DSIG_PIN=0 DSIG_THREADS=8 RAYON_NUM_THREADS=8 RUST_MIN_STACK=67108864 SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit	--ignored --exact --nocapture --test-threads=1

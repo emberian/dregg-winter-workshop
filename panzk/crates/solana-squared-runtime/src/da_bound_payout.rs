@@ -4,7 +4,7 @@
 use super::*;
 use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::{
-    shielded_amm::Spend,
+    batch::exit_tree, shielded_amm::Spend,
     shielded_note::{exit_binding, exit_notes},
     step::{
         asset_of, claims::Claim,
@@ -33,7 +33,7 @@ const SALT: Root = [89, 0, 0, 0];
 pub(super) fn prove(
     pool: &Shielded, owned: &Owned, inst: Root, account: Root, verifier: &Path,
     small: &Descriptor, settlement: &Descriptor,
-) -> (Place, LastWireProof, Spend) {
+) -> (Place, LastWireProof, Spend, Shielded) {
     assert_eq!((pool.notes(), pool.note_depth()), (2, 12));
     assert_eq!(pool.find_pos(&owned.note.commitment()), Some(0));
     assert_eq!((owned.note.asset_id, owned.note.amount), (note_asset(NATIVE), PAY + FEE));
@@ -61,25 +61,26 @@ pub(super) fn prove(
     let proof = leg.prove(book, [71; 32]).unwrap();
     assert_eq!(proof.statement.args, order.terms());
     assert_eq!(proof.statement.outs[3..], leg.place.outs());
-    (leg.place, proof, spend)
+    (leg.place, proof, spend, made.after)
 }
 
-pub(super) fn transaction(pool: &Shielded, account: Root, spend: Spend) -> Transaction {
+pub(super) fn transaction(pool: &Shielded, account: Root, spend: Spend) -> (Transaction, Shielded) {
     let taken = pool.exited(spend.clone(), dg(&TO), PAY, FEE, SALT, 3).unwrap().after;
     assert_eq!((taken.notes(), taken.archived_nullifier_count()), (5, 2));
-    assert!(taken.pending().is_empty());
+    assert_eq!(taken.pending(), pool.pending());
     for (i, cm) in spend.made.iter().enumerate() {
         assert_eq!(taken.find_pos(cm), Some(2 + i as u64));
     }
     assert_eq!(taken.exited(spend, dg(&TO), PAY, FEE, SALT, 4).err().as_deref(), Some("a note spent before"));
-    Transaction {
+    let tx = Transaction {
         salt: SALT, fee: FEE, exits: vec![Crossing::value(dg(&TO), PAY)],
         legs: vec![StepLeg {
             key: account, commitment: taken.commitment(), auth: Auth::Claimed,
             moves: Moves { lamports: -((PAY + FEE) as i64), asset: pool.key.asset, amount: 0 },
         }],
         ..Transaction::default()
-    }
+    };
+    (tx, taken)
 }
 
 pub(super) fn check_exit(inst: Root, post: &Ledger, batch: &Batch, tx: &Transaction, refused: impl Fn(&Claim) -> bool) {
@@ -98,15 +99,52 @@ pub(super) fn check_exit(inst: Root, post: &Ledger, batch: &Batch, tx: &Transact
     }
 }
 
-pub(super) fn claim(l: &InMemoryLiteSvmL1, headers: [vault::Header; 3], exits: Vec<Exit>, frame: &clean::Frame) {
+// These headers still cover the original publications. Give the exit
+// the correct Merkle root for its proposed (wrong) position, so the
+// physical batch check has to distinguish which header actually paid.
+pub(super) fn check_placement(
+    archive: &[witness::Archived<'_>], refused: impl Fn(&[witness::Archived<'_>]) -> Option<String>,
+) {
+    assert_eq!(archive.len(), 4);
+    assert_eq!(refused(&archive[..3]).as_deref(), Some("incomplete joint archive or invalid batch count"));
+    let exits = [Exit::pay(TO, PAY)];
+    let mut headers: Vec<_> = archive.iter().map(|row| *row.header).collect();
+    assert_eq!((headers[2].exits_total, headers[3].exits_total), (PAY, 0));
+    assert_eq!(headers[2].exits_root, exit_tree(&headers[2].instance, 2, &exits).0);
+    for (i, list) in [(3, &exits[..]), (2, &[][..])] {
+        let h = &mut headers[i];
+        h.exits_root = exit_tree(&h.instance, h.seq, list).0;
+        h.exits_total = if list.is_empty() { 0 } else { PAY };
+        let altered: Vec<_> = headers.iter().zip(archive).map(|(header, row)| {
+            witness::Archived { header, body: row.body, tape: row.tape }
+        }).collect();
+        assert_eq!(refused(&altered).as_deref(), Some("joint header does not cover this batch"));
+    }
+}
+
+pub(super) fn claim(l: &InMemoryLiteSvmL1, archive: &[witness::Archived<'_>], frame: &clean::Frame) {
     assert_eq!((frame.statement.exits_count, frame.statement.exits_sol_total), (1, PAY));
     assert_eq!(l.balance(&TO).unwrap(), 0);
-    let prepared = l.settled_payout(2, |seq| {
-        let h = headers.get(seq as usize).ok_or("outside this span")?;
-        Ok((*h, if seq == 2 { exits.clone() } else { vec![] }))
-    }).unwrap().unwrap();
+    // V3 binds the ordered leaves but has no logical header numbers.
+    // Read the same authenticated publications checked by run_grouped.
+    let read = |seq: u64| -> Result<_, String> {
+        let row = archive.get(seq as usize).ok_or("outside this span")?;
+        let h = row.header;
+        let (_, exits) = crate::book::flows_of(row.body).ok_or("invalid archived crossings")?;
+        if h.seq != seq || publish(row.body).map_err(|e| format!("{e:?}"))?.0 != h.zoda
+            || exit_tree(&h.instance, seq, &exits).0 != h.exits_root
+        {
+            return Err("archive does not open this header".into());
+        }
+        Ok((*h, exits))
+    };
+    if archive.len() == 4 {
+        assert!(read(3).unwrap().1.is_empty());
+        assert!(l.settled_payout(3, read).unwrap().is_none());
+    }
+    let prepared = l.settled_payout(2, read).unwrap().unwrap();
     let p = prepared.payout();
-    assert_eq!((p.outbox, p.first, p.last, p.own.clone()), (0, 0, 2, 0..1));
+    assert_eq!((p.outbox, p.first, p.last, p.own.clone()), (0, 0, archive.len() as u64 - 1, 0..1));
     let tree = clean::payout_tree(&l.vault_address, p.outbox, &p.exits).unwrap();
     let [leaf] = tree.exits() else { panic!("one recovered exit") };
     assert_eq!(*leaf, clean::ExitLeaf { mint: [0; 32], decimals: 0, amount: PAY, recipient: TO, call_hash: [0; 32] });
@@ -146,5 +184,5 @@ pub(super) fn claim(l: &InMemoryLiteSvmL1, headers: [vault::Header; 3], exits: V
 #[test]
 #[ignore = "signed Shield, D12 exit and V3 custody proof with a real LiteSVM payout"]
 fn signed_credit_pays_once() {
-    run_pair(Case::Payout);
+    run(Case::Payout);
 }
