@@ -427,8 +427,11 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   await sleep(1_000);
   assert.equal(await action.isDisabled(), true, "a stale issuer enabled another submission");
   assert.equal(await last.innerText({ timeout: 2_000 }).catch(() => "(gone)"), told, "a reading that failed took away what came of the act");
+  // The in-flight retry or the next periodic read can restore the form
+  // before a manual refresh can be clicked. Observe the real issuer reply.
+  const current = page.waitForResponse(r => r.url() === NODE + "/credentials" && r.request().method() === "GET" && r.ok(), { timeout: 90_000 });
   await page.unroute(NODE + "/credentials");
-  if (await refresh.isVisible()) await refresh.click({ timeout: 5_000 });
+  await current;
   await until("the issuer is current again", () => action.isEnabled(), 90_000);
   assert.equal(await last.innerText(), told);
   if (!receipt) return v.end();
