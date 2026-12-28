@@ -16,7 +16,7 @@ namespace Dsig.Sheetpan.KeccakRowsLayer
 
 open Dsig.Piop (CommRingOps LawfulIntegralDomain)
 open Dsig.Piop.Twist (sumTo sumTo_congr sumTo_eq_zero sumTo_extend)
-open Dsig.Crypto.BinaryGkrDovetail (eqTab sideLin srcs sideIdx sumTo_mul_split)
+open Dsig.Crypto.BinaryGkrDovetail (eqTab sideLin sideT wnextK srcs sideIdx sumTo_mul_split sumTo_split rcTab rcBit)
 open Dsig.Crypto.DovetailBitLift (sumR)
 open Dsig.Emit.MlDsa (kn rhoSrc keccakRho)
 open Dsig.Piop.KeccakGkrVerify (Row side look eqA look_eqA)
@@ -56,6 +56,11 @@ theorem rho_eq : ∀ p, p < 25 → KeccakRows.rho.getD p 0 = (keccakRho.getD p 0
 
 theorem piSrc_lt (j : Nat) (hj : j < 25) : Dsig.Emit.MlDsa.piSrc j < 25 := by
   unfold Dsig.Emit.MlDsa.piSrc; omega
+
+/-- A bit as `0` or `1` of `F`. -/
+def bitF (b : Bool) : F := if b then 1 else 0
+
+theorem bitF_false : (bitF false : F) = 0 := rfl
 
 variable (h : Agree F)
 include h
@@ -115,14 +120,13 @@ theorem lane_sum (X U : Nat → F) (j : Nat) (hj : j < 25) :
   simp only [col, h.add, h.zero]
   grind
 
-/-- One side of a layer: `Σ_row eq(X, row) · sideLin k eq(U) row` over the 2,048 rows. -/
-theorem side_sum (X U : Nat → F) (k : Nat) :
-    sumTo (fun row => CommRingOps.mul (eqTab [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] row)
-      (sideLin k (eqTab [U 0, U 1, U 2, U 3, U 4, U 5, U 6, U 7, U 8, U 9, U 10]) row)) (2 ^ 11) =
-      S 25 (fun i => lane5 X i * lanes X U (KeccakRows.piSrc (sideIdx k i))) := by
+/-- One side of a layer against any `v`: `Σ_row eq(X, row) · sideLin k v row` over the 2,048 rows, by lane and bit. -/
+theorem side_gen (X v : Nat → F) (k : Nat) :
+    sumTo (fun row => CommRingOps.mul (eqTab [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] row) (sideLin k v row))
+        (2 ^ 11) =
+      S 25 (fun i => lane5 X i * S 64 fun z => bit6 X z * sumR ((srcs (sideIdx k i) z).map v)) := by
   have past : ∀ i, 25 ≤ i → sumTo (fun j => CommRingOps.mul (eqTab [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10]
-      (j + 64 * i)) (sideLin k (eqTab [U 0, U 1, U 2, U 3, U 4, U 5, U 6, U 7, U 8, U 9, U 10]) (j + 64 * i))) 64 =
-      CommRingOps.zero := by
+      (j + 64 * i)) (sideLin k v (j + 64 * i))) 64 = CommRingOps.zero := by
     intro i hi
     refine sumTo_eq_zero _ fun z _ => ?_
     unfold sideLin
@@ -130,14 +134,32 @@ theorem side_sum (X U : Nat → F) (k : Nat) :
     exact Dsig.Piop.LawfulCommRing.mul_zero _
   rw [show (2 ^ 11 : Nat) = 64 * (25 + 7) from rfl, sumTo_mul_split, sumTo_extend 25 past 7, sumTo_S h]
   refine S_congr fun i hi => ?_
-  rw [sumTo_S h]
-  have hs : sideIdx k i < 25 := by unfold sideIdx; omega
-  rw [← lane_sum h X U _ hs, S_mul]
+  rw [sumTo_S h, S_mul]
   refine S_congr fun z hz => ?_
   rw [h.mul, show z + 64 * i = kn i z by unfold kn; omega, eqTab_kn h X i z hi hz]
   unfold sideLin
   rw [if_pos (show kn i z < 1600 by unfold kn; omega), show kn i z / 64 = i by unfold kn; omega,
     show kn i z % 64 = z by unfold kn; omega]
+  grind
+
+omit h in
+theorem sideIdx_lt (k i : Nat) (hi : i < 25) : sideIdx k i < 25 := by unfold sideIdx; omega
+
+/-- One side of a layer against `eq(U)`. -/
+theorem side_sum (X U : Nat → F) (k : Nat) :
+    sumTo (fun row => CommRingOps.mul (eqTab [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] row)
+      (sideLin k (eqTab [U 0, U 1, U 2, U 3, U 4, U 5, U 6, U 7, U 8, U 9, U 10]) row)) (2 ^ 11) =
+      S 25 (fun i => lane5 X i * lanes X U (KeccakRows.piSrc (sideIdx k i))) := by
+  rw [side_gen h]
+  exact S_congr fun i hi => by rw [lane_sum h X U _ (sideIdx_lt k i hi)]
+
+omit h [LawfulIntegralDomain F] in
+/-- The three sides batched by `β`, regrouped by the lane that each side reads: `weights`. -/
+theorem reindex (X G : Nat → F) (β : F) :
+    (S 25 fun i => lane5 X i * G (sideIdx 0 i)) +
+        β * ((S 25 fun i => lane5 X i * G (sideIdx 1 i)) + β * S 25 fun i => lane5 X i * G (sideIdx 2 i)) =
+      S 25 fun b => weights X β b * G b := by
+  simp only [S, sideIdx, weights, Nat.reduceAdd, Nat.reduceMod, Nat.reduceDiv, Nat.reduceMul]
   grind
 
 /-- **The weight of the rows is the verifier's**: `wiring_spec`'s sum is `Row.dot` of the folded row of `X` and `β` against
@@ -149,9 +171,146 @@ theorem dot_eq (X U : Nat → F) (β : F) :
   show CommRingOps.add (side _ _ 0) (CommRingOps.mul β (CommRingOps.add (side _ _ 1) (CommRingOps.mul β (side _ _ 2)))) = _
   unfold side
   rw [look_eqA, look_eqA, side_sum h, side_sum h, side_sum h, h.add, h.add, h.mul, h.mul]
-  simp only [S, sideIdx, weights, KeccakRows.piSrc, Nat.reduceAdd, Nat.reduceMod, Nat.reduceDiv, Nat.reduceMul]
+  exact reindex X (fun j => lanes X U (KeccakRows.piSrc j)) β
+
+/-! ## The weights at the bits of lane 0 -/
+
+theorem piInv : ∀ a, a < 25 → ((List.range 25).find? fun i => KeccakRows.piSrc i = a).getD 0 =
+    a / 5 + 5 * ((2 * (a % 5 + 5 - a / 5)) % 5) := by decide
+
+omit h in
+theorem S_single (a : F) (c : Nat) : ∀ n, c < n → (S n fun b => if b = c then a else 0) = a
+  | 0, hc => absurd hc (Nat.not_lt_zero _)
+  | n + 1, hc => by
+    rw [S]
+    by_cases e : c = n
+    · subst e
+      rw [S_congr (g := fun _ => (0 : F)) fun b hb => if_neg (by omega), KeccakRowsSound.S_zero, if_pos rfl]
+      grind
+    · rw [S_single a c n (by omega), if_neg (Ne.symm e)]
+      grind
+
+omit h in
+/-- One bit of a lane survives a rotated delta. -/
+theorem bit_single (f : Nat → F) (r z : Nat) (hr : r < 64) (hz : z < 64) :
+    (S 64 fun b => f b * if (b + 64 - r) % 64 = z then 1 else 0) = f ((z + r) % 64) := by
+  rw [S_congr (g := fun b => if b = (z + r) % 64 then f ((z + r) % 64) else 0) fun b hb => ?_]
+  · exact S_single _ _ 64 (Nat.mod_lt _ (by decide))
+  · by_cases e : b = (z + r) % 64
+    · rw [if_pos (by omega), if_pos e, e]; grind
+    · rw [if_neg (by omega), if_neg e]; grind
+
+/-- The sources of bit `b` of lane `j` against the delta at bit `z` of lane 0: at most the three that lie in lane 0. -/
+theorem delta_sum (j b z : Nat) (hz : z < 64) :
+    sumR ((srcs j b).map fun s => if s = z then (CommRingOps.one : F) else CommRingOps.zero) =
+      (if Dsig.Emit.MlDsa.piSrc j = 0 then (1 : F) else 0) * (if rhoSrc (Dsig.Emit.MlDsa.piSrc j) b = z then 1 else 0) +
+      (if (Dsig.Emit.MlDsa.piSrc j % 5 + 4) % 5 = 0 then (1 : F) else 0) *
+        (if rhoSrc (Dsig.Emit.MlDsa.piSrc j) b = z then 1 else 0) +
+      (if (Dsig.Emit.MlDsa.piSrc j % 5 + 1) % 5 = 0 then (1 : F) else 0) *
+        (if (rhoSrc (Dsig.Emit.MlDsa.piSrc j) b + 63) % 64 = z then 1 else 0) := by
+  have hrs : ∀ p b, rhoSrc p b < 64 := fun p b => Nat.mod_lt _ (by decide)
+  have kn0 : ∀ a e, e < 64 → (kn a e = z ↔ a = 0 ∧ e = z) := fun a e he => by unfold kn; omega
+  have one : ∀ (P Q : Prop) [Decidable P] [Decidable Q], (if P ∧ Q then (1 : F) else 0) =
+      (if P then (1 : F) else 0) * (if Q then 1 else 0) := by
+    intro P Q _ _; by_cases hp : P <;> by_cases hq : Q <;> simp [hp, hq] <;> grind
+  simp only [srcs, List.map_cons, List.map_nil, sumR, h.add, h.zero, h.one]
+  simp only [kn0 _ _ (hrs _ _), kn0 _ _ (Nat.mod_lt _ (by decide : 0 < 64)), one]
+  simp only [show ∀ c, ¬ (c + 5 = 0) from fun c => by omega, show ∀ c, ¬ (c + 10 = 0) from fun c => by omega,
+    show ∀ c, ¬ (c + 15 = 0) from fun c => by omega, show ∀ c, ¬ (c + 20 = 0) from fun c => by omega, if_false]
   grind
 
-#assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_sum dot_eq
+omit h in
+theorem rho_lt : ∀ p, p < 25 → KeccakRows.rho.getD p 0 < 64 := by decide
+
+/-- A lane's bits against the delta at bit `z` of lane 0: the bits of `eq(X)` that rho brings to `z`, in the lanes whose
+theta reads lane 0. -/
+theorem lane_delta (X : Nat → F) (j z : Nat) (hj : j < 25) (hz : z < 64) :
+    (S 64 fun b => bit6 X b * sumR ((srcs j b).map fun s => if s = z then (CommRingOps.one : F) else CommRingOps.zero)) =
+      (if Dsig.Emit.MlDsa.piSrc j = 0 then (1 : F) else 0) *
+          bit6 X ((z + KeccakRows.rho.getD (Dsig.Emit.MlDsa.piSrc j) 0) % 64) +
+        (if (Dsig.Emit.MlDsa.piSrc j % 5 + 4) % 5 = 0 then (1 : F) else 0) *
+          bit6 X ((z + KeccakRows.rho.getD (Dsig.Emit.MlDsa.piSrc j) 0) % 64) +
+        (if (Dsig.Emit.MlDsa.piSrc j % 5 + 1) % 5 = 0 then (1 : F) else 0) *
+          bit6 X (((z + 1) % 64 + KeccakRows.rho.getD (Dsig.Emit.MlDsa.piSrc j) 0) % 64) := by
+  have hp := piSrc_lt j hj
+  have dz := fun b => delta_sum h j b z hz
+  simp only [dz]
+  unfold rhoSrc
+  rw [← rho_eq _ hp]
+  have hr := rho_lt _ hp
+  generalize KeccakRows.rho.getD (Dsig.Emit.MlDsa.piSrc j) 0 = r at hr ⊢
+  generalize (if Dsig.Emit.MlDsa.piSrc j = 0 then (1 : F) else 0) = A
+  generalize (if (Dsig.Emit.MlDsa.piSrc j % 5 + 4) % 5 = 0 then (1 : F) else 0) = B
+  generalize (if (Dsig.Emit.MlDsa.piSrc j % 5 + 1) % 5 = 0 then (1 : F) else 0) = C
+  have e3 : ∀ b, (((b + 64 - r) % 64 + 63) % 64 = z) = ((b + 64 - r) % 64 = (z + 1) % 64) := fun b => propext (by omega)
+  simp only [e3]
+  rw [S_congr (g := fun b => A * (bit6 X b * if (b + 64 - r) % 64 = z then 1 else 0) +
+      B * (bit6 X b * if (b + 64 - r) % 64 = z then 1 else 0) +
+      C * (bit6 X b * if (b + 64 - r) % 64 = (z + 1) % 64 then 1 else 0)) fun b _ => by grind]
+  rw [S_add, S_add, ← S_mul, ← S_mul, ← S_mul, bit_single _ r z hr hz, bit_single _ r _ hr (Nat.mod_lt _ (by decide))]
+
+omit h in
+/-- The places that theta's parity at bit `z` of lane 0 reads, moved by rho and pi. -/
+theorem moved_reads (z : Nat) : (KeccakRows.reads z).map KeccakRows.moved =
+    [(0, (z + 0) % 64), (10, (z + 1) % 64), (15, ((z + 1) % 64 + 27) % 64), (1, (z + 44) % 64),
+      (6, ((z + 1) % 64 + 20) % 64), (17, (z + 10) % 64), (22, ((z + 1) % 64 + 39) % 64), (8, (z + 45) % 64),
+      (13, ((z + 1) % 64 + 8) % 64), (24, (z + 2) % 64), (4, ((z + 1) % 64 + 14) % 64)] := rfl
+
+/-- **The next layer's weight at bit `z` of lane 0** is what the rows add up for it: the lane weights at the eleven moved
+places that theta's parity at `z` reads, times `eq(X)` on their bits. -/
+theorem wnext_eq (X : Nat → F) (β : F) (z : Nat) (hz : z < 64) :
+    wnextK [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] β z =
+      (((KeccakRows.reads z).map KeccakRows.moved).map fun q => weights X β q.1 * bit6 X q.2).foldl (· + ·) 0 := by
+  have hs : ∀ k, sideT k (eqTab [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10]) z =
+      S 25 (fun i => lane5 X i * S 64 fun b => bit6 X b *
+        sumR ((srcs (sideIdx k i) b).map fun s => if s = z then (CommRingOps.one : F) else CommRingOps.zero)) := by
+    intro k
+    rw [← side_gen h X _ k]
+    unfold sideT sideLin
+    refine sumTo_congr _ fun row _ => ?_
+    by_cases hr : row < 1600
+    · rw [if_pos hr, if_pos hr]
+    · rw [if_neg hr, if_neg hr]; exact (Dsig.Piop.LawfulCommRing.mul_zero _).symm
+  unfold wnextK
+  rw [hs, hs, hs, h.add, h.add, h.mul, h.mul, reindex X (fun j => S 64 fun b => bit6 X b *
+    sumR ((srcs j b).map fun s => if s = z then (CommRingOps.one : F) else CommRingOps.zero)) β,
+    S_congr fun j hj => by rw [lane_delta h X j z hj hz]]
+  rw [moved_reads]
+  simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil, S, Dsig.Emit.MlDsa.piSrc, KeccakRows.rho,
+    List.getD_cons_succ, List.getD_cons_zero, Nat.reduceAdd, Nat.reduceMod, Nat.reduceDiv, Nat.reduceMul, Nat.reduceEqDiff,
+    reduceIte, Nat.add_zero, Nat.mod_mod, Nat.mod_eq_of_lt hz]
+  grind
+
+/-- **The round constant's term**: against the round constant `rc` of a layer, whose bits lie at `rcBits`, the folded row
+is the sum over those bits of the bit times what the rows add up for it (`KeccakRowsSound.constantWeights_spec`). -/
+theorem rc_dot (X : Nat → F) (β : F) (rc : UInt64)
+    (hrc : ∀ z, z < 64 → z ∉ KeccakRows.rcBits → rc.toNat.testBit z = false) :
+    (Row.folded (eqA [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10]) β).dot (rcTab rc) =
+      S 7 fun i => bitF (rc.toNat.testBit (KeccakRows.rcBits.getD i 0)) *
+        (((KeccakRows.reads (KeccakRows.rcBits.getD i 0)).map KeccakRows.moved).map fun q =>
+          weights X β q.1 * bit6 X q.2).foldl (· + ·) 0 := by
+  have past : ∀ i, i < 1984 → CommRingOps.mul (wnextK [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] β (64 + i))
+      (rcTab rc (64 + i)) = CommRingOps.zero := by
+    intro i _
+    unfold rcTab rcBit
+    split
+    · rw [decide_eq_false (show ¬ (64 + i) / 64 = 0 by omega), Bool.false_and]
+      exact Dsig.Piop.LawfulCommRing.mul_zero _
+    · exact Dsig.Piop.LawfulCommRing.mul_zero _
+  rw [(Row.Is.folded [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] β).dot,
+    show (2 ^ 11 : Nat) = 64 + 1984 from rfl, sumTo_split, sumTo_eq_zero 1984 past, h.add, h.zero, sumTo_S h]
+  rw [S_congr (g := fun j => wnextK [X 0, X 1, X 2, X 3, X 4, X 5, X 6, X 7, X 8, X 9, X 10] β j *
+      bitF (rc.toNat.testBit j)) fun j hj => ?_]
+  · have hb : ∀ i, i < 7 → KeccakRows.rcBits.getD i 0 < 64 := by decide
+    rw [S_congr (n := 7) fun i hi => by rw [← wnext_eq h X β _ (hb i hi)]]
+    simp (disch := decide) only [S, hrc, bitF_false, KeccakRows.rcBits, List.getD_cons_succ, List.getD_cons_zero]
+    grind
+  · unfold rcTab rcBit Dsig.Piop.Twist.bitVal bitF
+    rw [if_pos (by omega), decide_eq_true (show j / 64 = 0 by omega), Bool.true_and, Nat.mod_eq_of_lt hj, h.mul]
+    split
+    · rw [h.one]
+    · rw [h.zero]
+
+#assert_std_axioms agree_bin320 rho_eq eqTab_eqT eqTab_kn lane_sum side_gen side_sum reindex dot_eq piInv bit_single delta_sum lane_delta moved_reads wnext_eq rc_dot
 
 end Dsig.Sheetpan.KeccakRowsLayer
