@@ -277,6 +277,8 @@ pub struct Head {
 }
 
 pub const HEAD: usize = size_of::<Head>();
+// The vault that Lean writes reads the same accounts by the words of `SolanaLift/Shown/Layout.lean` (`headWords`): a field here is a field there.
+const _: () = assert!(HEAD == 8 * 1366);
 /// Bytes of an account of claims with this much stack, heap, account data and input.
 pub const fn space(stack: usize, heap: usize, data: usize, input: usize) -> usize {
     HEAD + MESSAGE + stack + heap + data + input

@@ -88,10 +88,14 @@ def hFrame := hDepth + 1
 def frames := 64
 /-- The pool's order of the claims on notes, which no handler here reads. -/
 def hOrder := hFrame + 6 * frames
-def headWords := hOrder + 13
+/-- The transaction and the child whose leg waits for its evidence, which `CLAIMS_STEP` alone sets. No handler here takes that instruction, so both stay zero, and `idle` refuses the phase
+that goes with them. -/
+def hAwaits := hOrder + 13
+def hChild := hAwaits + 4
+def headWords := hChild + 4
 def headLen := 8 * headWords
 
-example : headWords = 1358 := rfl
+example : headWords = 1366 := rfl
 
 /-! Words of an account that a transaction writes. -/
 def iIndex := 0
