@@ -1,0 +1,2 @@
+directory-gifts	panzk-ledger	lib	-	solana_squared::step::closing::directory::gifts::tests::	light	-	--nocapture
+directory-gifts	panzk-zkvm	test:web_attested_child	-	web_child_	heavy	-	--nocapture

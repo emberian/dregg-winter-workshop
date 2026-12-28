@@ -9,6 +9,10 @@
 //! the programs against an unchecked receiver.
 
 mod tags;
+// These books can be proved independently. They are not in the installed directory key.
+pub mod gifts;
+pub mod web;
+pub use web::{WebOpening, web_due};
 pub mod receivers;
 pub use tags::{Scoped, TagSet};
 pub use receivers::{
