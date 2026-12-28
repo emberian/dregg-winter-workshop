@@ -31,6 +31,9 @@ use std::path::Path;
 mod authorization;
 use authorization::CheckedGrantCandidate;
 
+#[path = "flow_register/owners.rs"]
+mod owners;
+
 #[cfg(feature = "litesvm-backend")]
 #[path = "flow_successor/finality.rs"]
 mod finality;
@@ -44,11 +47,26 @@ fn eligible(
     votes: &[super::register::Vote],
     public: &[u8],
 ) -> Option<u64> {
+    if execution.through().number >= execution.candidate().claim().successor.end {
+        return None;
+    }
+    anchored_at(execution, pinned, votes, public)
+}
+
+// Historical replay also needs the exact register. This number identifies
+// the first post-anchor batch even when its proof window has since closed.
+#[cfg(feature = "litesvm-backend")]
+fn anchored_at(
+    execution: &finality::SettledExecution<'_>,
+    pinned: &super::register::Installation,
+    votes: &[super::register::Vote],
+    public: &[u8],
+) -> Option<u64> {
     let candidate = execution.candidate();
     let g = candidate.claim();
     let p = &g.policy;
     let n = g.boundary.next;
-    if execution.at_cut().number != n || execution.through().number <= n || execution.through().number >= g.successor.end
+    if execution.at_cut().number != n || execution.through().number <= n
         || pinned.generation != g.parent.generation || pinned.parent != g.parent.public
         || pinned.step != p.step || pinned.vault != p.roster.instance
         || pinned.owners.iter().map(|x| x.0).ne(p.owners.iter().copied())

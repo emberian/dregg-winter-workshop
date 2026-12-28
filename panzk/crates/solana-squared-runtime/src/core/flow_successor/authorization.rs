@@ -45,8 +45,8 @@ fn bind_pin(h: &mut blake3::Hasher, pin: &Pin) {
 // Fixed-width values are in wire order. The variable parts start with a
 // little-endian u64 count. Retain physical weights even if virtual seats
 // would be the same under a different allocation.
-fn statement(policy: &Policy, parent: &Pin, successor: &Pin, ceremony: Hash) -> blake3::Hasher {
-    let mut h = blake3::Hasher::new_derive_key("solana-squared/independent-flow-grant-input/v1");
+pub(super) fn parent_statement(domain: &'static str, policy: &Policy, parent: &Pin) -> blake3::Hasher {
+    let mut h = blake3::Hasher::new_derive_key(domain);
     h.update(&policy.roster.to_bytes()).update(&policy.vault_header.to_bytes()).update(&policy.execution);
     bind_cut(&mut h, &policy.genesis);
     h.update(&(policy.owners.len() as u64).to_le_bytes());
@@ -63,6 +63,11 @@ fn statement(policy: &Policy, parent: &Pin, successor: &Pin, ceremony: Hash) -> 
         h.update(&value.to_le_bytes());
     }
     bind_pin(&mut h, parent);
+    h
+}
+
+fn statement(policy: &Policy, parent: &Pin, successor: &Pin, ceremony: Hash) -> blake3::Hasher {
+    let mut h = parent_statement("solana-squared/independent-flow-grant-input/v1", policy, parent);
     bind_pin(&mut h, successor);
     h.update(&ceremony);
     h

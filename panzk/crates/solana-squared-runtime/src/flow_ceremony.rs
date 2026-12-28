@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     impl GeneratedCluster {
-        pub(crate) fn weighted_flow_fixture(dir: &Path) -> (Self, NetworkManifest, Public, Public, PathBuf, CheckedReshare) {
+        pub(crate) fn weighted_flow_genesis(dir: &Path) -> (Self, NetworkManifest, Public) {
             let options = KeygenOptions {
                 producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 0,
                 max_seqs: 16_384, first_epoch: Some(2), max_rounds: 1, ticket_bits: 1,
@@ -1494,9 +1494,21 @@ mod tests {
             let old = exchange(&made, &first, None);
             let network = first.join("0/network.toml");
             let manifest = NetworkManifest::load(&network).unwrap();
+            (made, manifest, old)
+        }
+
+        pub(crate) fn weighted_flow_successor(&self, dir: &Path, manifest: &NetworkManifest, old: &Public)
+            -> (PathBuf, Public, CheckedReshare)
+        {
+            let first = dir.join("first");
             let seating = seating_for(5, &manifest.stakes()).unwrap();
             assert!(deal_window(&seating, manifest.max_seqs_per_epoch, true).is_err());
-            let (new_dir, new, checked) = prepare_round(&made, &network, &first, &old, &seating, "prepare-1", None);
+            prepare_round(self, &first.join("0/network.toml"), &first, old, &seating, "prepare-1", None)
+        }
+
+        pub(crate) fn weighted_flow_fixture(dir: &Path) -> (Self, NetworkManifest, Public, Public, PathBuf, CheckedReshare) {
+            let (made, manifest, old) = Self::weighted_flow_genesis(dir);
+            let (new_dir, new, checked) = made.weighted_flow_successor(dir, &manifest, &old);
             (made, manifest, old, new, new_dir, checked)
         }
     }

@@ -3,17 +3,22 @@
 //! third settles without orders. One case leaves that header empty, the
 //! other writes the executed candidate into the staged Step accounts.
 //! The paid case then uses one remaining position after a cold replay.
-//! The owner-to-Step key map and checked ceremony are test inputs. This
-//! does not register those keys or activate any running producer.
+//! The fixture retains its owner pin before preparing a successor.
+//! Enrollment and the checked ceremony cannot activate a running producer.
+
+#[path = "tests/reopen.rs"]
+mod reopen;
+use reopen::Register;
 
 use super::*;
+use super::super::owners;
 use crate::core::flow::register::{Installation, Proposal, Vote};
 use crate::book::{DeskState, PublicItem};
 use crate::wire::ShieldedRecordWire;
 use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
 use dsig_solana_wire::claim_run::dg;
 use panzk_zkvm::solana_squared::{
-    NATIVE, blind_seq::Weights, step::{Keys, Moves, Root, chain, claims::Claim, home_of, tx_of},
+    NATIVE, step::{Keys, Moves, Root, chain, claims::Claim, home_of, tx_of},
 };
 use super::super::{History, Pin, PoolEnv, Public, RoleConfig, load_ed25519_signing_key, tests::{pin, staged}};
 use crate::again::Script;
@@ -229,20 +234,14 @@ struct Voters {
 }
 
 impl Voters {
-    fn new(m: &NetworkManifest, parent: &Public, next: &Public, checked: &CheckedReshare, c: &Common) -> Result<Self, String> {
+    fn new(m: &NetworkManifest, parent: &Public, next: &Public, checked: &CheckedReshare, c: &Common,
+        installation: Installation, keys: Vec<Keys>) -> Result<Self, String> {
         let p = Policy::of(m, &PoolEnv::of(m)?.ok_or("no pool")?)?;
         let history = History::genesis(m, p.clone(), pin(parent), parent)?;
         let prefix = CheckedGrantCandidate::stage(m, &history, parent, next, checked, &c.env, &c.genesis)?;
-        let keys = p.owners.iter().map(|owner| {
-            let mut seed = blake3::Hasher::new_derive_key("ssq fixture register key v1");
-            seed.update(&p.roster.instance).update(owner);
-            Keys::new(seed.finalize().into())
-        }).collect::<Vec<_>>();
-        let installation = Installation {
-            step: p.step, vault: p.roster.instance, parent: parent.digest(), generation: parent.epoch(),
-            owners: p.owners.iter().zip(&keys).map(|(owner,k)| (*owner, k.vk())).collect(),
-            weights: Weights { total: p.stakes.iter().sum(), of: p.stakes, before: vec![] },
-        };
+        if installation.owners.iter().map(|pair| pair.1).ne(keys.iter().map(Keys::vk)) {
+            return Err("wrong local Flow register keys".into());
+        }
         let scope = installation.scope().ok_or("invalid Flow register")?;
         let stage = Proposal { staged: prefix, cut: pin(next).first, end: pin(next).end }.stage(scope);
         Ok(Self { installation, keys, stage })
@@ -310,7 +309,7 @@ fn reopen_votes(c: &Common, dir: &Path, rows: &[Header], installation: &Installa
             return Err("wrong register history".into());
         }
         for vote in &mut votes {
-            let vk = installation.owners[vote.index as usize].1;
+            let vk = installation.owners.get(vote.index as usize).ok_or("missing pinned voter")?.1;
             let id = home_of(&vk, None, &scope, u64::from(vote.index));
             vote.paths[i] = b.after.ledger.open(&id).to_bytes();
         }
@@ -351,7 +350,10 @@ fn exercise(case: Scenario) -> Result<(), String> {
     let register = case != Scenario::Empty;
     let tmp = tempfile::tempdir().map_err(why)?;
     let dir = tmp.path();
-    let (made, m, old, next, out, checked) = GeneratedCluster::weighted_flow_fixture(dir);
+    let (made, m, old) = GeneratedCluster::weighted_flow_genesis(dir);
+    let consent = dir.join("flow-owners");
+    let (owner_pin, keys) = owners::enroll(&made, &m, &old, &consent)?;
+    let (out, next, checked) = made.weighted_flow_successor(dir, &m, &old);
     let files = Archive { root: dir, next: &out.join("0"), parent: pin(&old), successor: pin(&next), checked: &checked };
     assert_eq!((files.parent.first, files.parent.end, files.successor.first), (0, 2, 2));
     let image = fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").ok_or("need the Rust bridge program")?).map_err(why)?;
@@ -367,7 +369,9 @@ fn exercise(case: Scenario) -> Result<(), String> {
         NodeCore::open(&cfg, &m)
     }).collect::<Result<Vec<_>, _>>()?;
     let c = &mut observer.common;
-    let voters = Voters::new(&m, &old, &next, &checked, c)?;
+    let policy = Policy::of(&m, &PoolEnv::of(&m)?.ok_or("no pool")?)?;
+    let installation = owners::reopen(&policy, files.parent, Some(&owner_pin), &consent)?;
+    let voters = Voters::new(&m, &old, &next, &checked, c, installation, keys)?;
     let mut head = (*c.genesis).clone();
     let mut headers = vec![];
     let mut blocks = vec![];
@@ -423,8 +427,7 @@ fn exercise(case: Scenario) -> Result<(), String> {
         }
     }
     let (commitment, at_cut) = observed.unwrap();
-    let installation = voters.installation;
-    drop((observer, members, old, next, head, headers, voters.keys));
+    drop((observer, members, old, next, head, headers, voters, policy));
 
     // No cached vault or verification result crosses the restart.
     let opened = || NodeCore::open(&cfg, &m);
@@ -432,6 +435,8 @@ fn exercise(case: Scenario) -> Result<(), String> {
     let c = &mut restarted.common;
     let candidate = files.check(c)?;
     assert_eq!(candidate.commitment(), commitment);
+    let claim = candidate.claim();
+    let installation = owners::reopen(&claim.policy, claim.parent, Some(&owner_pin), &consent)?;
     let rows = (0..3).map(|n| files.header(n)).collect::<Result<Vec<_>, _>>()?;
     let got = settled(&candidate, &rows, c, &l1, &image)?;
     assert_eq!(got.at_cut(), at_cut);
@@ -544,9 +549,12 @@ fn exercise(case: Scenario) -> Result<(), String> {
         // Discard every previous verdict. Only a fresh replay and the
         // current finalized bank can qualify the first post-anchor batch.
         let c = &mut complete.common;
-        let Reopened { votes, published, head, funded } = reopen_votes(c, dir, &rows, &installation)?;
         let checked = files.check(c)?;
         let receipt = settled(&checked, &rows, c, &l1, &image)?;
+        assert!(c.flow_at(3, false).is_err());
+        let pay_env = tempfile::tempdir_in(dir).map_err(why)?;
+        let read = Register::read(c, &l1, &files, &receipt, &installation)?;
+        let (Reopened { votes, published, head, funded }, public, paid, mut env) = read.pay(&made, pay_env.path())?;
         let first = super::super::eligible(&receipt, &installation, &votes, &published)
             .ok_or("no eligible Flow successor")?;
         assert_eq!(first, 3);
@@ -558,20 +566,11 @@ fn exercise(case: Scenario) -> Result<(), String> {
         assert!(c.flow_at(first, false).is_err());
 
         let grant = checked.claim();
-        let deal = staged(files.next, grant)?;
-        let pool = super::super::Window::checked(&grant.policy, grant.successor, &deal,
-            PoolEnv::of(&m)?.ok_or("missing original pool")?)?.pool;
-        assert!(crate::inputs::pool_opens_sums_at(&pool, first));
-        assert!(!crate::inputs::pool_opens_sums_at(&pool, first + 1));
-        let (public, paid) = Env::paid_pair(&m, &made, &out, &pool, &head, &deal, &funded)?;
+        assert!(crate::inputs::opens_sums_at(&env, first));
+        assert!(!crate::inputs::opens_sums_at(&env, first + 1));
         assert_eq!(public.flow_items, [0, 1]);
         assert!(public.flow_paid_hex.is_some());
 
-        // Use a private verifier environment. The restarted live-role
-        // configuration retains its original, now expired deal.
-        let pay_env = tempfile::tempdir_in(dir).map_err(why)?;
-        let mut env = Env::new(&m, None, pay_env.path())?;
-        env.pool = Some(pool);
         // Prove the actual batch whose spends, payouts and change were
         // checked by the wallets. Archive before attempting settlement.
         fs::write(dir.join("header-3"), paid.header.to_bytes()).map_err(why)?;
@@ -597,6 +596,8 @@ fn exercise(case: Scenario) -> Result<(), String> {
         let mut all = rows.clone();
         all.push(paid.header);
         assert!(settled(&checked, &all, c, &l1, &image).is_err());
+        // The retained three-header receipt is stale even before SETTLE.
+        Register::read(c, &l1, &files, &receipt, &installation)?.refuses_fresh(&made, pay_env.path())?;
         settle_one(&l1, &m, &env, &paid, block)?;
         assert!(settled(&checked, &rows, c, &l1, &image).is_err());
         let historical = settled(&checked, &all, c, &l1, &image)?;
@@ -608,30 +609,17 @@ fn exercise(case: Scenario) -> Result<(), String> {
         // the assembled batch, its publication or the replayed head.
         let expected = blake3::hash(&paid.after.to_bytes());
         let records = paid.after.records.pool.clone();
-        drop((paid, public, replayed, env, members, head, complete));
+        drop((paid, public, replayed, env, members, head, complete, installation));
         let observer = opened()?;
         let c = &observer.common;
         let checked = files.check(c)?;
+        let claim = checked.claim();
+        let installation = owners::reopen(&claim.policy, claim.parent, Some(&owner_pin), &consent)?;
         let restored = (0..4).map(|n| files.header(n)).collect::<Result<Vec<_>, _>>()?;
         let history = settled(&checked, &restored, c, &l1, &image)?;
-        let Reopened { votes, published, head, .. } = reopen_votes(c, dir, &restored[..3], &installation)?;
-        assert_eq!(super::super::eligible(&history, &installation, &votes, &published), None);
-        let grant = checked.claim();
-        let deal = staged(files.next, grant)?;
-        let pool = super::super::Window::checked(&grant.policy, grant.successor, &deal,
-            PoolEnv::of(&m)?.ok_or("missing original pool")?)?.pool;
-        let block = c.chain.as_ref().and_then(|k| k.block(first)).ok_or("missing paid block")?;
-        let recover = || -> Result<DeskState, String> {
-            let raw = fs::read(dir.join("script-3")).map_err(why)?;
-            let script = Script::from_bytes(&raw).ok_or("invalid paid script")?;
-            if script.to_bytes() != raw || PublicPart::locked(&script.public)? != block.public {
-                return Err("different paid publication".into());
-            }
-            let scratch = tempfile::tempdir_in(dir).map_err(why)?;
-            let mut env = Env::new(&m, None, scratch.path())?;
-            env.pool = Some(pool.clone());
-            crate::book::again(&mut env, &head, &script, &restored[3])
-        };
+        let read = Register::read(c, &l1, &files, &history, &installation)?;
+        read.refuses_fresh(&made, pay_env.path())?;
+        let recover = || read.recover();
         // A real, canonical earlier script cannot stand in for this payment.
         let script = dir.join("script-3");
         let saved = dir.join("saved-payment");
@@ -641,6 +629,8 @@ fn exercise(case: Scenario) -> Result<(), String> {
         assert_eq!(recover().err().unwrap(), "different paid publication");
         fs::rename(saved, script).map_err(why)?;
         let recovered = recover()?;
+        let Reopened { votes, published, head, .. } = read.into_replay();
+        assert_eq!(super::super::eligible(&history, &installation, &votes, &published), None);
         assert_eq!(blake3::hash(&recovered.to_bytes()), expected);
         assert_eq!(recovered.records.pool, records);
         assert_eq!(recovered.spent.len(), head.spent.len() + 4);

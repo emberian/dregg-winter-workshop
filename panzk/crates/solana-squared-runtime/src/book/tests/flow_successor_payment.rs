@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Paid orders for two tests of the weighted TCP reshare. The standalone
 //! test supplies synthetic authorization and finality and checks a proof at
-//! the cut. The register test supplies the replayed head and eligible pool
+//! the cut. The register test supplies the replayed head and checked operators
 //! one batch later. Its caller proves and settles on the original L1.
 
 use super::*;
@@ -12,7 +12,6 @@ use crate::inputs::Inputs;
 use panzk_zkvm::solana_squared::{
     blind_seq::Weights, flow_curve::FlowError, flow_handover::ceremony::Public, flow_share_proof::verify_flow_share,
 };
-use std::path::Path;
 use zeroize::Zeroizing;
 
 // Open exactly the signed inputs. Each physical owner reads its own file,
@@ -20,7 +19,7 @@ use zeroize::Zeroizing;
 fn open_pair(
     m: &NetworkManifest,
     made: &GeneratedCluster,
-    out: &Path,
+    mut seats: impl FnMut(u32) -> Vec<FlowSeatSecret>,
     env: &Env,
     seq: u64,
     successor: &Public,
@@ -64,9 +63,7 @@ fn open_pair(
     let mut rows = vec![];
     for owner in 0..3 {
         sealers.check(&certificate, &seal).unwrap();
-        let file = out.join(format!("{owner}/keys/committee-{owner}.flow.key"));
-        let bytes = Zeroizing::new(std::fs::read(file).unwrap());
-        let shares = crate::flow_member::decode(&bytes).unwrap();
+        let shares = seats(owner);
         assert!(shares.iter().map(|s| u32::from(s.seat)).eq(seating.of(owner)));
         for s in shares {
             assert!(s.is_of(successor.key()));
@@ -161,8 +158,8 @@ impl Env {
     pub(crate) fn paid_pair(
         m: &NetworkManifest,
         made: &GeneratedCluster,
-        out: &Path,
-        pool: &PoolEnv,
+        seats: impl FnMut(u32) -> Vec<FlowSeatSecret>,
+        (member, sequencer): (Env, Env),
         head: &DeskState,
         successor: &Public,
         funded: &[ShieldedRecordWire],
@@ -170,11 +167,11 @@ impl Env {
         assert_eq!((successor.checks().first, head.seq), (2, 3));
         assert_eq!(funded.len(), 6);
         let dir = tempfile::tempdir().map_err(why)?;
-        let env = |name: &str| Env::new(m, None, &dir.path().join(name));
+        let pool = member.pool.as_ref().ok_or("missing checked member pool")?;
         let mut t = Two {
             state: head.clone(),
-            member: env("parent")?,
-            sequencer: env("producer")?,
+            member: Env::new(m, None, &dir.path().join("parent"))?,
+            sequencer,
             records: funded.to_vec(),
             seats: vec![],
         };
@@ -196,11 +193,9 @@ impl Env {
         let bids = Bids::sign(&t, &mut traders);
         let queued = bids.requests();
         let previous = t.member;
-        t.member = env("member")?;
-        t.member.pool = Some(pool.clone());
-        t.sequencer.pool = Some(pool.clone());
+        t.member = member;
         let (public, batch) = pay_pair(&mut t, &previous, &mut traders, bids, queued, |member, seq, public| {
-            open_pair(m, made, out, member, seq, successor, public)
+            open_pair(m, made, seats, member, seq, successor, public)
         })?;
         assert_eq!(batch.header.seq, 3);
         Ok((public, batch))
@@ -270,7 +265,12 @@ fn weighted_pair_paid_after_successor() {
     assert_eq!(t.state.to_bytes(), before);
     assert_eq!(pool.flow_checks.as_ref(), Some(new.checks()));
     let (_, batch) = pay_pair(&mut t, &previous, &mut traders, bids, queued, |member, seq, public| {
-        open_pair(&m, &made, &out, member, seq, &new, public)
+        let seats = |owner| {
+            let file = out.join(format!("{owner}/keys/committee-{owner}.flow.key"));
+            let bytes = Zeroizing::new(std::fs::read(file).unwrap());
+            crate::flow_member::decode(&bytes).unwrap()
+        };
+        open_pair(&m, &made, seats, member, seq, &new, public)
     }).unwrap();
     assert_eq!(batch.header.prev_state, funded.header.post_state);
     assert_eq!(batch.header.seq, new.checks().first);
