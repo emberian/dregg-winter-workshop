@@ -171,6 +171,22 @@ impl Net {
 
 // --- 1. The sequencer is killed in the middle of a settlement ---
 
+/// The L1 server keeps running the original executable. On a failed restart compare it with
+/// the path we tried to run, and ask for the open file flags while a writer may still be there.
+#[cfg(target_os = "linux")]
+fn restart_diagnostics(n: &Net) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(p) = n.of.processes.iter().find(|p| p.name == "sequencer") else { return };
+    let id = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    let current = id(&p.binary);
+    let original = n.of.pid("l1-server").map(|pid| id(Path::new(&format!("/proc/{pid}/exe"))));
+    eprintln!("restart (device, inode): {} {current:?}, running L1 server {original:?}", p.binary.display());
+    if let Err(e) = Command::new("lsof").args(["-nPl", "+fg", "--"]).arg(&p.binary).status() {
+        eprintln!("lsof: {e}");
+    }
+}
+
 /// Kill the sequencer at every transaction of a proof check, both before submission and after L1 has taken it.
 /// On restart the batch must settle exactly once and at most one account's rent can remain tied up.
 #[test]
@@ -226,7 +242,11 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
             n.of.kill("sequencer").unwrap();
             let settled = n.see().seq > before.seq;
             wire.change(|p| p.dead = false);
-            n.of.start("sequencer").unwrap();
+            if let Err(e) = n.of.start("sequencer") {
+                #[cfg(target_os = "linux")]
+                restart_diagnostics(&n);
+                panic!("batch {} after {how:?} transaction {nth}: restarting the sequencer: {e}", before.seq);
+            }
             n.still();
             until("the sequencer to rest", rests);
             let after = n.see();
