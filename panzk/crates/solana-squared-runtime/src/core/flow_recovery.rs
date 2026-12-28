@@ -108,17 +108,27 @@ impl Replies {
         Self { seq, answers, ..Self::default() }
     }
 
-    // A batch can certify a resting order without opening a sum. Keep
-    // those answers separate: the last opened sum still occupies exactly
-    // the same WAL suffix and still answers public retries after restart.
-    pub(super) fn resting(vault: &Hash, seq: u64, p: &PublicPart, results: &[Result<Value, String>]) -> Self {
+    // Resting and withdrawn orders have no sum. Keep their updates
+    // separate so they never displace the last opened sum in the log.
+    pub(super) fn updates(vault: &Hash, seq: u64, p: &PublicPart, results: &[Result<Value, String>], withdrawn: &BTreeSet<usize>) -> Self {
         let answers = p.items.iter().enumerate().filter_map(|(item, it)| {
             let escrow = intent_of(&it.action)?;
-            let result = results.get(item)?.as_ref().ok()?;
-            if result["waits"] != true { return None; }
-            Some(Answer { escrow, request: request(vault, &it.action)?, item, result: Ok(result.clone()) })
+            let result = match results.get(item)? {
+                Ok(v) if v["waits"] == true => v.clone(),
+                Err(_) if withdrawn.contains(&item) => json!({"waits":false, "met":false, "withdrawn":true}),
+                _ => return None,
+            };
+            Some(Answer { escrow, request: request(vault, &it.action)?, item, result: Ok(result) })
         }).collect();
         Self { seq, answers, ..Self::default() }
+    }
+
+    // Another producer may repeat the same public order after the
+    // renewal. A waiter can be attached to that later refused position.
+    pub(super) fn covers(&self, vault: &Hash, action: &MempoolAction) -> bool {
+        let Some(escrow) = intent_of(action) else { return false };
+        self.answers.iter().any(|r| r.escrow == escrow)
+            && request(vault, action).is_some_and(|key| self.matching(escrow, key).is_some())
     }
 
     /// Keep this request with the other desk waiters until the certificate
@@ -281,7 +291,7 @@ mod tests {
         let v = json!({"waits":true, "until":"12", "met":false});
         let results = [Ok(v.clone())];
         assert!(!Replies::of(&vault, 5, &p, &results).any());
-        let resting = Replies::resting(&vault, 5, &p, &results);
+        let resting = Replies::updates(&vault, 5, &p, &results, &BTreeSet::new());
         assert_eq!(resting.answers.len(), 1);
         assert_eq!(resting.answers[0].request, request(&vault, &a).unwrap());
         let desk = crate::net::swap::Desk::default();
@@ -355,6 +365,31 @@ mod tests {
             }
             assert_eq!(taken(&candidate), (change == 0).then_some(2));
         }
+    }
+
+    #[test]
+    fn a_certified_withdrawal_replaces_only_the_exact_resting_order() {
+        let vault = [5; 32];
+        let a = order([1; 32]);
+        let mut other = a.clone();
+        if let MempoolAction::FlowCurveOrder { until, .. } = &mut other { *until += 1; }
+        let p = PublicPart { items: vec![a.clone().into(), other.clone().into(), a.clone().into()], ..PublicPart::default() };
+        let err = Err("removed".to_owned());
+        let results = [err.clone(), err.clone(), err];
+        let updates = Replies::updates(&vault, 8, &p, &results, &BTreeSet::from([0]));
+        assert!(updates.covers(&vault, &p.items[2].action));
+        assert!(!updates.covers(&vault, &other));
+        assert!(!updates.covers(&[6; 32], &a));
+        assert!(!Replies::of(&vault, 8, &p, &results).any());
+        let key = request(&vault, &a).unwrap();
+        let desk = crate::net::swap::Desk::default();
+        let waits = json!({"waits":true,"met":false});
+        desk.included(key, 7, &waits);
+        assert_eq!(desk.reported(key), Some((7, waits.clone())));
+        updates.publish(&desk);
+        desk.included(key, 7, &waits);
+        assert_eq!(desk.reported(key), Some((8, json!({"waits":false,"met":false,"withdrawn":true}))));
+        assert_eq!(desk.reported(request(&vault, &other).unwrap()), None);
     }
 
     #[test]

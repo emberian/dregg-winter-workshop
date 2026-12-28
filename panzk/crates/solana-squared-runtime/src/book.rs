@@ -3259,6 +3259,8 @@ pub struct Draft {
     swaps: flow_orders::Orders<FlowSwap>,
     /// Draft positions, after refused items have been skipped.
     last_flow: Option<(usize, Intent)>,
+    // Draft positions removed by a successfully executed public renewal.
+    renewed: BTreeSet<usize>,
     paid_flow: BTreeSet<usize>,
     opened_unpaid: BTreeSet<usize>,
     /// How this draft paid the orders of the flow curve, where it was not told ([`PublicPart::flow_paid_hex`]).
@@ -5673,6 +5675,7 @@ impl Draft {
             deposits,
             swaps: flow_orders::Orders::new(),
             last_flow: None,
+            renewed: BTreeSet::new(),
             paid_flow: BTreeSet::new(),
             opened_unpaid: BTreeSet::new(),
             flow_paid: None,
@@ -5861,6 +5864,14 @@ impl Draft {
         }
         if let Some((cm, cap, until)) = cap {
             env.flow_caps.keep(self.w.slot(), cm, cap, until);
+        }
+        // Use the removal chosen by read() from both spend nullifiers.
+        // This is past the renewal's proof and transaction rollback boundary,
+        // just before take_in consumes the live order at that position.
+        if let (MempoolAction::ShieldedRenew { .. }, Step::Moves { back: Some(at), .. }) = (&item.action, &step)
+            && let Some(i) = self.swaps[*at].item
+        {
+            self.renewed.insert(i);
         }
         self.take_in(step);
         if proposing {
@@ -6989,6 +7000,8 @@ pub struct Assembled {
     /// Only when the replay script omits idle orders. Settlement still
     /// names exactly the inputs the seats saw, never the replay receipts.
     original_inputs: Option<Vec<u8>>,
+    /// Public positions withdrawn by renewal. Local receipt metadata only.
+    withdrawn: BTreeSet<usize>,
     pub place: Place,
     /// The number of the first deposit it takes.
     pub inbox: u64,
@@ -7020,6 +7033,14 @@ impl Assembled {
     /// Idle orders may be receipts here. Only `signed_inputs` gives the bytes to seal.
     pub(crate) fn settlement_public(&self) -> Result<PublicPart, String> {
         Ok(Idle::read(&self.script.public)?.0)
+    }
+
+    pub(crate) fn withdrawn_orders(&self, public: &PublicPart) -> BTreeSet<usize> {
+        if !self.withdrawn.is_empty() && self.original_inputs.as_ref().is_some_and(|b| *b == public.inputs()) {
+            self.withdrawn.clone()
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// A failed clearing can still have consumed the orders' one opening.
@@ -7244,11 +7265,11 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
-    let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
+    let Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     let known = (!batch.claims().is_empty()).then(|| Known::of(env));
-    Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
+    Ok((Assembled { known, original_inputs, withdrawn, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -7463,6 +7484,7 @@ impl Idle {
 /// A batch that ran, before its data is published.
 struct Run {
     idle: Idle,
+    withdrawn: BTreeSet<usize>,
     epoch_openings: Vec<Option<Vec<u8>>>,
     place: Place,
     batch: Batch,
@@ -7682,6 +7704,23 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .zip(told.into_iter().take(placed_public_count))
         .for_each(|((r, _), t)| *r = t);
 
+    // A refused item has no draft position. Translate back through the
+    // admission receipts before returning any original public positions.
+    let mut withdrawn = BTreeSet::new();
+    if !d.renewed.is_empty() {
+        for (&i, row) in &idle.orders {
+            let (Some(at), Some(intent)) = (row.at, row.intent) else { continue };
+            if d.renewed.contains(&at) && !row.opened && !public.flow_items.contains(&(i as u32))
+                && results[i].is_err() && row.named == Some(intent.note)
+                && intent_of(&public.items[i].action) == Some(intent.note)
+                && spends(&public.items[i].action) == Some(intent.nullifiers)
+                && intent.nullifiers.iter().any(|nf| d.w.is_spent(nf))
+                && !pre.opened_notes.iter().flatten().any(|nf| intent.nullifiers.contains(nf))
+            {
+                withdrawn.insert(i);
+            }
+        }
+    }
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
     if prove {
         for pending in std::mem::take(&mut d.w.finality) {
@@ -7732,7 +7771,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
     let flow = env.world.flow.as_ref().map(|o| o.canonical_digest());
-    Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
+    Ok(Run { idle, withdrawn, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
 }
 
 /// Enforce claim-to-proof slot alignment, refuse missing producer proofs or

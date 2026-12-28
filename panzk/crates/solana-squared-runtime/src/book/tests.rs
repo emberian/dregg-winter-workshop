@@ -2221,8 +2221,25 @@ fn private_offers_cross_and_only_the_rest_meets_the_pool() {
         .find(|o| t.state.notes.as_ref().unwrap().nullifier(o) == Some(resting_spend.nullifiers[0]))
         .unwrap();
     let back = who[0].renew(&t, &note);
+    let pre_cancel = t.state.clone();
     let a_cancel = t.batch(&[], vec![resting_order.clone(), back, resting_order], &[]);
     assert_eq!(a_cancel.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true, false]);
+    let mut cancelled = PublicPart::from_bytes(&a_cancel.signed_inputs().unwrap()).unwrap();
+    // The same order appears again after the renewal, now refused. Only
+    // the live position at the time of the spend can be withdrawn.
+    assert_eq!(a_cancel.withdrawn_orders(&cancelled), BTreeSet::from([0]));
+    let member = assemble(&mut t.member, &pre_cancel, &cancelled, &[], false).unwrap();
+    assert_eq!(member.withdrawn_orders(&cancelled), BTreeSet::from([0]));
+    assert_eq!(member.header, a_cancel.header);
+    assert!(a_cancel.withdrawn_orders(&part).is_empty());
+    // A failed renewal still shares the inputs. It removes no order.
+    if let MempoolAction::ShieldedRenew { kept, .. } = &mut cancelled.items[1].action {
+        kept.commitment_hex = hex::encode([0; 32]);
+    }
+    assert!(a_cancel.withdrawn_orders(&cancelled).is_empty());
+    let refused = assemble(&mut t.member, &pre_cancel, &cancelled, &[], false).unwrap();
+    assert!(refused.results[1].is_err());
+    assert!(refused.withdrawn_orders(&cancelled).is_empty());
     assert!(a_cancel.results[0].as_ref().unwrap_err().contains("took the note back"));
     assert!(t.state.window.is_empty());
 }

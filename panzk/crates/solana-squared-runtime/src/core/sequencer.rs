@@ -911,7 +911,7 @@ struct Sequenced {
     /// Escrows of the original sum, even when the replay script has only receipts for its orders.
     summed: Vec<[u8; 32]>,
     replies: Replies,
-    resting: Replies,
+    updates: Replies,
     retries: Vec<(u64, usize)>,
     var: u64,
     waiting: Vec<Waiting>,
@@ -4407,7 +4407,7 @@ impl Sequencer {
         let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes().into() } else { f.p.public };
         let sums = public.summed();
         let replies = Replies::assembled(&c.env.instance, &self.head, &public, &a);
-        let resting = Replies::resting(&c.env.instance, seq, &public, &a.results);
+        let updates = Replies::updates(&c.env.instance, seq, &public, &a.results, &a.withdrawn_orders(&public));
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
             std::mem::take(&mut self.window).into_iter().chain(public.items.into_iter().map(|i| i.action)),
@@ -4444,7 +4444,8 @@ impl Sequencer {
         }
         let mut waiting = vec![];
         for w in f.waiting {
-            let refused = w.item.and_then(|i| replies.early_refusal(i, &a.results[i]));
+            let refused = w.item.and_then(|i| replies.early_refusal(i, &a.results[i]))
+                .filter(|_| !updates.covers(&c.env.instance, &w.action));
             if let Some(e) = refused {
                 out.extend(tell(w.req_id, Err(e)));
             } else if w.desk {
@@ -4520,7 +4521,7 @@ impl Sequencer {
             how: Arc::new(how),
             summed: sums,
             replies,
-            resting,
+            updates,
             retries: vec![],
             var: r.value_at_risk * u64::from(r.promised),
             waiting,
@@ -5072,7 +5073,7 @@ impl Sequencer {
         q.cert = Some(cert.clone());
         c.show(View { header: q.a.header, cert, availability: q.a.availability.clone(), state: Arc::new(q.a.after.clone()) });
         q.replies.publish(&self.swap_receipts);
-        q.resting.publish(&self.swap_receipts);
+        q.updates.publish(&self.swap_receipts);
         let mut out = q.tell_all();
         out.push(NodeEffect::WsBroadcast(WsEvent::BatchCertified {
             seq,
@@ -5386,7 +5387,7 @@ impl Sequencer {
             // L1 can settle before this producer receives the certificate.
             if q.cert.is_none() {
                 q.replies.publish(&self.swap_receipts);
-                q.resting.publish(&self.swap_receipts);
+                q.updates.publish(&self.swap_receipts);
             }
             if q.replies.any() {
                 self.previous_sum = q.replies;
