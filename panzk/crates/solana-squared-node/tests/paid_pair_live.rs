@@ -365,13 +365,50 @@ fn paid_pair_through_node() {
     assert!(failed.contains("a run that fails"), "{failed}");
     let unpaid = net.preview(&good, 0).unwrap_err();
     assert!(unpaid.contains("a paid pair needs a positive credit"), "{unpaid}");
+    // Use the ordinary CLI process for both the preview and the signed
+    // transaction. The independently constructed bytes must match throughout.
+    let invoke = |by: u8, dry: bool, installation: bool| {
+        let address = |key| solana_address::Address::new_from_array(key).to_string();
+        let counter = address(COUNTER);
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_solana-squared"));
+        cmd.args(["message", "pair", "--network"]).arg(net.0.dir.join("network.toml"))
+            .arg("--key-file").arg(&file)
+            .args(["--program", &address(PROGRAM), "--nonce", "101", "--lamports", &CREDIT.to_string()])
+            .args(["--account", &format!("{counter}:w"), "--account", "me:s", "--data", "00"])
+            .args(["--then-account", &counter, "--then-account", "me:s", "--then-account", &counter])
+            .args(["--then-data", &format!("{by:02x}")]);
+        if dry { cmd.arg("--dry-run"); }
+        if !installation { cmd.env_remove("SSQ_PAIR_ROOT"); }
+        let result = cmd.output().unwrap();
+        if !result.status.success() {
+            return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+        }
+        Ok(serde_json::from_slice::<Value>(&result.stdout).unwrap())
+    };
+    let disabled = invoke(7, false, false).unwrap_err();
+    assert!(disabled.contains("separate local paired installation"), "{disabled}");
+    let refused = invoke(0, false, true).unwrap_err();
+    assert!(refused.contains("a run that fails"), "{refused}");
+    let reviewed = invoke(7, true, true).unwrap();
+    assert!(reviewed.get("entry").is_none());
+    assert_eq!(reviewed["nonce"], "101");
+    assert_eq!(reviewed["lamports"], CREDIT);
+    assert_eq!(bytes(&reviewed, "message_hex"), good);
+    for k in ["fee", "units", "accounts"] {
+        assert_eq!(reviewed[k], would[k]);
+    }
     let before = l1.head().unwrap();
     assert_eq!((before.total, before.consumed, before.tip, before.reserve), (2, 2, funded.inbox_chain, ledger.vault));
     assert_eq!(before.state.as_slice(), &funded.state[..32]);
     assert_eq!(sender.balance(&payer).unwrap(), balance);
     eprintln!("preview {} units, fee {}, refused reinitialization and zero credit", would["units"], would["fee"]);
 
-    sender.enqueue(Kind::Public, payer, CREDIT, Some(payer), &good, None).unwrap();
+    let sent = invoke(7, false, true).unwrap();
+    assert_eq!(sent["entry"], funded.inbox);
+    for k in ["message_hex", "nonce", "lamports", "fee", "units"] {
+        assert_eq!(sent[k], reviewed[k]);
+    }
+    eprintln!("CLI posted reviewed pair at entry {} after refusing missing installation and failed suffix", sent["entry"]);
     let r = l1.inbox_record(funded.inbox).unwrap();
     assert_eq!((r.seq, r.kind, r.amount, r.recipient, r.refund), (2, Kind::Public, CREDIT, payer, payer));
     assert_eq!((r.mint, r.decimals), ([0; 32], 0));

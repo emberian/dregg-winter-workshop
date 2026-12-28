@@ -46,6 +46,38 @@ pub enum Operation {
         #[arg(long)]
         wait: Option<u64>,
     },
+    /// Preview or post two instructions to the same program on the isolated test network.
+    #[cfg(feature = "node-tests")]
+    Pair {
+        #[arg(long)]
+        network: PathBuf,
+        /// The existing System wallet that signs and pays once.
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long, value_parser = address)]
+        program: Pubkey,
+        /// Accounts of the first instruction in order, with the same flags as message call.
+        #[arg(long = "account")]
+        accounts: Vec<String>,
+        /// First instruction data in hex.
+        #[arg(long)]
+        data: String,
+        /// Second instruction accounts in order. Repeated addresses are significant.
+        #[arg(long = "then-account")]
+        then_accounts: Vec<String>,
+        /// Second instruction data in hex.
+        #[arg(long)]
+        then_data: String,
+        /// Positive credit for the whole message in lamports.
+        #[arg(long)]
+        lamports: u64,
+        /// Reuse the nonce from a preview to construct the same message. Random if omitted.
+        #[arg(long)]
+        nonce: Option<u64>,
+        /// Report the bytes and the node's predicted effects without posting.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Where an entry of the vault's queue is: waiting, in a batch, or settled.
     Status {
         #[command(flatten)]
@@ -247,6 +279,34 @@ fn refund_uses_its_batch_range_and_the_settlement_claim_bit() {
     assert_eq!(l1.unclaimed(0, exits.len()).unwrap(), [0, 2, 3, 4, 5, 6, 7, 9]);
 }
 
+/// Bound both lists before calling the legacy short-vector encoder. The
+/// message table merges privileges, but each instruction keeps its positions.
+#[cfg(any(feature = "node-tests", test))]
+fn pair_bytes(
+    chain: &panzk_zkvm::solana_squared::evidence::Chain,
+    nonce: u64, me: Address, program: Address, calls: [(&[String], &str); 2],
+) -> Result<Vec<u8>, String> {
+    use dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD;
+    if !chain.programs.deployed.iter().any(|(k, _)| *k == program) {
+        return Err("expected a program named at startup".into());
+    }
+    let mut keys = std::collections::BTreeSet::from([me, program]);
+    let mut instructions = Vec::with_capacity(2);
+    for (i, (names, data)) in calls.into_iter().enumerate() {
+        if names.len() >= 128 || data.len() > 2 * MAX_INBOX_V3_PAYLOAD {
+            return Err(format!("instruction {} is too large for a paid pair", i + 1));
+        }
+        let accounts = names.iter().map(|s| account(s, &me)).collect::<Result<Vec<_>, _>>()?;
+        keys.extend(accounts.iter().map(|a| a.0));
+        let data = hex::decode(data).map_err(|e| format!("instruction {} data: {e}", i + 1))?;
+        instructions.push(Instruction { program, accounts, data });
+    }
+    if keys.len() >= 128 { return Err("a paid pair has at most 127 distinct keys".into()); }
+    let payload = message(chain, nonce, &me, &instructions);
+    if payload.len() > MAX_INBOX_V3_PAYLOAD { return Err("pair exceeds the vault payload limit".into()); }
+    Ok(payload)
+}
+
 pub fn run(what: Operation) -> Result<(), String> {
     match what {
         Operation::Call { at, key_file, program, accounts, data, lamports, dry_run, wait: seconds } => {
@@ -268,6 +328,44 @@ pub fn run(what: Operation) -> Result<(), String> {
                 None => json!({ "entry": entry, "status": "waiting" }),
             };
             println!("{}", json!({ "entry": num(&status, "entry")?, "status": text(&status, "status")?, "units": would["units"], "message_hex": hex::encode(&bytes) }));
+            Ok(())
+        }
+        #[cfg(feature = "node-tests")]
+        Operation::Pair { network, key_file, program, accounts, data, then_accounts, then_data, lamports, nonce, dry_run } => {
+            use crate::core::executions::Profile;
+            use crate::l1::{L1Adapter as _, execution_name, is_opened_for};
+            let m = NetworkManifest::load(&network)?;
+            if !Profile::local(&m)?.paired() {
+                return Err("message pair needs the separate local paired installation".into());
+            }
+            if lamports == 0 { return Err("a paid pair needs a positive credit".into()); }
+            let me = load_solana_keypair(&key_file)?.pubkey().to_bytes();
+            let nonce = match nonce {
+                Some(n) => n,
+                None => crate::bounty::salt()?[0],
+            };
+            let chain = m.programs_chain()?;
+            let bytes = pair_bytes(&chain, nonce, me, program.to_bytes(), [(&accounts, &data), (&then_accounts, &then_data)])?;
+            let desk = Desk::from_manifest(&m, None)?;
+            let mut preview = desk.ask("/messages/check", Some(&json!({ "message_hex": hex::encode(&bytes), "lamports": lamports })))?;
+            let l1 = SolanaRpcL1Client::from_manifest(&m, Some(&key_file), None)?;
+            let vault = l1.observe_vault()?;
+            is_opened_for(&execution_name(&m)?, &vault)?;
+            if vault.frozen || !vault.allow_forced_public_tx {
+                return Err("the vault is closed to paid messages".into());
+            }
+            if dry_run {
+                preview["nonce"] = json!(nonce.to_string());
+                preview["message_hex"] = json!(hex::encode(&bytes));
+                preview["lamports"] = json!(lamports);
+                println!("{preview}");
+            } else {
+                let entry = enqueue(&l1, &me, lamports, &bytes)?;
+                println!("{}", json!({
+                    "entry": entry, "nonce": nonce.to_string(), "message_hex": hex::encode(&bytes),
+                    "lamports": lamports, "units": preview["units"], "fee": preview["fee"]
+                }));
+            }
             Ok(())
         }
         Operation::Status { at, entry, refund } => {
@@ -294,4 +392,29 @@ fn only_the_key_itself_signs() {
     assert_eq!(account(&format!("{other}:w"), &me), Ok(([9; 32], false, true)));
     assert!(account(&format!("{other}:s"), &me).is_err());
     assert!(account("me:x", &me).is_err());
+}
+
+#[test]
+fn pair_keeps_both_account_orders_and_checks_both_inputs() {
+    use panzk_zkvm::sbpf_zk_exec::{SbpfVersion, cpi::Program, insn};
+    let me = [11; 32];
+    let target = [22; 32];
+    let key = [33; 32];
+    let mut chain = crate::config::deployed_chain([44; 50], dsig_binfield::BinZkProfile::Common128, &[]).unwrap().unwrap();
+    chain.programs.deployed.push((target, Program::new(SbpfVersion::V0, vec![insn::exit()], 0, vec![])));
+    let address = Pubkey::new_from_array(key).to_string();
+    let first = [format!("{address}:w"), "me:s".into()];
+    let second = [address.clone(), "me:s".into(), address.clone()];
+    let make = |names: &[String], data: &str| pair_bytes(&chain, 101, me, target, [(&first, "00"), (names, data)]);
+    let expected = message(&chain, 101, &me, &[
+        Instruction { program: target, accounts: vec![(key, false, true), (me, true, false)], data: vec![0] },
+        Instruction { program: target, accounts: vec![(key, false, false), (me, true, false), (key, false, false)], data: vec![7] },
+    ]);
+    assert_eq!(make(&second, "07").unwrap(), expected);
+    assert!(make(&[format!("{address}:s")], "07").is_err());
+    assert!(make(&second, "0x07").is_err());
+    assert!(make(&vec![address; 128], "07").is_err());
+    assert!(make(&second, &"00".repeat(1 << 14)).is_err());
+    assert!(pair_bytes(&chain, 101, me, target, [(&first, &"00".repeat(1800)), (&second, &"00".repeat(1800))]).is_err());
+    assert!(pair_bytes(&chain, 101, me, [77; 32], [(&first, "00"), (&second, "07")]).is_err());
 }

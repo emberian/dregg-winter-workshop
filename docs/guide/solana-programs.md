@@ -174,6 +174,17 @@ scripts/emit-all
 bash panzk/scripts/sbpf_pair_custody_span.sh --node "$PWD/target/paid-pair"
 ```
 
+The `--node` run starts a test build and uses its `message pair` command. The first set of accounts goes to the first instruction. Each `--then-account` names a position in the second, including repeats. Both instructions use the same program. The test runs the equivalent of this preview with its own temporary manifest, payer key and addresses.
+
+```sh
+solana-squared message pair --network "$NETWORK" --key-file "$PAYER" \
+  --program "$PROGRAM" --account "$COUNTER:w" --account me:s --data 00 \
+  --then-account "$COUNTER" --then-account me:s --then-account "$COUNTER" \
+  --then-data 07 --lamports 10000 --nonce 101 --dry-run
+```
+
+It then sends the same arguments without `--dry-run`. Keeping the nonce and inputs unchanged reproduces the message bytes. An omitted nonce is chosen at random and returned as decimal text. The command checks the pair again before paying. Earlier queue entries can still change the result. The test compares the preview bytes with the signed enqueue on Solana and checks the returned queue position.
+
 The user pays 10,000 lamports with one signed message. The first instruction initializes a counter and the second adds seven to it. The preview must report 458 compute units and one 5,000-lamport fee. It must refuse both a second initialization and a pair with zero credit. The test posts only the valid message, checks the committee certificate and the prover’s settlement transaction, then verifies the payer’s balance and the counter at the vault root.
 
 Both instructions must succeed, use the same program named at startup, preserve account owners and lengths, and make no calls to other programs. The test network takes one execution claim per batch. A pair that fails after payment can still hold up the queue. The [single-instruction refund](#find-and-collect-a-refund) does not cover it.
