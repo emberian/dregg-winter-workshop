@@ -123,7 +123,7 @@ export async function recentLanding(head: Checked, after: bigint, expected: Land
     batch = older;
   }
   throw new Error("No matching credit found in batches " + first + "–" + head.seq +
-    ". Check again later or enter an earlier landing batch.");
+    ". Try again later. Older credits require the exact batch and retained vault history.");
 }
 
 export async function checkCredit(session: Session, chain: Chain, t: Tracked, selected: number | undefined,
@@ -148,6 +148,17 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
   current();
   if (head.header.instance !== n.vault || head.seq !== Number(person.receipt.batch) ||
       (selected !== undefined && selected > head.seq)) throw new Error("Wrong landing header.");
+  const finalized = async () => {
+    const vault = await new Solana(n.rpc).account(base58(n.vault), "finalized");
+    current();
+    if (!vault || vault.owner !== base58(n.bridge)) throw new Error("The pinned vault did not open on Solana.");
+    return vault.data;
+  };
+  // Only a direct vault can answer a distant lookup from two retained
+  // digests. Detect custody before requesting an old batch or opening notes.
+  const distant = selected !== undefined && head.seq - selected > RECENT_BATCHES ? await finalized() : undefined;
+  if (distant?.length === 424)
+    throw new Error("This custody vault check can follow at most " + RECENT_BATCHES + " later batches. The payment is outside that range.");
   const batch = selected === undefined
     ? await recentLanding(head, BigInt(t.after), expected, seq => chain.batch(seq), current)
     : selected === head.seq ? head : await chain.batch(selected);
@@ -168,20 +179,17 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
     throw new Error("The ledger moved during the check. Check again.");
   checkBox(expected, box);
   current();
-  await owned(session, person.payment, t, expected.scope, row.leafIndex);
-  const vault = await new Solana(n.rpc).account(base58(n.vault), "finalized");
-  if (!vault || vault.owner !== base58(n.bridge)) throw new Error("The pinned vault did not open on Solana.");
-  const pins = await wallet.pins();
+  const vault = distant ?? await finalized();
   // V3 counts proofs, not logical batches. Authenticate the exact box
   // opening and directory at the finalized root and consumed inbox.
-  if (vault.data.length === 424) {
+  if (vault.length === 424) {
+    const pins = await wallet.pins();
     // Check continuity to the finalized head, never compare a logical
     // sequence to the number of custody proofs.
     // A search has already followed this same path backwards. An explicit
     // batch still needs every intervening checked header.
     if (selected !== undefined) {
       let prior = batch;
-      if (head.seq - seq > 128) throw new Error("The landing is too far behind the finalized head to check here.");
       for (let i = seq + 1; i <= head.seq; i++) {
         current();
         const next = i === head.seq ? head : await chain.batch(i);
@@ -191,14 +199,19 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
       }
       if (prior.digest !== head.digest) throw new Error("The landing header changed.");
     }
-    const v = core.call<{ stateRoot: string; consumedSeq: string }>({ vaultV3: { pins } }, vault.data);
+    const v = core.call<{ stateRoot: string; consumedSeq: string }>({ vaultV3: { pins } }, vault);
     checkRoot(head.header, v);
   } else {
+    // bridge_vault::settled_digest checks membership in the settled
+    // history at an exact sequence. Use one finalized vault image for both
+    // headers and reject digests that have rotated out of its retained range.
     for (const b of [batch, head]) {
-      if (core.call({ settledDigest: { seq: String(b.seq) } }, vault.data) !== b.digest)
+      if (core.call({ settledDigest: { seq: String(b.seq) } }, vault) !== b.digest)
         throw new Error("Solana has not confirmed these exact headers in the vault history.");
     }
   }
+  current();
+  await owned(session, person.payment, t, expected.scope, row.leafIndex);
   current();
   return { ...expected, seq, digest: batch.digest };
 }

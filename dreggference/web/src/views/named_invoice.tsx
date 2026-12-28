@@ -238,7 +238,7 @@ function Receipt(p: Props & { row: Tracked }) {
       ["Landing fee", r.fee + " lamports"], ["Source request", decimal(BigInt(r.amount), r.route.token ? 6 : 18) + (r.route.token ? " USDC" : " ETH")],
       ["Source expiry", new Date(Number(r.expiry) * 1000).toISOString()], ["Billing digest", <Copy text={t.message} what="billing digest" />],
       ["Vault", <Copy text={base58(t.network.vault)} what="vault" />], ["Program", <Copy text={base58(t.network.bridge)} what="vault program" />]]} />
-    <p class="fine">Use an independently trusted RPC. This checks the first landing against the finalized vault. The node learns which box you check.</p>
+    <p class="fine">Use the independently trusted Solana RPC for this network. The node sees the box and batches you check. The original name, payment address and note record must still be verifiable.</p>
     <div class="form" onInput={() => { revision++; setVerified(undefined); check.clear(); }}>
       <Field name="Trusted Solana RPC" value={rpc()} set={setRpc} help="Enter the independently verified RPC of your pinned network." />
       <Field name="Landing batch" value={batch()} set={setBatch} numeric

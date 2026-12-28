@@ -138,7 +138,23 @@ test("the wallet needs the finalized vault opening at the directory head, even w
   assert.deepEqual(await checkCredit(laterSession, later, saved, 10, network.rpc), hit);
   retained.delete("11");
   await assert.rejects(checkCredit(laterSession, later, saved, undefined, network.rpc), /exact headers/);
+  // Both modes verify the current receipt. Custody needs the
+  // intermediate headers, so stop before reading a distant batch.
+  const far = { ...newer, seq: 139 };
+  const farSession = { ...session, find: async () => ({ ...personNow, receipt: { batch: "139" } }),
+    checkReceipt: async () => ({ ...receipt, batch: "139" }) };
+  const reads = [];
+  const farChain = { ...later, status: () => ({ settled_by: "proof", batches: 140 }),
+    batch: async i => { reads.push(i); return i === 139 ? far : prior; },
+    node: () => ({ ...chain.node(), state: async () => ({ of, batches: "140", commitment: header.postState }) }) };
+  retained.set("139", far.digest);
+  assert.deepEqual(await checkCredit(farSession, farChain, saved, 10, network.rpc), hit);
+  assert.deepEqual(reads, [139, 10]);
   direct = false;
+  reads.length = 0;
+  await assert.rejects(checkCredit({ ...farSession, scanNotes: () => assert.fail("opened notes before history check") },
+    farChain, saved, 10, network.rpc), /outside that range/);
+  assert.deepEqual(reads, [139]);
   let changed = false;
   await assert.rejects(checkCredit({ ...laterSession, me: () => ({ address: changed ? "other" : holder }) },
     { ...later, batch: async i => { if (i === 10) changed = true; return later.batch(i); } },
@@ -152,7 +168,8 @@ test("the wallet needs the finalized vault opening at the directory head, even w
   await assert.rejects(checkCredit(session, chain, saved, 10, "https://wrong.invalid"), /independent/);
   await assert.rejects(checkCredit(session, { ...chain, status: () => ({ settled_by: "committee" }) }, saved, 10, network.rpc), /proof network/);
   v.stateRoot = h(50);
-  await assert.rejects(checkCredit(session, chain, saved, undefined, network.rpc), /finalized vault/);
+  await assert.rejects(checkCredit({ ...session, scanNotes: () => assert.fail("opened notes before finality") },
+    chain, saved, undefined, network.rpc), /finalized vault/);
   await assert.rejects(checkCredit(session, chain, saved, 10, network.rpc), /finalized vault/);
 });
 
