@@ -5,7 +5,7 @@ import { LIMIT, planPair, portfolioMarkets, units, type PortfolioPlan, type Rang
 import { base58, count, said, short, sol } from "../format";
 import { Choice, Copy, Facts, Field, Panel, bad, good } from "../ui";
 
-function position(m: RangeMarket | undefined, high: boolean) {
+function position(m: RangeMarket | undefined, high: boolean): { address: string; values: string[] } {
   return { address: m?.address ?? "", values: m?.legs.map((_, i) => i === (high ? m.legs.length - 1 : 0) ? "-1" : "0") ?? [] };
 }
 
