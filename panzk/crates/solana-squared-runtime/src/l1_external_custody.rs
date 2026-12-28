@@ -15,7 +15,58 @@ use panzk_zkvm::solana_squared::step::closed::custody::{Custody, opening};
 use panzk_zkvm::solana_squared::step::closed::{Closed, custody_room::ROOM};
 use panzk_zkvm::solana_squared::step::last_wire::LastOpening;
 use panzk_zkvm::solana_squared::step::Batch;
+use crate::l1::litesvm_backend::Spent;
 use std::time::Instant;
+
+// spent(program) keeps every successful transaction. Only the list of calls is
+// filtered by program. Per-call CU exclude the system and budget instructions.
+#[derive(Debug, Default)]
+struct Cost {
+    total_txs: usize,
+    verifier_txs: usize,
+    total_cu: u64,
+    wire_bytes: usize,
+    stage_writes: usize,
+    stage_cu: u64,
+    verify_cu: u64,
+    receipt_close_cu: u64,
+}
+
+fn proof_cost(txs: &[Spent]) -> Cost {
+    let mut cost = Cost { total_txs: txs.len(), ..Cost::default() };
+    for tx in txs {
+        cost.total_cu += tx.units;
+        cost.wire_bytes += tx.bytes;
+        cost.verifier_txs += usize::from(!tx.ops.is_empty());
+        for &(op, cu) in &tx.ops {
+            match op {
+                OP_STAGE_OPEN | OP_STAGE_WRITE | OP_STAGE_CLOSE => {
+                    cost.stage_writes += usize::from(op == OP_STAGE_WRITE);
+                    cost.stage_cu += cu;
+                }
+                2 => cost.receipt_close_cu += cu,
+                _ => cost.verify_cu += cu,
+            }
+        }
+    }
+    cost
+}
+
+#[test]
+fn settlement_cost_counts_transactions_once() {
+    let tx = |units, ops| Spent { units, fee: 5_000, bytes: 100, ops };
+    let c = proof_cost(&[
+        tx(30, vec![(OP_STAGE_OPEN, 8), (OP_STAGE_WRITE, 12)]),
+        tx(51, vec![(0, 50)]),
+        tx(71, vec![(1, 70)]),
+        tx(8, vec![(OP_STAGE_CLOSE, 7)]),
+        tx(40, vec![]), // vault settlement, no verifier call
+        tx(6, vec![(2, 5)]),
+    ]);
+    assert_eq!((c.total_txs, c.verifier_txs, c.wire_bytes), (6, 5, 600));
+    assert_eq!((c.stage_writes, c.stage_cu, c.verify_cu, c.receipt_close_cu), (1, 27, 120, 5));
+    assert_eq!(c.total_cu, 206);
+}
 
 const LAMPORTS: u64 = 12_000_000;
 const TOKENS: u64 = 2_000;
@@ -33,7 +84,8 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     let key = wired::Key::new(Plan::read(&plan).unwrap(), circuit).unwrap();
     let verifier = artifact("last_proof.so");
     assert_eq!(hex::encode(key.name), String::from_utf8(artifact("last_proof.name")).unwrap().trim(), "the name is the circuit's");
-    assert!(verifier.windows(key.cap().len()).any(|w| w == key.cap()), "and the program is of that circuit");
+    let cap = key.cap();
+    assert!(verifier.windows(cap.len()).any(|w| w == cap.as_slice()), "and the program is of that circuit");
 
     // The network, and a vault that keeps the circuit's name.
     let dir = tempfile::tempdir().unwrap();
@@ -101,7 +153,11 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     let (wire, _) = custody.prove_last_wire(LastOpening::ROOM, &room, [5; 32]).unwrap();
     let streams = wire.streams().unwrap();
     eprintln!("{:.1?}: the batch, its proof, and the streams of {:?} words", clock.elapsed(), streams.each_ref().map(Vec::len));
-    let (table, statement) = key.circuit.fill(&streams).unwrap();
+    let (table, statement) = key.circuit.fill(&streams).unwrap_or_else(|e| {
+        let allocated = key.circuit.streams.each_ref().map(|s| s.at.len());
+        panic!("fill {} failed: {e}. Check the recorded shape against the prover. Supplied {:?}, circuit slots {allocated:?}",
+            hex::encode(key.name), streams.each_ref().map(Vec::len))
+    });
     let said = wired::statement_bytes(&statement);
     assert_eq!(said[..256], frame.bytes(), "the public words are the vault's");
     assert_eq!(said[256..], [0; 56]);
@@ -147,17 +203,25 @@ fn a_custody_batch_settles_by_the_proof_of_its_own_run() {
     let fees_used = l.rpc.fees_paid(&payer_pk) - fees_before;
     let ran_txs: Vec<_> = l.rpc.spent(&decider_id).into_iter().skip(spent_before).collect();
     let ran: Vec<_> = ran_txs.iter().flat_map(|tx| tx.ops.iter().copied()).collect();
-    let stage_writes = ran.iter().filter(|&&(op, _)| op == OP_STAGE_WRITE).count();
-    let stage_cu: u64 = ran.iter().filter(|&&(op, _)| op >= OP_STAGE_OPEN).map(|&(_, cu)| cu).sum();
-    let verify_cu: u64 = ran.iter().filter(|&&(op, _)| op < OP_STAGE_OPEN).map(|&(_, cu)| cu).sum();
-    let total_txs = ran_txs.len() + 1; // verifier txs + 1 OP_SETTLE tx
-    let total_cu = stage_cu + verify_cu + units;
-    eprintln!(
-        "Custody 1-batch LastProof measured (LiteSVM, {} B, WRITE_SIZE={WRITE_SIZE}): total_txs={total_txs} (stage_writes={stage_writes}, verifier_txs={}, settle_txs=1), stage_cu={stage_cu}, verify_cu={verify_cu}, settle_cu={units}, total_cu={total_cu}, fees_lamports={fees_used}; ops={ran:?}",
-        proof.len(),
-        ran_txs.len(),
-    );
+    let Cost { total_txs, verifier_txs, total_cu, wire_bytes, stage_writes, stage_cu, verify_cu, receipt_close_cu } =
+        proof_cost(&ran_txs);
     assert_eq!(stage_writes, proof.len().div_ceil(WRITE_SIZE));
+    assert_eq!(ran.iter().filter(|&&(op, _)| op == 2).count(), 1, "one receipt closed");
+    assert_eq!(fees_used, ran_txs.iter().map(|tx| tx.fee).sum::<u64>());
+    // This two-entry fixture bundles both inbox closes into the settlement.
+    let vault = l.rpc.spent(&l.program_id);
+    let settled = &vault[spent_before..];
+    assert_eq!(settled.len(), total_txs);
+    assert_eq!(settled.iter().flat_map(|tx| &tx.ops).filter(|&&(op, _)| op == vault::OP_SETTLE).count(), 1);
+    assert_eq!(total_txs, verifier_txs + 1);
+    assert_eq!(ran_txs.iter().filter(|tx| tx.ops.is_empty()).map(|tx| tx.units).sum::<u64>(), units);
+    eprintln!(
+        "Custody 1-batch LastProof measured (LiteSVM, {} B, WRITE_SIZE={WRITE_SIZE}): \
+         total_txs={total_txs} (stage_writes={stage_writes}, verifier_txs={verifier_txs}, settle_txs=1), wire_bytes={wire_bytes}, \
+         stage_cu={stage_cu}, verify_cu={verify_cu}, receipt_close_cu={receipt_close_cu}, settle_cu={units}, \
+         total_cu={total_cu}, fees_lamports={fees_used}; ops={ran:?}",
+        proof.len(),
+    );
     let head = l.head().unwrap();
     assert_eq!((head.state, head.consumed, head.batch, head.reserve), (post, 2, 1, LAMPORTS));
     l.claim_exit(0, &exits, 0, Some(source)).unwrap();
