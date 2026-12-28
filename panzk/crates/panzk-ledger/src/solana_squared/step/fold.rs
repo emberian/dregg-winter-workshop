@@ -95,6 +95,7 @@ pub const KEY_FILE: &str = "key.words";
 /// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shapes of the proofs that a node takes in), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::agent::book::SHAPE as AGENT_SHAPE;
+    use super::super::agent::fulfil::SHAPE as AGENT_FULFIL_SHAPE;
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::fission_lob::{personal, shared};
@@ -105,7 +106,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         autopoietic::SHAPE, hall::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
-        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, AGENT_FULFIL_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
         "pool5", "payword", "payword_leg", "masp_leg",
     ]).chain(&BOUND_SHAPE_NAMES)

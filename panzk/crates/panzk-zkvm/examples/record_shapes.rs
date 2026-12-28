@@ -108,6 +108,7 @@ fn run() -> Result<(), Failed> {
             "lob-personal" => write("verifier/lob-personal", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::personal::shape_files()?))?,
             "lob-shared" => write("verifier/lob-shared", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::shared::shape_files()?))?,
             "agent" => write("verifier/agent", &mut || Ok(panzk_zkvm::solana_squared::agent::book::shape_files()?))?,
+            "agent-fulfil" => write("verifier/agent-fulfil", &mut || Ok(panzk_zkvm::solana_squared::agent::fulfil::shape_files()?))?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
             "rights" => write("verifier/rights", &mut || Ok(rights_proof::shape_files()?))?,
             "root" => {

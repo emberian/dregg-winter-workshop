@@ -8,7 +8,7 @@ publish.workspace = true
 
 # The keys of the ledger (`closing::Keys::read`) and the programs beside the vault are read when a test or a node runs, not when it is built.
 [package.metadata.artifacts]
-run = ["panzk/verifier-orders", "panzk/finality-descriptors", "panzk/kernel-bounty-descriptors", "panzk/verifier-contract", "panzk/verifier-lob-personal", "panzk/verifier-lob-shared", "panzk/verifier-reverse-order", "panzk/verifier-venue-feeds", "panzk/verifier-general-venues", "panzk/verifier-wallet-authority", "panzk/verifier-credential-door", "panzk/verifier-hiding", "panzk/verifier-payword-leg", "panzk/verifier-masp-leg", "panzk/verifier-agent", "panzk/solana-squared-l1", "panzk/solana-squared-venues-key", "panzk/solana-squared-root", "panzk/solana-squared-root-key", "solift/stake", "solift/vault-trampoline", "solift/last-proof-custody", "panzk/verifier-directory-children", "panzk/verifier-directory"]
+run = ["panzk/verifier-orders", "panzk/finality-descriptors", "panzk/kernel-bounty-descriptors", "panzk/verifier-contract", "panzk/verifier-lob-personal", "panzk/verifier-lob-shared", "panzk/verifier-reverse-order", "panzk/verifier-venue-feeds", "panzk/verifier-general-venues", "panzk/verifier-wallet-authority", "panzk/verifier-credential-door", "panzk/verifier-hiding", "panzk/verifier-payword-leg", "panzk/verifier-masp-leg", "panzk/verifier-agent", "panzk/verifier-agent-fulfil", "panzk/solana-squared-l1", "panzk/solana-squared-venues-key", "panzk/solana-squared-root", "panzk/solana-squared-root-key", "solift/stake", "solift/vault-trampoline", "solift/last-proof-custody", "panzk/verifier-directory-children", "panzk/verifier-directory"]
 
 [dependencies]
 solana-squared-prover-market = { workspace = true }
