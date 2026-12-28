@@ -3378,6 +3378,19 @@ def ReserveTradeAuthorized (b : AutopoieticCoverBand) (sellBase : Bool)
   if sellBase then b.askTick.val ≤ t.val ∧ Δ ≤ b.askDepth
   else t.val ≤ b.bidTick.val ∧ Δ ≤ b.bidDepth
 
+/-- Only the reserve's own step schedule supplies depth. Cover noise and other
+orders in the aggregate are not inventory. Off the band the schedule is zero,
+so the implication needs a positive fill. -/
+theorem passive_fill_authorized (b : AutopoieticCoverBand) (sellBase : Bool)
+    (t : Fin 128) {Δ : Nat} (positive : 0 < Δ)
+    (fill : Δ ≤ if sellBase then PanZk.Pool.FlowCurve.sellSupplyByTick b.passiveSchedule t
+      else PanZk.Pool.FlowCurve.buyDemandByTick b.passiveSchedule t) :
+    ReserveTradeAuthorized b sellBase t Δ := by
+  cases sellBase <;>
+    simp only [ReserveTradeAuthorized, Bool.false_eq_true, ↓reduceIte,
+      b.sellSupply_passive, b.buyDemand_passive] at fill ⊢ <;>
+    split at fill <;> omega
+
 /-- **Exact Authorized Passive Reserve Conservation (`autopoietic_cover_conserves_reserves`):**
 Conservation is paired with per-side tick authorization (`ReserveTradeAuthorized`):
 - Authorized passive sell (`askTick ≤ t ∧ Δ ≤ askDepth`) yields `(baseReserve - Δ, quoteReserve + Δ * priceAt t)`
@@ -3534,7 +3547,9 @@ theorem autopoietic_lone_buyer_clears_and_settles_authorized
       b.baseReserve * b.quoteReserve ≤ after.base * after.quote := by
   intro agg cleared
   have hCross := (autopoietic_lone_trader_instant_cross b cBuy cSell).1 limitTick lots hLim hPos hLe
-  have hBase : lots ≤ b.baseReserve := Nat.le_trans hLe b.baseBacked
+  have auth := passive_fill_authorized b true cleared hPos (by
+    simpa [cleared, b.sellSupply_passive] using hLe)
+  have hBase := ((autopoietic_cover_conserves_reserves b cleared lots).1 auth).2.1
   have hRem : b.baseReserve - b.askDepth ≤ b.baseReserve - lots := Nat.sub_le_sub_left hLe _
   have hSpot : b.quoteReserve ≤ b.priceAt cleared * (b.baseReserve - lots) :=
     Nat.le_trans b.xySellSpotOk (Nat.mul_le_mul_left _ hRem)
@@ -3621,6 +3636,18 @@ theorem autopoietic_cover_round_trip_no_drain (b : AutopoieticCoverBand)
     Nat.lt_of_le_of_lt (b.priceMono hBuy.1) (Nat.lt_of_lt_of_le hSp (b.priceMono hSell.1))
   have hMul : Δ * b.priceAt tBuy < Δ * b.priceAt tSell := Nat.mul_lt_mul_of_pos_left hLt hPos
   exact ⟨hMul, by omega⟩
+
+/-- Equal positive fills against the two posted schedules earn the spread.
+The two depth tests are independent of the aggregate's cover noise. -/
+theorem passive_round_trip (b : AutopoieticCoverBand) (sell buy : Fin 128) (Δ : Nat)
+    (pos : 0 < Δ)
+    (supply : Δ ≤ PanZk.Pool.FlowCurve.sellSupplyByTick b.passiveSchedule sell)
+    (demand : Δ ≤ PanZk.Pool.FlowCurve.buyDemandByTick b.passiveSchedule buy) :
+    Δ * b.priceAt buy < Δ * b.priceAt sell ∧
+    b.quoteReserve < b.quoteReserve + Δ * b.priceAt sell - Δ * b.priceAt buy :=
+  autopoietic_cover_round_trip_no_drain b sell buy Δ pos
+    (passive_fill_authorized b true sell pos supply)
+    (passive_fill_authorized b false buy pos demand)
 
 /-- Clamped price-only dark-batch clearing handler with `AutopoieticCoverBand` passive reserve
 curve and uniform bounded cover-noise shares `(cBuy, cSell) ← Fin (b.noiseCap + 1)²`.
@@ -4058,6 +4085,19 @@ def sampleCoverBand : AutopoieticCoverBand where
   xyBuySpotOk     := by decide
   noiseCap        := 3
 
+/-- At the ask the reserve contributes 15 lots, even when cover adds 3. -/
+#tooth cover_does_not_extend_reserve :
+    PanZk.Pool.FlowCurve.sellSupplyByTick (sampleCoverBand.noiseSchedule 0 3) sampleCoverBand.askTick = 3 ∧
+    ¬ ReserveTradeAuthorized sampleCoverBand true sampleCoverBand.askTick 16 ∧
+    15 * sampleCoverBand.priceAt sampleCoverBand.bidTick <
+      15 * sampleCoverBand.priceAt sampleCoverBand.askTick := by
+  refine ⟨by rw [AutopoieticCoverBand.sellSupply_noise]; simp, ?_, ?_⟩
+  · unfold ReserveTradeAuthorized
+    decide
+  · exact (passive_round_trip sampleCoverBand _ _ 15 (by decide)
+      (by rw [AutopoieticCoverBand.sellSupply_passive]; decide)
+      (by rw [AutopoieticCoverBand.buyDemand_passive]; decide)).1
+
 /-- Helper: a lone buyer with zero cover always clears at its own `limitTick` with `0` matched volume! -/
 theorem zeroCover_lone_buyer_reveals_tick_and_stalls (lim : Fin 128) (lots : Nat) (hPos : 0 < lots) :
     let agg := PanZk.Pool.FlowCurve.sumSchedules [singleBuySchedule lim lots]
@@ -4320,6 +4360,9 @@ end Examples
 end PanZk.Pool.OwlAgileComposablePrivacy
 
 #assert_std_axioms
+  PanZk.Pool.OwlAgileComposablePrivacy.passive_fill_authorized
+  PanZk.Pool.OwlAgileComposablePrivacy.passive_round_trip
+  PanZk.Pool.OwlAgileComposablePrivacy.Examples.cover_does_not_extend_reserve
   PanZk.Pool.OwlAgileComposablePrivacy.listLcmNat_pos
   PanZk.Pool.OwlAgileComposablePrivacy.dvd_listLcmNat
   PanZk.Pool.OwlAgileComposablePrivacy.distMass_eq_of_bijection
