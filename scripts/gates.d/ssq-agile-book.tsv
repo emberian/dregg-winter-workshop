@@ -1,1 +1,5 @@
-agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::	heavy	GATE_GB=32	--nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::agile_book_executes_chain_tree_and_two_round_fold_with_controls	light	-	--exact --nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::all_agile_zolean_shards_fit_room	heavy	GATE_GB=32	--exact --nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_closing_takes_either_shape_in	heavy	GATE_GB=32	--exact --nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::a_stranger_improves_the_verifier_and_is_paid	heavy	GATE_GB=32	--exact --nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::the_holder_replaces_the_verifier	heavy	GATE_GB=32	--exact --nocapture

@@ -1544,103 +1544,71 @@ mod tests {
         assert!(over.is_empty(), "certificates larger than zolean_shard_room:\n{}\n{most}", over.join("\n"));
     }
 
-    /// Execute and prove the full `ClosingBook` lane-18 agile lifecycle (`Init` -> `Fund` ->
-    /// `Deposit` -> `Step` -> `Improve` `chain -> tree` -> `Replace` `tree -> fold` -> 2-round
-    /// `Step`) with negative controls and `ProgramCall::check_node` verification when the emitted
-    /// descriptors (`zolean-agile-shard`, `agile-step`, `agile-upgrade`) are present on disk.
-    #[test]
-    fn agile_book_full_lifecycle_init_improve_replace_and_closing_lane18() {
-        use super::super::claims::Claim;
-        use super::super::closing::{ProgramCall, descriptor};
-        use super::super::tx_of;
-        use crate::solana_squared::agile::{chain_to_tree, stay};
+    /// The installed shapes of the account's two proofs and of a certificate's, and an account whose holder has a one-time key.
+    struct Stage {
+        dir: std::path::PathBuf,
+        shapes: [Descriptor; 2],
+        zdesc: Descriptor,
+        holder: super::super::Keys,
+    }
 
-        let dir = artifacts();
-        let vdir = dir.join("sem_vm/verifier");
-        let zdesc = descriptor(&vdir, ZOLEAN_SHARD_SHAPE)
-            .expect("zolean-agile-shard verifier.desc must be emitted before full lifecycle test");
-        let (zr, zo) = zolean_shard_room();
-        let prove_cone = |target: &str, finder: &[u8; 32], seed: u8| -> (HolographicEnv, ZoleanShardDag) {
-            let (env, wits) = compile_agile_shard_witnesses(&dir, target, finder)
-                .unwrap_or_else(|e| panic!("compile {target}: {e}"));
-            let dag = ZoleanShardDag::prove(&env, &wits, &zr, zo, [seed; 32])
-                .unwrap_or_else(|e| panic!("prove {target}: {e:?}"));
+    const INST: Root = [0xAA; 4];
+    const ME: Root = [0xBB; 4];
+
+    impl Stage {
+        fn new() -> Self {
+            let dir = artifacts();
+            let of = |name| crate::solana_squared::step::closing::descriptor(&dir.join("sem_vm/verifier"), name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            Stage { shapes: [of(STEP_SHAPE), of(UPGRADE_SHAPE)], zdesc: of(ZOLEAN_SHARD_SHAPE), holder: super::super::Keys::new([0x61; 32]), dir }
+        }
+
+        /// Proofs of the certificates of `target`, with `finder` in the goal of an equivalence.
+        fn certified(&self, target: &str, finder: &[u8; 32], seed: u8) -> (HolographicEnv, ZoleanShardDag) {
+            let (env, wits) = compile_agile_shard_witnesses(&self.dir, target, finder).unwrap_or_else(|e| panic!("compile {target}: {e}"));
+            let (room, opening) = zolean_shard_room();
+            let dag = ZoleanShardDag::prove(&env, &wits, &room, opening, [seed; 32]).unwrap_or_else(|e| panic!("prove {target}: {e:?}"));
             (env, dag)
-        };
+        }
 
+        fn terms(&self, env: &HolographicEnv) -> (AgileTerms, Root) {
+            let terms = AgileTerms {
+                identity: wallet(), asset1: 1, committed: false, reward: 1_000_000, number: 0, statement: Statement::of(env), zolean_shard_shape: self.zdesc.digest(),
+            };
+            let vk = terms.key([self.shapes[0].digest(), self.shapes[1].digest()]).unwrap().bound_vk();
+            (terms, vk)
+        }
+    }
+
+    /// Run a move, print what it takes, and hold it to the room of its proofs.
+    fn measured(label: &str, leg: &AgileLeg<'_>) -> (AgileHeld, [i64; 2], SemExecution) {
+        let (after, gains, exec) = leg.run().unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let (counts, (room, _)) = (SemTileCounts::of(&exec), room(leg.shape()));
+        eprintln!(
+            "{label} ({}): fits={} acts={:?} arena={}/{} hash={}/{}",
+            leg.shape(), counts.fits(&room), counts.activations, counts.arena_words, room.arena_words, counts.hash_ops, room.hash_ops,
+        );
+        assert!(counts.fits(&room), "{label} exceeded room {}", leg.shape());
+        (after, gains, exec)
+    }
+
+    /// A stranger puts a cheaper verifier in force on six certificates and is paid out of the bounty: nobody else is by the same certificates, nor anybody by others, and a node takes the proof.
+    #[test]
+    fn a_stranger_improves_the_verifier_and_is_paid() {
+        use super::super::claims::Claim;
+        use super::super::closing::ProgramCall;
+        use super::super::tx_of;
+        use crate::solana_squared::agile::chain_to_tree;
+
+        let stage = Stage::new();
         let finder_key: Root = [0xF1, 0xF2, 0xF3, 0xF4];
         let finder_bytes: [u8; 32] = std::array::from_fn(|i| finder_key[i / 8].to_le_bytes()[i % 8]);
-        let (env, direct_dag) = prove_cone("direct", &[0; 32], 1);
-        let (_, tree_dag) = prove_cone("tree", &[0; 32], 2);
-        let (_, pareto_dag) = prove_cone("pareto_a_b", &finder_bytes, 3);
-        let (_, fold_dag) = prove_cone("fold", &[0; 32], 4);
-        let (_, stay_dag) = prove_cone("migrate_same", &[0; 32], 5);
-
-        let holder = super::super::Keys::new([0x61; 32]);
-        let stranger = super::super::Keys::new([0x77; 32]);
-        let inst = [0xAA; 4];
-        let me = [0xBB; 4];
-        let shapes = [
-            descriptor(&vdir, STEP_SHAPE).ok(),
-            descriptor(&vdir, UPGRADE_SHAPE).ok(),
-        ];
-        let shape_digests = [
-            shapes[0].as_ref().map_or([0x11; 4], Descriptor::digest),
-            shapes[1].as_ref().map_or([0x22; 4], Descriptor::digest),
-        ];
-        let terms = AgileTerms {
-            identity: wallet(),
-            asset1: 1,
-            committed: false,
-            reward: 1_000_000,
-            number: 0,
-            statement: Statement::of(&env),
-            zolean_shard_shape: zdesc.digest(),
-        };
-        let vk = terms.key(shape_digests).unwrap().bound_vk();
-        let mut nonce = 0u64;
-        let check_and_log = |label: &str, leg: &AgileLeg<'_>| -> (AgileHeld, [i64; 2], SemExecution) {
-            let (after, gains, exec) = leg.run().unwrap_or_else(|e| panic!("{label}: {e:?}"));
-            let counts = SemTileCounts::of(&exec);
-            let (rm, _) = room(leg.shape());
-            eprintln!(
-                "{label} ({}): fits={} acts={:?} arena={}/{} hash={}/{}",
-                leg.shape(),
-                counts.fits(&rm),
-                counts.activations,
-                counts.arena_words, rm.arena_words,
-                counts.hash_ops, rm.hash_ops,
-            );
-            assert!(counts.fits(&rm), "{label} exceeded room {}", leg.shape());
-            (after, gains, exec)
-        };
-
-        // 1. Init (`direct`)
+        let (env, tree_dag) = stage.certified("tree", &[0; 32], 2);
+        let (_, pareto_dag) = stage.certified("pareto_a_b", &finder_bytes, 3);
+        let ((terms, vk), Stage { shapes, zdesc, holder, .. }) = (stage.terms(&env), &stage);
+        let (inst, me, nonce) = (INST, ME, 2);
         let s0 = vec![ZERO, ZERO, holder.vk()];
-        let init_act = AgileMove::Init { first: chain(), state: s0.clone(), steward: holder.vk(), admits: direct_dag };
-        let p0 = Place { tx: [10; 4], nonce, slot: 1, key: me, inst };
-        let init_leg = AgileLeg { terms: &terms, before: None, action: &init_act, place: &p0, vk, with: None, zolean_desc: Some(&zdesc) };
-        let (mut held, _, _) = check_and_log("Init(chain)", &init_leg);
-        if let [Some(s0d), Some(s1d)] = &shapes {
-            let (_, gains, pl) = init_leg.show(&[s0d.clone(), s1d.clone()], [11; 32]).unwrap();
-            let call = ProgramCall::from_node_bytes(&pl.node_bytes().unwrap()).unwrap();
-            let claim = Claim::Leg {
-                tx: p0.tx, key: me, commitment: held.commitment().unwrap(),
-                moves: Moves { lamports: gains[0], asset: terms.asset1, amount: gains[1] },
-                before: ZERO, vk, nonce, slot: 1,
-            };
-            call.check_node(&inst, &claim).expect("ClosingBook lane-18 check_node on Init");
-        }
-        nonce += 1;
+        let held = AgileHeld { by: chain(), root: eval_pure_tm(&s0, &chain().com).unwrap(), bounty: 10_000_000, inbox: [0; 2], steward: holder.vk() };
 
-        // 2. Fund bounty
-        let fund_act = AgileMove::Fund { bounty: 10_000_000 };
-        let p1 = Place { tx: [11; 4], nonce, slot: 2, key: me, inst };
-        let (h1, _, _) = check_and_log("Fund", &AgileLeg { terms: &terms, before: Some(&held), action: &fund_act, place: &p1, vk, with: None, zolean_desc: None });
-        held = h1;
-        nonce += 1;
-
-        // 3. Improve `chain -> tree` (`tree`, and `pareto_a_b` with the finder in its goal by five certificates)
         let new_state = vec![holder.vk(), ZERO, ZERO];
         let new_root = eval_pure_tm(&new_state, &tree().com).unwrap();
         let imp_act = AgileMove::Improve {
@@ -1651,7 +1619,7 @@ mod tests {
         let (imp_after, imp_gains) = AgileLeg {
             terms: &terms, before: Some(&held), action: &imp_act,
             place: &Place { tx: ZERO, nonce, slot: 3, key: me, inst },
-            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(&zdesc),
+            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(zdesc),
         }.outcome().unwrap();
         assert!(imp_gains[0] < 0, "Improve must pay strictly positive prize");
         let imp_salt = port_salt(me, vk, held.commitment().unwrap(), imp_after.commitment().unwrap(), nonce, Moves { lamports: imp_gains[0], asset: terms.asset1, amount: 0 });
@@ -1659,16 +1627,16 @@ mod tests {
         let p2 = Place { tx: imp_tx, nonce, slot: 3, key: me, inst };
         let imp_leg = AgileLeg {
             terms: &terms, before: Some(&held), action: &imp_act, place: &p2,
-            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(&zdesc),
+            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(zdesc),
         };
-        let (h2, g2, _) = check_and_log("Improve(chain->tree)", &imp_leg);
+        let (h2, g2, _) = measured("Improve(chain->tree)", &imp_leg);
         // Negative control: wrong finder key (`other`) trying to steal the prize must be refused!
         let thief: Root = [0x99; 4];
         let thief_tx = tx_of(&imp_salt, &[], [me, thief].into_iter());
         assert!(AgileLeg {
             terms: &terms, before: Some(&held), action: &imp_act,
             place: &Place { tx: thief_tx, nonce, slot: 3, key: me, inst },
-            vk, with: Some(With { other: thief, first: false }), zolean_desc: Some(&zdesc),
+            vk, with: Some(With { other: thief, first: false }), zolean_desc: Some(zdesc),
         }.run().is_err(), "front-runner thief must be refused by finder-named ParetoEquiv");
         // Negative control: wrong certificate (passing `tree_dag` in place of `pareto_dag`) refused!
         let bad_imp = AgileMove::Improve {
@@ -1678,10 +1646,10 @@ mod tests {
         };
         assert!(AgileLeg {
             terms: &terms, before: Some(&held), action: &bad_imp, place: &p2,
-            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(&zdesc),
+            vk, with: Some(With { other: finder_key, first: false }), zolean_desc: Some(zdesc),
         }.run().is_err(), "wrong certificate for ParetoEquiv must be refused");
-        if let [Some(s0d), Some(s1d)] = &shapes {
-            let (_, _, pl) = imp_leg.show(&[s0d.clone(), s1d.clone()], [12; 32]).unwrap();
+        {
+            let (_, _, pl) = imp_leg.show(shapes, [12; 32]).unwrap();
             let call = ProgramCall::from_node_bytes(&pl.node_bytes().unwrap()).unwrap();
             let claim = Claim::Leg {
                 tx: p2.tx, key: me, commitment: h2.commitment().unwrap(),
@@ -1690,10 +1658,24 @@ mod tests {
             };
             call.check_node(&inst, &claim).expect("ClosingBook lane-18 check_node on Improve");
         }
-        held = h2;
-        nonce += 1;
+    }
 
-        // 4. Replace `tree -> fold` (three certificates of `fold`, and `migrate_same`)
+    /// The holder puts a dearer verifier of two rounds in force on four certificates; nobody does without the holder's signature, and a node takes the proof.
+    #[test]
+    fn the_holder_replaces_the_verifier() {
+        use super::super::claims::Claim;
+        use super::super::closing::ProgramCall;
+        use crate::solana_squared::agile::stay;
+
+        let stage = Stage::new();
+        let (env, fold_dag) = stage.certified("fold", &[0; 32], 4);
+        let (_, stay_dag) = stage.certified("migrate_same", &[0; 32], 5);
+        let ((terms, vk), Stage { shapes, zdesc, holder, .. }) = (stage.terms(&env), &stage);
+        let stranger = super::super::Keys::new([0x77; 32]);
+        let (inst, me, nonce) = (INST, ME, 3);
+        let state = [holder.vk(), ZERO, ZERO];
+        let held = AgileHeld { by: tree(), root: eval_pure_tm(&state, &tree().com).unwrap(), bounty: 7_000_000, inbox: [0; 2], steward: holder.vk() };
+
         let rep_after = AgileHeld { by: fold(), root: held.root, ..held.clone() };
         let rep_tx = [13; 4];
         let rep_ctx = step_context(inst, rep_tx, me, nonce, 4, 0, 0, held.commitment().unwrap(), rep_after.commitment().unwrap());
@@ -1704,8 +1686,8 @@ mod tests {
             admits: fold_dag.clone(), carries: stay_dag.clone(), holder_sig: rep_sig,
         };
         let p3 = Place { tx: rep_tx, nonce, slot: 4, key: me, inst };
-        let rep_leg = AgileLeg { terms: &terms, before: Some(&held), action: &rep_act, place: &p3, vk, with: None, zolean_desc: Some(&zdesc) };
-        let (h3, _, _) = check_and_log("Replace(tree->fold)", &rep_leg);
+        let rep_leg = AgileLeg { terms: &terms, before: Some(&held), action: &rep_act, place: &p3, vk, with: None, zolean_desc: Some(zdesc) };
+        let (h3, _, _) = measured("Replace(tree->fold)", &rep_leg);
         // Negative control: stranger signing Replace must be refused!
         let bad_sig = OneTimeWitness { nonce: 10, sig: stranger.sign(10, &rep_ctx).unwrap() };
         let bad_rep = AgileMove::Replace {
@@ -1715,10 +1697,10 @@ mod tests {
         };
         assert!(AgileLeg {
             terms: &terms, before: Some(&held), action: &bad_rep, place: &p3,
-            vk, with: None, zolean_desc: Some(&zdesc),
+            vk, with: None, zolean_desc: Some(zdesc),
         }.run().is_err(), "stranger signature on Replace must be refused");
-        if let [Some(s0d), Some(s1d)] = &shapes {
-            let (_, _, pl) = rep_leg.show(&[s0d.clone(), s1d.clone()], [13; 32]).unwrap();
+        {
+            let (_, _, pl) = rep_leg.show(shapes, [13; 32]).unwrap();
             let call = ProgramCall::from_node_bytes(&pl.node_bytes().unwrap()).unwrap();
             let claim = Claim::Leg {
                 tx: p3.tx, key: me, commitment: h3.commitment().unwrap(),
