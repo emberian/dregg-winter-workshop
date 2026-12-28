@@ -7,7 +7,7 @@
 //! is then for the note alone, and anybody who was told the note's opening lands it, with no word from the maker.
 //!
 //! A leg moves exactly `-(lamports + fee)` native lamports out (`0 < lamports`, `lamports + fee < LIMIT`).
-//! Under L1 proof settlement, `NoteBoxBook` (`StateAbi { nargs: 4, nouts: 22 }`) proves the box state,
+//! Under L1 proof settlement, `noteBoxBook` (`StateAbi { nargs: 4, nouts: 22 }`) proves the box state,
 //! `tx = tx_of(shield_salt(&[note], nonce), [], [account, notes])`, and exports `(notes, lamports)` at outputs
 //! `17..22`; the paired ClosingBook lane (`Shown::Paired`, Lean `pairedProg`) verifies that the immediately
 //! following claim is a leg of `notes` in the exact same transaction, instance, and slot receiving `+lamports`
@@ -29,14 +29,14 @@ use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::verifier_machine::Descriptor;
 
-/// Directory name of the emitted `NoteBoxBook` verifier descriptor (`artifacts/sem_vm/verifier/note_box`).
+/// Directory name of the emitted `noteBoxBook` verifier descriptor (`artifacts/sem_vm/verifier/note_box`).
 pub const SHAPE: &str = "note_box";
 
 /// Pinned `Descriptor::digest()` of `artifacts/sem_vm/verifier/note_box/verifier.desc`
 /// emitted from `PanZk.Zkvm.SolanaSquared.NoteBox.noteBoxBook`.
 pub const NOTE_BOX_SHAPE: Root = [0xddc47a822209503c, 0x78e282534100c926, 0x66bb6f32bb8e7d8a, 0xbd23d93677babf97];
 
-/// The single-source Lean `NoteBoxBook` state book (`StateAbi { nargs: 4, nouts: 22 }`).
+/// The single-source Lean `noteBoxBook` state book (`StateAbi { nargs: 4, nouts: 22 }`).
 pub fn book() -> &'static SemVmProgram {
     static BOOK: OnceLock<SemVmProgram> = OnceLock::new();
     BOOK.get_or_init(|| {
@@ -174,7 +174,7 @@ impl NoteBox {
         h
     }
 
-    /// Execute the single-source Lean `NoteBoxBook` for this invoice at `(inst, account, nonce, slot)`.
+    /// Execute the single-source Lean `noteBoxBook` for this invoice at `(inst, account, nonce, slot)`.
     pub fn execute(&self, inst: &Root, account: &Root, nonce: u64, slot: u64) -> Result<SemExecution, StepError> {
         let takes = self.takes().filter(|n| (*n as u64) < LIMIT).ok_or(StepError::Refused)?;
         let pre = self.commitment();
