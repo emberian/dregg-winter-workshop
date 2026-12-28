@@ -26,18 +26,29 @@ set_option maxHeartbeats 3500000
 private def Cut (n : Word) (j : Nat) (x : Word) : Prop :=
   1 < n.toNat → x.toNat = 2 ^ min (j - 1) (n.toNat - 1).log2
 
+/-- Both the initial one and every power selected by the comparison
+give the required split independently of the previous accumulator. -/
+private theorem cutPower {n x : Word} {j : Nat} (value : x.toNat = 2 ^ j)
+    (below : j = 0 ∨ 2 ^ j < n.toNat) : Cut n (j + 1) x := by
+  intro hn
+  have hl : j ≤ (n.toNat - 1).log2 := by
+    rcases below with rfl | lt
+    · exact Nat.zero_le _
+    · exact (Nat.le_log2 (by omega)).2 (by omega)
+  rw [value, Nat.add_sub_cancel, Nat.min_eq_left hl]
+
 private theorem cutNext {n x : Word} {j : Nat} (lo : 1 ≤ j) (hi : j < 16)
     (h : Cut n j x) :
     Cut n (j+1) (if (w64 (2^j)).toNat < n.toNat then w64 (2^j) else x) := by
-  intro hn
   have small : (w64 (2^j)).toNat = 2^j := by
     rw [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) (by omega))]
-  rw [small, Nat.add_sub_cancel]
+  rw [small]
   by_cases hj : 2 ^ j < n.toNat
-  · have hl : j ≤ (n.toNat - 1).log2 := (Nat.le_log2 (by omega)).2 (by omega)
-    rw [ite_eq_left hj, small, Nat.min_eq_left hl]
-  · have hl : (n.toNat - 1).log2 < j := (Nat.log2_lt (by omega)).2 (by omega)
-    rw [ite_eq_right hj, h hn, Nat.min_eq_right (by omega), Nat.min_eq_right (by omega)]
+  · rw [ite_eq_left hj]
+    exact cutPower small (.inr hj)
+  · intro hn
+    have hl : (n.toNat - 1).log2 < j := (Nat.log2_lt (by omega)).2 (by omega)
+    rw [ite_eq_right hj, h hn, Nat.add_sub_cancel, Nat.min_eq_right (by omega), Nat.min_eq_right (by omega)]
 
 private theorem joinMth {l r : List Digest} (hl : 1 ≤ l.length) (hr : 1 ≤ r.length)
     (cut : l.length = 2 ^ (l.length + r.length - 1).log2) :
@@ -147,8 +158,7 @@ theorem tree_region {big : SemBook} {sp : SpongeRel} (K : BookContracts big)
   mstep leafRet hret
   let inv := fun j (x : U) (k : Nat) => n.id < k ∧ x.id < k ∧ Cut (V n.id) j (V x.id)
   refine (bwp_forIn_range 1 16 one _ inv ⟨by widx, by widx, ?_⟩ ?_).step ?_
-  · intro _
-    rw [h1]; rfl
+  · exact cutPower (j := 0) (by rw [h1] <;> rfl) (.inl rfl)
   · intro j x _ _ lo up ⟨_, _, cut⟩
     mstep k hv
     mstep below bl
@@ -223,6 +233,7 @@ theorem tree_region {big : SemBook} {sp : SpongeRel} (K : BookContracts big)
     · rw [afterPtr, tailEq]; exact q'
     · rw [root, rootEq, dh on, hx on, hy on, (ha on).1, (hbr on).1]; rfl
 
-#assert_std_axioms joinMth tree_region
+#assert_std_axioms cutPower joinMth tree_region
+#print axioms cutPower
 #print axioms tree_region
 end PanZk.Zkvm.SolanaSquared.PublicHttps.Tree

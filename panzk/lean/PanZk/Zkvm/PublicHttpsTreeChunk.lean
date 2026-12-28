@@ -42,24 +42,33 @@ private def Progress (k j : Nat) (a b : Bytes) : Prop :=
     ∃ raw : Bytes, raw.length = k ∧ a = raw ++ List.replicate (8*j-k) 0 ∧
       b = raw ++ [1] ++ List.replicate (8*j-k-1) 0
 
+/-- At the delimiter word the guarded bound recovers the entire raw
+prefix and shows that the xor writes one immediately after its end. -/
+private theorem atDelimiter {k j : Nat} {a : Bytes} {x : Word} (l : a.length = 8*j)
+    (last : j = k/8) (bound : x.toNat < 256^(k%8)) :
+    Progress k (j+1) (a ++ wordBytes x)
+      (a ++ wordBytes (x ^^^ (1#64 <<< (8*(k%8))))) := by
+  rw [Progress, ite_eq_right (by omega), insertOne (by omega) bound]
+  refine ⟨a ++ leBytes (k%8) x.toNat, by rw [List.length_append, leBytes_length]; omega, ?_, ?_⟩
+  · rw [zeroTail bound (by omega), List.append_assoc, show 8*(j+1)-k = 8-k%8 by omega]
+  · simp only [List.append_assoc, show 8*(j+1)-k-1 = 7-k%8 by omega]
+
 private theorem progress {k j : Nat} {a b : Bytes} {x : Word} (l : a.length = 8*j)
     (h : Progress k j a b)
     (hl : j = k/8 → x.toNat < 256^(k%8)) (ha : k/8 < j → x = 0#64) :
     Progress k (j+1) (a ++ wordBytes x)
       (b ++ wordBytes (x ^^^ (if j = k/8 then 1#64 <<< (8*(k%8)) else 0#64))) := by
-  unfold Progress at h ⊢
+  unfold Progress at h
   by_cases before : j < k/8
   · rw [ite_eq_left (by omega)] at h
-    rw [ite_eq_left (by omega), ite_eq_right (by omega), BitVec.xor_zero, h]
+    rw [Progress, ite_eq_left (by omega), ite_eq_right (by omega), BitVec.xor_zero, h]
   by_cases last : j = k/8
   · rw [ite_eq_left (by omega)] at h
-    rw [ite_eq_right (by omega), ite_eq_left last, h, insertOne (by omega) (hl last)]
-    refine ⟨a ++ leBytes (k%8) x.toNat, by rw [List.length_append, leBytes_length]; omega, ?_, ?_⟩
-    · rw [zeroTail (hl last) (by omega), List.append_assoc, show 8*(j+1)-k = 8-k%8 by omega]
-    · simp only [List.append_assoc, show 8*(j+1)-k-1 = 7-k%8 by omega]
+    rw [ite_eq_left last, h]
+    exact atDelimiter l last (hl last)
   rw [ite_eq_right (by omega)] at h
   obtain ⟨raw, rlen, ra, rb⟩ := h
-  rw [ite_eq_right (by omega), ite_eq_right last, BitVec.xor_zero, ha (by omega),
+  rw [Progress, ite_eq_right (by omega), ite_eq_right last, BitVec.xor_zero, ha (by omega),
     wordBytes, BitVec.toNat_zero, leBytes_zero, ra, rb]
   refine ⟨raw,rlen,?_,?_⟩ <;>
     rw [List.append_assoc, List.replicate_append_replicate] <;> congr 2 <;> omega
@@ -205,6 +214,7 @@ theorem chunk_bwp {m : Heap} {sp : SpongeRel} {C : SRec → Prop}
   rw [dat] at progress'
   exact finishChunk small progress'
 
-#assert_std_axioms chunk_bwp
+#assert_std_axioms atDelimiter chunk_bwp
+#print axioms atDelimiter
 #print axioms chunk_bwp
 end PanZk.Zkvm.SolanaSquared.PublicHttps.Tree

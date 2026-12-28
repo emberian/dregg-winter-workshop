@@ -21,6 +21,10 @@ open PqTlsn.Spec.Records (mth node recordRoot headerLeaf chunkLeaf)
 
 set_option autoImplicit false
 
+/-- The record opener checks these five bytes before the entry uses the signed roots. -/
+def Tree.Header (r : Bytes) : Prop :=
+  r.take 5 = [23, 3, 3, (r.length - 5) / 256, (r.length - 5) % 256]
+
 /-- Region 24 at the call made by both public HTTPS entries. -/
 def treeLayoutC : RegionContract := fun mem p n cs ret =>
   cs.getD 0 0#64 = 0#64 → cs.getD 1 0#64 = 0#64 → cs.getD 3 0#64 = n → 1 ≤ n.toNat → n.toNat < 2 ^ 16 →
@@ -28,7 +32,7 @@ def treeLayoutC : RegionContract := fun mem p n cs ret =>
       recs.length = n.toNat ∧ RecordsAt mem p recs ∧
       (mem (mem ret).2).1 = recordsEnd p recs ∧
       (∀ i, i + 1 < n.toNat → (mem (cs.getD 2 0#64 + w64 (6 * i))).2 ≠ 21#64) ∧
-      ((∀ r ∈ recs, r.take 5 = [23, 3, 3, (r.length - 5) / 256, (r.length - 5) % 256]) →
+      ((∀ r ∈ recs, Tree.Header r) →
         ∃ roots : List (List UInt8),
           ((List.range recs.length).zip recs).mapM
             (fun x => recordRoot x.1 (toU8 x.2)) = some roots ∧
@@ -41,9 +45,6 @@ abbrev Digest := List UInt8
 def bytes (d : Dg) : Digest := toU8 (d.words.flatMap wordBytes)
 def root (m : Heap) (t : Word) : Digest := bytes (recAt m (m t).1)
 def afterPtr (m : Heap) (t : Word) : Word := (m (m t).2).1
-
-def Header (r : Bytes) : Prop :=
-  r.take 5 = [23, 3, 3, (r.length - 5) / 256, (r.length - 5) % 256]
 
 /-- A leaf of the outer tree. The close check uses the global index and count. -/
 def Record (m : Heap) (adv count : Word) (i : Nat) (p q : Word) (d : Digest) : Prop :=
