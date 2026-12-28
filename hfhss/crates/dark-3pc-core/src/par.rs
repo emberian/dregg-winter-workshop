@@ -23,14 +23,29 @@ pub fn set_num_threads(n: usize) {
 /// Active worker thread count.
 pub fn num_threads() -> usize {
     let cfg = CONFIGURED_THREADS.load(Ordering::Relaxed);
-    if cfg > 0 {
+    let threads = if cfg > 0 {
         cfg
     } else {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    };
+    threads.min(THREAD_LIMIT.get())
+}
+
+/// Bound synchronous dispatches from this caller, including the calling thread.
+/// Other callers keep their own budgets. Nested scopes can only lower the limit.
+pub fn with_thread_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_LIMIT.set(self.0);
+        }
     }
+    let _restore = Restore(THREAD_LIMIT.replace(THREAD_LIMIT.get().min(limit.max(1))));
+    f()
 }
 
 thread_local! {
+    static THREAD_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
     /// Set while this thread runs (part of) a pool job.
     static IN_JOB: Cell<bool> = const { Cell::new(false) };
 }
@@ -241,6 +256,22 @@ impl<'a, U> SendMutPtr<&'a mut [U]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_limit_is_local_and_restored_on_unwind() {
+        let caller = std::thread::current().id();
+        with_thread_limit(2, || {
+            with_thread_limit(1, || {
+                assert_eq!(with_thread_limit(8, num_threads), 1);
+                assert_eq!(par_map(8, |_| std::thread::current().id()), vec![caller; 8]);
+                assert_eq!(std::thread::spawn(|| THREAD_LIMIT.get()).join().unwrap(), usize::MAX);
+            });
+            assert_eq!(THREAD_LIMIT.get(), 2);
+            assert!(catch_unwind(|| with_thread_limit(1, || panic!("end limited dispatch"))).is_err());
+            assert_eq!(THREAD_LIMIT.get(), 2);
+        });
+        assert_eq!(THREAD_LIMIT.get(), usize::MAX);
+    }
 
     #[test]
     fn par_map_and_chunks_cover_every_index_once() {

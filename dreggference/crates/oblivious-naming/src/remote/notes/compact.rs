@@ -103,7 +103,10 @@ impl CompactTable {
     }
 
     pub fn attest(&self, query: &[u8], coins: &[u8; 32]) -> Result<[u8; 32], NamingError> {
-        Ok(self.sketch.shape.attest(&self.weight, query, coins)?)
+        // All witnesses recompute concurrently. Give each one the two
+        // independent chains of a packed block. A team per chain would
+        // spin at every step while other witnesses compete for the cores.
+        Ok(dark_pouw::par::with_thread_limit(2, || self.sketch.shape.attest(&self.weight, query, coins))?)
     }
 }
 
