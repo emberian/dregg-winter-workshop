@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredPool5Leg
 import PanZk.Zkvm.SolanaSquaredStudio
-import PanZk.Pool.GlobalNullifiers
+import PanZk.Pool.GlobalNullifiersLocated
+import PanZk.Pool.OobCapabilityAndZodaRecovery
 import PanZk.Pool.PoolSpendSlabEmit
 
 /-!
@@ -535,6 +536,98 @@ def refreshCheck {D I : Type} [DecidableEq D] (leaf : GapLeaf → D) (node : D �
   | none => (wallet i).nf ∈ inserted
   | some r => acceptsAt leaf node post pool count (wallet i) r
 
+open OobCapabilityAndZodaRecovery (verifyQuadPath verifyQuadPath_components)
+
+/-- Final wallet checks for a fixed set of slots. Check the old nullifier
+against the insertions on removal, and the two openings at the new anchor
+on retention. The old commitment and index are never taken from the reply. -/
+def verifyRefresh {D : Type} [DecidableEq D] {n : Nat}
+    (leaf : GapLeaf → D) (node : D → D → D) (post : VState D)
+    (pool : List (BitVec 64)) (count : Nat) (inserted : List Nat)
+    (wallet : Fin n → Held) (out : Fin n → Option (Refreshed D)) : Bool :=
+  (List.finRange n).all fun i =>
+    let w := wallet i
+    match out i with
+    | none => decide (w.nf ∈ inserted)
+    | some r =>
+      decide (w.index < count) && decide (count ≤ pool5Cap) &&
+      decide (w.cm.length = 4) && decide (w.cm ≠ List.replicate 4 0) &&
+      verifyQuadPath pool5Depth pool w.cm w.index r.path &&
+      frozenAccepts leaf node post w.nf r.gap
+
+theorem verifyRefresh_sound {D : Type} [DecidableEq D] {n : Nat}
+    {leaf : GapLeaf → D} {node : D → D → D} {post : VState D}
+    {pool : List (BitVec 64)} {count : Nat} {inserted : List Nat}
+    {wallet : Fin n → Held} {out : Fin n → Option (Refreshed D)}
+    (ok : verifyRefresh leaf node post pool count inserted wallet out = true) :
+    refreshCheck leaf node post pool count inserted wallet out := by
+  intro i
+  unfold verifyRefresh at ok
+  have h := List.all_eq_true.mp ok i (List.mem_finRange i)
+  cases e : out i with
+  | none => simpa [e] using h
+  | some r =>
+    simp only [e, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨⟨⟨lt, cap⟩, size⟩, _⟩, path⟩, gap⟩ := h
+    obtain ⟨height, wf, root, idx⟩ := verifyQuadPath_components path
+    exact ⟨lt, cap, size, height, wf, root, idx, gap⟩
+
+/-- A live slot with a verified pool path can pass the wallet check:
+construct the other opening from the actual post-tree invariant. -/
+theorem live_refresh {D : Type} [DecidableEq D] (leaf : GapLeaf → D) (node : D → D → D)
+    {maxKey start cap : Nat} {hist inserted : List Nat} {g : GState}
+    (inv : Inv maxKey start cap (hist ++ inserted) g)
+    (pool : List (BitVec 64)) (count : Nat) (w : Held) (path : List PoolSpend.QuadStep)
+    (lt : w.index < count) (bound : count ≤ pool5Cap)
+    (size : w.cm.length = 4) (nonzero : w.cm ≠ List.replicate 4 0)
+    (member : verifyQuadPath pool5Depth pool w.cm w.index path = true)
+    (lo : 0 < w.nf) (hi : w.nf < maxKey) (fresh : w.nf ∉ hist ++ inserted) :
+    ∃ gap, verifyRefresh (n := 1) leaf node (g.toV leaf node) pool count inserted
+      (fun _ => w) (fun _ => some ⟨path, gap⟩) = true := by
+  obtain ⟨gap, _, ok⟩ := frozen_complete leaf node maxKey inv lo hi fresh
+  refine ⟨gap, ?_⟩
+  simp [verifyRefresh, lt, bound, size, member, ok]
+  exact nonzero
+
+/-- An absent item must match a spend in the interval, even in a wallet
+of just one item. -/
+#tooth tooth_unmatched_removal : ∀ {D : Type} [DecidableEq D]
+    (leaf : GapLeaf → D) (node : D → D → D) (post : VState D)
+    (pool : List (BitVec 64)) (count : Nat) (inserted : List Nat)
+    (w : Held), w.nf ∉ inserted →
+    verifyRefresh (n := 1) leaf node post pool count inserted (fun _ => w) (fun _ => none) = false := by
+  intro D inst leaf node post pool count inserted w h
+  cases e : verifyRefresh (n := 1) leaf node post pool count inserted (fun _ => w) (fun _ => none) with
+  | false => rfl
+  | true => exact (h (verifyRefresh_sound e 0)).elim
+
+private theorem refresh_of_fresh {D I : Type} [DecidableEq D]
+    {leaf : GapLeaf → D} {node : D → D → D} {post : VState D}
+    {hist inserted : List Nat} {count : Nat}
+    {leaves : Nat → List (BitVec 64)} (width : ∀ j, (leaves j).length = 4)
+    {wallet : I → Held} {out : I → Option (Refreshed D)}
+    (ok : refreshCheck leaf node post (PoolSpend.treeNode leaves pool5Depth 0) count inserted wallet out)
+    (safe : ∀ i r, out i = some r →
+      ¬ PoolSpend.TraceCollision (PoolSpend.pathQueries leaves r.path (wallet i).cm 0))
+    (live : ∀ i r, out i = some r → frozenAccepts leaf node post (wallet i).nf r.gap = true →
+      (wallet i).nf ∉ hist ++ inserted) :
+    ∀ i, (out i = none ↔ (wallet i).nf ∈ hist ++ inserted) ∧
+      (out i = none ∨ ((wallet i).index < count ∧ (wallet i).cm = leaves (wallet i).index)) := by
+  intro i
+  have chk := ok i
+  cases he : out i with
+  | none =>
+    rw [he] at chk
+    exact ⟨⟨fun _ => List.mem_append_right hist chk, fun _ => rfl⟩, Or.inl rfl⟩
+  | some r =>
+    rw [he] at chk
+    change acceptsAt leaf node post _ count (wallet i) r at chk
+    obtain ⟨lt,_,size,height,wf,root,idx,gap⟩ := chk
+    have fresh := live i r he gap
+    refine ⟨⟨(by intro h; cases h), fun spent => (fresh spent).elim⟩, Or.inr ⟨lt,?_⟩⟩
+    exact index_bound leaves width (wallet i).index (wallet i).cm r.path size height wf
+      root idx (safe i r he)
+
 /-- Soundness of the wallet's final checks, independent of how the mirror
 computed the sibling updates. Covers both removal and retention. In
 particular an unspent item cannot silently disappear, and a retained item
@@ -554,22 +647,64 @@ theorem refresh_exact {D I : Type} [DecidableEq D]
       ¬ PoolSpend.TraceCollision (PoolSpend.pathQueries leaves r.path (wallet i).cm 0)) :
     ∀ i, (out i = none ↔ (wallet i).nf ∈ hist ++ ws.map InsertWitness.nf) ∧
       (out i = none ∨ ((wallet i).index < count ∧ (wallet i).cm = leaves (wallet i).index)) := by
-  intro i
-  have chk := ok i
-  cases he : out i with
-  | none =>
-    rw [he] at chk
-    exact ⟨⟨fun _ => List.mem_append_right hist chk, fun _ => rfl⟩, Or.inl rfl⟩
-  | some r =>
-    rw [he] at chk
-    change acceptsAt leaf node post _ count (wallet i) r at chk
-    obtain ⟨lt,_,size,height,wf,root,idx,gap⟩ := chk
-    have fresh := batch_fresh leaf node maxKey inv ws accepted no [((wallet i).nf,r.gap)]
-      (by intro x hx; simp only [List.mem_singleton] at hx; subst x; exact gap)
-      ((wallet i).nf,r.gap) (by simp)
-    refine ⟨⟨(by intro h; cases h), fun spent => (fresh spent).elim⟩, Or.inr ⟨lt,?_⟩⟩
-    exact index_bound leaves width (wallet i).index (wallet i).cm r.path size height wf
-      root idx (safe i r he)
+  refine refresh_of_fresh width ok safe ?_
+  intro i r _ gap
+  exact batch_fresh leaf node maxKey inv ws accepted no [((wallet i).nf,r.gap)]
+    (by intro x hx; simp only [List.mem_singleton] at hx; subst x; exact gap)
+    ((wallet i).nf,r.gap) (by simp)
+
+open GlobalNullifiers.Located
+
+/-- An opening in the honest post-tree only needs consistency on its
+own path and that tree. Both the live part and the empty tail matter. -/
+private theorem fresh_at_post {D : Type} [DecidableEq D]
+    {leaf : GapLeaf → D} {node : D → D → D}
+    {maxKey start cap nf : Nat} {hist : List Nat} {g : GState} {o : Opening D}
+    (inv : Inv maxKey start cap hist g)
+    (ok : frozenAccepts leaf node (g.toV leaf node) nf o = true)
+    (safe : ¬ CollisionAmong leaf node (o.leaf :: treeGaps g.tree)
+      (pathPairs node g.depth o.idx (leaf o.leaf) o.sibs ++ treePairs leaf node g.tree)) :
+    nf ∉ hist := by
+  simp only [frozenAccepts, Opening.check, GState.toV, Bool.and_eq_true,
+    decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨idx, len⟩, lo⟩, hi⟩, root⟩ := ok
+  have eq := ((path_located g.tree o.idx o.leaf o.sibs len root).resolve_right safe).1
+  by_cases live : o.idx < g.next
+  · have mem : o.leaf ∈ g.tree.activeLeaves g.next :=
+      eq ▸ RoutedNullifiers.mtree_get_mem_active g.tree live
+    exact spent_not_in_any_gap inv.part mem lo hi
+  · have empty := inv.tail o.idx (by omega) (of_decide_eq_true idx)
+    rw [eq] at empty
+    rw [empty] at lo hi
+    simp only [GapLeaf.empty] at lo hi
+    omega
+
+/-- The finite-trace version for the two-path insertion model in
+`GlobalNullifiers.Located`. In addition to the actual update paths, only surviving openings
+and their trees occur in the consistency conditions. -/
+theorem checked_refresh_exact {D : Type} [DecidableEq D] {n : Nat}
+    {leaf : GapLeaf → D} {node : D → D → D} {maxKey start cap : Nat}
+    {hist : List Nat} {g : GState} {post : VState D} {es : List (Edit D)}
+    (inv : Inv maxKey start cap hist g)
+    (accepted : Accepted leaf node maxKey cap (g.toV leaf node) es post)
+    (updates : ¬ CollisionAmong leaf node (gapsOf g es) (pairsOf leaf node g es))
+    {leaves : Nat → List (BitVec 64)} (width : ∀ j, (leaves j).length = 4)
+    {count : Nat} {wallet : Fin n → Held} {out : Fin n → Option (Refreshed D)}
+    (ok : verifyRefresh leaf node post (PoolSpend.treeNode leaves pool5Depth 0)
+      count (es.map Edit.nf) wallet out = true)
+    (safe : ∀ i r, out i = some r →
+      ¬ PoolSpend.TraceCollision (PoolSpend.pathQueries leaves r.path (wallet i).cm 0))
+    (gaps : ∀ i r, out i = some r →
+      let t := after g es
+      ¬ CollisionAmong leaf node (r.gap.leaf :: treeGaps t.tree)
+        (pathPairs node t.depth r.gap.idx (leaf r.gap.leaf) r.gap.sibs ++ treePairs leaf node t.tree)) :
+    ∀ i, (out i = none ↔ (wallet i).nf ∈ hist ++ es.map Edit.nf) ∧
+      (out i = none ∨ ((wallet i).index < count ∧ (wallet i).cm = leaves (wallet i).index)) := by
+  obtain ⟨inv', eq⟩ := (edits_located es inv accepted).resolve_right updates
+  refine refresh_of_fresh width (verifyRefresh_sound ok) safe ?_
+  intro i r he gap
+  rw [← eq] at gap
+  exact fresh_at_post inv' gap (gaps i r he)
 
 /-- SSQNOTE2 chaining, newest record first. The accumulator before
 a suffix is opaque. It need not be computed from any leaves on the phone. -/
@@ -657,6 +792,43 @@ def accurateReplies : List Bool → List (Option Bool) → Prop
   | b :: bs, o :: os => (∀ t, o = some t → t = b) ∧ accurateReplies bs os
   | _, _ => False
 
+/-- The two executions compared by `detector_exact`. The binding function
+is reconstructed for this detector by the wallet. Only `seen` supplies
+its reply, and decoding takes no ground-truth bit. -/
+structure DetectorFrame where
+  head : Dg
+  cm : Dg
+  pin : Dg
+  header : Dg
+  opened : Dg
+  next : Dg
+  binding : Bool → Dg
+  seen : Dg
+
+def DetectorFrame.run (f : DetectorFrame) (b : Bool) : List Dg := [f.head, f.cm, f.pin, f.binding b]
+def DetectorFrame.claim (f : DetectorFrame) : List Dg := [f.header, f.opened, f.next, f.seen]
+def DetectorFrame.read (f : DetectorFrame) : Option Bool := readBit f.binding f.seen
+
+/-- Pair the detector runs and the wallet frames in schedule order.
+Equal lengths prevent zip from hiding a missing or extra detector. -/
+theorem accurate_of_frames {H : Comp} {Q : Asked} (safe : ¬ Broken H Q)
+    (bits : List Bool) (fs : List DetectorFrame) (len : bits.length = fs.length)
+    (verified : ∀ p ∈ bits.zip fs,
+      ChainIn H Q Dg.zero (p.2.run p.1) ∧ ChainIn H Q Dg.zero p.2.claim ∧
+      chain H (p.2.run p.1) = chain H p.2.claim) :
+    accurateReplies bits (fs.map DetectorFrame.read) := by
+  induction bits generalizing fs with
+  | nil => cases fs <;> simp_all [accurateReplies]
+  | cons b bs ih =>
+    cases fs with
+    | nil => simp at len
+    | cons f fs =>
+      obtain ⟨run, asked, eq⟩ := verified (b, f) List.mem_cons_self
+      refine ⟨fun got h => ?_, ih fs (by simpa using len)
+        (fun p hp => verified p (List.mem_cons_of_mem _ hp))⟩
+      exact (detector_exact safe f.binding b got f.head f.cm f.pin f.header f.opened
+        f.next f.seen run asked eq h).2.2.2
+
 theorem intersection_exact (bits : List Bool) (wire : List (Option Bool)) (got : Bool)
     (accurate : accurateReplies bits wire)
     (ok : intersection bits wire = some got) : got = bits.all id := by
@@ -724,6 +896,29 @@ def checkedBits {R : Type} (detect : R → List Bool) :
   | r :: rs, w :: ws => accurateReplies (detect r) w ∧ checkedBits detect rs ws
   | _, _ => True
 
+/-- Decode all replies in each received row. Leave any mismatch in
+the number of rows for `scan` to reject, without truncating its inputs. -/
+def readRows (frames : List (List DetectorFrame)) : List (List (Option Bool)) :=
+  frames.map (List.map DetectorFrame.read)
+
+theorem checkedBits_of_frames {R : Type} {H : Comp} {Q : Asked} (safe : ¬ Broken H Q)
+    (detect : R → List Bool) (rs : List R) (frames : List (List DetectorFrame))
+    (verified : ∀ rowPair ∈ rs.zip frames,
+      (detect rowPair.1).length = rowPair.2.length ∧
+      ∀ p ∈ (detect rowPair.1).zip rowPair.2,
+        ChainIn H Q Dg.zero (p.2.run p.1) ∧ ChainIn H Q Dg.zero p.2.claim ∧
+        chain H (p.2.run p.1) = chain H p.2.claim) :
+    checkedBits detect rs (readRows frames) := by
+  induction rs generalizing frames with
+  | nil => trivial
+  | cons r rs ih =>
+    cases frames with
+    | nil => trivial
+    | cons fs frames =>
+      obtain ⟨len, row⟩ := verified (r, fs) List.mem_cons_self
+      exact ⟨accurate_of_frames safe (detect r) fs len row,
+        ih frames (fun p hp => verified p (List.mem_cons_of_mem _ hp))⟩
+
 theorem scan_exact {R : Type} (target : R → Dg × Dg) (detect : R → List Bool)
     (row leaf : Nat) (rs : List R) (ws : List (List (Option Bool))) (got : List (Nat × Nat × Dg × Dg))
     (bits : checkedBits detect rs ws) (ok : scan target detect row leaf rs ws = some got) :
@@ -771,6 +966,39 @@ theorem discovery_exact {R : Type} (H : Dg → R → Dg) (target : R → Dg × D
   rw [take,rows]
   exact scan_exact target detect row leaf offered.reverse ws got bits ok
 
+/-- End-to-end discovery from paired append and wallet frames. The
+caller supplies the two queried chains and their public input equality
+for each detector, with no correctness premise on any decoded bit. -/
+theorem discovery_from_frames {R : Type} {H : Comp} {Q : Asked} (safe : ¬ Broken H Q)
+    (archive : Dg → R → Dg) (target : R → Dg × Dg) (detect : R → List Bool)
+    (old supplied : Dg) (actual offered : List R)
+    (count : actual.length = offered.length)
+    (closed : archiveSuffix archive old actual = archiveSuffix archive supplied offered)
+    (bound : ∀ a b x y, (a,x) ∈ suffixInputs archive old actual →
+      (b,y) ∈ suffixInputs archive supplied offered → archive a x = archive b y → a = b ∧ x = y)
+    (row leaf : Nat) (frames : List (List DetectorFrame)) (got : List (Nat × Nat × Dg × Dg))
+    (verified : ∀ rowPair ∈ offered.reverse.zip frames,
+      (detect rowPair.1).length = rowPair.2.length ∧
+      ∀ p ∈ (detect rowPair.1).zip rowPair.2,
+        ChainIn H Q Dg.zero (p.2.run p.1) ∧ ChainIn H Q Dg.zero p.2.claim ∧
+        chain H (p.2.run p.1) = chain H p.2.claim)
+    (ok : scan target detect row leaf offered.reverse (readRows frames) = some got)
+    (rounds : Nat) (cover : Nat × Nat × Dg × Dg) (room : got.length ≤ 16 * rounds) :
+    old = supplied ∧ (coverBatch rounds cover got).length = 16 * rounds ∧
+    (coverBatch rounds cover got).take got.length = positions target detect row leaf actual.reverse :=
+  discovery_exact archive target detect old supplied actual offered count closed bound row leaf
+    (readRows frames) got (checkedBits_of_frames safe detect offered.reverse frames verified)
+    ok rounds cover room
+
+/-- A miss cannot hide a later ambiguous detector. -/
+#tooth tooth_ambiguous_after_miss : ∀ (f : DetectorFrame), f.binding true = f.binding false →
+    intersection [false, true] [some false, f.read] = none := by
+  intro f eq
+  by_cases h : f.seen = f.binding false <;>
+    simp [DetectorFrame.read, readBit, eq, h, intersection]
+
+#assert_std_axioms accurate_of_frames checkedBits_of_frames discovery_from_frames tooth_ambiguous_after_miss
+#assert_std_axioms verifyRefresh_sound live_refresh tooth_unmatched_removal checked_refresh_exact
 #assert_std_axioms scan_exact discovery_exact
 #assert_std_axioms suffix_exact readBit_exact detector_exact intersection_exact
 #assert_std_axioms tailD_bwp filterBit_bwp refresh_exact cover_exact publishAppend_bwp

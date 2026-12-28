@@ -65,6 +65,19 @@ theorem Clash.mono {a b a' b' : List (D × D)} (h : Clash node a b) (ha : ∀ x 
   let ⟨x, hx, y, hy, h⟩ := h
   ⟨x, ha x hx, y, hb y hy, h⟩
 
+/-- Compare the two finite traces. Repeating an identical input is allowed.
+This is a reference check on the enumerated trees, outside the frontier program. -/
+def hasClash [DecidableEq D] (node : D → D → D) (a b : List (D × D)) : Bool :=
+  a.any fun x => b.any fun y => decide (x ≠ y ∧ node x.1 x.2 = node y.1 y.2)
+
+theorem hasClash_iff [DecidableEq D] (a b : List (D × D)) :
+    hasClash node a b = true ↔ Clash node a b := by
+  simp only [hasClash, List.any_eq_true, decide_eq_true_eq, Clash]
+
+theorem no_clash_of_consistent [DecidableEq D] {a b : List (D × D)}
+    (ok : hasClash node a b = false) : ¬ Clash node a b :=
+  fun h => Bool.false_ne_true (ok.symm.trans ((hasClash_iff a b).2 h))
+
 theorem root_congr {f g : Nat → D} : ∀ {d : Nat}, (∀ i, i < 2 ^ d → f i = g i) → root node d f = root node d g
   | 0, h => h 0 (by simp)
   | d + 1, h => by
@@ -277,6 +290,39 @@ theorem take_sound {z : D} {d at_ : Nat} {slots t later : List D} {x : D} (len :
   · rw [ite_eq_left b, leaves, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega), List.getElem?_take_of_lt b]
   · rw [ite_eq_right b, from_, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), taken]
 
+/-- When the commitment and the submitted spine agree on the inputs of
+each shared digest, removal is exact. No property of any other hash call is needed. -/
+theorem take_checked [DecidableEq D] {z : D} {d at_ : Nat} {slots t later : List D} {x : D}
+    (len : slots.length = d) (lt : at_ + (later.length + 1) < 2 ^ d)
+    (short : t.length < 2 ^ d) (whole : ∀ y ∈ t, y ≠ z) (real : ∀ y ∈ later, y ≠ z) (hx : x ≠ z)
+    (before : ran node z d at_ slots (x :: later) = commit node z d t)
+    (ok : hasClash node (asks node d (leaves z t))
+      (spineAsks node z d slots at_ (from_ z at_ (x :: later))) = false) :
+    ∃ early, early.length = at_ ∧ t = early ++ x :: later ∧
+      ran node z d at_ slots later = commit node z d (early ++ later) :=
+  (take_sound len lt short whole real hx before).resolve_right (no_clash_of_consistent ok)
+
+/-- A different suffix at an accepted root exhibits a clash on the actual two traces. -/
+theorem clash_of_wrong_suffix {z : D} {d at_ : Nat} {slots t later : List D} {x : D}
+    (len : slots.length = d) (lt : at_ + (later.length + 1) < 2 ^ d)
+    (short : t.length < 2 ^ d) (whole : ∀ y ∈ t, y ≠ z) (real : ∀ y ∈ later, y ≠ z) (hx : x ≠ z)
+    (before : ran node z d at_ slots (x :: later) = commit node z d t)
+    (wrong : t.drop at_ ≠ x :: later) :
+    Clash node (asks node d (leaves z t)) (spineAsks node z d slots at_ (from_ z at_ (x :: later))) := by
+  refine (take_sound len lt short whole real hx before).resolve_left ?_
+  rintro ⟨early, el, rfl, _⟩
+  exact wrong (by rw [List.drop_left' el])
+
+/-- On a one-entry table both traces ask for the same pair. This
+removal passes the check even for a non-injective node function. -/
+theorem single_entry_checked [DecidableEq D] (z x : D) (hx : x ≠ z) :
+    ∃ early, early.length = 0 ∧ [x] = early ++ [x] ∧
+      ran node z 1 0 [z] [] = commit node z 1 (early ++ []) := by
+  refine take_checked (later := []) (x := x) rfl (by simp) (by simp)
+    (by simpa using hx) (by simp) hx rfl ?_
+  change hasClash node [(x,z)] [(x,z)] = false
+  simp [hasClash]
+
 /-- **Why a later entry must not be `z`.** A table has the one entry `x`. A run that says a `z` follows it begins with the table's root, and after it the run counts one
 entry under the root of the table that has none. -/
 #tooth tooth_a_zero_entry_hides_that_the_table_is_empty : ∀ {D : Type} (node : D → D → D) (z x : D) (d : Nat), 2 < 2 ^ d →
@@ -305,6 +351,7 @@ entry under the root of the table that has none. -/
     | 0 => rfl
     | i + 1 => exact (none [z] _ (by simp)).trans (none [] _ (by simp)).symm
 
+#assert_std_axioms hasClash_iff no_clash_of_consistent take_checked clash_of_wrong_suffix single_entry_checked
 #assert_std_axioms root_eq_spine finish_pushes ran_spine take_sound tooth_a_zero_entry_hides_that_the_table_is_empty
 
 end PanZk.Pool.PackedTable

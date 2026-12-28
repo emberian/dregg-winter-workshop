@@ -140,14 +140,19 @@ def verifyQuadPath (d : Nat) (root leaf : List Word) (idx : Nat) (ps : List Quad
   decide (ps.length = d) && ps.all stepWfBool &&
   decide (pathRoot ps leaf = root) && decide (pathIdx ps 0 = idx)
 
-theorem verifyQuadPath_implies_member {d : Nat} {root leaf : List Word} {idx : Nat}
+theorem verifyQuadPath_components {d : Nat} {root leaf : List Word} {idx : Nat}
     {ps : List QuadStep} (h : verifyQuadPath d root leaf idx ps = true) :
-    QuadMemberAt d root leaf idx := by
+    ps.length = d ∧ (∀ s ∈ ps, StepWF s) ∧ pathRoot ps leaf = root ∧ pathIdx ps 0 = idx := by
   simp only [verifyQuadPath, stepWfBool, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨⟨⟨hlen, hwf⟩, hroot⟩, hidx⟩ := h
-  refine ⟨ps, hlen, fun s hs => ?_, hroot, hidx⟩
+  refine ⟨hlen, fun s hs => ?_, hroot, hidx⟩
   obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hwf s hs
   exact ⟨h1, h2, h3, h4⟩
+
+theorem verifyQuadPath_implies_member {d : Nat} {root leaf : List Word} {idx : Nat}
+    {ps : List QuadStep} (h : verifyQuadPath d root leaf idx ps = true) :
+    QuadMemberAt d root leaf idx :=
+  ⟨ps, verifyQuadPath_components h⟩
 
 /-- Recipient capability preimage lock (`77 B`, 1 block). -/
 def capClaimLock (cm preimage : List Word) : List Word :=
@@ -489,6 +494,87 @@ def spendOobJoinSplit (d : Nat) (ledger : OobCapLedger) (sp : OobJoinSplitSpend)
     some { ledger with spent := fun x => ledger.spent x || decide (x = sp.nullifier) }
   else none
 
+/-- Operations on the capability registry. The root at registration and
+the batch height are supplied by the enclosing ledger. A claim still
+checks membership under that root. -/
+inductive CapOp where
+  | register (cm : List Word) (idx expiry : Word) (secret reclaim root : List Word)
+  | claim (cm : List Word) (idx : Word) (path : List QuadStep) (auth : OobClaimPath)
+  | joinSplit (sp : OobJoinSplitSpend)
+  | advance (batch : Nat)
+
+def capStep (d : Nat) (l : OobCapLedger) : CapOp → Option OobCapLedger
+  | .register cm idx exp sk rk root => registerOobCap l cm idx exp sk rk root
+  | .claim cm idx mp auth => spendOobCap d l cm idx mp auth
+  | .joinSplit sp => spendOobJoinSplit d l sp
+  | .advance b => if l.currentBatch ≤ b then some { l with currentBatch := b } else none
+
+/-- The enclosing pool before capability issuance. Ordinary notes may
+already exist, but the registry cannot be seeded with unverified entries. -/
+structure CapStart where
+  poolRoot : List Word
+  scope : List Word
+  currentBatch : Nat
+  committed : List Word × Word → Bool
+  spent : List Word → Bool
+
+def CapStart.ledger (s : CapStart) : OobCapLedger :=
+  ⟨s.poolRoot, s.scope, s.currentBatch, s.committed, s.spent, fun _ => none⟩
+
+def replayCaps (d : Nat) (pool : CapStart) (ops : List CapOp) : Option OobCapLedger :=
+  ops.foldlM (capStep d) pool.ledger
+
+private theorem capStep_valid {d : Nat} {l l' : OobCapLedger} {op : CapOp}
+    (valid : l.Valid) (ok : capStep d l op = some l') : l'.Valid := by
+  cases op with
+  | register => exact (registerOobCap_preserves_valid valid ok).1
+  | claim =>
+    simp only [capStep, spendOobCap] at ok
+    split at ok
+    · cases ok
+    · split at ok
+      · cases ok; exact valid
+      · cases ok
+  | joinSplit =>
+    simp only [capStep, spendOobJoinSplit] at ok
+    split at ok
+    · cases ok; exact valid
+    · cases ok
+  | advance =>
+    simp only [capStep] at ok
+    split at ok
+    · cases ok; exact valid
+    · cases ok
+
+theorem replayCaps_valid {d : Nat} {pool : CapStart} {l : OobCapLedger} {ops : List CapOp}
+    (ok : replayCaps d pool ops = some l) : l.Valid := by
+  suffices ∀ (xs : List CapOp) (s : OobCapLedger), s.Valid →
+      xs.foldlM (capStep d) s = some l → l.Valid from
+    this ops pool.ledger (by intro _ _ _ h; cases h) ok
+  intro xs
+  induction xs with
+  | nil => intro s hv h; cases h; exact hv
+  | cons op xs ih =>
+    intro s hv h
+    change (capStep d s op).bind (fun t => xs.foldlM (capStep d) t) = some l at h
+    obtain ⟨t, step, rest⟩ := Option.bind_eq_some_iff.mp h
+    exact ih t (capStep_valid hv step) rest
+
+/-- A successful first registration really populates the registry. -/
+theorem first_registration {d : Nat} (pool : CapStart) (cm : List Word) (idx exp : Word)
+    (sk rk root : List Word) (hc : cm.length = 4) (hs : sk.length = 4) (hr : rk.length = 4)
+    (fresh : pool.committed (cm, idx) = false) :
+    ∃ l, replayCaps d pool [.register cm idx exp sk rk root] = some l ∧ l.Valid ∧
+      l.pending (cm, idx) = some (LiberatedNoteCap.mkAuthentic cm idx exp sk rk) := by
+  have existsReg : ∃ l, registerOobCap pool.ledger cm idx exp sk rk root = some l ∧
+      l.pending (cm, idx) = some (LiberatedNoteCap.mkAuthentic cm idx exp sk rk) := by
+    simp [registerOobCap, CapStart.ledger, hc, hs, hr, fresh]
+  obtain ⟨l, step, hp⟩ := existsReg
+  have ok : replayCaps d pool [.register cm idx exp sk rk root] = some l := by
+    change (registerOobCap pool.ledger cm idx exp sk rk root).bind (fun t => some t) = some l
+    rw [step]; rfl
+  exact ⟨l, ok, replayCaps_valid ok, hp⟩
+
 /-- **Non-Capability `JoinSplit` Double-Spend Prevention:**
     When `ledger.pending (sp₁.note.cm, sp₁.leafIdx) = none`, two `JoinSplit` spends of the same
     note, spend key, and leaf index MUST derive the identical `note5Nullifier`, so even with
@@ -594,6 +680,22 @@ theorem unified_spendTag_mutual_exclusion {d : Nat}
     · cases hSpent
       simp [hp, oobCapNullifier]
     · cases hSpent
+
+/-- A claim after replay consumes a committed, authentic capability.
+No later claim path can reuse it, including the other expiry branch. -/
+theorem replay_claim {d : Nat} {pool : CapStart} {l l' : OobCapLedger} {ops : List CapOp}
+    {cm : List Word} {idx : Word} {mp : List QuadStep} {auth : OobClaimPath}
+    (ok : replayCaps d pool ops = some l)
+    (spent : spendOobCap d l cm idx mp auth = some l') :
+    (∃ cap, l.pending (cm, idx) = some cap ∧ cap.Authentic ∧ l.committed (cm, idx) = true) ∧
+    ∀ later mp' auth', spendOobCap d { l' with currentBatch := later } cm idx mp' auth' = none := by
+  refine ⟨?_, fun later mp' auth' =>
+    (unified_spendTag_mutual_exclusion l l' cm idx mp mp' auth auth' later spent).2⟩
+  cases hp : l.pending (cm, idx) with
+  | none => simp [spendOobCap, hp] at spent
+  | some cap =>
+    obtain ⟨_, _, _, bound, committed⟩ := replayCaps_valid ok cm idx cap hp
+    exact ⟨cap, rfl, bound, committed⟩
 
 /-- **Exact Expiry Boundary & Conflicting-Expiry Semantics (`oob_expiry_boundary_semantics`):**
     Against authenticated `ledger.currentBatch` (with `0 < cap.expiryBatch.toNat`) and an
@@ -1729,10 +1831,11 @@ def unprovedPoolOnlyDigest {kemWords : Nat} (d : ProofBoundNoteDelta kemWords) :
 #assert_std_axioms
   oob_and_delta_tags_pairwise_distinct
   single_block_byte_budgets
-  verifyQuadPath_implies_member
+  verifyQuadPath_components verifyQuadPath_implies_member
   mkAuthentic_authentic
   capId_and_spendTag_bind_all_params
   registerOobCap_preserves_valid
+  capStep_valid replayCaps_valid first_registration replay_claim
   authentic_caps_same_nullifier_binds_params
   noncap_joinsplit_no_double_spend
   tooth_unchecked_noncap_joinsplit_allows_double_spend

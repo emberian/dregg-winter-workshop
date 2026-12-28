@@ -334,6 +334,42 @@ theorem shield_is_masp_act {d : Nat} {scope : List Word} {Q : Asked} (ns : List 
     rw [deltaLift_noncanonical _ h, total_noncanonical ns hc h]
     omega
 
+/-- The note checks of the MASP branch of `shielded_amm::Op::Shield`.
+Rust has fixed-width fields and checks the running sum per decoded asset.
+Amounts are unsigned, so testing the final sum against `step::LIMIT` also
+bounds every prefix. The enclosing ledger checks the transaction opening. -/
+def checkShieldNotes (ns : List Note) : Bool :=
+  ns.all fun n =>
+    (assetOfNote n.asset).isSome && decide (n.amount.toNat < 2 ^ 62) &&
+    decide (n.owner.length = 4) && decide (n.tag = none4) && decide (n.salt.length = 3) &&
+    decide (total n.asset ns < 2 ^ 62)
+
+theorem checked_shield_note {ns : List Note} (ok : checkShieldNotes ns = true)
+    {n : Note} (mem : n ∈ ns) :
+    CanonicalNote n ∧ n.Shaped ∧ n.tag = none4 ∧ total n.asset ns < 2 ^ 62 := by
+  have h := List.all_eq_true.mp ok n mem
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Option.isSome_iff_exists] at h
+  obtain ⟨⟨⟨⟨⟨⟨a, ha⟩, amt⟩, owner⟩, tag⟩, salt⟩, sum⟩ := h
+  have e := noteAsset_of_assetOfNote ha
+  exact ⟨⟨⟨a, e⟩, by omega⟩, ⟨by rw [e]; rfl, owner, by rw [tag]; rfl, salt⟩, tag, sum⟩
+
+/-- A checked batch balances at every asset. The query set here consists
+of exactly the commitment blocks of the notes being added. -/
+theorem checked_shield_is_masp_act {d : Nat} {scope : List Word} {ns : List Note}
+    (ok : checkShieldNotes ns = true) :
+    (shieldAct (d := d) (scope := scope) ns).Even ∧
+    (shieldAct (d := d) (scope := scope) ns).Hashed
+      (fun tag block => tag = note5Tag ∧ block ∈ ns.map Note.block) :=
+  shield_is_masp_act ns (fun _ hn => (checked_shield_note ok hn).1)
+    (fun _ hn => ⟨(checked_shield_note ok hn).2.1, rfl, List.mem_map_of_mem hn⟩)
+
+/-- A batch can overflow its asset's limit even though each amount fits. -/
+#tooth tooth_shield_asset_sum_refused : ∀ a : AssetId,
+    let n : Note := ⟨noteAsset a, BitVec.ofNat 64 (2^61), none4, none4, [0,0,0]⟩
+    checkShieldNotes [n] = true ∧ checkShieldNotes [n,n] = false := by
+  intro a
+  simp [checkShieldNotes, total, none4]
+
 /-! ## 3. Multi-Asset Private Transfer (`Op::Renew`) & Public Debit (`Op::Pay` / `Op::Exit`) -/
 
 /-- Public statement shape of a `DRGPOOL5` spend. -/
@@ -1442,6 +1478,9 @@ nullifier in a second frozen escape (even claiming a different `assetB`!) is ref
   deltaLift_noncanonical
   maspPair_ne
   shieldDeltas_net
+  checked_shield_note
+  checked_shield_is_masp_act
+  tooth_shield_asset_sum_refused
   shield_is_masp_act
   transfer_is_masp_act
   payDeltas_net
