@@ -106,7 +106,7 @@ FORGE_SLOW_GB = 5                                    # the most a slow gate may 
 FORGE_LEAVE_GB = 8                                   # what stays free on forge, a shared machine with public services, whatever runs here
 FORGE_HAS_GB = 13                                    # what it has when nothing of this loop runs, a little less. A run that waited for 14 could not begin,
                                                      # and until 2026-12-24 every one that had passed 3 GB did: it stood in line until its batch was over
-LAG_S = 2700                                         # the light gates are judged at the commit the artifacts are of, unless the last emission ended so long ago
+LAG_S = 9000                 # an emission takes 50 minutes when all of it is made anew. At 2,700 s its artifacts were given up on just before they came: 534 gates red for files that nobody had made yet (2026-12-28)
 BATCH_S = 480                                        # a batch that has tested for so long, and as long as it was built, gives way to the newest commit
 BUILD_MEM, BUILD_JOBS = ("11G", 6) if FORGE else ("64G", 24) if LIGHT_BOX else ("64G", 20) if BOX else ("48G", 14)
 SLOW_S = 90                                          # a light gate that took longer leaves the batches
