@@ -22,6 +22,10 @@ def AstRead (mem : Heap) (sponge : SpongeRel) (p : Word) (d : Dg) : Prop :=
   ∃ fuel r left, BookSem agileBook mem sponge ⟨13#64, p, 0#64, fuel, r, left, 0#64, []⟩ ∧
     d = recAt mem (mem r).1
 
+/-- Region 13 on the program at `p` came back with the count `steps`. -/
+def StepsRead (mem : Heap) (sponge : SpongeRel) (p steps : Word) : Prop :=
+  ∃ fuel r left, BookSem agileBook mem sponge ⟨13#64, p, 0#64, fuel, r, left, 0#64, []⟩ ∧ steps = (mem r).2
+
 def BoundRead (mem : Heap) (sponge : SpongeRel) (len : Word) (v d : Dg) : Prop :=
   ∃ fuel r left, BookSem agileBook mem sponge ⟨11#64, len, 1#64, fuel, r, left, 0#64, v.words⟩ ∧
     d = recAt mem r
@@ -132,8 +136,48 @@ theorem openImplM_bwp (hs : IsComp (comp H) (asked Q) sponge) {p zero one : W .u
   rw [hd, ev] at e'
   exact e'
 
+theorem SemBWP.both {α : Type} {body : SemM α} {P R : α → Nat → ESt → Prop}
+    (a : SemBWP mem sponge CallOk V g gVal n es body P) (b : SemBWP mem sponge CallOk V g gVal n es body R) :
+    SemBWP mem sponge CallOk V g gVal n es body (fun o m e => P o m e ∧ R o m e) :=
+  ⟨fun len lt gate agree ok log => ⟨a.hold len lt gate agree ok log, b.hold len lt gate agree ok log⟩⟩
+
+theorem astSteps_bwp {p zero : W .u64} (z0 : V zero.id = 0#64) (hp : p.id < n) (hz : zero.id < n) :
+    SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (astM p zero)
+      (fun o n' _ => n ≤ n' ∧ (o.1.Lt n' ∧ o.2.id < n') ∧ (gVal = true → StepsRead mem sponge (V p.id) (V o.2.id))) := by
+  unfold astM
+  bstep k hk
+  refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (by simp)) ?_
+  intro r _ _ _ ⟨_, _, run, _⟩
+  bstep c hc
+  bfrag readD_bwp (by wlt) with d hd
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by wlt⟩, fun t => ?_⟩
+  have h := run t
+  rw [hk, z0] at h
+  exact ⟨_, _, _, h, (hc t).2⟩
+
+/-- The count that an opened implementation carries is the one of its code. -/
+theorem openSteps_bwp {p zero one : W .u64} (z0 : V zero.id = 0#64) (hp : p.id < n) (hz : zero.id < n) :
+    SemBWP mem sponge (BookSem agileBook mem sponge) V g gVal n es (openImplM p zero one)
+      (fun o n' _ => o.steps.id < n' ∧ (gVal = true → StepsRead mem sponge (V o.codePtr.id) (V o.steps.id))) := by
+  unfold openImplM
+  refine SemBWP.step (bwp_hashReadW (by wlt)) ?_
+  rintro ⟨codePtr, vkPtr, rounds, boundBl⟩ _ _ _ ⟨_, _, _, _, _, _, _⟩
+  try dsimp only at *
+  iterate 4
+    refine SemBWP.step ignoreResult_bwp ?_
+    intro _ _ _ _ _
+    try dsimp only
+  refine SemBWP.step (astSteps_bwp z0 (by wlt) (by wlt)) ?_
+  intro code _ _ _ ⟨_, ⟨_, _⟩, counted⟩
+  try dsimp only
+  iterate 8
+    refine SemBWP.step ignoreResult_bwp ?_
+    intro _ _ _ _ _
+    try dsimp only
+  exact .pure fun _ _ _ => ⟨by wlt, counted⟩
+
 end
 
-#assert_std_axioms openImplM_bwp
+#assert_std_axioms astSteps_bwp openSteps_bwp openImplM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Agile

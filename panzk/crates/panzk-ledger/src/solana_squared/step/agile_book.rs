@@ -3,7 +3,7 @@
 //! (Lean `PanZk.Zkvm.SolanaSquared.Agile`).
 //!
 //! Unlike the legacy committee-checked `Proof::AgileFirst` / `Proof::Agile` path, every lifecycle
-//! transition (`Init`, `Fund`, `Deposit`, `Step`, `Replace`, `Improve`) is proved inside the
+//! transition (`Init`, `Fund`, `Deposit`, `Step`, `Replace`, `Improve`, `Defer`) is proved inside the
 //! 22-region `solana_squared_agile` SemVM book (`StateAbi ⟨4, 17⟩`, `ProvenKey::bound_vk()`):
 //!
 //! * `Init`, `Replace`, and `Improve` recursively verify multi-shard `ZoleanCertDag` proofs
@@ -15,6 +15,10 @@
 //! * `Improve` computes `steps(cur) > steps(next)` in-circuit, caps the prize at `bounty`,
 //!   translates state roots, and binds `tx` via `port_salt` (`SSQPORT1`) to pay only the named
 //!   finder.
+//! * `Defer` is an improvement of a committed account by somebody who has no opening of its state.
+//!   The better verifier comes in force and its finder is paid; the root stays in the layout of
+//!   [`AgileHeld::written`], whose verifier takes the steps until the holder's `Replace` moves it
+//!   (Lean `AgileVerifier.Run'.defer`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -290,7 +294,10 @@ impl AgileTerms {
 /// On-chain committed state of an agile-verifier account (Lean `heldComM`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgileHeld {
+    /// The verifier in force: what the next improvement is measured against.
     pub by: Impl,
+    /// The verifier that `root` is written for, which takes the steps from it. Another than `by` after a deferral.
+    pub written: Impl,
     pub root: Root,
     pub bounty: u64,
     pub inbox: [u64; 2],
@@ -301,7 +308,7 @@ pub struct AgileHeld {
 impl AgileHeld {
     pub fn commitment(&self) -> Result<Root, StepError> {
         Ok(chain(&[
-            impl_book_digest(&self.by)?,
+            h(impl_book_digest(&self.by)?, impl_book_digest(&self.written)?),
             self.root,
             [self.bounty, self.inbox[0], self.inbox[1], 0],
             self.steward,
@@ -406,6 +413,15 @@ pub enum AgileMove {
         new_root: Root,
         admits: ZoleanShardDag,
         same: ZoleanShardDag,
+    },
+    /// Put `next` in force without an opening of the state. `same` and `carries` are from the verifier that the root is written for.
+    Defer {
+        next: Impl,
+        trans: Translation,
+        mig: Mig,
+        admits: ZoleanShardDag,
+        same: ZoleanShardDag,
+        carries: ZoleanShardDag,
     },
 }
 
@@ -877,6 +893,9 @@ pub fn step_dig(ctx: Root, cur_root: Root, new_root: Root, inn: [u64; 2], out: [
 
 /* ------------------------------------ AgileLeg prover ------------------------------------ */
 
+/// Blocks of the move header (Lean `entryProg`), from cell 2.
+const BLOCKS: usize = 25;
+
 /// One move and all its witnesses, ready to run or prove in `solana_squared_agile`.
 pub struct AgileLeg<'a> {
     pub terms: &'a AgileTerms,
@@ -886,11 +905,11 @@ pub struct AgileLeg<'a> {
     pub place: &'a Place,
     pub vk: Root,
     pub with: Option<With>,
-    /// Descriptor of `zolean-agile-shard`, required for `Init` / `Replace` / `Improve`.
+    /// Descriptor of `zolean-agile-shard`, required for `Init` / `Replace` / `Improve` / `Defer`.
     pub zolean_desc: Option<&'a Descriptor>,
 }
 
-fn front(blocks: &[Root; 22]) -> Vec<u64> {
+fn front(blocks: &[Root; BLOCKS]) -> Vec<u64> {
     let mut a = vec![0; 4];
     a.extend_from_slice(blocks.as_flattened());
     a.resize(2 * DICT, 0);
@@ -908,7 +927,7 @@ impl AgileLeg<'_> {
             AgileMove::Init { first, state, steward, .. } => {
                 let root = eval_pure_tm(state, &first.com)?;
                 Ok((
-                    AgileHeld { by: first.clone(), root, bounty: 0, inbox: [0, 0], steward: *steward },
+                    AgileHeld { by: first.clone(), written: first.clone(), root, bounty: 0, inbox: [0, 0], steward: *steward },
                     [0, 0],
                 ))
             }
@@ -941,23 +960,32 @@ impl AgileLeg<'_> {
             }
             AgileMove::Replace { next, new_root, .. } => {
                 let b = self.before.ok_or(StepError::Refused)?;
-                Ok((AgileHeld { by: next.clone(), root: *new_root, ..b.clone() }, [0, 0]))
+                Ok((AgileHeld { by: next.clone(), written: next.clone(), root: *new_root, ..b.clone() }, [0, 0]))
             }
             AgileMove::Improve { next, new_root, .. } => {
                 let b = self.before.ok_or(StepError::Refused)?;
-                let old_s = crate::solana_squared::agile::steps(&b.by.code);
-                let new_s = crate::solana_squared::agile::steps(&next.code);
-                if new_s >= old_s {
-                    return Err(StepError::Refused);
-                }
-                let saved = old_s - new_s;
-                let prize = (u128::from(self.terms.reward).saturating_mul(saved)).min(b.bounty as u128) as u64;
+                let prize = self.prize(b, next)?;
                 Ok((
-                    AgileHeld { by: next.clone(), root: *new_root, bounty: b.bounty - prize, ..b.clone() },
+                    AgileHeld { by: next.clone(), written: next.clone(), root: *new_root, bounty: b.bounty - prize, ..b.clone() },
                     [-(prize as i64), 0],
                 ))
             }
+            AgileMove::Defer { next, .. } => {
+                let b = self.before.ok_or(StepError::Refused)?;
+                if !self.terms.committed {
+                    return Err(StepError::Shape("the state of an opened account is there to be moved"));
+                }
+                let prize = self.prize(b, next)?;
+                Ok((AgileHeld { by: next.clone(), bounty: b.bounty - prize, ..b.clone() }, [-(prize as i64), 0]))
+            }
         }
+    }
+
+    /// What `next` earns: the reward for each step fewer than the verifier in force takes, up to the bounty.
+    fn prize(&self, b: &AgileHeld, next: &Impl) -> Result<u64, StepError> {
+        let [old, new] = [&b.by, next].map(|i| crate::solana_squared::agile::steps(&i.code));
+        let saved = old.checked_sub(new).filter(|n| *n > 0).ok_or(StepError::Refused)?;
+        Ok(u128::from(self.terms.reward).saturating_mul(saved).min(b.bounty.into()) as u64)
     }
 
     /// Build the exact heap for `solana_squared_agile::entryProg`.
@@ -984,7 +1012,7 @@ impl AgileLeg<'_> {
             Moves { lamports: g0, asset: self.terms.asset1, amount: g1 },
         );
 
-        let mut blocks = [ZERO; 22];
+        let mut blocks = [ZERO; BLOCKS];
         blocks[0] = cur_root;
         blocks[1] = [bounty, inbox[0], inbox[1], 0];
         blocks[2] = steward;
@@ -1006,10 +1034,15 @@ impl AgileLeg<'_> {
 
         let mut data = front(&blocks);
         if let Some(b) = self.before {
-            blocks[18][0] = put_impl(&mut data, &b.by)?;
+            blocks[18][0] = put_impl(&mut data, &b.written)?;
+            blocks[22] = impl_book_digest(&b.by)?;
+            blocks[23] = impl_book_digest(&b.written)?;
+            if blocks[22] != blocks[23] && matches!(self.action, AgileMove::Improve { .. } | AgileMove::Defer { .. }) {
+                blocks[24][0] = put_impl(&mut data, &b.by)?;
+            }
         }
 
-        let put_id_ast = |data: &mut Vec<u64>, blocks: &mut [Root; 22]| -> Result<(), StepError> {
+        let put_id_ast = |data: &mut Vec<u64>, blocks: &mut [Root; BLOCKS]| -> Result<(), StepError> {
             blocks[20][0] = put_ports(data, &self.terms.identity.ports)?;
             blocks[20][1] = self.terms.identity.exit;
             blocks[20][2] = put_lbls(data, &self.terms.identity.permitted)?;
@@ -1045,11 +1078,11 @@ impl AgileLeg<'_> {
                 blocks[17][1] = swept[1];
                 let ctx = step_context(p.inst, p.tx, p.key, p.nonce, p.slot, g0, g1, before_com, after_com);
                 let dig = step_dig(ctx, cur_root, *new_root, *inn, *out);
-                let tapes = build_tapes(b.by.rounds, [cur_root, *new_root, ctx], *inn, *out, dig, proof);
+                let tapes = build_tapes(b.written.rounds, [cur_root, *new_root, ctx], *inn, *out, dig, proof);
                 blocks[19][2] = put_tapes(&mut data, &tapes);
                 let mut rec = HintRecorder { tapes: &tapes, sigs: vm_sigs, hints: vec![] };
                 let mut regs = Vec::new();
-                rec.eval_code(&mut data, &mut regs, &b.by.code)?;
+                rec.eval_code(&mut data, &mut regs, &b.written.code)?;
                 blocks[19][3] = put(&mut data, rec.hints.into_iter().flatten());
                 if let Some(sig) = steward_sig {
                     blocks[20][3] = put_holder_sig(&mut data, sig);
@@ -1087,6 +1120,17 @@ impl AgileLeg<'_> {
                 new_t.resize(8, vec![]);
                 blocks[18][3] = put_tapes(&mut data, &new_t);
             }
+            AgileMove::Defer { next, trans, mig, admits, same, carries } => {
+                let desc = self.zolean_desc.ok_or(StepError::Shape("missing zolean shard descriptor"))?;
+                blocks[1][3] = 6;
+                put_id_ast(&mut data, &mut blocks)?;
+                blocks[18][1] = put_impl(&mut data, next)?;
+                blocks[18][2] = put_translation(&mut data, trans)?;
+                blocks[18][3] = put_mig(&mut data, mig)?;
+                blocks[19][0] = put_dag(&mut data, desc, admits)?;
+                blocks[19][1] = put_dag(&mut data, desc, same)?;
+                blocks[19][2] = put_dag(&mut data, desc, carries)?;
+            }
         }
 
         data[4..4 + 4 * blocks.len()].copy_from_slice(blocks.as_flattened());
@@ -1112,7 +1156,7 @@ impl AgileLeg<'_> {
     }
 
     pub fn shape(&self) -> &'static str {
-        if matches!(self.action, AgileMove::Init { .. } | AgileMove::Replace { .. } | AgileMove::Improve { .. }) {
+        if matches!(self.action, AgileMove::Init { .. } | AgileMove::Replace { .. } | AgileMove::Improve { .. } | AgileMove::Defer { .. }) {
             UPGRADE_SHAPE
         } else {
             STEP_SHAPE
@@ -1166,8 +1210,8 @@ pub fn zolean_shard_room() -> (SemTileCounts, LastOpening) {
     (SemTileCounts { activations, arena_words: 1 << 23, hash_ops: 1 << 17 }, FOLD_OPENING)
 }
 
-/// The most certificates that one move brings: an improvement's, one of the admission and five of the equivalence.
-const UPGRADE_CHILDREN: usize = 6;
+/// The most certificates that one move brings: a deferral's, one of the admission, five of the equivalence and one of the change of layout.
+const UPGRADE_CHILDREN: usize = 7;
 /// The lanes of the regions 0 to 8 for one proof of the shape [`ZOLEAN_SHARD_SHAPE`]. The full lifecycle's test prints what each move takes.
 const CHILD: [usize; 9] = [1, 16_128, 1_280, 4_288, 11, 24_448, 99_328, 1_152, 4];
 
@@ -1194,7 +1238,7 @@ pub fn room(shape: &str) -> (SemTileCounts, LastOpening) {
         a[18] = 16;
         a[19] = 1;
         (a[20], a[21]) = PRODUCTS;
-        (SemTileCounts { activations: a, arena_words: 1 << 23, hash_ops: 1 << 15 }, FOLD_OPENING)
+        (SemTileCounts { activations: a, arena_words: 10 << 20, hash_ops: 1 << 15 }, FOLD_OPENING)
     } else {
         let mut a = vec![0; 22];
         a[9] = 32;
@@ -1357,7 +1401,7 @@ pub fn shape_files(shape: &str, dir: &Path) -> Result<Vec<(&'static str, String)
         proof.files().map_err(|e| format!("{e:?}"))
     } else {
         let root = eval_pure_tm(&state, &first.com).map_err(why)?;
-        let before = AgileHeld { by: first, root, bounty: 0, inbox: [0, 0], steward: holder.vk() };
+        let before = AgileHeld { by: first.clone(), written: first, root, bounty: 0, inbox: [0, 0], steward: holder.vk() };
         let action = AgileMove::Fund { bounty: 10_000_000 };
         let (_, _, proof) = AgileLeg {
             terms: &terms,
@@ -1417,7 +1461,7 @@ mod tests {
                 };
                 let s0 = lay(0, 0);
                 let r0 = eval_pure_tm(&s0, &im.com).unwrap();
-                let mut held = AgileHeld { by: im.clone(), root: r0, bounty: 0, inbox: [0, 0], steward: holder.vk() };
+                let mut held = AgileHeld { by: im.clone(), written: im.clone(), root: r0, bounty: 0, inbox: [0, 0], steward: holder.vk() };
 
                 // 1. Fund bounty
                 let act = AgileMove::Fund { bounty: 10_000_000 };
@@ -1607,7 +1651,7 @@ mod tests {
         let ((terms, vk), Stage { shapes, zdesc, holder, .. }) = (stage.terms(&env), &stage);
         let (inst, me, nonce) = (INST, ME, 2);
         let s0 = vec![ZERO, ZERO, holder.vk()];
-        let held = AgileHeld { by: chain(), root: eval_pure_tm(&s0, &chain().com).unwrap(), bounty: 10_000_000, inbox: [0; 2], steward: holder.vk() };
+        let held = AgileHeld { by: chain(), written: chain(), root: eval_pure_tm(&s0, &chain().com).unwrap(), bounty: 10_000_000, inbox: [0; 2], steward: holder.vk() };
 
         let new_state = vec![holder.vk(), ZERO, ZERO];
         let new_root = eval_pure_tm(&new_state, &tree().com).unwrap();
@@ -1674,9 +1718,9 @@ mod tests {
         let stranger = super::super::Keys::new([0x77; 32]);
         let (inst, me, nonce) = (INST, ME, 3);
         let state = [holder.vk(), ZERO, ZERO];
-        let held = AgileHeld { by: tree(), root: eval_pure_tm(&state, &tree().com).unwrap(), bounty: 7_000_000, inbox: [0; 2], steward: holder.vk() };
+        let held = AgileHeld { by: tree(), written: tree(), root: eval_pure_tm(&state, &tree().com).unwrap(), bounty: 7_000_000, inbox: [0; 2], steward: holder.vk() };
 
-        let rep_after = AgileHeld { by: fold(), root: held.root, ..held.clone() };
+        let rep_after = AgileHeld { by: fold(), written: fold(), root: held.root, ..held.clone() };
         let rep_tx = [13; 4];
         let rep_ctx = step_context(inst, rep_tx, me, nonce, 4, 0, 0, held.commitment().unwrap(), rep_after.commitment().unwrap());
         let rep_sig = OneTimeWitness { nonce: 10, sig: holder.sign(10, &rep_ctx).unwrap() };
@@ -1711,6 +1755,153 @@ mod tests {
         }
     }
 
+    /// A stranger improves a committed account without its state. The holder steps under the verifier that the root is written for, then moves the root.
+    /// It needs the emitted `zolean-agile-shard` descriptor.
+    #[test]
+    fn a_stranger_defers_and_the_holder_steps_then_settles() {
+        use super::super::claims::Claim;
+        use super::super::closing::{ProgramCall, descriptor};
+        use super::super::{chain as chain_of, tx_of};
+        use crate::solana_squared::agile::{chain_to_tree, steps, to_tree};
+
+        let dir = artifacts();
+        let of = |name| descriptor(&dir.join("sem_vm/verifier"), name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (shapes, zdesc) = ([of(STEP_SHAPE), of(UPGRADE_SHAPE)], of(ZOLEAN_SHARD_SHAPE));
+        let finder: Root = [0xF1, 0xF2, 0xF3, 0xF4];
+        let named: [u8; 32] = finder.map(u64::to_le_bytes).as_flattened().try_into().unwrap();
+        let cone = |target: &str, seed: u8| {
+            let (env, wits) = compile_agile_shard_witnesses(&dir, target, &named).unwrap_or_else(|e| panic!("compile {target}: {e}"));
+            let (zr, zo) = zolean_shard_room();
+            (ZoleanShardDag::prove(&env, &wits, &zr, zo, [seed; 32]).unwrap_or_else(|e| panic!("prove {target}: {e:?}")), env)
+        };
+        let [(admits, env), (same, _), (carries, _)] = std::thread::scope(|t| {
+            let cone = &cone;
+            [("tree", 1), ("pareto_a_b", 2), ("migrate_a_b", 3)].map(|(of, seed)| t.spawn(move || cone(of, seed))).map(|h| h.join().expect("a cone"))
+        });
+        let bytes = |d: &ZoleanShardDag| {
+            let mut heap = vec![];
+            put_dag(&mut heap, &zdesc, d).unwrap();
+            let sent = d.shards.iter().map(|s| s.proof.streams().unwrap().iter().map(|v| v.len()).sum::<usize>()).sum::<usize>();
+            (8 * heap.len(), 8 * sent)
+        };
+        eprintln!("DEFER_EVIDENCE (read, sent) admits={:?} same={:?} carries={:?}", bytes(&admits), bytes(&same), bytes(&carries));
+
+        let holder = super::super::Keys::new([0x61; 32]);
+        let (inst, me) = ([0xAA; 4], [0xBB; 4]);
+        let terms = AgileTerms {
+            identity: wallet(), asset1: 1, committed: true, reward: 100, number: 0,
+            statement: Statement::of(&env), zolean_shard_shape: zdesc.digest(),
+        };
+        let vk = terms.key([shapes[0].digest(), shapes[1].digest()]).unwrap().bound_vk();
+        let n = |x: u64| [x, 0, 0, 0];
+        let laid = |a, b| vec![n(a), n(b), holder.vk()];
+        let root_of = |s: &[Root], i: &Impl| eval_pure_tm(s, &i.com).unwrap();
+        let held = AgileHeld {
+            by: chain(), written: chain(), root: root_of(&laid(70, 5), &chain()), bounty: 1_000_000, inbox: [30, 0], steward: holder.vk(),
+        };
+        let place = |tx, nonce| Place { tx, nonce, slot: 9, key: me, inst };
+        // The move paid to `to`, in the transaction that its salt names.
+        let paid = |terms: &AgileTerms, before: &AgileHeld, action: &AgileMove, to: Root| {
+            let with = Some(With { other: to, first: false });
+            let leg = |p: &Place| AgileLeg { terms, before: Some(before), action, place: p, vk, with, zolean_desc: Some(&zdesc) }.outcome();
+            let (after, gains) = leg(&place(ZERO, 0))?;
+            let salt = port_salt(me, vk, before.commitment()?, after.commitment()?, 0, Moves { lamports: gains[0], asset: 1, amount: 0 });
+            let p = place(tx_of(&salt, &[], [me, to].into_iter()), 0);
+            AgileLeg { terms, before: Some(before), action, place: &p, vk, with, zolean_desc: Some(&zdesc) }.run()
+        };
+        let offer = AgileMove::Defer {
+            next: tree(), trans: chain_to_tree(), mig: to_tree(), admits: admits.clone(), same: same.clone(), carries: carries.clone(),
+        };
+
+        let (pending, gains, exec) = paid(&terms, &held, &offer, finder).unwrap();
+        let prize = (steps(&chain().code) - steps(&tree().code)) as u64 * 100;
+        assert_eq!((gains, pending.bounty), ([-(prize as i64), 0], 1_000_000 - prize));
+        assert_eq!(pending, AgileHeld { by: tree(), bounty: pending.bounty, ..held.clone() });
+        let (rm, _) = room(UPGRADE_SHAPE);
+        let c = SemTileCounts::of(&exec);
+        eprintln!("DEFER acts={:?} arena={}/{} hash={}/{}", c.activations, c.arena_words, rm.arena_words, c.hash_ops, rm.hash_ops);
+
+        // Its proof, as a node takes it. It has the shape of every other upgrade, which `a_closing_takes_either_shape_in` closes.
+        let salt = port_salt(me, vk, held.commitment().unwrap(), pending.commitment().unwrap(), 0, Moves { lamports: gains[0], asset: 1, amount: 0 });
+        let p = place(tx_of(&salt, &[], [me, finder].into_iter()), 0);
+        let with = Some(With { other: finder, first: false });
+        let (_, _, shown) = AgileLeg { terms: &terms, before: Some(&held), action: &offer, place: &p, vk, with, zolean_desc: Some(&zdesc) }.show(&shapes, [6; 32]).unwrap();
+        let sent = shown.node_bytes().unwrap();
+        eprintln!("DEFER proof: {} bytes to the node", sent.len());
+        let claim = |prize| Claim::Leg {
+            tx: p.tx, key: me, commitment: pending.commitment().unwrap(), moves: Moves { lamports: prize, asset: 1, amount: 0 },
+            before: held.commitment().unwrap(), vk, nonce: 0, slot: 9,
+        };
+        let call = ProgramCall::from_node_bytes(&sent).unwrap();
+        call.check_node(&inst, &claim(gains[0])).unwrap();
+        assert!(call.check_node(&inst, &claim(gains[0] - 1)).is_err(), "the proof is of this prize");
+
+        // Refused: another finder, an opened account, each certificate in another's place, and no saving over the verifier in force.
+        assert!(paid(&terms, &held, &offer, [0x99; 4]).is_err(), "the certificate names its finder");
+        let AgileMove::Defer { next, trans, mig, .. } = offer.clone() else { unreachable!() };
+        for (what, a, s, m) in [("admits", &same, &same, &carries), ("same", &admits, &admits, &carries), ("carries", &admits, &same, &admits)] {
+            let bad = AgileMove::Defer { next: next.clone(), trans: trans.clone(), mig: mig.clone(), admits: a.clone(), same: s.clone(), carries: m.clone() };
+            assert!(paid(&terms, &held, &bad, finder).is_err(), "{what} is checked");
+        }
+        assert!(paid(&AgileTerms { committed: false, ..terms.clone() }, &held, &offer, finder).is_err(), "an opened account takes Improve");
+        assert!(paid(&terms, &pending, &offer, finder).is_err(), "it is paid once");
+
+        // Over a deferral that is still pending the prize is for the steps saved since: from a tree verifier with one idle assertion to the tree verifier.
+        // The certificates are again from the chain verifier, which the root is still written for.
+        let idle = Impl { code: Code::Seq(Box::new(Code::Assert(Fm::Tt)), Box::new(tree().code)), ..tree() };
+        let [first, between, last] = [chain(), idle.clone(), tree()].map(|i| steps(&i.code) as u64);
+        assert!(first > between && between > last, "{first} {between} {last}");
+        let was = AgileHeld { by: idle, bounty: held.bounty - (first - between) * 100, ..held.clone() };
+        let (pending, gains, _) = paid(&terms, &was, &offer, finder).expect("a deferral over a pending one");
+        assert_eq!(gains, [-(((between - last) * 100) as i64), 0]);
+        assert_eq!(pending, AgileHeld { by: tree(), bounty: held.bounty - prize, ..held.clone() }, "both together cost what one does");
+
+        // The holder's step from the root as it is, by the old verifier. It takes the inbox and pays 20 out.
+        let (s0, s1) = (laid(70, 5), laid(80, 5));
+        let root = root_of(&s1, &chain());
+        let next = AgileHeld { root, inbox: [0, 0], ..pending.clone() };
+        let ctx = step_context(inst, [3; 4], me, 1, 9, -20, 0, pending.commitment().unwrap(), next.commitment().unwrap());
+        let dig = step_dig(ctx, pending.root, root, [30, 0], [20, 0]);
+        let sign = |k, m: &Root| OneTimeWitness { nonce: k, sig: holder.sign(k, m).unwrap() };
+        let msg = [&s0[..], &s1[..], &[ZERO, ZERO]].concat();
+        let step = AgileMove::Step {
+            inn: [30, 0], out: [20, 0], swept: [30, 0], new_root: root, new_steward: holder.vk(), proof: vec![msg],
+            vm_sigs: vec![(holder.vk(), dig, sign(0, &dig))], steward_sig: Some(sign(1, &ctx)),
+        };
+        let plain = |before: &AgileHeld, action: &AgileMove, p: &Place, z| AgileLeg { terms: &terms, before: Some(before), action, place: p, vk, with: None, zolean_desc: z }.run();
+        let (stepped, gains, _) = plain(&pending, &step, &place([3; 4], 1), None).expect("a step while a layout is pending");
+        assert_eq!((&stepped, gains), (&next, [-20, 0]));
+        assert_eq!((&stepped.by, &stepped.written), (&tree(), &chain()));
+
+        // The holder moves the root to the layout of the verifier in force. All that the holder does not have is in the move that deferred it, so whoever serves the
+        // account has to keep of that move: the verifier, the program of the change of layout and its translation, and two of the three certificates.
+        let AgileMove::Defer { next: force, trans, mig, admits, carries, .. } = offer.clone() else { unreachable!() };
+        assert_eq!(impl_book_digest(&stepped.by).unwrap(), impl_book_digest(&force).unwrap());
+        let moved = trans.there.to.iter().map(|word| eval_pure_tm(&s1, word)).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(moved, [holder.vk(), n(80), n(5)]);
+        let root = root_of(&moved, &force);
+        let settled = AgileHeld { written: force.clone(), root, ..stepped.clone() };
+        let ctx = step_context(inst, [4; 4], me, 2, 9, 0, 0, stepped.commitment().unwrap(), settled.commitment().unwrap());
+        let settle = |by| AgileMove::Replace {
+            next: force.clone(), mig: mig.clone(), new_root: root, proof: vec![s1.clone()], vm_sigs: vec![],
+            admits: admits.clone(), carries: carries.clone(), holder_sig: by,
+        };
+        let (got, gains, _) = plain(&stepped, &settle(sign(2, &ctx)), &place([4; 4], 2), Some(&zdesc)).expect("the holder settles");
+        assert_eq!((got, gains), (settled, [0, 0]));
+        let other = super::super::Keys::new([0x77; 32]);
+        let forged = OneTimeWitness { nonce: 2, sig: other.sign(2, &ctx).unwrap() };
+        assert!(plain(&stepped, &settle(forged), &place([4; 4], 2), Some(&zdesc)).is_err(), "only the holder settles");
+
+        // An account of the book before this one committed to one verifier, by its digest alone. No move of this book opens such a commitment.
+        let terms_hash = terms.hash().unwrap();
+        let fund = AgileMove::Fund { bounty: 1 };
+        let heap = AgileLeg { terms: &terms, before: Some(&held), action: &fund, place: &place([5; 4], 3), vk, with: None, zolean_desc: None }.heap().unwrap();
+        let opens = |pre| agile_book().execute_with_args(ENTRY, 0, 0, &terms_hash, FUEL, pre, heap.clone()).unwrap().statement.outcome == SemOutcome::Ok;
+        let old = chain_of(&[impl_book_digest(&chain()).unwrap(), held.root, [held.bounty, held.inbox[0], held.inbox[1], 0], held.steward]);
+        assert!(opens(held.commitment().unwrap()) && !opens(old), "an old commitment is not read anew");
+        assert!(c.fits(&rm), "a deferral exceeds the room of {UPGRADE_SHAPE}: {:?}", rm.activations);
+    }
+
     /// A batch whose only claim is the account's leg, closed with the proof that shows it, in the room of a closing, by its maker and as the bytes that somebody sent. Proofs of one shape
     /// are of one size, so a beginning with its one certificate costs a closing what an improvement with six does.
     #[test]
@@ -1732,7 +1923,7 @@ mod tests {
         };
         let vk = terms.key([shapes[0].digest(), shapes[1].digest()]).unwrap().bound_vk();
         let state = vec![ZERO, ZERO, holder.vk()];
-        let begun = AgileHeld { by: chain(), root: eval_pure_tm(&state, &chain().com).unwrap(), bounty: 0, inbox: [0; 2], steward: holder.vk() };
+        let begun = AgileHeld { by: chain(), written: chain(), root: eval_pure_tm(&state, &chain().com).unwrap(), bounty: 0, inbox: [0; 2], steward: holder.vk() };
         let keys = FoldKeys::read(&vdir).unwrap();
         for (before, action, bounty) in [
             (Some(&begun), AgileMove::Fund { bounty: 5_000 }, 5_000u64),

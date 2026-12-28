@@ -42,7 +42,8 @@ theorem StepRan.checked (hs : IsComp (comp H) (asked Q) sponge)
 
 structure StepAccepted (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (sponge : SpongeRel)
     (cs : List Word) (ret : Word) (impl : Dg) (codePtr rounds gain0 gain1 box0 box1 : Word) : Prop where
-  opened : ImplOpened H Q mem sponge (B mem 18).a impl codePtr rounds
+  impl_eq : impl = implOf H mem
+  opened : ImplOpened H Q mem sponge (B mem 18).a (B mem 23) codePtr rounds
   old : OpensHeld H Q (dgAt cs 0) impl (B mem 0) (B mem 2) (B mem 1).a (B mem 1).b (B mem 1).c
   settled : Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11)
     impl (B mem 15) (B mem 21) (B mem 1).a box0 box1 gain0 gain1
@@ -82,16 +83,16 @@ theorem StepAccepted.transcript {cs : List Word} {ret codePtr rounds gain0 gain1
 the prestate, the execution and the published words come from one move. -/
 theorem Took.step {cs : List Word} {ret : Word} (h : Took H Q mem sponge cs ret)
     (kind : (B mem 1).d = 3#64) :
-    ∃ impl p rounds g0 g1 u v,
-      (ImplOpened H Q mem sponge (B mem 18).a impl p rounds ∧
+    ∃ impl p rounds g0 g1 u v, impl = implOf H mem ∧
+      (ImplOpened H Q mem sponge (B mem 18).a (B mem 23) p rounds ∧
         OpensHeld H Q (dgAt cs 0) impl (B mem 0) (B mem 2) (B mem 1).a (B mem 1).b (B mem 1).c) ∧
       Settled H Q mem ret (B mem 8) (B mem 9) (B mem 10) (B mem 11)
         impl (B mem 15) (B mem 21) (B mem 1).a u v g0 g1 ∧
       StepRan mem sponge (B mem 0) (B mem 1) (B mem 2) (B mem 4) (B mem 8) (B mem 9)
         (B mem 10) (B mem 11) (B mem 15) (B mem 16) (B mem 17) (B mem 19) (B mem 20)
         (B mem 21) impl p rounds (dgAt cs 0) g0 g1 u v := by
-  obtain ⟨impl, p, rounds, g0, g1, u, v, current, selected, ran⟩ := h.moved
-  exact ⟨impl, p, rounds, g0, g1, u, v, current (by rw [kind]; decide), selected.step kind, ran kind⟩
+  obtain ⟨impl, p, rounds, g0, g1, u, v, ei, current, selected, ran⟩ := h.moved
+  exact ⟨impl, p, rounds, g0, g1, u, v, ei, current (by rw [kind]; decide), selected.step kind, ran kind⟩
 
 /-- The code digest was read by region 13 at the first word of the implementation
 header. This is also the code pointer in the successful evaluator call. -/
@@ -113,8 +114,8 @@ theorem agile_step {rec : SRec} (hsem : BookSem agileBook mem (SemSponge H) rec)
         StepAccepted H (· ∈ blocks) mem (ScopedSemSponge H (· ∈ blocks)) rec.carry rec.ret
           impl codePtr rounds gain0 gain1 box0 box1 := by
   obtain ⟨blocks, q, took⟩ := agile_took hsem entry ok
-  obtain ⟨impl, codePtr, rounds, g0, g1, u, v, ⟨opened, old⟩, settled, ran⟩ := took.step step
-  exact ⟨blocks, q, took, impl, codePtr, rounds, g0, g1, u, v, opened, old, settled,
+  obtain ⟨impl, codePtr, rounds, g0, g1, u, v, ei, ⟨opened, old⟩, settled, ran⟩ := took.step step
+  exact ⟨blocks, q, took, impl, codePtr, rounds, g0, g1, u, v, ei, opened, old, settled,
     ran.checked (Contract.isComp_scoped H _)⟩
 
 /-- The challenge count on an accepted tape cannot be one. -/

@@ -173,7 +173,7 @@ theorem Evidence.published (e : Evidence st args t) :
     let m := heapOf t.arena
     ∃ g0 g1, (List.range 17).map (fun j => st (outsAt + j)) =
       Agile.outs g0 g1 (B m 8) (B m 9).a (B m 9).b (B m 10) (B m 11) := by
-  obtain ⟨_, _, _, _, _, _, _, _, sel, _⟩ := e.action.moved
+  obtain ⟨_, _, _, _, _, _, _, _, _, sel, _⟩ := e.action.moved
   obtain ⟨_, _, _, _, _, _, g0, g1, settled⟩ := sel.post
   refine ⟨g0, g1, List.ext_getElem (by rw [List.length_map, List.length_range, Agile.outs_length]; rfl) ?_⟩
   intro j hj hk
@@ -202,10 +202,10 @@ theorem Evidence.step (e : Evidence st args t) (kind : (B (heapOf t.arena) 1).d 
     ∃ impl p rounds u v, Agile.StepAccepted hashBlock (queried (state Agile.entryId t))
       (heapOf t.arena) (state Agile.entryId t).spongeRel (record t).carry (record t).ret
       impl p rounds (st (outsAt + 1)) (st (outsAt + 2)) u v := by
-  obtain ⟨impl, p, rounds, g0, g1, u, v, ⟨opened, old⟩, settled, ran⟩ := e.action.step kind
+  obtain ⟨impl, p, rounds, g0, g1, u, v, is, ⟨opened, old⟩, settled, ran⟩ := e.action.step kind
   rw [(e.outputs 1 (by decide)).symm.trans (settled.published.2 1 g0 rfl),
       (e.outputs 2 (by decide)).symm.trans (settled.published.2 2 g1 rfl)]
-  exact ⟨impl, p, rounds, u, v, opened, old, settled, ran.checked (trace_comp e.checked)⟩
+  exact ⟨impl, p, rounds, u, v, is, opened, old, settled, ran.checked (trace_comp e.checked)⟩
 
 private theorem sameDg {x y : Nat → Word} (same : ∀ i < 36, x i = y i)
     (i : Nat) (hi : i + 3 < 36) : dgS x i = dgS y i :=

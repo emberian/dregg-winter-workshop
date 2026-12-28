@@ -71,7 +71,7 @@ theorem agile_step_verified {r : SRec} (o : Ast.Opening) (reg : Ast.RegCode o.co
   by_cases bad : HashEvent H scope
   · exact .inl bad
   right
-  obtain ⟨eq, count, fields, atPtr⟩ := Ast.held_code o reg took accepted.opened accepted.old before bad
+  obtain ⟨eq, count, fields, atPtr⟩ := Ast.held_code o reg accepted.impl_eq took accepted.opened accepted.old before bad
   rw [eq, count] at accepted
   exact ⟨p, g0, g1, u, v, atPtr, fields, accepted,
     accepted.checked.verifies (Contract.isComp_scoped H _) atPtr⟩

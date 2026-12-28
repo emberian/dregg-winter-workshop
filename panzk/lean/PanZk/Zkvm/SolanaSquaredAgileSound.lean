@@ -14,7 +14,7 @@ Establishes:
 2. `Flat` closure of all 33 `Agile.K` dictionary terms and all `AgileVerifierEnv` AST and goal
    expressions (`tmE`, `fmE`, `codeE`, `tmsE`, `portsE`, `lblsE`, `goalE`, `goalMigratesE`,
    `goalParetoE`), enabling `Contract.Nm.app` composition directly over `AgileVerifierEnv.env`.
-3. Disjointness of the 33-entry `AgileVerifierEnv` dictionary from the 22-block move header and
+3. Disjointness of the 33-entry `AgileVerifierEnv` dictionary from the 25-block move header and
    dynamic heap (`cell >= 132`).
 -/
 
@@ -119,7 +119,7 @@ theorem agileBook_region_count : agileBook.srcs.length = 22 := rfl
 theorem agileBook_abi_lane18 : agileAbi = ⟨4, 17⟩ := rfl
 
 theorem dict_disjoint_from_header :
-    2 * 22 + 2 ≤ dict ∧ dict + 2 * (plain.length + 1) ≤ 132 := by decide
+    2 * 25 + 2 ≤ dict ∧ dict + 2 * (plain.length + 1) ≤ 132 := by decide
 
 /-- Every source in `agileBook` is either one of `TransparentMachine.machineBook`'s 9 regions
 (`0..8`) or one of the 13 agile regions (`9..21`). -/

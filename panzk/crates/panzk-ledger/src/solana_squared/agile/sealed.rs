@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! An opt-in wallet policy. The finder needs the terms and public address,
-//! never a state opening. The ledger supplies the current commitment at settlement.
+//! Sealed deferrals of the member-checked account. No network takes them: a vault settles by proofs, and
+//! the node refuses `AgileCreate` and `AgileMove`. The deferral that a proof can settle is `AgileMove::Defer`
+//! of [`super::super::step::agile_book`].
+//!
+//! The finder needs the terms and public address, never a state opening. The ledger supplies the current
+//! commitment at settlement.
 
 use super::super::bounty_hunter::Ticket;
 use super::super::slot_encrypt::{Hash, Release, SingleUseTicketEnvelope, TicketLease, TicketName, open_single_use_ticket, quorum_of};

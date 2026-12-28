@@ -46,7 +46,7 @@ private theorem add_exact {x y : Word} (hx : x.toNat < lim) (hy : y.toNat < lim)
 theorem Took.credits (t : Took H Q mem sponge cs ret) :
     ((B mem 1).d = 1#64 → Credit H Q mem cs ret (B mem 9).c.toNat 0 0 (B mem 9).c 0#64) ∧
     ((B mem 1).d = 2#64 → Credit H Q mem cs ret 0 (B mem 9).c.toNat (B mem 9).d.toNat (B mem 9).c (B mem 9).d) := by
-  obtain ⟨i, _, _, _, _, _, _, opened, selected, _⟩ := t.moved
+  obtain ⟨i, _, _, _, _, _, _, _, opened, selected, _⟩ := t.moved
   obtain ⟨b, u, v⟩ := t.small
   constructor
   · intro h
@@ -203,7 +203,7 @@ theorem agile_public {obl : Bool} {w : Nat → Word}
     have words := post.published.public_words sat arena ok
     exact ⟨i, b, u, v, congrArg Dg.words before.1, words.1.trans (congrArg Dg.words post.held.1), words.2,
       post.small.1, post.small.2.1, post.small.2.2, delta⟩
-  obtain ⟨_, _, _, _, _, _, _, _, selected, _⟩ := t.moved
+  obtain ⟨_, _, _, _, _, _, _, _, _, selected, _⟩ := t.moved
   obtain ⟨i, r, st, b, u, v, g0, g1, settle⟩ := selected.post
   have pub := settle.published.public_words sat arena ok
   have gain : ∀ (x y : Word),

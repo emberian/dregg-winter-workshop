@@ -4,7 +4,8 @@ import PanZk.Zkvm.SolanaSquaredAgileEntryImpl
 /-!
 # How region 19 selects the new commitment and gains
 
-The fields of Init, Replace and Improve are arbitrary here. Each selector that
+The fields of Init, Replace, Improve and Defer are arbitrary here. `isImp` is the selector of the two
+moves that pay a finder. Each selector that
 could take a field from one of them is proved off for Fund, Deposit and Step.
 -/
 
@@ -64,9 +65,31 @@ private theorem muxRightD {c : W .mask} {x y : DW} (hc : c.id < n) (hy : y.Lt n)
   bfrag muxRight (by wlt) (by wlt) with e he
   refine .pure fun _ _ _ => ⟨by omega, by dlt, fun off => Dg.ext (ha off) (hb off) (hd off) (he off)⟩
 
-private theorem subWire {x y : W .u64} :
-    SemBWP mem sponge CallOk V g true n es (subW x y) (fun o n' _ => o.id < n') :=
-  ⟨fun _ _ _ _ _ _ => Nat.lt_succ_self n⟩
+/-- The same for the true arm: the false one need not be interpreted. -/
+theorem muxLeft {c : W .mask} {x y : W .u64} (hc : c.id < n) (hx : x.id < n) :
+    SemBWP mem sponge CallOk V g true n es (muxW c x y) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
+      ((V c.id).getLsbD 0 = true → V o.id = V x.id)) := ⟨by
+  intro len _ _ ag _ _
+  have ext : es.Extends (es.push (if (es.v c.id).getLsbD 0 then es.v x.id else es.v y.id)) := ⟨[_], rfl⟩
+  change Agree V (es.push (if (es.v c.id).getLsbD 0 then es.v x.id else es.v y.id)) at ag
+  have old := Agree.of_extends ext ag
+  have h : V es.vals.length = (if (es.v c.id).getLsbD 0 then es.v x.id else es.v y.id) := by
+    have e := ag es.vals.length
+    rw [e (by simp [ESt.push, ESt.pushAll])]
+    simp [ESt.push, ESt.pushAll, ESt.v]
+  rw [len, ← old c.id (len ▸ hc), ← old x.id (len ▸ hx)] at h
+  exact ⟨Nat.le_succ n, Nat.lt_succ_self n, fun on => by rw [on] at h; exact h⟩⟩
+
+theorem muxLeftD {c : W .mask} {x y : DW} (hc : c.id < n) (hx : x.Lt n) :
+    SemBWP mem sponge CallOk V g true n es (muxD c x y) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      ((V c.id).getLsbD 0 = true → o.v V = x.v V)) := by
+  unfold muxD
+  lts
+  bfrag muxLeft (by wlt) (by wlt) with a ha
+  bfrag muxLeft (by wlt) (by wlt) with b hb
+  bfrag muxLeft (by wlt) (by wlt) with d hd
+  bfrag muxLeft (by wlt) (by wlt) with e he
+  refine .pure fun _ _ _ => ⟨by omega, by dlt, fun on => Dg.ext (ha on) (hb on) (hd on) (he on)⟩
 
 /-- A proof-only name for the suffix beginning at the first post-state selector. -/
 def finishM (zero : W .u64) (isInit isFund isDep isStep isRep isImp : W .mask)
@@ -124,6 +147,7 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
     (z : V zero.id = 0#64) (hz : zero.id < n)
     (h0 : isInit.id < n) (h1 : isFund.id < n) (h2 : isDep.id < n)
     (h3 : isStep.id < n) (h4 : isRep.id < n) (h5 : isImp.id < n)
+    (hpb : impBy.Lt n) (hpp : impPrize.id < n)
     (hi : impl.Lt n) (hr : curRoot.Lt n) (hs0 : s.Lt n) (hw : steward.Lt n)
     (hr' : newRoot.Lt n) (hw' : newSteward.Lt n) (ht : tx.Lt n) (ha : at_.Lt n) (hk : me.Lt n) (hl : inst.Lt n)
     (hb : bountyAdd.id < n) (hd0 : dep0.id < n) (hd1 : dep1.id < n)
@@ -133,18 +157,23 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
     (k2 : V isDep.id = maskOf (decide (V s.d.id = 2#64)))
     (k3 : V isStep.id = maskOf (decide (V s.d.id = 3#64)))
     (k4 : V isRep.id = maskOf (decide (V s.d.id = 4#64)))
-    (k5 : V isImp.id = maskOf (decide (V s.d.id = 5#64)))
+    (k5 : V isImp.id = maskOf (decide (V s.d.id = 5#64) || decide (V s.d.id = 6#64)))
     (ab : V s.d.id = 1#64 → V bountyAdd.id = V at_.c.id)
     (ad0 : V s.d.id = 2#64 → V dep0.id = V at_.c.id)
-    (ad1 : V s.d.id = 2#64 → V dep1.id = V at_.d.id) :
+    (ad1 : V s.d.id = 2#64 → V dep1.id = V at_.d.id)
+    {C : Dg → Word → Prop} (agreed : ∀ {m : Nat} {es' : ESt} {held : DW} {gain : W .u64}, n ≤ m → held.Lt m → gain.id < m →
+      SemBWP mem sponge CallOk V g true m es' (confirm held gain) (fun _ k _ => m ≤ k ∧ C (held.v V) (V gain.id))) :
     SemBWP mem sponge CallOk V g true n es
       (finishM zero isInit isFund isDep isStep isRep isImp initBy initRoot initStew repBy impBy impPrize
         impl curRoot s steward newRoot newSteward tx at_ me inst bountyAdd dep0 dep1 stepG0 stepG1 stepIn0 stepIn1 confirm)
       (fun o _ _ => Selected H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impl.v V) (curRoot.v V)
-        (steward.v V) (s.v V) (newRoot.v V) (newSteward.v V) (V stepG0.id) (V stepG1.id) (V stepIn0.id) (V stepIn1.id)) := by
+        (steward.v V) (s.v V) (newRoot.v V) (newSteward.v V) (V stepG0.id) (V stepG1.id) (V stepIn0.id) (V stepIn1.id) ∧
+        (V s.d.id = 6#64 → Settled H Q mem (V o.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
+          (steward.v V) (V s.a.id - V impPrize.id) (V s.b.id) (V s.c.id) (0#64 - V impPrize.id) 0#64) ∧
+        C (recAt mem (mem (V o.id)).1) (spineWord mem (mem (V o.id)).2 1)) := by
   have ⟨_, _, _, _⟩ := hs0
   unfold finishM
-  bfrag muxRightD (by wlt) (by dlt) with b1 e1
+  bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with b1 e1
   bfrag muxRightD (by wlt) (by dlt) with b2 e2
   bfrag muxRightD (by wlt) (by dlt) with b3 e3
   bstep keep ek
@@ -153,8 +182,7 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
   bfrag muxD_bwp (by wlt) (by dlt) (by dlt) with w ew
   bfrag muxRightD (by wlt) (by dlt) with w' ew'
   bstep sumB addB
-  refine SemBWP.step subWire ?_
-  intro subB _ _ _ _
+  bstep subB es0
   bstep impB ib
   bstep fundB fb
   bstep b eb
@@ -172,8 +200,7 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
   intro _ _ _ _ ⟨_, lu⟩
   refine SemBWP.step (amountM_bwp (by wlt)) ?_
   intro _ _ _ _ ⟨_, lv⟩
-  refine SemBWP.step subWire ?_
-  intro negPrize _ _ _ _
+  bstep negPrize es1
   bstep prize ep
   bstep g00 eg00
   bstep g01 eg01
@@ -181,23 +208,35 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
   bstep g10 eg10
   bstep g1 eg1
   bfrag heldComM_bwp hs z (by wlt) (by dlt) (by dlt) (by dlt) (by wlt) (by wlt) (by wlt) with held eh
-  refine SemBWP.step ignoreResult_bwp ?_
-  intro _ _ _ _ _
+  refine SemBWP.step (agreed (by omega) (by dlt) (by wlt)) ?_
+  intro _ _ _ _ ⟨_, conf⟩
   refine (publishM_bwp z (by wlt) (by wlt) (by wlt) (by dlt) (by dlt) (by dlt) (by dlt) (by dlt)).weaken ?_
   intro ret _ _ _ pub
   have out : Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V)
       (b3.v V) (r'.v V) (w'.v V) (V b.id) (V u.id) (V v.id) (V g0.id) (V g1.id) :=
     ⟨⟨lb rfl, lu rfl, lv rfl⟩, by rw [pub.1]; exact eh, ⟨rfl, pub.2⟩⟩
-  refine ⟨⟨_, _, _, _, _, _, _, _, out⟩, ?_, ?_, ?_⟩
+  have deferred : V s.d.id = 6#64 → Settled H Q mem (V ret.id) (tx.v V) (at_.v V) (me.v V) (inst.v V) (impBy.v V) (newRoot.v V)
+      (steward.v V) (V s.a.id - V impPrize.id) (V s.b.id) (V s.c.id) (0#64 - V impPrize.id) 0#64 := by
+    intro k
+    have initOff : (V isInit.id).getLsbD 0 = false := by rw [k0, k]; decide
+    have repOff : (V isRep.id).getLsbD 0 = false := by rw [k4, k]; decide
+    have impOn : (V isImp.id).getLsbD 0 = true := by rw [k5, k]; decide
+    rw [e3 initOff, e2 repOff, e1, er' initOff, ew' initOff, er, ek, ew,
+      eb, fb, addB, ib, es0, eu, dx, add0, sx, ev, dy, add1, sy, eg0, eg01, eg00, ep, es1, eg1, eg10] at out
+    simp only [k0, k1, k2, k3, impOn, k, BitVec.getLsbD_or, bit_mask, z] at out
+    exact out
+  have conf : C (recAt mem (mem (V ret.id)).1) (spineWord mem (mem (V ret.id)).2 1) := by
+    rw [pub.1, pub.2 1 _ rfl]; exact conf
+  refine ⟨⟨⟨_, _, _, _, _, _, _, _, out⟩, ?_, ?_, ?_⟩, deferred, conf⟩
   all_goals
     intro k
     change V s.d.id = _ at k
     have initOff : (V isInit.id).getLsbD 0 = false := by rw [k0, k]; decide
     have repOff : (V isRep.id).getLsbD 0 = false := by rw [k4, k]; decide
     have impOff : (V isImp.id).getLsbD 0 = false := by rw [k5, k]; decide
-    rw [e3 initOff, e2 repOff, e1 impOff, er' initOff, ew' initOff, er, ek, ew,
+    rw [e3 initOff, e2 repOff, e1, er' initOff, ew' initOff, er, ek, ew,
       eb, fb, addB, ib, eu, dx, add0, sx, ev, dy, add1, sy, eg0, eg01, eg00, ep, eg1, eg10] at out
-    simp only [k0, k1, k2, k3, k5, k, BitVec.getLsbD_or, bit_mask, z] at out
+    simp only [k0, k1, k2, k3, impOff, k, BitVec.getLsbD_or, bit_mask, z] at out
   · rw [ab k] at out
     exact out
   · rw [ad0 k, ad1 k] at out
@@ -206,6 +245,6 @@ theorem finish_bwp (hs : IsComp (comp H) (asked Q) sponge)
 
 end
 
-#assert_std_axioms finish_bwp
+#assert_std_axioms muxLeft muxLeftD finish_bwp
 
 end PanZk.Zkvm.SolanaSquared.Agile

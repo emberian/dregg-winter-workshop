@@ -109,8 +109,8 @@ theorem Certified.last {head : Word} {d : Registration} {expr : Expr}
   exact child
 
 
-theorem migration_names {code vk rounds bound : Dg} (old : Opened H Q mem a.a cur)
-    (read : Opened H Q mem a.b im) (mig : Migration H Q mem a.c code vk rounds bound) :
+theorem migration_names {code vk rounds bound : Dg} {p : Word} (old : Opened H Q mem a.a cur)
+    (read : Opened H Q mem a.b im) (mig : Migration H Q mem p code vk rounds bound) :
     ∃ xs, Names H Q (code :: vk :: rounds :: bound :: changeArgs cur im) xs := by
   obtain ⟨⟨_, c, nc⟩, ⟨_, v, nv⟩, nr, nb⟩ := mig
   obtain ⟨_, _, _, _, ⟨_, m, nm⟩, ⟨_, w, nw⟩, ⟨_, i, ni⟩, _⟩ := old
@@ -148,10 +148,10 @@ theorem Pareto.meaning {args xs finder} (g : Pareto H Q mem sp args finder goal)
   exact both.meaning (.cons (gp.named names) (.cons eqName .nil))
 
 def Needs (mem : Heap) : Prop :=
-  (B mem 1).d = 0#64 ∨ (B mem 1).d = 4#64 ∨ (B mem 1).d = 5#64
+  (B mem 1).d = 0#64 ∨ (B mem 1).d = 4#64 ∨ (B mem 1).d = 5#64 ∨ (B mem 1).d = 6#64
 
 /-- The words at block 19 point at the admission DAG and the optional
-second DAG. Both use the same opened implementations and identity. -/
+second DAG, and for a deferral at a third. Both use the same opened implementations and identity. -/
 def Certificates (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (sp : SpongeRel)
     (d : Registration) (er info : Dg) : Prop :=
   let a := B mem 18
@@ -165,14 +165,17 @@ def Certificates (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (sp : Sponge
     (kind = 4#64 → ∃ c v r z ys mg, Migration H Q mem a.c c v r z ∧
       Names H Q (c :: v :: r :: z :: changeArgs cur im) ys ∧
       Nm H Q mg (ys.foldl Expr.app K.migrates.term) ∧ Certified H Q mem sp d b.b er info mg) ∧
-    (kind = 5#64 →
+    ((kind = 5#64 ∨ kind = 6#64) →
       let h := recAt mem a.c
       let t := recAt mem (a.c + 2#64)
       ∃ x y z u v w ys pg,
         Ast.Checked H Q mem h.a x ∧ Ast.Checked H Q mem h.b y ∧ Ast.Checked H Q mem h.c z ∧
         Ast.Checked H Q mem h.d u ∧ Ast.Checked H Q mem t.a v ∧ Ast.Checked H Q mem t.b w ∧
         Names H Q (paretoArgs ports cur im [x,y,z,u,v,w]) ys ∧
-        Nm H Q pg (improvedExpr ys (B mem 12)) ∧ Certified H Q mem sp d b.b er info pg)
+        Nm H Q pg (improvedExpr ys (B mem 12)) ∧ Certified H Q mem sp d b.b er info pg) ∧
+    (kind = 6#64 → ∃ c v r z ys mg, Migration H Q mem a.d c v r z ∧
+      Names H Q (c :: v :: r :: z :: changeArgs cur im) ys ∧
+      Nm H Q mg (ys.foldl Expr.app K.migrates.term) ∧ Certified H Q mem sp d b.c er info mg)
 
 private theorem checkedName {p : Word} {x : Dg} (h : Ast.Checked H Q mem p x) :
     ∃ e, Named H Q x e := by
@@ -183,7 +186,7 @@ theorem Calls.certificates (calls : Calls H Q mem sp)
     (hs : IsComp (comp H) (asked Q) sp) (real : ∀ io, sp io → realSponge 12 0x1f io)
     (dictOk : Ast.Dict H Q mem) (d : Registration) (pin : B mem 7 = d.name) (kind : Needs mem) :
     Certificates H Q mem sp d (B mem 5) (B mem 6) := by
-  obtain ⟨ports, exit, perm, cur, identity, old, init, rep, imp⟩ := calls
+  obtain ⟨ports, exit, perm, cur, identity, old, init, rep, imp, dfr⟩ := calls
   have who := identity kind
   have admission {im : ImplArgs}
       (h : Admission H Q mem sp (B mem 5) (B mem 6) (B mem 7) (B mem 18) (B mem 19) ports exit perm im) :
@@ -193,16 +196,18 @@ theorem Calls.certificates (calls : Calls H Q mem sp)
     obtain ⟨read, _, g, req⟩ := h
     obtain ⟨_, xs, val⟩ := admission_names who read g
     exact ⟨_, _, xs, val, req.certified hs real d pin⟩
-  rcases kind with k | k | k
+  rcases kind with k | k | k | k
   · obtain ⟨_, h⟩ := init k
     obtain ⟨_, _, names, val, cert⟩ := admission h
     exact ⟨_, _, _, _, _, _, _, who, old, h.1, names, val, cert,
-      fun eq => absurd (k.symm.trans eq) (by decide), fun eq => absurd (k.symm.trans eq) (by decide)⟩
+      fun eq => absurd (k.symm.trans eq) (by decide), fun eq => by rcases eq with eq | eq <;> exact absurd (k.symm.trans eq) (by decide),
+      fun eq => absurd (k.symm.trans eq) (by decide)⟩
   · obtain ⟨_, _, _, _, _, _, h, mig, g, req⟩ := rep k
     obtain ⟨_, _, names, val, cert⟩ := admission h
     obtain ⟨_, args⟩ := migration_names (old (by rw [k]; decide)) h.1 mig
     exact ⟨_, _, _, _, _, _, _, who, old, h.1, names, val, cert,
       fun _ => ⟨_, _, _, _, _, _, mig, args, g.meaning args, req.certified hs real d pin⟩,
+      fun eq => by rcases eq with eq | eq <;> exact absurd (k.symm.trans eq) (by decide),
       fun eq => absurd (k.symm.trans eq) (by decide)⟩
   · obtain ⟨_, _, _, _, _, _, _, _, h, a, b, c, z, p, q, g, req⟩ := imp k
     obtain ⟨_, _, names, val, cert⟩ := admission h
@@ -217,7 +222,24 @@ theorem Calls.certificates (calls : Calls H Q mem sp)
     exact ⟨_, _, _, _, _, _, _, who, old, h.1, names, val, cert,
       fun eq => absurd (k.symm.trans eq) (by decide),
       fun _ => ⟨_, _, _, _, _, _, _, _, a, b, c, z, p, q, args, g.meaning hs dictOk args,
-        req.certified hs real d pin⟩⟩
+        req.certified hs real d pin⟩, fun eq => absurd (k.symm.trans eq) (by decide)⟩
+  · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, h, a, b, c, z, p, q, g, req, mig, gm, reqm⟩ := dfr k
+    obtain ⟨_, _, names, val, cert⟩ := admission h
+    obtain ⟨_, na⟩ := checkedName a
+    obtain ⟨_, nb⟩ := checkedName b
+    obtain ⟨_, nc⟩ := checkedName c
+    obtain ⟨_, nz⟩ := checkedName z
+    obtain ⟨_, np⟩ := checkedName p
+    obtain ⟨_, nq⟩ := checkedName q
+    have was := old (by rw [k]; decide)
+    obtain ⟨_, args⟩ := pareto_names who was h.1
+      (.cons na (.cons nb (.cons nc (.cons nz (.cons np (.cons nq .nil))))))
+    obtain ⟨_, margs⟩ := migration_names was h.1 mig
+    exact ⟨_, _, _, _, _, _, _, who, old, h.1, names, val, cert,
+      fun eq => absurd (k.symm.trans eq) (by decide),
+      fun _ => ⟨_, _, _, _, _, _, _, _, a, b, c, z, p, q, args, g.meaning hs dictOk args,
+        req.certified hs real d pin⟩,
+      fun _ => ⟨_, _, _, _, _, _, mig, margs, gm.meaning margs, reqm.certified hs real d pin⟩⟩
 
 theorem entry_registered {r : SRec} (hs : IsComp (comp H) (asked Q) sp)
     (real : ∀ io, sp io → realSponge 12 0x1f io)

@@ -31,10 +31,20 @@ the pinned `AgileVerifierEnv` root/depth and the descriptor digest of a `zkLeanS
   pre-populated write-once exported-ports table, verifying multi-shard `.zolean` DAGs for
   `AdmitsVerifier`, `Migrates`, and finder-named `ParetoEquiv ∧ finder = finder`.
 * `19`: `entryProg` dispatching `Init` (0), `Fund` (1), `Deposit` (2), `Step` (3), `Replace` (4),
-  and `Improve` (5) under `StateAbi ⟨4, 17⟩`.
+  `Improve` (5) and `Defer` (6) under `StateAbi ⟨4, 17⟩`.
 * `20..21`: the products of 256-bit and of 64-bit words. A proof ties the four words of each product of a lane to the multiplier
   one by one, in every lane that the region has room for, whether the lane multiplies or not. So the interpreter and the AST
   have none of their own and call these, which need a lane for each product alone.
+
+## Deferral
+
+The account commits to two verifiers, as `AgileVerifier.Cell'` has them: the one in force and the one
+that its root is written for. The first block of its commitment is the hash of their digests
+(`heldM`). `Defer` puts a better one in force for a prize and leaves the root, the steward and the
+second verifier as they are, so whoever finds it needs no opening of the state. It checks what
+`Run'.defer` asks: `AdmitsVerifier`, `ParetoEquiv` and `Migrates`, the last two from the verifier that
+the root is written for. `Step` runs that verifier, so nothing the holder could do before is taken
+away. `Replace`, which the holder signs, and `Improve` write the root anew.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Agile
@@ -1145,7 +1155,10 @@ def paretoGoalM (portsH : DW) (cur nxt : ImplH) (toH nxtH witH backH nxt'H wit'H
   let eqF ← appM (← appM (← constK .eqBits) f) f
   appM (← appM (← constK .and) g) eqF
 
-/-- Commitment of `Held`: `chainM 0 [byDigest, root, [bounty, inbox0, inbox1, 0], steward]`. -/
+/-- What an account commits to of its verifiers: the one in force and the one its root is written for. -/
+def heldM (inForce written : DW) : SemM DW := hashD inForce written
+
+/-- Commitment of `Held`: `chainM 0 [heldM by written, root, [bounty, inbox0, inbox1, 0], steward]`. -/
 def heldComM (zero : W .u64) (byDigest root steward : DW) (bounty in0 in1 : W .u64) : SemM DW :=
   chainM ⟨zero, zero, zero, zero⟩ [byDigest, root, ⟨bounty, in0, in1, zero⟩, steward]
 
@@ -1200,7 +1213,7 @@ def runDagM (zero : W .u64) (dagHeadPtr : W .u64) (er zShape goal : DW) (e4 e5 e
 Move header blocks (from cell `2` on, 2 cells per block):
 * `0`: `curRoot` (or `0` on `Init`)
 * `1`: `(bounty, inbox0, inbox1, moveKind)` where `moveKind`:
-       `0 = Init`, `1 = Fund`, `2 = Deposit`, `3 = Step`, `4 = Replace`, `5 = Improve`
+       `0 = Init`, `1 = Fund`, `2 = Deposit`, `3 = Step`, `4 = Replace`, `5 = Improve`, `6 = Defer`
 * `2`: `steward` (one-time key tree root of the holder/steward; `0` if none on `Opened`)
 * `3`: `identityH` = `chainM 0 [portsH, [exit, 0, 0, 0], permH]`
 * `4`: `(asset1, storeFlag, reward, number)` (`storeFlag`: `0 = Opened`, `1 = Committed`)
@@ -1214,16 +1227,19 @@ Move header blocks (from cell `2` on, 2 cells per block):
        - `Step`: `auxA = netIn0_or_out0_flags`, handled via block `16`
 * `10`: `me` (this account key)
 * `11`: `inst` (ledger instance)
-* `12`: `other` (finder/counterparty account on `Improve`, or `0`)
+* `12`: `other` (finder/counterparty account on `Improve` and `Defer`, or `0`)
 * `13`: `salt` (transaction salt)
 * `14`: `vk` (this account's `bound_vk`)
-* `15`: `newRoot` (post-move state root)
+* `15`: `newRoot` (post-move state root; `curRoot` on `Defer`)
 * `16`: `(in0, in1, out0, out1)` (total port inflows & outflows on `Step`, or `swept` in block `17`)
 * `17`: `(swept0, swept1, flipOther, 0)`
-* `18`: `(curImplPtr, nextImplPtr, migOrTransPtr, statePtrs)`
-* `19`: `(admitsDagPtr, secondDagPtr, tbPtr, hintPtr)`
+* `18`: `(writtenImplPtr, nextImplPtr, migOrTransPtr, statePtrs)`; on `Defer` `(writtenImplPtr, nextImplPtr, transPtr, migPtr)`
+* `19`: `(admitsDagPtr, secondDagPtr, tbPtr, hintPtr)`; on `Defer` `(admitsDagPtr, paretoDagPtr, migratesDagPtr, 0)`
 * `20`: `(portsAstPtr, exitNat, permAstPtr, holderSigPtr)` (`holderSigPtr` = `(nonce, salt, sigPtr, ksibPtr)`)
-* `21`: `newSteward` (steward after `Step`, or equal to `steward`) -/
+* `21`: `newSteward` (steward after `Step`, or equal to `steward`)
+* `22`: digest of the verifier in force
+* `23`: digest of the verifier that `curRoot` is written for
+* `24`: `(inForceImplPtr, 0, 0, 0)`, read when those two differ and the move pays for steps saved -/
 def entryProg : SemM (W .u64) := do
   let zero ← constW 0#64
   let one ← constW 1#64
@@ -1256,24 +1272,31 @@ def entryProg : SemM (W .u64) := do
   let ptrsB ← blockM 19
   let idAst ← blockM 20
   let newSteward ← blockM 21
+  let byH ← blockM 22
+  let wrH ← blockM 23
+  let ptrsC ← blockM 24
+  let implH ← heldM byH wrH
 
   -- Authenticate `terms` against `dwAt 6`
   let terms ← chainM z [idH, cfg, er, envMeta, zShape]
   sameD (dwAt 6) terms
   requireLeW cfg.b one -- `storeFlag ∈ {0, 1}`
 
-  -- Move kind ∈ 0..=5
+  -- Move kind ∈ 0..=6
   let kind := s.d
-  requireLeW kind five
+  let six ← constW 6#64
+  requireLeW kind six
   let isInit ← isZeroW kind
   let isFund ← eqW kind one
   let isDep  ← eqW kind two
   let isStep ← eqW kind three
   let isRep  ← eqW kind four
   let isImp  ← eqW kind five
+  let isDef  ← eqW kind six
+  let isPaid ← isImp ||w isDef
 
-  -- Authenticate `idAst` (`portsAstPtr`, `exitNat`, `permAstPtr`) against `idH` whenever needed (`Init`, `Replace`, `Improve`)
-  let needsId ← orAllW isInit [isRep, isImp]
+  -- Authenticate `idAst` (`portsAstPtr`, `exitNat`, `permAstPtr`) against `idH` whenever needed (`Init`, `Replace`, `Improve`, `Defer`)
+  let needsId ← orAllW isInit [isRep, isPaid]
   let (portsH, exitH, permH) ← withGuard needsId (do
     let (pH, _) ← astM idAst.a zero
     let eH ← natHashM idAst.b
@@ -1282,10 +1305,12 @@ def entryProg : SemM (W .u64) := do
     sameD gotId idH
     pure (pH, eH, lH))
 
-  -- Open current `Impl` (all moves except `Init`)
+  -- Open the `Impl` that the root is written for (all moves except `Init`). Its code takes the
+  -- steps, and equivalence and the change of layout are from it.
   let notInit ← ~w isInit
   let curIm ← withGuard notInit (openImplM ptrsA.a zero one)
-  let beforeCom ← withGuard notInit (heldComM zero curIm.digest curRoot steward s.a s.b s.c)
+  withGuard notInit (sameD curIm.digest wrH)
+  let beforeCom ← withGuard notInit (heldComM zero implH curRoot steward s.a s.b s.c)
   let wantBefore ← muxD isInit z beforeCom
   sameD (dwAt 2) wantBefore
   amountM s.a
@@ -1322,7 +1347,7 @@ def entryProg : SemM (W .u64) := do
     sameD b0 z
     sameD b1 z
     sameD k0 newSteward
-    pure (im.digest, r0, newSteward))
+    pure (← heldM im.digest im.digest, r0, newSteward))
 
   -- === Move 1: Fund ===
   let bountyAdd ← muxW isFund at_.c zero
@@ -1351,7 +1376,7 @@ def entryProg : SemM (W .u64) := do
     let in0' ← s.b -w swept.a
     let in1' ← s.c -w swept.b
     -- Check post-commitment and compute step context `ctx`
-    let postStep ← heldComM zero curIm.digest newRoot newSteward s.a in0' in1'
+    let postStep ← heldComM zero implH newRoot newSteward s.a in0' in1'
     let ctx ← chainM z [inst, tx, me, ⟨at_.a, at_.b, g0, g1⟩, beforeCom, postStep]
     -- Check `tb` tapes `[1]=hd=[curRoot, newRoot, ctx]`, `[2]=inn=[flows.a, flows.b]`, `[3]=out=[flows.c, flows.d]`
     let tb := ptrsB.c
@@ -1392,7 +1417,8 @@ def entryProg : SemM (W .u64) := do
     let (mCode, mVk, mRounds, mBound, migCodePtr, migRounds) ← openMigM ptrsA.c zero one
     requireEqW migRounds zero
     -- Holder/steward must sign the replacement context!
-    let postRep ← heldComM zero nxtIm.digest newRoot steward s.a s.b s.c
+    let repH ← heldM nxtIm.digest nxtIm.digest
+    let postRep ← heldComM zero repH newRoot steward s.a s.b s.c
     let ctx ← chainM z [inst, tx, me, ⟨at_.a, at_.b, zero, zero⟩, beforeCom, postRep]
     let (sNonce, sSalt, sSig, sKsib) ← hashReadW idAst.d.toHashPtr
     signedAgileM ctx steward sNonce sSalt sSig sKsib zero
@@ -1412,7 +1438,17 @@ def entryProg : SemM (W .u64) := do
     requireEqW chLen zero
     let sp ← hashAllocW tb zero ptrsB.d zero
     let _ ← callW kCode migCodePtr sp.fromHashPtr
-    pure nxtIm.digest)
+    pure repH)
+
+  -- What the prize is counted from: the steps of the verifier in force. It is opened only where a
+  -- deferral made it another than the one above.
+  let settled ← eqD byH wrH
+  let opensBy ← isPaid &&w (← ~w settled)
+  let pendingSteps ← withGuard opensBy (do
+    let im ← openImplM ptrsC.a zero one
+    sameD im.digest byH
+    pure im.steps)
+  let bySteps ← muxW opensBy pendingSteps curIm.steps
 
   -- === Move 5: Improve ===
   let (impBy, impPrize) ← withGuard isImp (do
@@ -1420,8 +1456,8 @@ def entryProg : SemM (W .u64) := do
     -- `ParetoEquiv` characterizes 0-round verifiers only, and requires strictly fewer steps!
     requireEqW curIm.rounds zero
     requireEqW nxtIm.rounds zero
-    requireLtW nxtIm.steps curIm.steps
-    let saved ← curIm.steps -w nxtIm.steps
+    requireLtW nxtIm.steps bySteps
+    let saved ← bySteps -w nxtIm.steps
     let m ← ProofFission.Book.mulW cfg.c saved
     let small ← isZeroW m.2
     let less ← m.1 <w s.a
@@ -1458,13 +1494,47 @@ def entryProg : SemM (W .u64) := do
     let (rNewPtr, _) ← consReadW rNewRes.toConsPtr
     let rNew ← readD rNewPtr
     sameD rNew newRoot
-    pure (nxtIm.digest, prize))
+    pure (← heldM nxtIm.digest nxtIm.digest, prize))
+
+  -- === Move 6: Defer ===
+  let (defBy, defPrize) ← withGuard isDef (do
+    -- A public state is there to be moved: an opened account takes `Improve`.
+    requireEqW cfg.b one
+    sameD newRoot curRoot
+    let nxtIm ← openImplM ptrsA.b zero one
+    requireEqW curIm.rounds zero
+    requireEqW nxtIm.rounds zero
+    requireLtW nxtIm.steps bySteps
+    let saved ← bySteps -w nxtIm.steps
+    let m ← ProofFission.Book.mulW cfg.c saved
+    let small ← isZeroW m.2
+    let less ← m.1 <w s.a
+    let prize ← muxW (← small &&w less) m.1 s.a
+    let (toPtr, nxtPtr, witPtr, backPtr) ← hashReadW ptrsA.c.toHashPtr
+    let (nxt'Ptr, wit'Ptr, _, _) ← hashReadW (← addKW ptrsA.c 2#64).toHashPtr
+    let (toH, _) ← astM toPtr zero
+    let (nxtH, _) ← astM nxtPtr zero
+    let (witH, _) ← astM witPtr zero
+    let (backH, _) ← astM backPtr zero
+    let (nxt'H, _) ← astM nxt'Ptr zero
+    let (wit'H, _) ← astM wit'Ptr zero
+    let (mCode, mVk, mRounds, mBound, _, _) ← openMigM ptrsA.d zero one
+    -- The three premises of `Run'.defer`. None mentions the root.
+    let gAdm ← admitsGoalM portsH exitH permH nxtIm
+    runDagM zero ptrsB.a er zShape gAdm envMeta.a envMeta.b envMeta.c
+    let gPar ← paretoGoalM portsH curIm nxtIm toH nxtH witH backH nxt'H wit'H other zero
+    runDagM zero ptrsB.b er zShape gPar envMeta.a envMeta.b envMeta.c
+    let gMig ← migratesGoalM mCode mVk mRounds mBound curIm nxtIm
+    runDagM zero ptrsB.c er zShape gMig envMeta.a envMeta.b envMeta.c
+    pure (← heldM nxtIm.digest wrH, prize))
+  let paidBy ← muxD isDef defBy impBy
+  let prize ← muxW isDef defPrize impPrize
 
   -- Compute post-state fields and gains
   let by' ←
     muxD isInit initBy (←
     muxD isRep repBy (←
-    muxD isImp impBy curIm.digest))
+    muxD isPaid paidBy implH))
   let keepRoot ← isFund ||w isDep
   let root' ←
     muxD isInit initRoot (←
@@ -1475,7 +1545,7 @@ def entryProg : SemM (W .u64) := do
   let bounty' ←
     muxW isInit zero (←
     muxW isFund (← s.a +w bountyAdd) (←
-    muxW isImp (← s.a -w impPrize) s.a))
+    muxW isPaid (← s.a -w prize) s.a))
   let in0' ←
     muxW isInit zero (←
     muxW isDep (← s.b +w dep0) (←
@@ -1492,15 +1562,15 @@ def entryProg : SemM (W .u64) := do
     muxW isFund bountyAdd (←
     muxW isDep dep0 (←
     muxW isStep stepG0 (←
-    muxW isImp (← zero -w impPrize) zero)))
+    muxW isPaid (← zero -w prize) zero)))
   let gain1 ←
     muxW isDep dep1 (←
     muxW isStep stepG1 zero)
 
   let held' ← heldComM zero by' root' stew' bounty' in0' in1'
 
-  -- On `Improve`, bind `tx` as a two-party transaction paying `other` (finder) `impPrize` (`agreeM`).
-  withGuard isImp (do
+  -- On `Improve` and `Defer`, bind `tx` as a two-party transaction paying `other` (finder) the prize (`agreeM`).
+  withGuard isPaid (do
     let otherFirst ← neZeroW swept.c
     let left ← muxD otherFirst other me
     let right ← muxD otherFirst me other
