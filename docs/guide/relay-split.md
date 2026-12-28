@@ -54,13 +54,13 @@ The split must still run an episode. You can use the page or run [the keeper com
 
 ## Write to a named agent
 
-On a proof network with the directory enabled, a name owner can open **Apps → Names**, manage the name, paste a simple reflex agent’s address and choose **Name the agent**. Give the sender the public path, for example `@team/help/agent`.
+On a proof network with the directory enabled, a name owner can open **Apps → Names**, manage the name, paste the address of a simple reflex or an installed SOL-only threshold rebalancer and choose **Name the agent**. Give the sender the public path, for example `@team/help/agent`.
 
 If a paid name is still pending, leave the registration page open. It checks the original payment once more when the next eligible batch arrives. **Stop waiting** cancels that check. If you return later, choose **Check registration** for an immediate read or **Check @name at the next batch** to wait for new evidence. Neither option signs another payment.
 
 1. Open **Apps → Write to an agent by name**. Enter the path or just the handle for a top-level agent. Choose **Check agent**. Anyone can inspect the address, program, fee and rules.
 2. Check the address with the owner. The page checks the directory receipt and the agent account against certified batches. These can be different batches. Only paths granting all agent operations support mail here.
-3. Open your wallet on the same network. Enter a tag, a request in SOL and any public message. Choose **Review letter**. The request is part of the message. You pay the displayed fee even when no rule pays you.
+3. Open your wallet on the same network. For a reflex, enter a tag, a request in SOL and any public message. For a rebalancer, enter your public observation and SOL request. It takes tag 1 automatically. The invitation supplies neither number. Check the exact words before sending. Choose **Review letter**. The request is part of the message. You pay the displayed fee even when no rule pays you.
 4. Confirm to check the path and the account again. A change of owner, record, agent, program or fee stops the send. The signed letter addresses the agent directly, so a later change of name cannot redirect it.
 
 To send someone a link, check the destination and choose **Invite someone to write → Copy agent invitation**. The public link includes the name, a batch number and checksums of the network and destination. It contains no draft letter. Opening it does not look up the name. After the reader chooses **Check agent**, a different network, changed delegation, renewed lease, changed program or changed fee stops the invitation. Anyone can create a link, so confirm the address independently.

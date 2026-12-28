@@ -125,3 +125,45 @@ test("an invitation commits to the deployment, path, rights and terms, with no d
     assert.equal(readInvitation(path), undefined);
   assert.deepEqual(other.reads, []);
 });
+
+function installed() {
+  const x = fixture();
+  x.chain.agentBrainPin = () => "a0".repeat(32);
+  x.chain.agentBrainShape = () => "e0".repeat(32);
+  x.agent.mind = { is: "brain", key: x.chain.agentBrainPin() + "00".repeat(18), digest: x.end.verifier, name: null };
+  x.state.agents = [{ address: x.agent.address, mind: { ...x.agent.mind,
+    determinism: "checked_unique", obs_scope: "summary_and_first_letter" } }];
+  return x;
+}
+
+test("a delegated rebalancer invitation takes exactly three words, with an independently entered observation", async () => {
+  const x = installed(), first = await find(x), link = invitation(first);
+  const y = installed();
+  const d = await followInvitation(y.chain, y.session, y.open, link);
+  assert.equal(d.installed.pin, x.chain.agentBrainPin());
+  const check = (...args) => reviewLetter(y.chain, y.session, d, ...args);
+  for (const input of [["1","0",""], ["1","1","letter","23"], ["2","0","","3"],
+    ["1","0","","-1"], ["1","0","","18446744073709551616"], ["1","4611686018.427387904","","1"]])
+    assert.throws(() => check(...input));
+  const l = check("1", "0.0001", "", "18446744073709551615");
+  assert.deepEqual(y.writes, []);
+  await send(y, l);
+  assert.deepEqual(y.writes, [[y.agent.address, [1n, (1n << 64n) - 1n, 100000n], 5000n]]);
+  assert.equal(invitation(d), link);
+  assert.throws(() => reviewLetter(x.chain, x.session, { ...first, installed: undefined }, "1", "0", "", "4"));
+});
+
+test("changed installation, unrelated program, ambiguous policy or short inbox cannot authorize a named observation", async () => {
+  for (const change of [
+    x => x.chain.agentBrainPin = () => undefined, x => x.chain.agentBrainShape = () => "b3".repeat(32),
+    x => x.agent.mind.name = "letters", x => x.agent.words = 2,
+    x => x.state.agents.push(x.state.agents[0]), x => x.state.agents[0].mind.determinism = undefined,
+    x => x.state.agents[0].mind.obs_scope = "other", x => x.state.agents[0].mind.digest = "ee".repeat(50),
+    x => x.agent.mind.key = "ee".repeat(50),
+  ]) {
+    const x = installed(), d = await find(x), l = reviewLetter(x.chain, x.session, d, "1", "0.0001", "", "187420000");
+    change(x);
+    await assert.rejects(send(x, l), undefined, String(change));
+    assert.deepEqual(x.writes, []);
+  }
+});

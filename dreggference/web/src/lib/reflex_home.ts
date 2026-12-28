@@ -78,13 +78,19 @@ export function reflexHome(termsHex: string, mindHex: string, number: bigint, sh
 // A Mind::Vk uses tag 2 in the digest and starts with empty memory.
 // These terms have the same layout as the SOL-only reflex, but the
 // network installs a different proof shape for this kind of program.
-export function brainHome(termsHex: string, pin: string, number: bigint, shape: string) {
+export function brainProgram(termsHex: string, pin: string, shape: string) {
   const valid = /^(?!0{64}$)[0-9a-f]{64}$/;
   if (!valid.test(pin) || !valid.test(shape) || pin === shape || termsHex.length > 2048)
     throw new Error("Expected an installed agent program and proof shape.");
-  if (typeof number !== "bigint" || number < 0n || number >= 1n << 64n) throw new Error("Invalid agent number.");
-  const vk = stepBoundKey(unhex(shape), termsRoot(new Reader(termsHex.toLowerCase())), 0n);
+  const terms = termsRoot(new Reader(termsHex.toLowerCase()));
+  const vk = stepBoundKey(unhex(shape), terms, 0n);
   const mind = chain(block(AGENT, 2n), unhex(pin), ZERO);
+  return { terms, vk, mind };
+}
+
+export function brainHome(termsHex: string, pin: string, number: bigint, shape: string) {
+  if (typeof number !== "bigint" || number < 0n || number >= 1n << 64n) throw new Error("Invalid agent number.");
+  const { vk, mind } = brainProgram(termsHex, pin, shape);
   return initialHome(vk, mind, 0, number);
 }
 

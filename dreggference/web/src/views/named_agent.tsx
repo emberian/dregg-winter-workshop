@@ -14,6 +14,7 @@ export function NamedAgent(p: { chain: Chain; session: Session; base: string; in
     <p role="alert">Ask for a new link or <a href="#/apps/named-agent">enter a public name</a>.</p></>;
   const [name, setName] = createSignal(link?.route ?? ""), [dest, setDest] = createSignal<Destination>();
   const [tag, setTag] = createSignal("1"), [amount, setAmount] = createSignal("0"), [text, setText] = createSignal("");
+  const [observation, setObservation] = createSignal("");
   const [letter, setLetter] = createSignal<Letter>(), [sent, setSent] = createSignal<string>();
   let active = true;
   onCleanup(() => { active = false; });
@@ -27,7 +28,7 @@ export function NamedAgent(p: { chain: Chain; session: Session; base: string; in
   });
   const review = doing(async () => {
     const d = dest();
-    if (d) setLetter(reviewLetter(p.chain, p.session, d, tag(), amount(), text()));
+    if (d) setLetter(reviewLetter(p.chain, p.session, d, d.installed ? "1" : tag(), amount(), d.installed ? "" : text(), d.installed ? observation() : undefined));
   });
   const send = doing(async () => {
     const l = letter();
@@ -79,6 +80,11 @@ export function NamedAgent(p: { chain: Chain; session: Session; base: string; in
         ]} />
         <p>Agent address</p>
         <p class="code">{base58(d().agent.address)}</p>
+        <Show when={d().installed}>
+          <h3>Threshold rebalancer</h3>
+          <p>Anyone can supply the observation. The program reads the first letter and checks no external price. A payment depends on its rules and available funds.</p>
+          <Facts of={[["Reserve", sol(d().agent.reserve)], ["Spending cap per epoch", sol(d().agent.epoch_cap)]]} />
+        </Show>
         <ul><For each={d().rules}>{r =>
           <li>Tag {r.tag ?? "any"} · {r.does.join(", ") || "no action"}</li>
         }</For></ul>
@@ -94,21 +100,25 @@ export function NamedAgent(p: { chain: Chain; session: Session; base: string; in
       <Show when={d().unrestricted} fallback={<p>This path restricts operations. It has no explicit permission for public mail.</p>}>
         <Show when={p.session.me() && !p.session.elsewhere() || letter()} fallback={<p><a href="#/you">Open your wallet</a> on this network to write.</p>}>
           <Panel title="Public letter">
-            <p>The tag selects a rule. The request is a number in the message. You pay the letter fee even if the agent declines to act.</p>
+            <p>You pay the letter fee even if the agent declines to act. The request is the amount you ask the agent to pay.</p>
             <Show when={!letter()}>
-              <Field name="Tag" numeric value={tag()} set={v => { edit(); setTag(v); }} />
+              <Show when={d().installed} fallback={<Field name="Tag" numeric value={tag()} set={v => { edit(); setTag(v); }} />}>
+                <Field name="Public observation" numeric value={observation()} set={v => { edit(); setObservation(v); }}
+                  help="Enter a whole number. The letter uses tag 1." />
+              </Show>
               <Field name="Request" numeric unit="SOL" value={amount()} set={v => { edit(); setAmount(v); }} />
-              <Field name="Message" area value={text()} set={v => { edit(); setText(v); }} />
+              <Show when={!d().installed}><Field name="Message" area value={text()} set={v => { edit(); setText(v); }} /></Show>
               <Go of={review} name="Review letter" />
             </Show>
             <Show when={letter()}>{l => <>
               <Facts of={[
                 ["From", <Copy text={l().owner} what="sender" />],
-                ["Tag", String(l().words[0])], ["Request", sol(l().words[1]!)],
-                ["Message", <pre>{l().text || "Empty"}</pre>],
+                ["Tag", String(l().words[0])],
+                l().d.installed ? ["Public observation", String(l().words[1])] : ["Message", <pre>{l().text || "Empty"}</pre>],
+                ["Request", sol(l().words[l().d.installed ? 2 : 1]!)],
               ]} />
               <details><summary>Exact letter words</summary><code>{l().words.join(", ")}</code></details>
-              <Show when={!d().rules.some(r => r.tag === l().words[0]!.toString())}><p>No rule names this tag.</p></Show>
+              <Show when={!d().installed && !d().rules.some(r => r.tag === l().words[0]!.toString())}><p>No rule names this tag.</p></Show>
               <p>We check the name and agent again before signing. The letter goes to the address above even if the name changes later. This browser keeps the name receipt after sending.</p>
               <Go of={send} name={"Recheck and send for " + sol(l().d.fee)} busy="Checking and sending…"
                 disabled={!!sent() || send.state().is === "unconfirmed" || send.state().is === "failed"} />

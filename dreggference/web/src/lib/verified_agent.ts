@@ -7,7 +7,8 @@ import type { Chain, Light } from "../chain";
 import { agentProof, describeAgentBeacon } from "./agent_proof.ts";
 import { type Instruction, reflexView } from "./agent_reflex_view.ts";
 import { copyRules } from "./reflex_copy.ts";
-import { reflexProgram } from "./reflex_home.ts";
+import { encodeBrainTermsHex, encodeMindVkHex, rebalancerPin } from "./agent_brain.ts";
+import { brainProgram, reflexProgram } from "./reflex_home.ts";
 
 type PublicAgent = Agent & { terms_hex: string; agent_hex: string; pays_for_brains: null };
 type Opening = { agent: PublicAgent; account: NodeAccount & { key_hex: string; commitment_hex: string } };
@@ -31,14 +32,42 @@ function summary(action: Instruction) {
   return `pay ${who} ${n}` + (action.kind === "send" ? " on Solana" : "");
 }
 
-/** Compare the public rendering with the canonical bytes and wallet-wasm's
- * verified Shown. This part alone does not authenticate an account. */
-function checkReflex(a: PublicAgent, shown: Shown, expectedMind: string, shape: string, beacon: AgentBeacon, slot: bigint) {
+type Installation = { pin: string; shape: string };
+
+/** Reconstruct the exact SOL-only program before checking its account opening. */
+
+function program(a: PublicAgent, shape: string, beacon: AgentBeacon, installed?: Installation) {
+  if (a.mind.is === "brain") {
+    // The opening endpoint returns agent::shown without the operational
+    // annotations of /state. Bind the actual key and code, never a label.
+    check(installed && installed.shape !== shape && installed.pin !== shape && a.mind.name === null &&
+      a.mind.key === installed.pin + "00".repeat(18) && a.agent_hex.length <= 262144 && a.terms_hex.length <= 2048);
+    const mindHex = encodeMindVkHex(installed.pin);
+    check(a.agent_hex.startsWith(mindHex));
+    const t = new Reader(a.terms_hex);
+    const expected = encodeBrainTermsHex({
+      least: t.u64(), reserve: t.u64(), epochCap: t.u64(), epochSlots: t.u64(), bounty: t.u64(),
+      room: t.u64(), words: t.u64(), lapse: t.u64(), delay: t.u64(), assetCaps: [], beacon,
+    });
+    check(expected === a.terms_hex && a.words >= 3 && a.room > 0);
+    return { ...brainProgram(expected, installed.pin, installed.shape), mindHex, memory: a.episodes === "0" ? 0 : 2 };
+  }
   const view = reflexView(a);
   if (!view?.simple || a.mind.is !== "reflex") throw new Error("Only simple lamport reflexes can be checked here.");
   // Re-encode the whole program with the builder, including delay and beacon.
   copyRules(a, beacon);
-  const { mind, terms, vk, ruleCount } = reflexProgram(a.terms_hex, view.mindHex, shape);
+  check(Array.isArray(a.mind.rules));
+  for (const [i, rule] of view.rules.entries()) {
+    const row = a.mind.rules[i]!;
+    check(Array.isArray(row.does) && rule.actions.every((act, j) => row.does[j] === summary(act)));
+  }
+  const reflex = reflexProgram(a.terms_hex, view.mindHex, shape);
+  return { ...reflex, mindHex: view.mindHex, memory: reflex.ruleCount };
+}
+
+function checkAgent(a: PublicAgent, shown: Shown, expectedMind: string, shape: string, beacon: AgentBeacon,
+    slot: bigint, installed?: Installation) {
+  const { mind, terms, vk, mindHex, memory: expectedMemory } = program(a, shape, beacon, installed);
   check(wide(mind) === expectedMind && a.mind.digest === expectedMind && wide(terms) === a.terms && hex(vk) === shown.under);
   check(describeAgentBeacon(a.beacon, beacon)?.matchesNetwork && a.beacon?.holders === undefined);
   const t = new Reader(a.terms_hex);
@@ -47,16 +76,10 @@ function checkReflex(a: PublicAgent, shown: Shown, expectedMind: string, shape: 
   check(a.epoch === String((slot + 1n) / BigInt(a.epoch_slots)));
   check(a.next_mind === null && a.pays_for_brains === null);
   for (const xs of [a.asset_treasury, a.asset_dues, a.soon_ports]) check(Array.isArray(xs) && !xs.length);
-  check(Array.isArray(a.mind.rules));
-  for (const [i, rule] of view.rules.entries()) {
-    const row = a.mind.rules[i]!;
-    check(Array.isArray(row.does) && rule.actions.every((act, j) => row.does[j] === summary(act)));
-  }
-
   // Agent::to_bytes after the mind. Read all u64s losslessly, including
   // the cut budget and places that the human-readable JSON leaves out.
   const r = new Reader(a.agent_hex);
-  r.take(view.mindHex.length / 2);
+  r.take(mindHex.length / 2);
   function number(text: string) {
     const n = r.u64();
     check(String(n) === text);
@@ -74,7 +97,7 @@ function checkReflex(a: PublicAgent, shown: Shown, expectedMind: string, shape: 
     const from = key(l.from), words = vector(l.words, a.words, w => block(number(w)));
     return chain(from, block(0, 0, 0, number(l.fee)), words);
   }
-  check(a.memory.length === ruleCount);
+  check(a.memory.length === expectedMemory);
   const memory = vector(a.memory, 8, w => block(number(w))), episodes = number(a.episodes);
   const inbox = vector(a.inbox, a.room, letter);
   const fees = a.inbox.reduce((sum, l) => sum + BigInt(l.fee), 0n);
@@ -146,16 +169,23 @@ export async function verifiedAgent(chain: Chain, addressHex: string, expectedMi
   const account = reply?.account, opening = account?.escape?.self;
   if (!reply || !account || !opening || account.key_hex !== addressHex || reply.agent.address !== addressHex)
     throw new Error("Missing the requested agent opening.");
+  let installed: Installation | undefined;
+  if (reply.agent.mind.is === "brain") {
+    const pin = rebalancerPin(raw), brainShape = chain.agentBrainShape();
+    if (!pin || !brainShape || raw.agentBrainShape !== brainShape || pin !== chain.agentBrainPin())
+      throw new Error("The installed rebalancer changed. Check the network and name again.");
+    installed = { pin, shape: brainShape };
+  }
   const bytes = unhex(account.package_hex), anchor = network.anchor;
   const header = core.call<Header>({ verifyLight: { anchor } }, bytes);
   const shown = core.call<Shown>({ verifyAccount: { anchor, account: { address: addressHex, opening, held: null } } }, bytes);
-  return matchAgentOpening(reply, header, shown, { vault: network.vault, shape, beacon, addressHex, expectedMindHex, minimumSeq }, [start, tip]);
+  return matchAgentOpening(reply, header, shown, { vault: network.vault, shape, beacon, addressHex, expectedMindHex, minimumSeq, installed }, [start, tip]);
 }
 
 /** Bind the two WASM results to the route, checked page heads and node rendering.
  * Supply only the header and account verified from this reply's package and opening. */
 export function matchAgentOpening(reply: Opening, header: Header, shown: Shown, route: {
-  vault: string; shape: string; beacon: AgentBeacon; addressHex: string; expectedMindHex: string; minimumSeq: number;
+  vault: string; shape: string; installed?: Installation | undefined; beacon: AgentBeacon; addressHex: string; expectedMindHex: string; minimumSeq: number;
 }, heads: readonly Pick<Light, "postState" | "seq">[]) {
   const { vault, shape, beacon, addressHex, expectedMindHex, minimumSeq } = route;
   const { account, agent } = reply, opening = account.escape.self;
@@ -175,5 +205,5 @@ export function matchAgentOpening(reply: Opening, header: Header, shown: Shown, 
   const slot = r.u64();
   r.take(8 + 64); // bond, account key and verifier
   check(r.u64() === 5n); // TAG_PLAIN, no replaceable floor
-  return { agent: checkReflex(agent, shown, expectedMindHex, shape, beacon, slot), seq, digest: header.digest };
+  return { agent: checkAgent(agent, shown, expectedMindHex, shape, beacon, slot, route.installed), seq, digest: header.digest };
 }

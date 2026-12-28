@@ -5,6 +5,7 @@ import type { Agent } from "../../wallet-ext/src/node.ts";
 import { hex, units } from "../../wallet-ext/src/wire.ts";
 import type { Chain } from "../chain";
 import type { Session } from "../session";
+import { observationWords } from "./agent_brain.ts";
 import { agentReady, letterOf, letterTag } from "./agent_actions.ts";
 import { checkNameReceipt, current } from "./name_comparison.ts";
 import { parseNameLocator } from "./zooko_resolver.ts";
@@ -90,13 +91,24 @@ export async function findAgent(chain: Chain, session: Session, open: Open, inpu
   const a = opened.agent;
   if (!Number.isSafeInteger(opened.seq) || opened.seq < Math.max(seq, Number(tip(chain).seq)) ||
       (opened.seq === seq && opened.digest !== r.header) || !agentReady(chain, end.agent) ||
-      a.address !== end.agent || a.mind.is !== "reflex" || a.mind.digest !== end.verifier || a.next_mind)
+      a.address !== end.agent || (a.mind.is !== "reflex" && a.mind.is !== "brain") || a.mind.digest !== end.verifier || a.next_mind)
     throw new Error("The agent or its program changed. Check the name again.");
+  const brain = a.mind.is === "brain";
+  const installed = brain ? { pin: chain.agentBrainPin(), shape: chain.agentBrainShape() } : undefined;
+  if (a.mind.is === "brain") {
+    const rows = chain.state()?.agents?.filter(row => row.address === a.address);
+    const summary = rows?.length === 1 ? rows[0]?.mind : undefined;
+    if (!installed?.pin || !installed.shape || a.mind.name !== null || a.mind.key !== installed.pin + "00".repeat(18) ||
+        summary?.is !== "brain" || summary.key !== a.mind.key || summary.digest !== end.verifier ||
+        summary.determinism !== "checked_unique" || summary.obs_scope !== "summary_and_first_letter" ||
+        a.words < 3)
+      throw new Error("Only the installed threshold rebalancer can receive an observation here.");
+  }
   const fee = BigInt(a.least_fee);
   if (fee < 0n || fee >= 1n << 62n) throw new Error("Agent fee outside the account limit.");
   const identity = JSON.stringify([deployment, route, got.of.root, grants, p.key, p.owner, p.sequence, p.expiry, p.authority,
-    end.agent, end.verifier, end.operations, end.allowed, a.terms, a.least_fee, a.room, a.words]);
-  return { route, network, url, receipt, identity, deployment, agent: a, rules: a.mind.rules, seq: opened.seq, fee,
+    end.agent, end.verifier, end.operations, end.allowed, a.terms, a.least_fee, a.room, a.words, ...(installed ? [installed.pin, installed.shape] : [])]);
+  return { route, network, url, receipt, identity, deployment, agent: a, installed, rules: a.mind.is === "reflex" ? a.mind.rules : [], seq: opened.seq, fee,
     root: got.of.root, owner: p.owner, expiry, unrestricted: allowed === OPERATIONS };
 }
 
@@ -139,6 +151,8 @@ function canWrite(chain: Chain, session: Session, d: Destination, words: readonl
   const owner = session.me()?.address;
   if (!owner || session.elsewhere() || chain.network() !== d.network || chain.url() !== d.url || !agentReady(chain, d.agent.address))
     throw new Error("Open your wallet on the same proof network and check the name again.");
+  if (d.installed && (chain.agentBrainPin() !== d.installed.pin || chain.agentBrainShape() !== d.installed.shape))
+    throw new Error("The installed rebalancer changed. Check the name again.");
   // The directory defines no correspondence between a letter tag and a permission bit.
   if (!d.unrestricted) throw new Error("This path restricts operations. It has no explicit permission for public mail.");
   if (d.agent.inbox.length >= d.agent.room) throw new Error("The agent’s inbox is full.");
@@ -146,11 +160,13 @@ function canWrite(chain: Chain, session: Session, d: Destination, words: readonl
   return { owner, ledger: session.ledger() };
 }
 
-export function reviewLetter(chain: Chain, session: Session, d: Destination, tag: string, amount: string, text: string) {
+export function reviewLetter(chain: Chain, session: Session, d: Destination, tag: string, amount: string, text: string, observation?: string) {
   const t = letterTag(tag), n = units(amount, 9);
   if (t === undefined || n === undefined) throw new Error("Enter a whole tag and a SOL request with up to nine decimal places.");
   if (/[\p{Cs}\u0000]/u.test(text)) throw new Error("Remove invalid characters or zero bytes from the letter.");
-  const words = Object.freeze(letterOf(n, text, t));
+  if (d.installed && (t !== 1n || text || observation === undefined)) throw new Error("A rebalancer requires a public observation and tag 1.");
+  if (!d.installed && observation !== undefined) throw new Error("This program takes an ordinary letter.");
+  const words = Object.freeze(d.installed ? observationWords(observation!, n) : letterOf(n, text, t));
   return { ...canWrite(chain, session, d, words), d, words, text };
 }
 

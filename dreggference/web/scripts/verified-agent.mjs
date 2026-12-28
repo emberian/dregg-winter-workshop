@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { u64LeHex as le } from "../src/lib/agent_brain.ts";
-import { reflexProgram } from "../src/lib/reflex_home.ts";
+import { u64LeHex as le, encodeMindVkHex } from "../src/lib/agent_brain.ts";
+import { brainProgram, reflexProgram } from "../src/lib/reflex_home.ts";
 import { matchAgentOpening, verifiedAgent } from "../src/lib/verified_agent.ts";
 import { stepHomeOf } from "../wallet-ext/src/polytope.ts";
 import { hex, unhex } from "../wallet-ext/src/wire.ts";
@@ -111,4 +111,41 @@ test("reject invalid lookup inputs before any node or browser access", async () 
   for (const values of [[address.toUpperCase(), digest, 0], [address, digest.slice(0, 64), 0], [address, digest, -1],
     [address, digest, 2 ** 53], [address, digest, 1.5]])
     await assert.rejects(verifiedAgent(null, ...values), /Invalid agent/);
+});
+
+function rebalancer(acted = false) {
+  const args = sample(), [{ agent: a, account }, , shown, route] = args;
+  const pin = "a2".repeat(32);
+  route.installed = { pin, shape: "c3".repeat(32) };
+  const brain = brainProgram(a.terms_hex, pin, route.installed.shape);
+  const mind = encodeMindVkHex(pin);
+  a.mind = { is: "brain", key: pin + pad, name: null, digest: hex(brain.mind) + pad };
+  a.memory = acted ? ["1", "187420000"] : [];
+  a.episodes = acted ? "1" : "0";
+  a.agent_hex = mind + words(a.memory.length, ...a.memory, a.episodes, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  route.expectedMindHex = a.mind.digest;
+  shown.under = hex(brain.vk);
+  account.commitment_hex = commitment(a, pin);
+  shown.commitment = account.commitment_hex + pad;
+  return args;
+}
+
+test("the rebalancer key and terms must open against its installed shape, before and after an episode", () => {
+  for (const acted of [false,true]) {
+    const args = rebalancer(acted);
+    assert.deepEqual(matchAgentOpening(...args).agent.memory, args[0].agent.memory);
+  }
+  for (const edit of [
+    ([,,,r]) => delete r.installed, ([,,,r]) => r.installed.pin = "11".repeat(32),
+    ([,,,r]) => r.installed.shape = r.shape, ([,,,r]) => r.installed.shape = "a3".repeat(32),
+    ([x]) => x.agent.mind.name = "letters", ([x]) => x.agent.mind.key = "aa".repeat(50),
+    ([x]) => x.agent.agent_hex = le(0n) + x.agent.agent_hex.slice(16),
+    ([x]) => x.agent.memory[1] = "187420001", ([x]) => x.agent.epoch_cap = "1000",
+    ([x]) => x.agent.asset_treasury.push({}), ([x]) => x.agent.terms_hex += "00",
+    ([x]) => x.agent.beacon.roots[0] = "af".repeat(32),
+  ]) {
+    const args = rebalancer(true);
+    edit(args);
+    assert.throws(() => matchAgentOpening(...args), undefined, String(edit));
+  }
 });
