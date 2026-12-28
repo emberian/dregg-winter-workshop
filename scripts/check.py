@@ -2360,7 +2360,7 @@ def trial():
     outs.append(out)
     ok = rcs[0] == 0 and all(x in outs[0] for x in ("trial-42", "in line", "resumed")) and rcs[1] == rcs[2] == 0 and rcs[3] != 0 \
         and "error[E0308]" in outs[3] and sum("of your tests passed" in o for o in outs[1:3]) == 2 \
-        and rcs[4] != 0 and "no-test-matched" in outs[4] and "asked exactly this" in outs[5] and "of your tests passed" in outs[5] and p.wait() == 0
+        and rcs[4] != 0 and "no-test-matched" in outs[4] and "asked exactly this" in outs[5] and ("of your tests passed" in outs[5] or "test result: ok. " in outs[5] and " 0 passed" not in outs[5]) and p.wait() == 0
     out = "\n----\n".join(o[-1800:] for o in outs)
     print("trial: " + ("good" if ok else "FAILED\n" + out))
     return 0 if ok else 1
