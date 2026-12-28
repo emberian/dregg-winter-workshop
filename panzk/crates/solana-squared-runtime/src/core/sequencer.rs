@@ -320,16 +320,19 @@ struct Waits {
     signed: Option<SignedPay>,
     /// How many items the draft had that did not take it as it is signed. A payment signed for a place after others waits for those.
     tried: Option<usize>,
+    /// A sealed order returned by a draft. On a producer its peers have already been sent the order.
+    was_sealed: bool,
 }
 
 impl Waits {
     fn new((req_id, action): (Option<u64>, MempoolAction)) -> Self {
-        Waits { req_id, action, rounds: 0, signed: None, tried: None }
+        Waits { req_id, action, rounds: 0, signed: None, tried: None, was_sealed: false }
     }
 
     /// It was in a draft or in a block that came to nothing.
     fn again(w: Waiting) -> Self {
-        Waits { signed: w.signed, ..Waits::new((w.req_id, w.action)) }
+        let was_sealed = matches!(w.action, MempoolAction::SubmitBlindOrder { .. });
+        Waits { signed: w.signed, was_sealed, ..Waits::new((w.req_id, w.action)) }
     }
 }
 
@@ -1636,7 +1639,7 @@ impl Sequencer {
         }
         let mut held = VecDeque::new();
         let mut moved: BTreeSet<Root> = self.checking.values().flat_map(|w| touches(&c.env, &w.action)).collect();
-        while let Some(Waits { req_id, action: a, rounds, signed, tried }) = self.queue.pop_front() {
+        while let Some(Waits { req_id, action: a, rounds, signed, tried, was_sealed }) = self.queue.pop_front() {
             if let Some(id) = req_id && let Some(done) = self.retry_flow(&c.env.instance, id, &a) {
                 self.unsure.remove(&id);
                 out.extend(done);
@@ -1648,7 +1651,7 @@ impl Sequencer {
                     continue;
                 }
                 if p.seq > self.head.seq || p.seq == self.head.seq && tried.is_some() && tried == self.draft.as_ref().map(|d| d.items().len()) {
-                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                     continue;
                 }
             }
@@ -1657,7 +1660,7 @@ impl Sequencer {
                 match wait {
                     Ok(asks) => {
                         out.extend(asks);
-                        held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                        held.push_back(Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                     }
                     Err(e) => out.extend(tell(req_id, Err(e))),
                 }
@@ -1665,7 +1668,7 @@ impl Sequencer {
             }
             if own.iter().any(|k| moved.contains(k)) || self.checking.len() >= MOST_CHECKING {
                 moved.extend(own);
-                held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                held.push_back(Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                 continue;
             }
             let r = match &a {
@@ -1676,7 +1679,7 @@ impl Sequencer {
                     Err(jobs) => {
                         let id = c.next_check();
                         moved.extend(own);
-                        self.checking.insert(id, Waits { req_id, action: a, rounds, signed, tried });
+                        self.checking.insert(id, Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                         out.push(NodeEffect::Check { id, jobs: Checks::of(jobs) });
                         continue;
                     }
@@ -1691,16 +1694,19 @@ impl Sequencer {
                 Err(e) if e.starts_with(NO_ROOM) && self.draft.as_ref().is_some_and(|d| !d.is_empty()) => {
                     self.full = true;
                     moved.extend(own);
-                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                 }
                 // What it is to come after may not be here yet. Signed for another place in this batch it could be paid twice, so it waits for the next.
                 Err(_) if signed.as_ref().is_some_and(|p| p.seq == self.head.seq) => {
                     let tried = self.draft.as_ref().map(|d| d.items().len());
-                    held.push_back(Waits { req_id, action: a, rounds, signed, tried });
+                    held.push_back(Waits { req_id, action: a, rounds, signed, tried, was_sealed });
                 }
                 Err(e) => {
                     // Whoever hears that it was refused signs another in its place.
-                    let why = req_id.and_then(|id| self.unsure.remove(&id));
+                    // Another producer's block can still lock the old round after this draft moved on.
+                    let why = req_id.and_then(|id| self.unsure.remove(&id).or_else(|| {
+                        (was_sealed && self.turn.is_some()).then(|| "the other producers have it as well".into())
+                    }));
                     out.extend(tell(req_id, Err(why.map_or(e.clone(), |w| format!("{MAY_HAVE_RUN}: {w}. Look at the account before it is signed again. Here it is refused: {e}")))));
                 }
             }
@@ -6741,7 +6747,13 @@ mod tests {
         let asks = Asks { bits: 10, tip: 0, prices: Prices { byte: seq1.prices.byte, bit: seq1.prices.bit, margin: seq1.prices.margin } };
         let order = sender.order(&p1.common.env.inst, &Payer { key: &payer, account: acc_key, commitment: com, nonce: acc_vk.nonce, slot: draft_ledger.slot }, &asks, sealed).unwrap();
         let action = MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane0.bytes()), order_wire_hex: hex::encode(order.to_bytes()) };
-        seq1.sealed(&mut p1.common, Some(77), action).unwrap();
+        // A different order for the same lane reaches this producer for the first time in view 1.
+        let late = sender.seal(&columns, &payer_pk, &Payload { message: b"late".to_vec(), signatures: vec![] }.to_bytes()).unwrap();
+        let late = sender.order(&p1.common.env.inst, &Payer { key: &payer, account: acc_key, commitment: com, nonce: acc_vk.nonce, slot: draft_ledger.slot }, &asks, late).unwrap();
+        let stale = MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane0.bytes()), order_wire_hex: hex::encode(late.to_bytes()) };
+        let admission = seq1.submit(&mut p1.common, 77, action).unwrap();
+        assert!(admission.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::GossipAction { .. }, .. })));
+        assert!(!admission.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 77, .. })));
         assert_eq!(seq1.blind.len(), 1);
         assert_eq!(seq1.blind_round, Some(0));
 
@@ -6760,8 +6772,13 @@ mod tests {
         let Role::Sequencer(seq1) = &mut p1.of else { panic!() };
         assert_eq!(seq1.round(&p1.common), 1);
 
-        // View-1 fresh `prepare_block` must drop the stale round-0 slotted order cleanly,
-        // reject req_id 77 with the round-1 lane error, and emit a round-1 batch with ZERO round-0 orders.
+        // This order never left the producer. It can refuse it outright.
+        let refused = seq1.submit(&mut p1.common, 78, stale).unwrap();
+        assert!(refused.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 78, resp: RpcResponse::Err(msg) }
+            if msg.contains("round 1") && !msg.starts_with(MAY_HAVE_RUN))), "{refused:?}");
+        assert!(!refused.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::GossipAction { .. }, .. })));
+
+        // View 1 must drop the stale order. The view change cannot rule out its inclusion by another producer.
         let mut out = vec![];
         let prop = seq1.prepare_block(&mut p1.common, &mut p1.wal, 2, Some(1), &mut out).unwrap()
             .expect("deposit still yields a fresh view-1 proposal");
@@ -6769,7 +6786,7 @@ mod tests {
         assert_eq!(prop.blind.lane.round, 1);
         assert!(prop.blind.orders.is_empty(), "view-1 fresh proposal must not pack view-0 slotted orders");
         assert!(seq1.blind.is_empty() && seq1.blind_round.is_none());
-        assert!(out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 77, resp: RpcResponse::Err(msg) } if msg.contains("round 1"))),
-            "stale view-0 slotted order must be cleanly rejected, got {out:?}");
+        assert!(out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 77, resp: RpcResponse::Err(msg) }
+            if msg.contains("round 1") && msg.starts_with(MAY_HAVE_RUN))), "unexpected receipt: {out:?}");
     }
 }
