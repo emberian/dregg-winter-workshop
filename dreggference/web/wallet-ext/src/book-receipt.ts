@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import type { Step } from "./tape.ts";
+
+// The existing Activity record contains no signature or action to resubmit.
+// Cost and amount are signed changes to the venue, excluding the network fee.
+// Hall and dealer records (including older wallets') have no token movement.
+export type BookSlip = [bigint, bigint, bigint, bigint, bigint, bigint, bigint, bigint];
+export type BookMovement = { asset: string; amount: string };
+export type VenuePayment = {
+  vault: string; chain: string; anchor: string; bridge: string; instance?: string; account: string; venue: string;
+  tx: string; nonce: string; until: string; from: string; cost: string; fee: string; detail: string;
+  header?: string; settled?: boolean;
+} & ((BookMovement & { key: string }) | { asset?: never; amount?: never; key?: never });
+
+/** Read the exact slip handed to wallet-wasm's listing(). Maker returns are
+ *  signed words, and a partial fill can return both cash and tokens. */
+export function bookOrder(market: string, asset: string, slip: BookSlip, fee: bigint) {
+  if (!/^[1-9][0-9]{0,19}$/.test(asset) || BigInt(asset) >= 1n << 64n)
+    throw new Error("The shared book needs a non-native asset.");
+  const [tag, amount, qty, paid, id, x, y] = slip;
+  const maker = tag === 6n || tag === 7n;
+  if (!maker && tag !== 2n && tag !== 3n) throw new Error("Unknown shared order.");
+  const cash = maker ? BigInt.asIntN(64, x) : tag === 3n ? paid : -amount;
+  const tokens = maker ? BigInt.asIntN(64, y) : tag === 3n ? -amount : paid;
+  const action = maker ? (qty ? "Offer posted" : "Offer cancelled and collected") + " #" + id : "Filled";
+  const listing = { market, asset, slip };
+  return {
+    what: maker ? { sharedListing: listing } : { listing },
+    cost: -cash, movement: { asset, amount: String(-tokens) },
+    detail: `${action}. Account change before fees is ${cash} lamports and ${tokens} units of asset ${asset}. Fee of ${fee} lamports.`,
+  };
+}
+
+/** Only called on the tape authenticated by verifyBatch. Shared books use
+ *  a claimed venue leg followed by the owner's signed leg, even at creation.
+ *  Dealer rights can have additional legs and prove the signature separately. */
+export function paymentDelta(batch: Step[], p: VenuePayment, fee: bigint): bigint {
+  const matches = batch.filter(t => t.digest === p.tx);
+  const items = matches[0]?.items ?? [];
+  const [book, mine] = items;
+  const cost = BigInt(p.cost), paid = -cost - fee;
+  const asset = p.asset ?? "0", amount = p.asset === undefined ? 0n : BigInt(p.amount);
+  if (matches.length !== 1 || p.account === p.venue || p.fee !== String(fee) ||
+      book?.is !== "leg" || book.account !== p.venue || book.lamports !== cost || book.asset !== asset || book.amount !== amount ||
+      mine?.is !== "leg" || mine.account !== p.account || mine.nonce !== BigInt(p.nonce) ||
+      mine.lamports !== paid || mine.asset !== asset || mine.amount !== -amount ||
+      items.find(x => x.is === "fee")?.lamports !== fee)
+    throw new Error("The batch does not show the signed venue payment.");
+  if (p.asset !== undefined && (asset === "0" || items.length !== 3 || book.signed ||
+      !mine.signed || mine.key !== p.key || mine.until !== BigInt(p.until)))
+    throw new Error("The batch does not show the signed shared order.");
+  return paid;
+}

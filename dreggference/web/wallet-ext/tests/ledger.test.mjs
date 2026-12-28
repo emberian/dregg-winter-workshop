@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2, venueMode } from "../src/ledger.ts";
+import { Wallet } from "../src/wallet.ts";
+import { backupOf } from "../src/vault.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "../src/polytope.ts";
 import { Names } from "../src/names.ts";
 import { registrationUpload } from "../src/custody.ts";
@@ -827,9 +829,12 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     const { wallet } = played(net);
     wallet.network = async () => ({ ...network, proved: true, oneTime: true });
     const submitted = [], approved = [];
+    const read = wallet.core.call;
+    wallet.core.call = r => r.verifyAccount ? { ...read(r), under: h(32) } : read(r);
     wallet.approve = async req => {
       approved.push(req);
-      return { auth: ["aa".repeat(16)], uses: [{ account: h(32), nonce: String(req.update.nonce), digest: h(32) }], change: null, until: String(req.update.until) };
+      return { auth: ["aa".repeat(16)], uses: [{ account: HERE, nonce: String(req.update.nonce), digest: h(32) }],
+        tx: h(32), from: HERE, to: req.update.what.sharedListing?.market, change: null, until: String(req.update.until) };
     };
     const baseFetch = globalThis.fetch;
     const address = "99".repeat(32);
@@ -2320,11 +2325,13 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
 
 
 // These test doubles exercise only the journal. The Chromium tests use the real signer, verifier and Solana vault.
-function venueHistory(t, bid) {
+function venueHistory(t, bid, book) {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   const net = { batches: 3, bad: false, lost: false, skip: false, cash: 10_000n, nonce: 1n, final: false,
     wrong: false, wrongNetwork: false, signs: 0, posts: 0, has: true, checked: [] };
+  const asset = "9007199254740993";
+  if (book) Object.assign(net, { cash: book.cost, amount: book.amount, asset: BigInt(asset) });
   const { ledger, store, wallet } = played(net), delegated = globalThis.fetch, read = wallet.core.call;
   const market = "d1".repeat(32), venue = "d2".repeat(32), tx = "d3".repeat(32), digest = "d4".repeat(32);
   const mode = "l1_proof";
@@ -2333,17 +2340,23 @@ function venueHistory(t, bid) {
     const w = Array(36).fill(word(0));
     const body = Buffer.from(w.join(""), "hex");
     Buffer.from(account, "hex").copy(body);
+    const mine = account === HERE;
+    Buffer.from(mine ? net.key ?? h(32) : venue, "hex").copy(body, 32);
     body.writeBigUInt64LE(net.nonce, 9 * 8);
     body.writeBigInt64LE(amount, 28 * 8);
-    body.writeBigUInt64LE(bid && account === HERE ? 1n + (20n << 11n) : 0n, 31 * 8);
+    body.writeBigUInt64LE((mine ? net.mineAsset : net.bookAsset) ?? net.asset ?? 0n, 29 * 8);
+    body.writeBigInt64LE(mine ? net.mineAmount ?? -(net.amount ?? 0n) : net.amount ?? 0n, 30 * 8);
+    body.writeBigUInt64LE(mine ? net.how ?? (bid || book ? 1n + (19n << 11n) : 0n) : 0n, 31 * 8);
     return item(8, body.toString("hex"));
   };
   wallet.network = async () => ({ ...network, proved: true, vault: net.wrongNetwork ? "aa".repeat(32) : network.vault });
   wallet.approve = async ({ update }) => {
     net.signs++;
-    return { auth: ["ab"], change: null, tx, until: String(update.until), uses: [{ nonce: "1", digest }] };
+    net.update = update;
+    return { auth: ["ab"], from: HERE, to: venue, change: null, tx, until: String(update.until), uses: [{ account: HERE, nonce: "1", digest }] };
   };
   wallet.core.call = (r, blob) => {
+    if (r.verifyAccount) return { ...read(r), under: h(32) };
     if (r.verifyBatch) {
       if (net.bad) throw new Error("unverified batch");
       const seq = blob[0];
@@ -2351,7 +2364,7 @@ function venueHistory(t, bid) {
       return { seq: String(seq), digest: header(seq) };
     }
     if (r === "vault") return { settled: String(net.batches) };
-    if (r.settledDigest) return net.final ? (net.wrong && r.settledDigest.seq === "4" ? h(32) : header(Number(r.settledDigest.seq))) : null;
+    if (r.settledDigest) return net.final && net.gap !== r.settledDigest.seq ? (net.wrong && r.settledDigest.seq === "4" ? h(32) : header(Number(r.settledDigest.seq))) : null;
     return read(r);
   };
   const ok = value => Response.json({ ok: value });
@@ -2361,36 +2374,55 @@ function venueHistory(t, bid) {
       if (JSON.parse(init.body).params[1].commitment === "finalized") net.finalReads = (net.finalReads ?? 0) + 1;
       return Response.json({ result: { value: { owner: address58(network.bridge), lamports: 1, data: ["AA==", "base64"] } } });
     }
+    if (pathname === "/markets" && book) {
+      const row = { address: venue, proofMode: net.mode ?? mode };
+      const slots = book.collect ? [{ maker: 2, orderId: "3", ask: false, price: "5000000", qty: "12499999", owed: "12500001" }]
+        : [{ maker: 0, ask: false, price: "0", qty: "0", owed: "0" }];
+      return ok({ slot: "9", asset, feeParts: "10", openSharedBook: book.open ? row : null,
+        books: book.open ? [] : [{ ...row, house: false, shared: true, makers: [market, HERE], slots, nextOrderId: "259" }],
+        venueProofs: book.open ? [] : [{ ...row, venue: "orderbook" }] });
+    }
     if (pathname === "/markets") return ok({
       slot: "9", claims: [{ of: { address: market }, dealer: { address: venue, inventory: ["0","0"], proofMode: mode } }],
       bearerPartitions: [{ proofMode: mode, hall: { address: venue, proofMode: mode, orders: [], closes: "100", maxOrders: 8, cleared: false } }],
       venueProofs: [{ venue: bid ? "hall" : "scoringDealer", address: venue, proofMode: mode }],
     });
     if (pathname === "/markets/quote") {
+      if (book) return ok({ pays: String(net.quote ?? book.paid) });
       const { order } = JSON.parse(init.body);
       return ok({ holder: HERE, home: venue, tx, nonce: "1", until: String(order.until), message_hex: digest,
         lamports: "-15000", amount: "0", rights: [], proofMode: mode });
     }
     if (pathname === "/market") {
       net.posts++;
-      const [entry] = store.get("activity");
+      net.post = JSON.parse(init.body);
+      const [entry] = await wallet.lists().get("activity");
       assert.equal(entry.venuePayment.tx, tx, "persist the locally signed digest before POST");
       assert.equal(entry.venuePayment.nonce, "1");
+      net.beforePost = entry.venuePayment;
       net.batches = 6;
       if (net.lost) throw new TypeError("response lost");
+      if (book) return ok({ paid: "77", gained: ["88", "99"], seq: "5", proof: true, proofMode: mode });
       return ok({ dealer: venue, netLamportsIntoDealer: "10000", address: venue, proofMode: mode, seq: "5" });
     }
     if (pathname.startsWith("/light/batch/")) {
       const seq = Number(pathname.split("/").pop()), match = net.has && (seq === 4 || (net.later && seq === 5));
-      const prefix = word(0).repeat(15) + word(net.skip ? 100 : 9) + word(0).repeat(4);
+      const prefix = word(0).repeat(15) + word(net.skip && (match || !net.has) ? 100 : 9) + word(0).repeat(4);
       return ok({ seq: String(seq), handoffs_hex: "", header_hex: seq.toString(16).padStart(2, "0"),
         cert_hex: "00".repeat(12), availability_hex: "00".repeat(55), exits: [],
-        data_hex: prefix + item(6, (match ? tx : h(32)) + word(0).repeat(8)) +
-          leg(venue, net.cash) + leg(HERE, -net.cash - 5000n) + item(10, word(5000) + word(0).repeat(3)) + item(3, "") });
+        data_hex: prefix + item(4, "") + (match && book?.open ? item(15, word(0).repeat(8)) + item(14, word(0).repeat(20)) : "") +
+          item(6, (match ? tx : h(32)) + word(0).repeat(8)) + leg(net.home ?? venue, net.cash) +
+          leg(HERE, net.mineCash ?? -net.cash - 5000n) + (net.extra ? leg(venue, 0n) : "") +
+          item(10, word(net.fee ?? 5000) + word(0).repeat(3)) + item(3, "") });
     }
     return delegated(url, init);
   };
   const reopen = () => new Ledger(wallet, new Names(async () => { throw Error("no names"); }));
+  if (book) return { net, store, wallet, reopen, asset, venue, run: () => book.paid
+    ? ledger.trade(venue, book.sell, book.give, 1n, 5000000n, { anchor: network.anchor, commitment: "s", slot: "9",
+        asset, feeParts: "10", address: venue, pays: book.paid })
+    : ledger.rest(book.ask, book.collect ? 0n : 4000001n, book.collect ? 0n : 25000001n, undefined,
+        { address: venue, ...(book.collect && { orderId: "3" }) }) };
   return { net, store, reopen, run: () => bid ? ledger.hallBid(venue, 2n, 1n, 10_000n) : ledger.dealerFill("Buy", venue, 1n, 4n, 10_000n) };
 }
 
@@ -2435,6 +2467,12 @@ for (const bid of [false, true]) {
     net.cash = 9999n;
     assert.equal((await view()).seq, undefined);
     net.cash = 10_000n;
+    net.asset = 1n;
+    assert.equal((await view()).seq, undefined, "even a zero token movement must name the native asset");
+    net.asset = 0n;
+    net.amount = 1n;
+    assert.equal((await view()).seq, undefined, "cash receipts cannot carry tokens");
+    net.amount = 0n;
     const recovered = await view();
     assert.deepEqual([recovered.status, recovered.seq, recovered.moved, recovered.venuePayment.settled], ["done", "4", "-15000", true]);
     assert.deepEqual([net.posts, net.signs], [1, 1]);
@@ -2453,4 +2491,136 @@ test("an acknowledged but absent bid waits for verified expiry instead of taking
   const closed = await view();
   assert.deepEqual([closed.status, closed.seq, closed.venuePayment], ["failed", undefined, undefined]);
   assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+const partial = { collect: true, ask: true, cost: -62_499_995n, amount: -12_500_001n };
+const sale = { sell: true, give: 1_000_000n, paid: 4_995_000n, cost: -4_995_000n, amount: 1_000_000n };
+for (const book of [
+  { open: true, ask: false, cost: 100_000_030n, amount: 0n },
+  { ask: true, cost: 0n, amount: 25_000_001n },
+  partial, sale, { sell: false, give: 5_000_000n, paid: 999_000n, cost: 5_000_000n, amount: -999_000n },
+]) {
+  const name = book.paid ? book.sell ? "sale" : "purchase" : book.collect ? "partial collection" : book.ask ? "ask" : "opening bid";
+  test("shared book " + name + " recovers the signed movements after a lost POST and restart", async t => {
+    const { run, net, store, reopen, asset, venue } = venueHistory(t, false, book);
+    net.lost = true;
+    await assert.rejects(run(), /unconfirmed/);
+    const p = net.beforePost;
+    assert.deepEqual([p.account, p.venue, p.asset, p.amount, p.cost, p.fee, p.nonce, p.until, p.from],
+      [HERE, venue, asset, String(book.amount), String(book.cost), "5000", "1", "29", "3"]);
+    assert.equal(net.post.once, 1);
+    assert.equal(net.post.signer_pubkey_hex, "");
+    assert.equal(net.update.lamports, 0n);
+    const slip = net.update.what[book.paid ? "listing" : "sharedListing"].slip;
+    const id = book.collect ? 3n : book.open ? 1n : 259n;
+    assert.deepEqual(slip, book.paid ? [book.sell ? 3n : 2n, book.give, 1n, book.paid, 5000000n, 0n, 0n, 0n]
+      : [book.ask ? 7n : 6n, book.collect ? 0n : 4000001n, book.collect ? 0n : 25000001n, 0n, id,
+          BigInt.asUintN(64, -book.cost), BigInt.asUintN(64, -book.amount), 0n]);
+    const pending = store.get("activity")[0];
+    assert.ok(kept([...Array(31).fill({}), pending]).includes(pending));
+    net.final = true;
+    const [done] = (await reopen().overview()).activity;
+    assert.deepEqual([done.status, done.seq, done.moved, done.venuePayment.settled], ["done", "4", String(-book.cost - 5000n), true]);
+    assert.ok(done.detail.includes(`${-book.cost} lamports and ${-book.amount} units of asset ${asset}`));
+    assert.ok(done.detail.includes("5000 lamports"));
+    if (!book.paid) assert.ok(done.detail.includes("#" + id));
+    assert.deepEqual((await reopen().activity())[0], done);
+    assert.deepEqual([net.posts, net.signs], [1, 1]);
+  });
+}
+
+test("shared book refuses a changed fill before approval and substituted legs after signing", async t => {
+  const { run, net, reopen } = venueHistory(t, false, sale);
+  net.quote = 3_996_000n;
+  await assert.rejects(run(), /book quote changed/);
+  assert.equal(net.signs, 0);
+  delete net.quote;
+  net.lost = true;
+  await assert.rejects(run(), /unconfirmed/);
+  const view = async () => (await reopen().overview()).activity[0];
+  net.final = true;
+  for (const [field, other] of Object.entries({
+    asset: 0n, bookAsset: 7n, mineAsset: 7n, amount: -sale.amount, mineAmount: 0n, cash: -3_996_000n, mineCash: sale.paid,
+    fee: 4999n, nonce: 2n, key: HERE, home: HERE, how: 19n << 11n, skip: true, extra: true, wrongNetwork: true, bad: true,
+  })) {
+    const was = net[field];
+    net[field] = other;
+    const a = await view();
+    assert.deepEqual([a.status, a.seq, a.moved], ["unconfirmed", undefined, undefined], field);
+    net[field] = was;
+  }
+  assert.equal((await view()).venuePayment.settled, true);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("shared book collection uses its signed batch, never POST proof flags or a settlement counter", async t => {
+  const { run, net, reopen } = venueHistory(t, false, partial);
+  net.mode = "circuit_checked";
+  await assert.rejects(run(), /settlement is unavailable/);
+  assert.equal(net.signs, 0);
+  delete net.mode;
+  const a = await run();
+  assert.deepEqual([a.seq, a.moved, a.proof, a.venuePayment.settled], ["4", "62494995", undefined, false]);
+  const view = async () => (await reopen().overview()).activity[0];
+  net.final = true;
+  net.gap = "4";
+  assert.equal((await view()).venuePayment.settled, false);
+  net.wrong = true;
+  delete net.gap;
+  const changed = await view();
+  assert.deepEqual([changed.status, changed.seq, changed.moved], ["unconfirmed", undefined, undefined]);
+  net.later = true;
+  const correct = await view();
+  assert.deepEqual([correct.seq, correct.venuePayment.settled], ["5", true]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("shared book cannot expire across missing history or accept a cash-only opening bid", async t => {
+  const { run, net, reopen } = venueHistory(t, false, { open: true, ask: false, cost: 100_000_030n, amount: 0n });
+  net.asset = 0n;
+  const a = await run();
+  assert.deepEqual([a.status, a.seq], ["unconfirmed", undefined]);
+  net.has = false;
+  net.final = net.skip = true;
+  net.gap = "3";
+  const view = async () => (await reopen().overview()).activity[0];
+  assert.equal((await view()).status, "unconfirmed");
+  delete net.gap;
+  const expired = await view();
+  assert.deepEqual([expired.status, expired.seq, expired.venuePayment], ["failed", undefined, undefined]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+});
+
+test("shared book survives a wallet lock and fresh unlock with only the sealed journal", async t => {
+  const { wallet, store, net, venue } = venueHistory(t, false, partial);
+  const disk = wallet.lists();
+  // Use the production wallet vault and encrypted Activity store, with the
+  // same test key and played network as the plain journal cases above.
+  const fresh = () => {
+    const core = { open() {}, lock() {}, call(r, bytes) {
+      if (r === "account") return wallet.account;
+      if (r === "storeKey") return h(32);
+      return wallet.core.call(r, bytes);
+    } };
+    const w = new Wallet(core, disk, assert.fail, assert.fail);
+    w.network = wallet.network;
+    w.pins = wallet.pins;
+    w.oneTimeKey = wallet.oneTimeKey;
+    w.approve = wallet.approve;
+    return w;
+  };
+  const first = fresh(), password = "test wallet passphrase";
+  await first.create(await backupOf(new Uint8Array(32).fill(7)), password);
+  wallet.lists = () => first.lists();
+  net.lost = true;
+  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, orderId: "3" }), /unconfirmed/);
+  await first.lock();
+  assert.deepEqual(Object.keys(store.get("activity")).sort(), ["ciphertext", "iv"]);
+  net.final = true;
+  const second = fresh();
+  await second.unlock(password);
+  const [a] = (await new Ledger(second, {}).overview()).activity;
+  assert.deepEqual([a.seq, a.venuePayment.settled, a.moved, a.venuePayment.amount], ["4", true, "62494995", "-12500001"]);
+  assert.deepEqual([net.posts, net.signs], [1, 1]);
+  await second.lock();
 });

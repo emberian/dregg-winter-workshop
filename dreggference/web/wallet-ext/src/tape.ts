@@ -45,7 +45,7 @@ export type Item =
   | { is: "arrival"; account: string; lamports: bigint }
   | { is: "call"; from: string; lamports: bigint }
   | { is: "account"; account: string; was: Holds; now: Holds }
-  | { is: "leg"; account: string; key: string; floor: string | null; nonce: bigint; lamports: bigint; asset: string; amount: bigint; signed: boolean }
+  | { is: "leg"; account: string; key: string; floor: string | null; nonce: bigint; lamports: bigint; asset: string; amount: bigint; signed: boolean; until: bigint }
   | { is: "exit"; to: string; lamports: bigint }
   | { is: "fee"; lamports: bigint }
   | { is: "drawn"; to: string; lamports: bigint }
@@ -81,6 +81,8 @@ export function steps(data: string, at: (key: string) => string): Step[] {
     if (n > 255) throw new Error("The token has more than 255 decimals.");
     return n;
   };
+  // Batch::new publishes the starting slot. Each Batch::tick advances it before later legs.
+  let slot = w(15);
   let open: Step | undefined;
   const put = (item: Item) => { if (open) open.items.push(item); else out.push({ digest: null, items: [item] }); };
   // Past the header's cells.
@@ -90,10 +92,12 @@ export function steps(data: string, at: (key: string) => string): Step[] {
     const length = LENGTH[tag];
     if (length === undefined) throw new Error("The batch has an item of a kind this page does not know (" + tag + ").");
     switch (tag) {
+      case 4: slot++; break;
       case 5: put({ is: "deposit", to: root(i), lamports: w(i + 24), made: false }); break;
       case 6: out.push(open = { digest: root(i), salt: root(i + 4), items: [] }); break;
       case 7: put({ is: "account", account: root(i), was: w(i + 21) ? holds(i + 8) : null, now: holds(i + 16) }); break;
-      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i, true), lamports: signed(i + 28), asset: String(w(i + 29)), amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n }); break;
+      case 8: put({ is: "leg", account: root(i), key: root(i + 4), floor: named(i + 12), nonce: count(i, true), lamports: signed(i + 28), asset: String(w(i + 29)),
+        amount: signed(i + 30), signed: (w(i + 31) & 1n) === 1n, until: slot + (w(i + 31) >> 11n) }); break;
       case 9: put({ is: "exit", to: root(i), lamports: w(i + 12) }); break;
       case 10: put({ is: "fee", lamports: w(i) }); open = undefined; break;
       case 11: put({ is: "upgrade", account: root(i), from: root(i + 4), to: root(i + 24), floor: named(i + 12), nonce: count(i, false) }); break;
