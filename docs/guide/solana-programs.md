@@ -112,7 +112,13 @@ solana-squared localnet up --dir net --program vault_node.so
 solana-squared message call --network net/network.toml --key-file me.key --program <address> --account <counter>:w --account me:s --data 07 --wait 900
 ```
 
-It asks a node first what the message would do, sends it, and follows its entry. The same over HTTP:
+Use `--dry-run` to preview the instruction without posting. On submission, `entry` is the position of the confirmed transaction in the vault queue. Two calls can carry the same message, and a consumed entry can disappear before the sender reads it. Keep the position so you can follow it independently.
+
+```sh
+solana-squared message status --network net/network.toml --entry <entry>
+```
+
+The node provides these reads over HTTP.
 
 | | |
 |---|---|
@@ -122,11 +128,20 @@ It asks a node first what the message would do, sends it, and follows its entry.
 
 **What happens to it.** The maker of the batch runs it, and so does every member of the committee before it signs. A prover gets the message and the accounts as they were. It takes the programs from its own manifest, runs the message again, and stops if that is not what the batch says. It proves the batch and the runs, closes the batch's claims with the proofs of the runs, and makes the last proof, which the vault's verifier checks. A prover that ends in the middle leaves nothing behind: when it has said nothing for the time of its lease, the job goes to the next that asks.
 
-**What runs today** is what has a proof: one instruction for one program of the network, of sBPF version 0 or 3, with one signer, in a run that ends well, calls no other program and fits the room of its proof. `/messages/check` says so of a message before it is sent.
+**Which programs can I call?** On a local custody span, start with a program named in the manifest, one signer and one instruction. The proof supports sBPF version 0 or 3, a successful return, no calls into other programs and a run that fits the available proof capacity. A preview uses the node's current state. An earlier entry can change the accounts before yours runs.
+
+**Try the whole path.** The following test starts a local network, deposits funds, posts three calls from two users and stops a prover while its proof is in progress. The other prover completes settlement. The test checks both account openings against the same state root read from the vault. The two counters must end at 7 and 9.
+
+```sh
+scripts/emit-all solift/last-proof-custody-span solift/vault-node panzk/crossing-counter-sbf \
+  solift/stake solift/vault-trampoline panzk/solana-squared-sbpf-evidence panzk/fold-keys
+DSIG_PIN=0 cargo test --locked -p solana-squared-node --test programs_live -- \
+  --ignored --exact two_users_count_and_the_vault_settles_it --nocapture
+```
 
 ### What can stop it
 
-**A message that does not run holds the queue.** The ledger can give an entry back only with what shows that it does not run, and no proof takes that in yet. So no batch takes such an entry, those behind it wait, and past the vault's window nobody can settle until the vault is frozen and everybody leaves. Anybody who can pay for a transaction can send one. `/messages/check` keeps an honest sender from it, and `unprovable` in the sequencer's `/status` names the entry and the reason. This is why it is for a Solana of your own.
+**An unprovable entry can hold the queue.** Every batch must account for the entries it consumes, including any refund. If the node can prove neither the run nor a refund, later entries wait too. Anyone who can pay for a transaction on an enabled network can post directly. Keep this configuration on your own local Solana. Check `unprovable` in the sequencer's `/status` when a message stops progressing.
 
 ## Before you send anything but SOL
 
@@ -140,14 +155,14 @@ This format changes the state root, account openings, proof keys and frozen-vaul
 
 Nobody can keep an entry of the vault's queue out for good. No batch settles that leaves behind an entry older than the vault's window. An entry counted from slot `t` is taken in, or can be had back, from slot `t + window + lease + wind` on, whatever the operator and the committee do (`Boundary.taken_or_returned`).
 
-`POST` puts a Solana message in the queue on the older vault. On `vault_node.so`, `ENQUEUE` with `mint = 0` and `kind = 1` (`INBOX_KIND_FORCED_PUBLIC_TX`) is accepted only on vaults created with the immutable `allow_forced_public_tx` flag set (bit 63 of `lag_slots`); public vaults leave it closed because a forced call that fails cannot yet settle (no closing lane discharges `Claim::Stuck`) and would hold up the queue. Check `allow_forced_public_tx` in what `solana-squared vault` prints (or in `VaultV3`) before posting: native deposits (`kind = 0`) and minted token entries (`mint != 0`) are unchanged, and an existing vault whose program is replaced in place by this `vault_node.so` stops taking native `kind = 1`. Whoever signs `POST` signs the message as the same address below, and a program can invoke `POST` with its seeds while another account pays. On an opted-in `vault_node.so` vault, a native forced public transaction must carry a bare legacy message (no versioned message) with at most 127 account keys (1 to 127) and one writable signer, who must be both the payer and `l2_recipient`; so a program cannot post for a derived address unless it pays as that address itself. Minted entries always take the token path regardless of `kind` or `allow_forced_public_tx`.
+`POST` puts a Solana message in the queue on the older vault. On `vault_node.so`, `ENQUEUE` with `mint = 0` and `kind = 1` (`INBOX_KIND_FORCED_PUBLIC_TX`) is accepted only on vaults created with the immutable `allow_forced_public_tx` flag set (bit 63 of `lag_slots`); public vaults leave it closed because some forced calls have no proof of execution or refund and would hold up the queue. Check `allow_forced_public_tx` in what `solana-squared vault` prints (or in `VaultV3`) before posting: native deposits (`kind = 0`) and minted token entries (`mint != 0`) are unchanged, and an existing vault whose program is replaced in place by this `vault_node.so` stops taking native `kind = 1`. Whoever signs `POST` signs the message as the same address below, and a program can invoke `POST` with its seeds while another account pays. On an opted-in `vault_node.so` vault, a native forced public transaction must carry a bare legacy message (no versioned message) with at most 127 account keys (1 to 127) and one writable signer, who must be both the payer and `l2_recipient`; so a program cannot post for a derived address unless it pays as that address itself. Minted entries always take the token path regardless of `kind` or `allow_forced_public_tx`.
 
 * **Accounts (`POST`):** payer (signer), vault, record, System program, then the message's signers in its order.
 * **Data (`POST`):** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
 
 The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). On the older vault a network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. `vault_node.so` refuses the message at `ENQUEUE`, unless the vault was opened to take it. It gives back an account that you send it too ([above](#before-you-send-anything-but-sol)).
 
-A test takes a run of two programs all the way to such a vault: `solana-squared-node/tests/emberdancer_proved_counter_vault_settle.rs`. The block is one that emberdancer ran, with a message of the counter and one `TransferChecked` of the token program. Both messages are run again with this ledger's lifetime in the place of the recorded one and with the layout of accounts that the ledger uses, and give the units and the accounts that emberdancer recorded. Those runs are proved, the batch is closed with that proof, and the vault settles on a last proof whose circuit checks the closed batch (`last_proof_span.so`). A message may have one signer and one instruction, for any program of the chain's list that calls no other. No node makes these proofs, and a message that fails cannot be settled yet.
+A test takes a run of two programs all the way to such a vault: `solana-squared-node/tests/emberdancer_proved_counter_vault_settle.rs`. The block is one that emberdancer ran, with a message of the counter and one `TransferChecked` of the token program. Both messages are run again with this ledger's lifetime in the place of the recorded one and with the layout of accounts that the ledger uses, and give the units and the accounts that emberdancer recorded. Those runs are proved, the batch is closed with that proof, and the vault settles on a last proof whose circuit checks the closed batch (`last_proof_span.so`). A message may have one signer and one instruction, for any program of the chain's list that calls no other. The live network test above exercises a node making execution proofs for calls to the counter.
 
 What it took on 27 December 2026, with eight threads of a shared 48-core machine and LiteSVM as the chain:
 
@@ -203,7 +218,6 @@ Anybody deploys a Solana program on a network with a [custody vault](localnet.md
 solana-squared solana-program check program.so
 solana-squared solana-program deploy --network net/network.toml --key-file me.key --pay 40000000 program.so
 solana-squared solana-program verify --network net/network.toml <address> program.so
-solana-squared solana-program call --network net/network.toml --payer solana.json --account payer:ws --account system --data 0401 <address>
 solana-squared solana-program account --network net/network.toml <address>
 ```
 
@@ -223,7 +237,7 @@ solana-squared solana-program deploy --network net/network.toml --key-file me.ke
 
 **Its accounts** are made on the ledger by the System program, as on Solana, and need their rent. They are at addresses that did not come down from Solana, and they never go there. A deployed program makes no token accounts: those only come down. That nothing is at an address here says nothing of Solana: a program that asks is answered for this ledger alone. An account that [crossed](#let-your-accounts-cross) belongs to a program of the network's manifest and is not given to a deployed one.
 
-**A message for it in Solana's queue** goes back to its sender. Send calls to a node. An address that came down and that such a message assigns to a deployed program stays on the ledger for good.
+**Check the call route before sending funds.** Deployment and execution have separate proofs. The `calls` field in `GET /solana/programs` refers to direct submission with `solana-program call`. A local custody span can settle the deployment even when it refuses that command. Its queue accepts calls to programs named at genesis. Do not assume that sending an unsupported message will produce a refund.
 
 **If the vault freezes, what is in its accounts stays there.** Lamports in an account that a program made on the ledger, and in the program's own account, have no way out of a frozen vault today (`FrozenVaultItems`). Do not leave in a program what you cannot lose in that case.
 
