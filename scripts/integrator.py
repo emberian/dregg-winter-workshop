@@ -1965,19 +1965,33 @@ def goes_slow(g):
         or not every_batch(g) and S["gates"].get(g["id"], {}).get("slow"))
 
 
-def light_order(gs):
-    old = [S["gates"].get(g["id"], {}) for g in gs]
-    good = all(o.get("status") == "green" for o in old)
-    return (not any(g["lane"] == FIRST_NETWORK for g in gs), not any(map(every_batch, gs)),
-            good, 0 if good else -len(gs), min(o.get("ranat", 0) for o in old))
+def gate_order(x, commit, required=False, queued_at=0):
+    """Use the revision we can actually run. A newer head alone cannot repair an old binary."""
+    if x.get("status") == "red" and commit and x.get("commit") != commit:
+        return (-1, x.get("ranat", 0))
+    if required:
+        return (0, queued_at)
+    return (1 if not x or x.get("status") == "never-run" else 2, x.get("ranat", 0))
 
 
-def slow_order(x, first):
+def light_order(gs, commit=None):
+    rank = min(gate_order(S["gates"].get(g["id"], {}), commit, every_batch(g)) for g in gs)
+    return (not any(g["lane"] == FIRST_NETWORK for g in gs), *rank, -len(gs))
+
+
+def slow_order(x, first=()):
     j = x["queued"]
-    required = every_batch(j)
-    return (not required, j.get("queued_at", 0) if required else 0,
-            not any(word in x["line"] for word in first), x.get("status") != "never-run",
-            x.get("status") == "green", x.get("ranat", 0))
+    rank = gate_order(x, j.get("commit"), every_batch(j), j.get("queued_at", 0))
+    return (*rank, not any(word in x["line"] for word in first))
+
+
+def needs_run(g, old, commit):
+    """Changed inputs and explicit requests still count on a retry of the same commit."""
+    if every_batch(g) or not old or old.get("exe") != g["sha"] or g.get("request"):
+        return True
+    if old["status"] == "red":
+        return old["commit"] != commit
+    return old["status"] != "green" and not old.get("queued")
 
 
 def mergeable(g):
@@ -2619,8 +2633,7 @@ def batch_of(c, wide, asked, alone):
         g["bins"] = sha("".join(shas[x] for x in g["exes"]))              # what the slow loop finds again in its hard links; `sha` has the Lean programs of the row too
         g["sha"] = sha("".join(shas[x] for x in used) + ("".join(oid(c, x) for x in g["closure"]) if g.get("cmd") else ""))
         old = S["gates"].get(g["id"])
-        # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
-        stale = every_batch(g) or not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
+        stale = needs_run(g, old, c)
         if not stale:
             diff = changed(old["commit"], c)
             stale = (diff is None or g["target"] in READS_ALL_RUST and any(
@@ -2691,11 +2704,10 @@ def batch_of(c, wide, asked, alone):
     together, single = {}, []
     for g in light:
         together.setdefault((g["sha"], g["env"]), []).append(g) if mergeable(g) else single.append([g])
-    # First runs with a gate that is not green or has not run, those of many gates before those of one; then the ones longest untested. Without that
-    # the 67 gates of the largest library, not compiled in one batch, got no verdict in the next two.
+    # A shared invocation takes the priority of the first gate it can answer.
     # One executable's gates in parts of PART beside each other: the largest has some four hundred tests, and a run does four at once.
     parts = [gs[n::-(-len(gs) // PART)] for gs in together.values() for n in range(-(-len(gs) // PART))]
-    work = sorted(parts + single, key=light_order)
+    work = sorted(parts + single, key=lambda gs: light_order(gs, c))
     left, dropped, view, begun = [len(light)], [0], View(bid) if light else None, [time.time()]
     most = max(BATCH_S, t["build"])
 
@@ -2998,23 +3010,24 @@ def says(line, guess):
     return int(m[1]) * 1024 if m else guess
 
 
-# The pool workers are temporary. One writer per destination, selected by
-# the existing role. No connection unless loop/spare.json grants a lease.
-def spare_candidate(x, need):
+# Temporary workers. The extra lease on the large worker is shared by both roles.
+def spare_candidate(x, need, cap=32):
     j = x.get("queued")
     if not j or not j.get("exes") or j.get("cmd") or j.get("request") or every_batch(j):
         return False
     g = row(j["line"], j["id"])
+    # run_gate rewrites these to the snapshot in job/sbf. All other absolute paths stay home.
+    g["env"] = re.sub(r"=/home/(?:ember/mdpool|hbox/lanes)/dww-integ/sbf/current/[-.\w]+\.so(?=\s|$)", "=snapshot", g["env"])
     return (g["class"] in ("heavy", "light") and plain_heavy(g | {"class": "heavy"})
             and g["crate"] not in NEEDS_A_USER and "/tank/" not in g["line"]
-            and max(need, x.get("peak") or 0, says(g["env"], 0)) <= 32 * 1024)
+            and max(need, x.get("peak") or 0, says(g["env"], 0)) <= cap * 1024)
 
 
-def spare_pick(retry, now):
+def spare_pick(retry, now, cap=32):
     """Called under LOCK. A job whose older executable is in use stays put."""
-    ready = [(x.get("status") != "never-run", x.get("ranat", 0), k)
+    ready = [(*slow_order(x), k)
              for k, x in S["gates"].items() if x.get("queued") and retry.get(k, 0) <= now
-             and not any(r.startswith(k + "-") for r in RUNNING) and spare_candidate(x, S["need"].get(k, 0))]
+             and not any(r.startswith(k + "-") for r in RUNNING) and spare_candidate(x, S["need"].get(k, 0), cap)]
     return S["gates"][min(ready)[-1]]["queued"] if ready else None
 
 
@@ -3023,9 +3036,30 @@ class Spare:
         self.name = f"dregg-burst-{box}"
         self.at = f"/srv/ws/dww/lanes/integ-spare-{box}/.lb/spare"
         self.host = host
+        self.shared = box == 7
+        self.cap = 160 if self.shared else 32
         self.ssh = (["sudo", "-n"] if BOX else []) + [
             "ssh", "-i", "/root/.ssh/pool", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+
+        if self.shared and (LOOP / "spare7.hosts").is_file():
+            self.ssh += ["-o", f"UserKnownHostsFile={LOOP / 'spare7.hosts'}"]
+
+    @contextlib.contextmanager
+    def claim(self):
+        """One SSH session holds the writer lock across probe, transfers and execution."""
+        if not self.shared:
+            yield
+            return
+        role = "primary" if BOX else "fallback"
+        with subprocess.Popen([*self.ssh, self.host, "python3", "-I", f"{self.at}/worker.py", role],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as writer:
+            try:
+                if writer.stdout.readline() != b"ready\n":
+                    raise Lost("worker reserved or unavailable")
+                yield
+            finally:
+                writer.stdin.close()
 
     def call(self, data, timeout=20):
         r = subprocess.run([*self.ssh, self.host, "python3", "-I", f"{self.at}/worker.py", "relay"],
@@ -3064,25 +3098,29 @@ class Spare:
         return answer["rc"], answer["secs"], answer["peak"], False
 
 
-def spare_loop():
-    config = LOOP / "spare.json"
+def spare_loop(shared=False):
+    who = "spare7" if shared else "spare"
+    config = LOOP / f"{who}.json"
     if not config.is_file():
         return
     opts = json.loads(config.read_text())
-    dest = Spare(3 if BOX else 1, opts["ssh"])
+    dest = Spare(7 if shared else 3 if BOX else 1, opts["ssh"])
     retry = {}
     while config.exists() and time.time() < opts["until"] and not NEXT.exists():
         taken = None
         pause = 10
+        lease = contextlib.ExitStack()
         try:
             with LOCK:
-                j = spare_pick(retry, time.time())
+                j = spare_pick(retry, time.time(), dest.cap)
             if not j:
-                doing("spare", f"{dest.name} idle")
+                doing(who, f"{dest.name} idle")
                 time.sleep(20)
                 continue
-            info, _ = dest.call({"probe": j["tree"]})
+            lease.enter_context(dest.claim())
             gid = j["id"]
+            need = max(S["need"].get(gid, 0), says(j["line"], 0), S["gates"].get(gid, {}).get("peak") or 0)
+            info, _ = dest.call({"probe": j["tree"], "root": str(ROOT), "need": need})
             with LOCK:
                 if NEXT.exists() or j is not S["gates"].get(gid, {}).get("queued") or any(r.startswith(gid + "-") for r in RUNNING):
                     continue
@@ -3093,16 +3131,16 @@ def spare_loop():
             exes = [str(here / Path(x).name) for x in j["exes"]]
             if sha("".join(map(file_sha, exes))) != (j.get("bins") or j["sha"]):
                 raise Lost("local binary changed")
-            doing("spare", f"to {dest.name} {j['batch']} {j['line'].replace(chr(9), ' ')[:120]}")
+            doing(who, f"to {dest.name} {j['batch']} {j['line'].replace(chr(9), ' ')[:120]}")
             dest.send(TREES / j["tree"], j, info["tree"])
             if NEXT.exists() or not config.exists() or time.time() >= opts["until"]:
                 return
             lg = LOOP / "logs/slow" / f"{time.strftime('%m%d-%H%M%S')}-{j['name']}-{gid[:6]}-{dest.name}.log"
             heavy = j["line"].split("\t")[5] == "heavy"
-            begins(gid, j["commit"], f"32G on {dest.name}")
+            begins(gid, j["commit"], f"{dest.cap}G on {dest.name}")
             log(f"spare start {dest.name} {gid} {j['tree']} {j['lane']} {j['crate']} {j['filters'][:100]}")
             save()
-            res = run_gate(GATE / "src", j, exes, "32G", HEAVY_S if heavy else HEAVY_S // 2, lg, "spare",
+            res = run_gate(GATE / "src", j, exes, f"{dest.cap}G", HEAVY_S if heavy else HEAVY_S // 2, lg, who,
                            8 if heavy else 4, here / "sbf", spare=dest)
             # A machine-specific failure must be reproduced at home.
             if res["status"] != "green":
@@ -3117,8 +3155,9 @@ def spare_loop():
             if taken:
                 retry[gid] = time.time() + (180 if str(exc) in ("pool queue", "load") else 3600)
                 log(f"spare retry {dest.name} {gid} {str(exc)[:300]}")
-            doing("spare", f"{dest.name} waiting: {str(exc)[:120]}")
+            doing(who, f"{dest.name} waiting: {str(exc)[:120]}")
         finally:
+            lease.close()
             if taken:
                 with LOCK:
                     AWAY_OWN.pop(taken, None)
@@ -3129,7 +3168,7 @@ def spare_loop():
                         if attempt:
                             run["cut"] = (run["cut"] + [[*attempt[:2], "returned from spare worker"]])[-20:]
         time.sleep(pause)
-    doing("spare", f"{dest.name} lease ended")
+    doing(who, f"{dest.name} lease ended")
 
 
 def for_away(gid):
@@ -3147,8 +3186,7 @@ def only_away(gid):
 
 
 def away_loop(who):
-    """Heavy gates on AWAY, what is not green first, and then those that want most memory, for which hbox finds room last. A red there that may be the machine's is no
-    verdict: the gate runs here."""
+    """Use the local ordering for jobs that fit AWAY. Recheck machine-specific failures here."""
     while True:
         gid = j = None
         try:
@@ -3163,7 +3201,7 @@ def away_loop(who):
                 need = max(S["gates"][k].get("peak") or 0, S["need"].get(k, 0)) or says(S["gates"][k]["line"], 0)
                 return min(AWAY_GB, need * 4 // 3072 + 1 if need else min(AWAY_GB // 2, 24))
             with LOCK:
-                q = sorted((*slow_order(S["gates"][k], first)[:3], S["gates"][k].get("status") == "green", S["gates"][k].get("status") != "never-run", -own(k), k) for k in S["gates"]
+                q = sorted((*slow_order(S["gates"][k], first), -own(k), k) for k in S["gates"]
                            if S["gates"][k].get("queued") and for_away(k) and not any(r.startswith(f"{k}-") for r in RUNNING))
                 room = AWAY_GB - sum(AWAY_OWN.values())
                 gid = next((x[-1] for x in q if own(x[-1]) <= room), None)
@@ -3269,7 +3307,7 @@ def slow_fits(q, own, room, now):
 
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
-    each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
+    each other fits its memory (MEMORY). Lines of loop/first break ties between rows with equal priority."""
     while True:
         taken = None
         try:
@@ -3817,7 +3855,7 @@ def run():
     log("loop starts")
     loops = [(batch_loop, ()), (slow_loop, ("slow", False))]
     if LIGHT_BOX or BOX:
-        loops.append((spare_loop, ()))
+        loops.extend([(spare_loop, ()), (spare_loop, (True,))])
     if LIGHT_PART:
         threading.Thread(target=guard, daemon=True).start()
     for f, a in loops + [(slow_loop, (f"slow{i}", False)) for i in ((2,) if FORGE else (2, 3, 4))] + [(slow_loop, (w, True)) for w in (("heavy", "heavy2") if LIGHT_BOX else ())] if LIGHT_PART else loops + [(slow_loop, (w, True)) for w in ("heavy", "heavy2")] if GPU \

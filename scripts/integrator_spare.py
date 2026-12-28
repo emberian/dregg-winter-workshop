@@ -23,13 +23,24 @@ SLOTS = Path("/srv/ws/.slots")
 ROOTS = {"dregg-burst-1": "/srv/lanes/dww-integ", "dregg-burst-3": "/home/hbox/lanes/dww-integ"}
 
 
-def pressure(running=False):
+def accepts(host, root):
+    return root in ROOTS.values() if host == "dregg-burst-7" else host in ROOTS and root == ROOTS[host]
+
+
+def pressure(running=False, need=0):
     if any(any((SLOTS / q).iterdir()) for q in ("q", "qk")):
         return "pool queue"
     if os.getloadavg()[0] >= (45 if running else 37):
         return "load"
     free = next(int(s.split()[1]) for s in Path("/proc/meminfo").read_text().splitlines() if s.startswith("MemAvailable:"))
-    if free < (40 if running else 64) << 20:
+    if socket.gethostname() == "dregg-burst-7":
+        # The parent cap includes ordinary lane jobs. File cache can be reclaimed.
+        pool = Path("/sys/fs/cgroup/lbd.slice")
+        anon = int(dict(x.split() for x in (pool / "memory.stat").read_text().splitlines())["anon"])
+        room = (int((pool / "memory.max").read_text()) - anon) >> 20
+        if room < max(4096, need) or free < (max(8192, need) << 10):
+            return "memory"
+    elif free < (40 if running else 64) << 20:
         return "memory"
     if min(shutil.disk_usage(p).free for p in (BASE, "/")) < 60 << 30:
         return "disk"
@@ -64,8 +75,8 @@ def digest(p):
 
 
 def execute(job, conn, output):
-    root = ROOTS[socket.gethostname()]
-    if job["root"] != root or (BASE / "job/tree").read_text() != job["tree"]:
+    root = job["root"]
+    if not accepts(socket.gethostname(), root) or (BASE / "job/tree").read_text() != job["tree"]:
         raise ValueError("wrong batch")
     hashes = "".join(digest(BASE / "job" / n) for n in job["exes"])
     if hashlib.sha256(hashes.encode()).hexdigest()[:20] != job["bins"]:
@@ -105,8 +116,24 @@ def reply(c, meta):
     c.sendall(json.dumps(meta).encode() + b"\n")
 
 
+def claim(primary):
+    """SSH stdin stays open for the whole loan. Primary polls every ten seconds."""
+    demand = BASE / "primary"
+    if primary:
+        demand.touch()
+    with (BASE / "writer").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not primary and demand.exists() and time.time() - demand.stat().st_mtime < 25:
+            return
+        print("ready", flush=True)
+        sys.stdin.buffer.read()
+
+
 def serve():
-    if socket.gethostname() not in ROOTS:
+    if socket.gethostname() not in (*ROOTS, "dregg-burst-7"):
         raise RuntimeError("not a spare worker")
     os.nice(15)
     with (BASE / "lock").open("a") as lock, socket.socket(socket.AF_UNIX) as listener:
@@ -123,13 +150,13 @@ def serve():
                     job = json.loads(conn.makefile("rb").readline(65536))
                     if "probe" in job:
                         # Invalidate before the writer touches the previous mirror.
-                        if job["probe"] != tree:
+                        if (job.get("root"), job["probe"]) != tree:
                             tree = None
-                        reply(conn, {"retry": pressure(), "tree": tree})
+                        reply(conn, {"retry": pressure(need=job.get("need", 0)), "tree": tree and tree[1]})
                         continue
                     with (BASE / "last.log").open("w+b") as output:
                         result = execute(job, conn, output)
-                        tree = job["tree"]
+                        tree = (job["root"], job["tree"])
                         print(time.strftime("%F %T"), job["own"], tree, result, flush=True)
                         reply(conn, result)
                         output.seek(0)
@@ -148,4 +175,4 @@ def relay():
 
 
 if __name__ == "__main__":
-    {"serve": serve, "relay": relay}[sys.argv[1]]()
+    {"serve": serve, "relay": relay, "primary": lambda: claim(True), "fallback": lambda: claim(False)}[sys.argv[1]]()
