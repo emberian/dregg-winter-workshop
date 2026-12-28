@@ -61,6 +61,24 @@ impl<V> Tree<V> {
         self.at(i).and_then(|n| if let Down::Leaf(v) = &n.down { Some(v) } else { None })
     }
 
+    /// The leaves that are not the same in `self` and `other`, each as both have it. What two trees share is not walked, so of a tree and its copy this costs what was put into the copy.
+    fn unlike<'a>(&'a self, other: &'a Self) -> Vec<[Option<&'a V>; 2]> {
+        fn walk<'a, V>(at: [Option<&'a Node<V>>; 2], out: &mut Vec<[Option<&'a V>; 2]>) {
+            if at[0].map(|n| n.hash) == at[1].map(|n| n.hash) {
+                return;
+            }
+            let leaf = |n: Option<&'a Node<V>>| n.and_then(|n| if let Down::Leaf(v) = &n.down { Some(v) } else { None });
+            let leaves = at.map(leaf);
+            if leaves.iter().any(Option::is_some) {
+                return out.push(leaves);
+            }
+            (0..2).for_each(|side| walk(at.map(|n| n.and_then(|n| kid(n, side).as_deref())), out));
+        }
+        let mut out = vec![];
+        walk([self.0.as_deref(), other.0.as_deref()], &mut out);
+        out
+    }
+
     fn at(&self, i: u64) -> Option<&Node<V>> {
         (0..DEPTH).rev().try_fold(self.0.as_deref()?, |n, l| kid(n, i >> l & 1).as_deref())
     }
@@ -172,6 +190,35 @@ impl<V: Record> Map<V> {
         self.0.root()
     }
 
+    /// The keys that do not have the same here and in `before`, those that only one of the two has among them, in the order of their places.
+    pub fn changed<'a>(&'a self, before: &'a Self) -> Vec<&'a Root> {
+        let mut out: Vec<&Root> = vec![];
+        for cells in self.0.unlike(&before.0) {
+            let of = |c: Option<&'a Cell<V>>| {
+                let mut all = vec![];
+                match c {
+                    Some(Cell::One { key, value, .. }) => all.push((key, value)),
+                    Some(Cell::Many(t)) => Self::walk(t, &mut |key, value, _| all.push((key, value))),
+                    None => {}
+                }
+                all
+            };
+            let [now, was] = cells.map(of);
+            out.extend(now.iter().filter(|e| !was.contains(e)).map(|e| e.0));
+            out.extend(was.iter().filter(|e| now.iter().all(|n| n.0 != e.0)).map(|e| e.0));
+        }
+        out
+    }
+
+    fn walk<'a>(t: &'a Tree<Cell<V>>, f: &mut impl FnMut(&'a Root, &'a Root, &'a V)) {
+        for (_, _, c) in t.leaves() {
+            match c {
+                Cell::One { key, value, v } => f(key, value, v),
+                Cell::Many(t) => Self::walk(t, f),
+            }
+        }
+    }
+
     fn cell(&self, key: &Root) -> Option<(&Root, &Root, &V)> {
         let at = place(key);
         let mut t = &self.0;
@@ -263,16 +310,8 @@ impl<V: Record> Map<V> {
 
     /// The keys, with what they have, in no order that means anything.
     pub fn entries(&self) -> Vec<(&Root, &V)> {
-        fn walk<'a, V>(t: &'a Tree<Cell<V>>, out: &mut Vec<(&'a Root, &'a V)>) {
-            for (_, _, c) in t.leaves() {
-                match c {
-                    Cell::One { key, v, .. } => out.push((key, v)),
-                    Cell::Many(t) => walk(t, out),
-                }
-            }
-        }
         let mut out = vec![];
-        walk(&self.0, &mut out);
+        Self::walk(&self.0, &mut |key, _, v| out.push((key, v)));
         out
     }
 }

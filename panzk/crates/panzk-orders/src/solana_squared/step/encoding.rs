@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The fixed account record shared by the browser, native state and claim digests.
-use super::{Account, Balances, Digest, LIMIT, NATIVE, Root, ZERO, chain, wide};
+use super::{Account, Balances, Digest, LIMIT, NATIVE, Root, VkAccount, ZERO, chain, wide};
 
 /// Back, for a digest whose last 18 bytes are zero.
 pub fn narrow(d: &Digest) -> Option<Root> {
@@ -87,4 +87,29 @@ pub fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
             Some([*k, narrow(&v.vk)?, [tag, v.nonce, 0, 0], floor, narrow(&v.commitment)?, port_words(&v.port)?])
         }
     }
+}
+
+/// The port that `w` is of ([`port_words`]).
+fn port_of(w: &Root) -> Option<Balances> {
+    let p = match *w {
+        ZERO => vec![],
+        [1, n, 0, 0] => vec![(NATIVE, i128::from(n))],
+        [2, n, a, m] => vec![(NATIVE, i128::from(n)), (a, i128::from(m))],
+        _ => return None,
+    };
+    port_words(&p).is_some_and(|b| b == *w).then_some(p)
+}
+
+/// The key and the account of a record: [`record`] back. `None` for blocks that are no account's.
+pub fn account_in(r: &[Root; 6]) -> Option<(Root, Account)> {
+    let [k, x, [tag, l, a, n], floor, commitment, port] = *r;
+    let data = wide(&x);
+    let account = match tag {
+        1 => Account::Svm { lamports: l, token: None, data },
+        2 => Account::Svm { lamports: l, token: Some((a, n)), data },
+        3 => Account::Mint { lamports: l, asset: a, supply: n, data },
+        5 | 6 => Account::Vk(VkAccount { vk: wide(&x), floor: (tag == 6).then(|| wide(&floor)), commitment: wide(&commitment), port: port_of(&port)?, nonce: l }),
+        _ => return None,
+    };
+    (record(&k, &account)? == *r).then_some((k, account))
 }

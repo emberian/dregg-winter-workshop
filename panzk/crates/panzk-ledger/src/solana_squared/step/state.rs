@@ -225,8 +225,11 @@ impl Ledger {
     pub(in super::super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
         let rec = record(k, self.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
-        let words = [[&state[..], &rec].concat().as_flattened(), &self.acc.way(k).words()].concat();
-        Some(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+        Some(Self::opening_bytes(&state, &rec, &self.acc.way(k)))
+    }
+
+    pub(super) fn opening_bytes(state: &[Root; 3], rec: &[Root; 6], way: &Way) -> Vec<u8> {
+        state.iter().chain(rec).flatten().copied().chain(way.words()).flat_map(u64::to_le_bytes).collect()
     }
 
     /// The data with which the account at `k` leaves a frozen vault ([`dsig_solana_wire::wind_out::Escape::read`]), its recipient

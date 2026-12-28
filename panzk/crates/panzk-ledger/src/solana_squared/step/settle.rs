@@ -127,20 +127,24 @@ pub struct Opening {
 impl Ledger {
     /// What shows the account at `k`.
     pub fn open(&self, k: &Root) -> Opening {
-        Opening {
-            siblings: self.acc.way(k).trees.into_iter().rev().collect(),
-            done: self.done.root(),
-            registry: self.registry.root(),
-            fees: self.fees,
-            inbox: self.inbox,
-            vault: self.vault,
-            slot: self.slot,
-            bond_pool: self.bond_pool,
-        }
+        Opening::from_records(&self.beside(), self.acc.way(k).trees.into_iter().rev().collect())
     }
 }
 
 impl Opening {
+    pub(super) fn from_records(b: &dsig_solana_wire::kept::Blocks, siblings: Vec<Vec<Root>>) -> Self {
+        Opening {
+            siblings,
+            done: b.done,
+            registry: b.registry,
+            fees: b.counts[0],
+            inbox: b.counts[1],
+            vault: b.sums[0],
+            slot: b.sums[1],
+            bond_pool: b.sums[2],
+        }
+    }
+
     /// Of [`Self::to_bytes`], for an account that shares no digit of its place.
     pub const BYTES: usize = 4 + 32 * (DEPTH + 2) + 40;
 

@@ -50,6 +50,7 @@ pub mod l1_claims;
 pub mod l1_floor;
 pub mod l1_wallet;
 pub mod last_wire;
+pub mod on_solana;
 pub use panzk_orders::solana_squared::step::{DEPTH, KEY_DEPTH, LIMIT, Moves, Root, StepError, ZERO, chain, h, orders, wide};
 use panzk_orders::solana_squared::step::{FUEL, chain_from, encoding, keys};
 #[cfg(feature = "sbpf-loader")]
@@ -246,15 +247,49 @@ fn l1_way(w: &Way) -> Vec<u8> {
     out
 }
 
+/// Encode each tree once for both the step tape and retained-record witnesses.
+/// Targets are digest indices until the arena position is known.
+fn write_way(w: &Way, far: &mut Vec<Root>, refs: &mut Vec<usize>) {
+    let n = w.trees.len();
+    for (q, sibs) in w.trees.iter().enumerate() {
+        let at = far.len() as u64;
+        let mut point = |far: &mut Vec<Root>, to: u64, word: u64| {
+            refs.push(4 * far.len());
+            far.push([to, word, 0, 0]);
+        };
+        if q + 1 == n {
+            point(far, at + 1, 0);
+        } else {
+            // Eight digests, and the siblings after them.
+            point(far, at + 8, 1);
+            let other = w.other.as_ref().filter(|(from, _)| q + 1 >= *from).map(|o| &o.1);
+            point(far, at + 8 + DEPTH as u64, other.map_or(0, |r| 1 | ((r.len() == 6) as u64) << 1));
+            far.extend((0..6).map(|i| other.and_then(|r| r.get(i)).copied().unwrap_or(ZERO)));
+        }
+        far.extend(sibs);
+    }
+}
+
+/// Append the digests and relocate their internal pointers to two-word cells.
+fn append_far(a: &mut Vec<u64>, far: &[Root], refs: &[usize]) -> u64 {
+    let at = a.len();
+    let base = at as u64 / 2;
+    a.extend_from_slice(far.as_flattened());
+    for &i in refs {
+        a[at + i] = base + 2 * a[at + i];
+    }
+    base
+}
+
 /// The words that a run begins with: the tape and its end, then the digests that it points to, each pointer a cell.
 fn arena(tape: &[u64], far: &[Root], refs: &[usize], far_refs: &[usize]) -> Vec<u64> {
     let mut a = Vec::with_capacity(tape.len() + 4 + far.as_flattened().len());
     a.extend_from_slice(tape);
     a.extend([3, 0, 0, 0]);
-    let at = a.len();
-    let base = at as u64 / 2;
-    a.extend_from_slice(far.as_flattened());
-    refs.iter().copied().chain(far_refs.iter().map(|i| at + i)).for_each(|i| a[i] = base + 2 * a[i]);
+    let base = append_far(&mut a, far, far_refs);
+    for &i in refs {
+        a[i] = base + 2 * a[i];
+    }
     a
 }
 
@@ -374,24 +409,7 @@ impl Batch {
         self.refs.push(self.tape.len());
         let first = self.far.len() as u64;
         self.tape.push(first);
-        let n = w.trees.len();
-        for (q, sibs) in w.trees.iter().enumerate() {
-            let at = self.far.len() as u64;
-            let mut point = |far: &mut Vec<Root>, to: u64, word: u64| {
-                self.far_refs.push(4 * far.len());
-                far.push([to, word, 0, 0]);
-            };
-            if q + 1 == n {
-                point(&mut self.far, at + 1, 0);
-            } else {
-                // Eight digests, and the siblings after them.
-                point(&mut self.far, at + 8, 1);
-                let other = w.other.as_ref().filter(|(from, _)| q + 1 >= *from).map(|o| &o.1);
-                point(&mut self.far, at + 8 + DEPTH as u64, other.map_or(0, |r| 1 | ((r.len() == 6) as u64) << 1));
-                self.far.extend((0..6).map(|i| other.and_then(|r| r.get(i)).copied().unwrap_or(ZERO)));
-            }
-            self.far.extend(sibs);
-        }
+        write_way(&w, &mut self.far, &mut self.far_refs);
         self.ways.insert(first, w);
     }
 

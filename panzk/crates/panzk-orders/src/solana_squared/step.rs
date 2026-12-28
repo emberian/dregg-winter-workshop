@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Signed orders and the account and claim encodings used to verify them.
-use super::{Account, Balances, Digest, NATIVE};
+use super::{Account, Balances, Digest, NATIVE, VkAccount};
 use crate::sem_vm::{HashSpongeKind, SemVmError};
 use dsig_solana_wire::ledger_run as wire;
 

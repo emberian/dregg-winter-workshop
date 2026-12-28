@@ -79,26 +79,15 @@ impl Accounts {
         }
     }
 
-    /// The siblings of the digit `q` of `d` among the leaves that share those before it.
-    fn path(&self, d: &[u32; TREES], q: usize) -> Vec<u8> {
-        let (mut which, mut sibs) = (0u32, Vec::new());
-        for l in 0..LEVELS {
-            let mut e = *d;
-            e[q] ^= 1 << l;
-            let s = self.node(&e, q, l);
-            if s != EMPTY[l] {
-                which |= 1 << l;
-                sibs.extend(bytes(&s));
-            }
-        }
-        [&which.to_le_bytes()[..], &sibs].concat()
-    }
-
-    /// In how many trees the key with the digits `d` is, or would be, and the first of them that it shares with one other key alone, zero where there is none, and that key's record; then the siblings, the last tree's first.
-    pub(super) fn place(&self, d: &[u32; TREES]) -> (u8, u8, Option<&Record>, Vec<u8>) {
+    /// Siblings of each digit, innermost tree first and leaf first within each tree.
+    fn paths(&self, d: &[u32; TREES]) -> (u8, Option<&Record>, Vec<Vec<Dg>>) {
         let (mut from, mut other, mut paths) = (0, None, Vec::new());
         for q in 0..TREES {
-            paths.push(self.path(d, q));
+            paths.push((0..LEVELS).map(|l| {
+                let mut e = *d;
+                e[q] ^= 1 << l;
+                self.node(&e, q, l)
+            }).collect());
             let mut others = self.under(d, q + 1, LEVELS).filter(|x| x.0 != d);
             match (others.next(), others.next()) {
                 (None, _) => break,
@@ -106,7 +95,34 @@ impl Accounts {
                 _ => {}
             }
         }
-        (paths.len() as u8, from, other, paths.into_iter().rev().flatten().collect())
+        paths.reverse();
+        (from, other, paths)
+    }
+
+    /// Uncompressed paths of an existing account, in the order consumed by
+    /// `places::found`. The escape page needs the empty siblings too.
+    pub fn siblings(&self, key: &Dg) -> Option<Vec<Vec<Dg>>> {
+        let d = digits_of(&crate::places::place(key));
+        self.places.contains_key(&d).then(|| self.paths(&d).2)
+    }
+
+    /// Compress each tree with a mask indicating its nonempty siblings.
+    pub(super) fn place(&self, d: &[u32; TREES]) -> (u8, u8, Option<&Record>, Vec<u8>) {
+        let (from, other, paths) = self.paths(d);
+        let mut out = Vec::new();
+        for tree in &paths {
+            let start = out.len();
+            out.extend(0u32.to_le_bytes());
+            let mut which = 0u32;
+            for (l, s) in tree.iter().enumerate() {
+                if *s != EMPTY[l] {
+                    which |= 1 << l;
+                    out.extend(bytes(s));
+                }
+            }
+            out[start..start + 4].copy_from_slice(&which.to_le_bytes());
+        }
+        (paths.len() as u8, from, other, out)
     }
 
     /// The record of `key` opened under the accounts' root: in how many trees it is, and the siblings of each tree, the last tree's first: which are not an empty tree's (four bytes, a bit each
