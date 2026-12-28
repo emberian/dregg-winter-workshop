@@ -565,7 +565,7 @@ export class Ledger {
         const detail = a.keeperPin ? (w.over ? "The keeper reports this window closed. Check your notes before placing another order." : "The keeper lists this order in the clearing window.") :
           w.cleared && a.offer?.delegated ? "The keeper can collect. You can also collect the payout here." :
           w.cleared ? "The node lists this order for collection. Check the settled notes for confirmation." :
-          w.opened ? "The node reports this sum opened. Check your notes before taking the offer back." :
+          w.opened ? "Your order was summed with others in a batch, and the sum paid none of them. Nothing was spent. Take the note back and offer it again." :
           w.over ? "The window has closed. Check the settled notes before placing another order." : "The encrypted order is waiting for a clearing batch.";
         if (a.status !== "done" || a.detail !== detail) {
           a.status = "done"; a.detail = detail;

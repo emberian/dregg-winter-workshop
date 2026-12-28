@@ -213,9 +213,9 @@ function Waits(p: { session: Session }) {
       const np = w.windowNonPublic ?? 0, pm = w.windowPublicMaker ?? 0;
       const crowd = `${np} of 3 non-public ${np === 1 ? "order" : "orders"} in the window${pm > 0 ? ` (+ ${pm} public standing maker, not counted)` : ""}.`;
       return <li><strong>{amounts(w)[0]} for at least {amounts(w)[1]}</strong>
-      <span>{w.cleared ? "Listed for collection" : w.opened ? "Sum opened" : w.waited ? "Wait ran out" : w.over ? "Window closed" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span>
+      <span>{w.cleared ? "Listed for collection" : w.opened ? "Not paid" : w.waited ? "Wait ran out" : w.over ? "Window closed" : w.unknown ? "Checking the order" : `until slot ${w.until}`}</span>
       <p>{w.cleared ? "Prove the payout to release both notes."
-        : w.opened ? "Check the settled notes in Activity before taking back this offer."
+        : w.opened ? "It was summed with others in a batch, and the sum paid none of them. Nothing of yours was spent. Take the note back and offer it again."
         : w.waited ? `${crowd} Wait on, trade now though the others in the batch may work out your order, or take it back. Your choice goes into the signed order.`
         : w.over ? "Check the settled notes in Activity before taking back this offer."
         : w.unknown ? "The node has not shown this order in the current window."

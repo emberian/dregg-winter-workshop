@@ -616,7 +616,7 @@ test("an offer whose sum was opened and paid nobody stays listed until its note 
   const { ledger } = played({ batches: 2, exits: {}, state }, [{ id: "order", status: "done", offer }, { id: "other", status: "done", offer: other }]);
   const view = await ledger.overview();
   assert.deepEqual(view.waiting.map(w => [w.id, w.over, w.opened]), [["order", true, true]]);
-  assert.match(view.activity.find(a => a.id === "order").detail, /^The node reports this sum opened. Check your notes/);
+  assert.match(view.activity.find(a => a.id === "order").detail, /^Your order was summed with others in a batch, and the sum paid none of them\. Nothing was spent\. Take the note back/);
   state.of.spent = ["n"];
   state.openedNotes = [];
   assert.deepEqual((await ledger.overview()).waiting, []);
