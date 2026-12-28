@@ -2321,9 +2321,21 @@ pub fn view(env: &Env, ledger: &Ledger, m: &Markets, slot: u64) -> Value {
             Shape::Forecast { cells, width, degree } => json!({ "forecast": { "cells": cells, "width": dec(*width), "degree": degree } }),
             Shape::Curve { degree, knots, step } => json!({ "curve": { "degree": degree, "knots": numbers(knots), "step": dec(*step) } }),
         };
+        // The finality account commits to the Ethereum checkpoint and the Base
+        // height at opening. A later change of network pins cannot move either.
+        // It reports an outcome but grants no permission to trade claims.
+        let observation = h.finality.as_ref().map(|s| {
+            use panzk_zkvm::solana_squared::l2_rollup_finality::leg;
+            json!({
+                "ethereumCheckpoint": hex::encode(leg::checkpoint(s)),
+                "baseBlock": dec(s[4]),
+                "pool": hex::encode(canonical_markets::BASE_WETH_USDC),
+            })
+        });
         json!({
             "proofMode": ProofMode::Unproved,
             "l1Proved": env.proved,
+            "baseObservation": observation,
             "name": h.of.name, "reads": if h.of.rule_hex.is_some() { json!("rule") } else { json!(h.of.reads) }, "sets": dec(h.market.state.sets),
             "now": if h.of.rule_hex.is_some() { Value::Null } else { dec(h.of.reads.of(&m.clmm)) },
             "watch": outcomes::view(&h.of.watch, h.of.given.as_ref(), slot),

@@ -381,6 +381,8 @@ export type ClaimWatch = { from: string; every: string; count: number; until: st
 export type ClaimQuestion = ClaimWatch & { taken: number; given: { watch: ClaimWatch; taken: number; cuts: string[]; row: number } | null };
 /** A market whose claims add up to what a set of them costs. `of` is what its account in the ledger is under. */
 export type ClaimMarket = VenueStatus & {
+  /** A read-only WETH/USDC observation. The block belongs to Base, the opening checkpoint to Ethereum. */
+  baseObservation?: { ethereumCheckpoint: string; baseBlock: string; pool: string } | null;
   dealer?: ScoringDealer | null;
   /** `rule`: another question than the pool's price, whose number is not known before it is settled. */
   name: string; reads: "tokens_for_sol" | "lamports_for_token" | "rule"; sets: string; now: string | null; watch: ClaimQuestion; notes: number; outcome: { number: string | null; pays: string[] } | null;

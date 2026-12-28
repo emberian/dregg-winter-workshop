@@ -245,6 +245,19 @@ fn canonical_base_market_and_robinhood_finality() {
     let canonical = base_weth_usdc(1_500_000_000, Window::at(base.number), opens, opens + 60).unwrap();
     let opened = n.claim(Act::Open { of: cohort_feeds::config(&canonical).unwrap() });
     let market = root(&opened["address_hex"]);
+    let read_market = |path: &str| {
+        let snapshot = n.get(path);
+        let markets = snapshot["claims"].as_array().unwrap();
+        let feed = markets.iter().find(|c| c["of"]["address"] == hex_of(&market)).unwrap();
+        assert_eq!(feed["baseObservation"], json!({
+            "ethereumCheckpoint": hex::encode(parent_hash),
+            "baseBlock": base.number.to_string(),
+            "pool": hex::encode(BASE_WETH_USDC),
+        }));
+        assert!(feed["dealer"].is_null());
+        feed["outcome"].clone()
+    };
+    assert!(read_market("/markets").is_null());
     let follow = |chain_id, proof| Act::Follow { of: Anchor::Rollup { chain_id, at: parent.number, proof, headers_hex: vec![] } };
     n.reject(MarketAct::Claims { of: follow(BASE, op.clone()) }, "nothing of Ethereum's chain 1 was brought");
     n.claim(Act::Follow { of: Anchor::Ethereum { chain_id: 1, under_hex: hex::encode(parent_hash),
@@ -278,10 +291,9 @@ fn canonical_base_market_and_robinhood_finality() {
     let show = Act::Show { market, shown_hex: hex::encode(bytes) };
     let before = n.shown(&market).nonce;
     assert_eq!(n.claim(show.clone())["shows"], 1);
-    let outcome = || n.get("/claims")["claims"].as_array().unwrap().iter()
-        .find(|c| c["of"]["address"] == hex_of(&market)).unwrap()["outcome"].clone();
-    if outcome().is_null() { n.open_account(&user(115)); }
-    let result = outcome();
+    if read_market("/claims").is_null() { n.open_account(&user(115)); }
+    let result = read_market("/claims");
+    assert_eq!(read_market("/markets"), result);
     assert_eq!(num(&result["number"]), price);
     let pays: Vec<_> = result["pays"].as_array().unwrap().iter().map(num).collect();
     assert_eq!(pays, canonical.key.pays(&Outcome::Valid(price)).unwrap());

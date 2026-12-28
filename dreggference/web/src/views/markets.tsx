@@ -49,6 +49,10 @@ export function Markets(p: {
   });
   const m = () => snapshot()?.data;
   const refreshing = () => !!bad(result()) || all.loading || request()?.batches !== all.latest?.key.batches;
+  const observation = () => {
+    const market = kind === "claims" && m()?.claims.find(c => c.of.address === address);
+    return market && market.baseObservation ? { market, feed: market.baseObservation } : undefined;
+  };
   // No fallback to a different book, claim market, or pool when an address
   // disappears. Keep the form bound to this exact selection on batch refresh.
   const available = (a: All) => {
@@ -111,6 +115,26 @@ export function Markets(p: {
       <Match when={m() && !available(m()!)}>
         <p class="empty" role="status">This venue is unavailable. <a href="#/markets">View current markets</a></p>
       </Match>
+      <Match when={observation()} keyed>{({ market, feed }) => <>
+        <Show when={refreshing()}><p role="status">Showing the last observation reported by this node.</p></Show>
+        <div class="columns">
+          <Panel title="WETH/USDC on Base" note="This feed records a price for one block. It holds no funds and takes no orders.">
+            <Facts of={[
+              ["Base block", count(BigInt(feed.baseBlock))],
+              ["USDC per WETH", market.outcome === null ? "Awaiting settlement" : market.outcome.number === null
+                ? "No price by the deadline" : decimal(BigInt(market.outcome.number), 6)],
+              ["Opening slot", count(BigInt(market.of.opens))],
+              ["Deadline slot", count(BigInt(market.of.deadline))],
+              ["Pool on Base", <code>0x{feed.pool}</code>],
+              ["Ethereum checkpoint", <code>0x{feed.ethereumCheckpoint}</code>],
+            ]} />
+          </Panel>
+          <Panel title="Outcome weights" note={`The weights add up to ${count(BigInt(market.of.q))}. A missed deadline splits them evenly, with rounding.`}>
+            <Facts of={market.of.legs.map((label, i): [string, string] =>
+              [label, market.outcome ? count(BigInt(market.outcome.pays[i]!)) : "Pending"])} />
+          </Panel>
+        </div>
+      </>}</Match>
       <Match when={m()}>{x => <>
         <Show when={refreshing()}><p role="status">{bad(result()) ? "Showing the last market snapshot." : "Updating markets."} Orders are paused.</p></Show>
         <div inert={refreshing()}>
