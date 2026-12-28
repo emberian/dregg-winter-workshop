@@ -123,6 +123,12 @@ root = "SsqLastProofEmit"
 name = "panzk-verifier-emit"
 root = "VerifierEmit"
 
+# A batch's proof as a leaf of the recursive cycle, and the programs of a tree of such leaves:
+# `lake exe cycle-leaf-emit <shape dir>..` and `lake exe cycle-leaf-emit --programs <dir>`.
+[[lean_exe]]
+name = "cycle-leaf-emit"
+root = "PanZk.Zkvm.CycleLeafEmit"
+
 [[lean_exe]]
 name = "hiding-leg-emit"
 root = "PanZk.Zkvm.HidingLegEmit"

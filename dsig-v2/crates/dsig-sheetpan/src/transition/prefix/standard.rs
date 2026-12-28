@@ -556,9 +556,8 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
     }
     // A verified leaf's recorded rows and its carry piece's constants
     // (`cycle::leaf_rows`), carried by every key of the registration.
-    if let Some(v) = programs.leaf_rows {
-        segments.push((cycle::leaf_rows::SEGMENT, v));
-        segments.push((cycle::leaf_rows::CONSTS, cycle::leaf_rows::CONST_VARS));
+    if let Some(room) = programs.leaf_rows {
+        segments.extend(room.segments());
     }
     let mut layout = Layout::new(&segments).map_err(reason)?;
     if layout.bit_vars() < vars {
@@ -566,11 +565,14 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
         layout = Layout::new(&segments).map_err(reason)?;
     }
     if layout.bit_vars() != vars || layout.committed_vars() != vars {
-        return Err("cycle segments exceed the table".into());
+        let bits: usize = segments.iter().map(|s| 1usize << s.1).sum();
+        return Err(format!("cycle segments exceed the table: {bits} bits of {}, {segments:?}", 1usize << vars));
     }
     Ok(layout)
 }
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::{Accepted, Coord, Count, Cycle, Deferred, Held, Recorded, Size};
+pub use cycle::{Accepted, Coord, Count, Cycle, Deferred, Held, LeafTable, Recorded, Size, Streams};
+#[path = "proof_leaf.rs"]
+mod proof_leaf;

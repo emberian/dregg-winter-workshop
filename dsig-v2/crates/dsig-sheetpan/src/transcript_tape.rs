@@ -400,15 +400,21 @@ impl TranscriptRecorder {
         }
     }
 
-    /// Close this duplex and record `BinTranscript::new(context)` on the
-    /// same tape: the next call starts from the zero state. Call
-    /// positions and stream offsets keep counting across the restart.
-    pub fn restart(&mut self, context: &[u8]) {
+    /// Close this duplex and go on from the zero state, with nothing absorbed: for a stream that has its format word and
+    /// its context itself.
+    pub(crate) fn restart_bare(&mut self) {
         self.align();
         if !self.call_inputs.is_empty() {
             self.restarts.push(self.call_inputs.len());
         }
         self.state = [0; 25];
+    }
+
+    /// Close this duplex and record `BinTranscript::new(context)` on the
+    /// same tape: the next call starts from the zero state. Call
+    /// positions and stream offsets keep counting across the restart.
+    pub fn restart(&mut self, context: &[u8]) {
+        self.restart_bare();
         self.absorb_const_word(FORMAT_WORD);
         self.absorb_const_header(context);
     }

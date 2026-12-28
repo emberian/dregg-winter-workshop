@@ -1,0 +1,1 @@
+cycle-batch-leaf	panzk-zkvm	example:cycle_batch_leaf	-	a_batch_is_a_leaf_and_two_are_one_span	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--exact --nocapture

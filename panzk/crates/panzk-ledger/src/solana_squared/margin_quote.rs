@@ -49,7 +49,7 @@ pub fn verify(inst: &Root, markets: &[(Root, Terms)], position: &Position, poste
     cert: &PolytopeMarginCert, bytes: &[u8]) -> Result<(),String> {
     let run = statement(inst, markets, position, posted, cert)?;
     let proof = SemVmBinPcsProof::decode(bytes).ok_or("invalid margin proof encoding")?;
-    let wire = LastWireProof { program: run.program, statement: run.execute()?.statement, opening: LastOpening::ROOM, proof };
+    let wire: LastWireProof = LastWireProof { program: run.program, statement: run.execute()?.statement, opening: LastOpening::ROOM, proof };
     if wire.proof.trace_shape != run.program.shape_in_room(&run.room()?) || wire.proof.to_bytes() != bytes {
         return Err("wrong margin proof shape or trailing data".into());
     }

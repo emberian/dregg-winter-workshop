@@ -227,7 +227,7 @@ fn what_a_last_proof_would_hash() {
         for &encoding in encodings {
             let exec = batch(if name == "small" { 1 } else { 10 }).run().unwrap();
             let t = std::time::Instant::now();
-            let p = LastWireProof::of(step_book(), exec, LastOpening { shape: shaped(o), encoding }, &counts, [3; 32]).unwrap();
+            let p = LastWireProof::of(step_book(), exec, LastOpening { encoding, ..LastOpening::paths(shaped(o)) }, &counts, [3; 32]).unwrap();
             let proved = t.elapsed();
             let taken = p.verify();
             let (n, params) = (p.permutations().unwrap(), p.params().unwrap());

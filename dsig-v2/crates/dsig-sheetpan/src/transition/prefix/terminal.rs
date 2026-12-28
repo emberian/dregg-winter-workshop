@@ -253,7 +253,7 @@ impl Cycle {
     /// It does not establish a binding absent from those rows, or make the receipt hiding.
     pub fn verify_one_step(&self, bytes: &[u8], expected: &Accepted) -> Result<Accepted, StepError> {
         const ONE: Count = [1, 0, 0, 0, 0];
-        if !matches!(&self.start, Start::Verified(r) if r.flat == 0)
+        if !matches!(&self.start, Start::Verified(r) if r.defers() && r.flat == 0)
             || !matches!(self.maps.deferred.as_slice(), [d] if d.index == 0)
             || self.shared_arity() != Some(2)
             || self.program.copies() != 1

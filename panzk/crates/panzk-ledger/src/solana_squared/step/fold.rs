@@ -302,7 +302,7 @@ impl Child {
                 (if key == FOLD_KEY { &fold_book().program } else { super::closing::closing_book().program() }, FOLD_OPENING)
             }
         };
-        let proof = LastWireProof { program, statement, proof: SemVmBinPcsProof::decode(b)?, opening };
+        let proof: LastWireProof = LastWireProof { program, statement, proof: SemVmBinPcsProof::decode(b)?, opening };
         Some(Child { proof, key, claims: told.claims.clone(), deposits: told.deposits.clone(), exits: told.exits.clone() })
     }
 

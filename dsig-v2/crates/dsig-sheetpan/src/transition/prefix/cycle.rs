@@ -13,6 +13,7 @@ use dsig_binfield::{BinExt as E, GF2_64, pcs::forest};
 #[path = "leaf_rows.rs"]
 pub(super) mod leaf_rows;
 pub use leaf_rows::{Coord, Recorded};
+pub use super::proof_leaf::Streams;
 
 const WIDTH: usize = 224;
 const B: usize = WIDTH - 2;
@@ -155,7 +156,7 @@ pub(super) struct Programs<'a> {
     /// The variables of the `leafrows` segment of a registration whose
     /// leaf is verified ([`Start::Verified`]): every key carries it, and
     /// the leaf's recorded rows fill it.
-    pub leaf_rows: Option<usize>,
+    pub leaf_rows: Option<leaf_rows::Room>,
 }
 
 impl Programs<'_> {
@@ -1007,6 +1008,81 @@ impl Held {
     }
 }
 
+/// A leaf's table with the constraints of its key ([`Cycle::leaf_table`]).
+#[doc(hidden)]
+pub struct LeafTable {
+    assembly: successor::Assembly,
+    public: Vec<u64>,
+}
+
+impl LeafTable {
+    pub fn words(&self) -> &[u64] {
+        &self.assembly.words
+    }
+
+    /// The table's words that the segment `name` has.
+    pub fn segment(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        let layout = &self.assembly.key.layout;
+        layout.id(name).map(|id| layout.word_range(id))
+    }
+
+    /// The duplex calls take in the constants and the witness words that the key says, padded, over what the call before left. The
+    /// key's argument checks this at a random point (`TranscriptCheckSpec`); here it is word by word.
+    fn absorbs(&self, words: &[u64], input: &[u64], output: &[u64]) -> Result<(), String> {
+        let key = &self.assembly.key;
+        let t = key.spec.transcript.as_ref().ok_or("no transcript")?;
+        let mut stream: Vec<Option<u64>> = vec![None; 16 * t.t_calls];
+        for (at, run) in &t.const_runs {
+            for (i, w) in run.iter().enumerate() {
+                stream[at + i] = Some(*w);
+            }
+        }
+        for s in &t.witness_spans {
+            let from = key.layout.word_range(s.seg).start + s.base_word;
+            for lane in 0..s.count {
+                for j in 0..s.words_per_lane() {
+                    let word = match s.elem_kind {
+                        crate::transcript_tape::WitnessElemKind::RawWords { .. } => j,
+                        crate::transcript_tape::WitnessElemKind::BinExtSlots { .. } => 8 * (j / 5) + j % 5,
+                    };
+                    stream[s.stream_word_offset + lane * s.stream_word_stride + j] = Some(words[from + lane * s.stride_words + word]);
+                }
+            }
+        }
+        for (p, block) in stream.chunks_exact(16).enumerate() {
+            let taken = block.iter().take_while(|w| w.is_some()).count();
+            let mut want = [0u64; 25];
+            if !t.starts_fresh(p) {
+                want.copy_from_slice(&output[32 * (p - 1)..][..25]);
+            }
+            want.iter_mut().zip(block).for_each(|(x, w)| *x ^= w.unwrap_or(0));
+            want[taken] ^= u64::from(dsig_field::keccak::DOMAIN_DUPLEX);
+            want[16] ^= 1 << 63;
+            if input[32 * p..][..25] != want {
+                return Err(format!("transcript call {p}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `words` satisfies every constraint of the key: its rows, links, transcript and statement, and each Keccak instance.
+    pub fn holds(&self, words: &[u64]) -> Result<(), String> {
+        let key = &self.assembly.key;
+        key.spec.check_witness(&dsig_slab::Bits { layout: &key.layout, words }, &self.public)?;
+        let tree = &words[self.segment("tree").ok_or("no Keccak table")?];
+        let (input, output) = tree.split_at(tree.len() / 2);
+        self.absorbs(words, input, output)?;
+        for (i, (x, y)) in input.chunks_exact(32).zip(output.chunks_exact(32)).enumerate() {
+            let mut state: [u64; 25] = x[..25].try_into().unwrap();
+            dsig_field::keccak::keccak_p12(&mut state);
+            if state != y[..25] {
+                return Err(format!("Keccak instance {i}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A node compiled for its statement and not yet proved.
 struct Node {
     kind: u64,
@@ -1038,7 +1114,7 @@ fn leaf(
     programs: Programs<'_>,
     start: &Start,
     stated: Option<&[u64]>,
-    values: Option<&[(usize, E)]>,
+    values: Option<leaf_rows::Values<'_>>,
     step: &[u8; 50],
     tree: Option<[&[u8; 50]; 2]>,
     vars: usize,
@@ -1056,7 +1132,7 @@ fn leaf(
     words[at..at + 5].copy_from_slice(&t.0.map(|x| x.0));
     if let Start::Verified(rows) = start {
         leaf_rows::transcript(
-            &layout, rows, values.unwrap_or(&[]), program, stated,
+            &layout, rows, values, program, stated,
             &mut words, &mut spec, &mut rec, &mut dst,
         )?;
     }
@@ -1089,10 +1165,10 @@ fn leaf(
         _ => None,
     };
     if let Some(rec) = verified {
-        leaf_rows::install(&layout, rec, values.unwrap_or(&[]), &mut words, &mut spec)?;
+        leaf_rows::install(&layout, rec, values, program, &mut words, &mut spec)?;
     }
     let mut a = successor::childless(layout, words, spec)?;
-    base_bind(programs.form(), &mut a, &mut public, step, tree, verified)?;
+    base_bind(programs.form(), &mut a, &mut public, step, tree, verified.filter(|r| r.defers()))?;
     Ok((a, public))
 }
 
@@ -1117,7 +1193,7 @@ impl Cycle {
             shared: None,
             lift: LIFT,
             deferred: false,
-            leaf_rows: leaf_rows::vars(&start),
+            leaf_rows: leaf_rows::room(&start),
         };
         let (a, _) = leaf(programs, &start, None, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
@@ -1209,7 +1285,7 @@ impl Cycle {
             shared: Some(&comb),
             lift: LIFT,
             deferred: !deferred.is_empty(),
-            leaf_rows: leaf_rows::vars(&start),
+            leaf_rows: leaf_rows::room(&start),
         };
         let (a, _) = leaf(
             programs,
@@ -1237,7 +1313,7 @@ impl Cycle {
     ) -> Result<Self, String> {
         let raw = base.spec.clone();
         let has_deferred = !deferred.is_empty();
-        let rows_vars = leaf_rows::vars(&start);
+        let rows_room = leaf_rows::room(&start);
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
         // The fresh point's transcript powers: the fewest, until a key's
@@ -1258,7 +1334,7 @@ impl Cycle {
                 shared: shared.as_ref(),
                 lift,
                 deferred: has_deferred,
-                leaf_rows: rows_vars,
+                leaf_rows: rows_room,
             };
             let inputs = children
                 .iter()
@@ -1901,7 +1977,7 @@ impl Cycle {
             shared: self.shared.as_ref(),
             lift: self.maps.form.lift,
             deferred: self.maps.form.deferred,
-            leaf_rows: leaf_rows::vars(&self.start),
+            leaf_rows: leaf_rows::room(&self.start),
         }
     }
 
@@ -1946,10 +2022,30 @@ impl Cycle {
         if !matches!(self.start, Start::Verified(_)) {
             return Err(StepError::BadStatement("the registration's leaf is not verified"));
         }
-        self.leaf_node(start, Some(values), seed)
+        self.leaf_node(start, Some(leaf_rows::Values::Slots(values)), seed)
     }
 
-    fn leaf_node(&self, start: &[u64], values: Option<&[(usize, E)]>, seed: [u8; 32]) -> Result<Held, StepError> {
+    /// The leaf that checks a whole proof ([`Recorded::proof`]) whose verifier has the streams `streams` and whose statement's varying
+    /// words are `start`. The streams are a witness: a proof that its verifier refuses gives no leaf.
+    pub fn leaf_proof_held(&self, start: &[u64], streams: &Streams, seed: [u8; 32]) -> Result<Held, StepError> {
+        if !matches!(self.start, Start::Verified(_)) {
+            return Err(StepError::BadStatement("the registration's leaf is not verified"));
+        }
+        self.leaf_node(start, Some(leaf_rows::Values::Proof(streams)), seed)
+    }
+
+    /// The table of the leaf of a whole proof, for tests that look for what its constraints let pass.
+    #[doc(hidden)]
+    pub fn leaf_table(&self, start: &[u64], streams: &Streams) -> Result<LeafTable, StepError> {
+        let m = &self.maps;
+        let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);
+        let values = Some(leaf_rows::Values::Proof(streams));
+        let (a, public) = leaf(self.programs(), &self.start, Some(start), values, &m.step_id, tree, m.step.layout.bit_vars())
+            .map_err(StepError::Prover)?;
+        Ok(LeafTable { assembly: a, public })
+    }
+
+    fn leaf_node(&self, start: &[u64], values: Option<leaf_rows::Values<'_>>, seed: [u8; 32]) -> Result<Held, StepError> {
         let m = &self.maps;
         let vars = m.step.layout.bit_vars();
         let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);

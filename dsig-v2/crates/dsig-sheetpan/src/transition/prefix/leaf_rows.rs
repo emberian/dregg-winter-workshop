@@ -22,6 +22,7 @@
 //! (`SlotLeaf.selects_slot`), the mix and the unused coordinates zero. The leaf registers
 //! `Leaf.template` at line width 0 (`CycleVerified.base_verified`), so nothing else writes them.
 use super::Form;
+use super::super::proof_leaf::{self, ProofLeaf, Segments, Streams};
 use crate::structured::RowBinExtRegion;
 use crate::lean_piece::{CARRY, Template};
 use crate::unified::UnifiedStepSpec;
@@ -32,6 +33,8 @@ use super::super::super::work::Start;
 
 /// The segment of the rows.
 pub(crate) const SEGMENT: &str = "leafrows";
+/// The second segment of a whole proof's rows, where they need one.
+pub(crate) const MORE: &str = "leafmore";
 /// The constant segment of the carry piece: sixteen one-word lanes, zero in slot 0 and one in
 /// slot 1 (`Carry.constT`).
 pub(crate) const CONSTS: &str = "leafconst";
@@ -52,6 +55,8 @@ pub enum Coord {
 enum Rows {
     Piece { bytes: Vec<u8>, params: Vec<u64> },
     Machine { header: Vec<u64>, expanded: Option<crate::machine_leaf::Plan> },
+    /// The whole verifier of a transparent proof. It defers nothing.
+    Proof(std::sync::Arc<ProofLeaf>),
 }
 
 /// What a verified leaf's key fixes: the receiver over `leafrows`, where
@@ -96,10 +101,22 @@ impl Recorded {
         Self { rows: Rows::Machine { header, expanded }, vars, point, value, flat: 0 }
     }
 
+    /// The leaf that checks a whole proof of one shape, from the two files `PanZk.Zkvm.CycleLeafEmit` writes of it.
+    pub fn proof(piece: Vec<u8>, schedule: &[u8]) -> Result<Self, String> {
+        let leaf = ProofLeaf::decode(piece, schedule)?;
+        Ok(Self { rows: Rows::Proof(std::sync::Arc::new(leaf)), vars: proof_leaf::VARS, point: vec![], value: 0, flat: 0 })
+    }
+
+    /// Whether the leaf carries a claim on a deferred map.
+    pub(super) fn defers(&self) -> bool {
+        !matches!(self.rows, Rows::Proof(_))
+    }
+
     /// Opening hashes placed between the leaf transcript and Work.Base.
     pub(super) fn path_rows(&self) -> usize {
         match &self.rows {
             Rows::Machine { expanded: Some(_), .. } => crate::machine_leaf::PATH_ROWS,
+            Rows::Proof(leaf) => leaf.instances,
             _ => 0,
         }
     }
@@ -110,11 +127,52 @@ impl Recorded {
     }
 }
 
-/// The `leafrows` variables of a registration whose leaf is verified.
-pub(crate) fn vars(start: &Start) -> Option<usize> {
+/// The segments of a registration's leaf rows, which every key of it carries: `leafrows` with its variables and, for a whole proof
+/// that needs it, the second.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Room {
+    vars: usize,
+    more: bool,
+}
+
+impl Room {
+    pub fn segments(self) -> impl Iterator<Item = (&'static str, usize)> {
+        [(SEGMENT, self.vars), (CONSTS, CONST_VARS)].into_iter().chain(self.more.then_some((MORE, proof_leaf::MORE_VARS)))
+    }
+}
+
+/// The room of a registration whose leaf is verified.
+pub(crate) fn room(start: &Start) -> Option<Room> {
     match start {
-        Start::Verified(r) => Some(r.vars),
+        Start::Verified(r) => Some(Room { vars: r.vars, more: matches!(&r.rows, Rows::Proof(leaf) if leaf.more) }),
         _ => None,
+    }
+}
+
+/// What a verified leaf is made from.
+#[derive(Clone, Copy)]
+pub(super) enum Values<'a> {
+    /// The recorded values, each at its slot of the rows' segment.
+    Slots(&'a [(usize, E)]),
+    /// The streams of a whole proof.
+    Proof(&'a Streams),
+}
+
+impl<'a> Values<'a> {
+    fn slots(values: Option<Self>) -> Result<&'a [(usize, E)], String> {
+        match values {
+            None => Ok(&[]),
+            Some(Self::Slots(v)) => Ok(v),
+            Some(Self::Proof(_)) => Err("this leaf is made from recorded values".into()),
+        }
+    }
+
+    fn streams(values: Option<Self>) -> Result<Option<&'a Streams>, String> {
+        match values {
+            None => Ok(None),
+            Some(Self::Proof(s)) => Ok(Some(s)),
+            Some(Self::Slots(_)) => Err("this leaf is made from a proof's streams".into()),
+        }
     }
 }
 
@@ -133,7 +191,7 @@ fn assign(w: &mut [u64], values: &[(usize, E)]) -> Result<(), String> {
 pub(super) fn transcript(
     layout: &Layout,
     rec: &Recorded,
-    values: &[(usize, E)],
+    values: Option<Values<'_>>,
     program: &super::Program,
     state: Option<&[u64]>,
     words: &mut [u64],
@@ -141,10 +199,20 @@ pub(super) fn transcript(
     tape: &mut super::TranscriptRecorder,
     dst: &mut Vec<super::SqueezeDstSpan>,
 ) -> Result<(), String> {
-    let Rows::Machine { header, .. } = &rec.rows else { return Ok(()) };
     let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
+    let header = match &rec.rows {
+        Rows::Piece { .. } => return Ok(()),
+        Rows::Proof(leaf) => {
+            let segs = Segments { rows: seg, more: layout.id(MORE) };
+            if let Some(streams) = Values::streams(values)? {
+                leaf.assign(layout, segs, streams, words)?;
+            }
+            return leaf.transcript(layout, segs, words, tape, dst);
+        }
+        Rows::Machine { header, .. } => header,
+    };
     let w = &mut words[layout.word_range(seg)];
-    assign(w, values)?;
+    assign(w, Values::slots(values)?)?;
     crate::machine_leaf::install(header, layout, program, state, seg, w, spec, tape, dst)
 }
 
@@ -152,10 +220,19 @@ pub(super) fn transcript(
 pub(super) fn install(
     layout: &Layout,
     rec: &Recorded,
-    values: &[(usize, E)],
+    values: Option<Values<'_>>,
+    program: &super::Program,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
+    if let Rows::Proof(leaf) = &rec.rows {
+        use super::super::super::wrap;
+        let id = |name: &str| layout.id(name).ok_or_else(|| format!("no segment {name}"));
+        let (segs, tree) = (Segments { rows: id(SEGMENT)?, more: layout.id(MORE) }, id("tree")?);
+        // A leaf opens no table of the cycle, so the instances of a parent's paths are its own.
+        let rows = wrap::rows(layout, tree, &wrap::compact_params(layout.committed_vars())?)?;
+        return leaf.install(layout, segs, [tree, id("work")?], rows.base, rows.instances, &program.ports().state_out, Values::streams(values)?, words, spec);
+    }
     if let Rows::Machine { expanded: Some(plan), .. } = &rec.rows {
         use super::super::super::wrap;
         let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
@@ -169,7 +246,7 @@ pub(super) fn install(
     }
     let Rows::Piece { bytes, params } = &rec.rows else { return Ok(()) };
     let seg = layout.id(SEGMENT).ok_or("no leaf rows segment")?;
-    assign(&mut words[layout.word_range(seg)], values)?;
+    assign(&mut words[layout.word_range(seg)], Values::slots(values)?)?;
     Template::decode(bytes)?.piece(params)?.install(layout, &[seg], words, spec)
 }
 

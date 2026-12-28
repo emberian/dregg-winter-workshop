@@ -143,7 +143,10 @@ impl Shape {
             || shape.pins > 9600
             || shape.word.iter().chain(&shape.ext).any(|&w| w >= 32)
         {
-            return Err("uniform verifier exceeds compact recorder".into());
+            return Err(format!(
+                "uniform verifier exceeds compact recorder: {} word and {} extension regions of 128, {} pins of 9600, outer rounds {:?} and {:?} under 32",
+                shape.word.len(), shape.ext.len(), shape.pins, shape.word, shape.ext
+            ));
         }
         Ok(shape)
     }
