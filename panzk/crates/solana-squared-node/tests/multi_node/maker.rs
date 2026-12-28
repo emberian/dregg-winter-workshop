@@ -192,6 +192,35 @@ fn a_network_without_private_orders_has_no_maker() {
     assert_eq!(kept(&n), Value::Null);
 }
 
+/// On the lottery a big jump skips draws (Chain::draw only looks back two slots).
+/// Give the producers another slot at a time until L1 has a stake certificate.
+/// A quiet singleton can then wait 300 L1 slots for company (idle::deadline).
+/// Age it once, relative to its own block, and let the proof and settlement run.
+/// The on-demand network must wait for the maker itself after the half-lease jump.
+fn quiet_tick(two_gear: bool, slot_len: u64, since_genesis: u64, pending: Option<u64>) -> u64 {
+    if two_gear {
+        return 0;
+    }
+    match pending {
+        None => slot_len,
+        Some(slot) => (slot * slot_len + 300).saturating_sub(since_genesis),
+    }
+}
+
+#[test]
+fn quiet_days_clock_stops_at_the_idle_deadline() {
+    // Batch 10 in the failed run: the winning draw was 54,587. When the
+    // wall-clock wait ended only 286 of its 300 L1 slots had elapsed.
+    let at = 474_013_760 - 473_904_300;
+    let won = Some(54_587);
+    assert_eq!(quiet_tick(false, 2, at, None), 2);
+    assert_eq!(quiet_tick(false, 2, at, won), 14);
+    assert_eq!(quiet_tick(false, 2, at + 14, won), 0);
+    assert_eq!(quiet_tick(false, 2, at + 15, won), 0);
+    assert_eq!(quiet_tick(true, 1, 108_000, None), 0);
+    assert_eq!(quiet_tick(true, 1, 108_000, Some(108_000)), 0);
+}
+
 /// Five producers and no visitor for `SSQ_QUIET_DAYS` days of Devnet's slots (one, where nobody says more). Where batches are made on demand the maker has one made in time, over and over; the lottery makes
 /// its own. So the vault's lease never runs out, and then a visitor's private order is met. Without the maker the vault that waits for visitors can be frozen in the end, and is.
 fn quiet_days(two_gear: bool, slot_len: u64) {
@@ -209,18 +238,42 @@ fn quiet_days(two_gear: bool, slot_len: u64) {
     while n.see().slot < began.slot + days * 360_000 {
         let before = n.see();
         // On the lottery no such gap comes of itself: half of a lease at once would look like one to the maker.
-        n.l1.warp_slots_rpc(before.lease_slots / if two_gear { 2 } else { 4 }).unwrap();
-        let after = until("Solana to settle a batch", || Some(n.see()).filter(|s| s.last_settled_slot > before.slot));
+        let to = n.l1.warp_slots_rpc(before.lease_slots / if two_gear { 2 } else { 4 }).unwrap();
+        let after = until("Solana to settle a batch after the clock jump", || {
+            let s = n.see();
+            // A settlement between the snapshot and the warp does not count.
+            if s.seq > before.seq && s.last_settled_slot >= to {
+                return Some(s);
+            }
+            let tip = s.certified.as_ref().and_then(|c| c.statement()).expect("the vault's stake statement");
+            let pending = (tip.number > s.seq).then_some(tip.slot);
+            let step = quiet_tick(two_gear, s.slot_len, s.slot - s.genesis, pending);
+            if step > 0 {
+                assert!(s.slot + step < s.last_settled_slot + s.lease_slots / 2, "lottery reached the maker's renewal threshold at batch {}", s.seq);
+                if pending.is_some() {
+                    println!("batch {} awaits settlement at L1 slot {}, advancing {step} slots for the idle deadline", s.seq, s.slot);
+                }
+                n.l1.warp_slots_rpc(step).unwrap();
+            }
+            None
+        });
         assert!(!after.frozen && after.last_settled_slot <= before.last_settled_slot + after.lease_slots, "{} and {}", before.last_settled_slot, after.last_settled_slot);
         times += 1;
         println!("{} slots, {times} times, {} batches settled", after.slot - began.slot, after.seq - began.seq);
     }
     assert_eq!(keeper.said().contains("Solana had settled no batch for"), two_gear);
     let last = stands(&n, "sell_tusd", if kept(&n)["order"]["intent"] == first.as_str() { "" } else { &first });
+    let leaves = state(&n)["of"]["leaves"].as_array().unwrap().len();
     let said = offers(&n, &network, &w, FlowSide::Buy, [2, 3]);
     println!("after {days} quiet days: {said}");
     stands(&n, "sell_tusd", &last);
-    assert_eq!(num(&state(&n)["cleared"]["filled"]), 2);
+    let paid = state(&n);
+    assert_eq!(num(&paid["cleared"]["filled"]), 2);
+    let usd = amm::note_asset(PoolEnv::of(n.m()).unwrap().unwrap().amm.asset);
+    assert!(w.find(&paid).0.iter().any(|(i, o)| {
+        *i as usize >= leaves && o.note.asset_id == usd && o.note.amount > 0
+            && (said["waits"] == true || said["goods"] == hex::encode(o.note.commitment()))
+    }), "the visitor must open its new tUSD payout: {said}");
     let (seq, _) = n.still();
     drop(keeper);
     if two_gear {
