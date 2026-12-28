@@ -4,7 +4,7 @@
 import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
 import { type AgentBeacon, Node, type NodeState, type TransportStatus, baseUrl, behindRelays, transportStatus } from "../wallet-ext/src/node";
-import { settlementProgress } from "./lib/settlement_progress";
+import { settledRange, settlementProgress } from "./lib/settlement_progress";
 import { parseAgentBeacon } from "./lib/agent_proof";
 import { fetched } from "../wallet-ext/src/prover";
 import { type Network, networkOf, readNetwork } from "../wallet-ext/src/wallet";
@@ -154,10 +154,8 @@ export function createChain() {
   async function look(node: Node, mine: number, n: Network, first?: First) {
     const { value: s, headers } = await (first?.status ?? responseOf<Status>(node, "/status"));
     if (mine !== run) return;
-    const settled = status()?.vault?.seq;
-    if (settled !== undefined && s.vault && s.vault.seq > settled) {
-      note(`Solana settled batch ${s.vault.seq - 1}`, s.vault.seq - 1);
-    }
+    const advance = settledRange(status()?.vault?.seq, s.vault?.seq);
+    if (advance) note(advance.text, advance.seq);
     setStatus(s);
     if (s.vault) void keep(n, mine, s.vault.seq, headers.get("X-Solana2-Exit") === "1");
     // A failed opening changes window[].shut, and arriving beacon secrets flip a cut agent from waiting to "crank", without advancing the certified batch.

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { plainly } from "../src/format.ts";
-import { settlementProgress } from "../src/lib/settlement_progress.ts";
+import { settledRange, settlementProgress } from "../src/lib/settlement_progress.ts";
 import { PAYMENT_FEE, addressGate, mostOut, swapPrivacySummary } from "../src/lib/own_account.ts";
 import { settledSwap } from "../wallet-ext/src/ledger.ts";
 import { draw } from "../wallet-ext/src/ui.ts";
@@ -131,4 +131,28 @@ test("proof work describes a wait and only the vault advances settlement", () =>
     assert.deepEqual(at(9, bad), { done: false, progress: "Settlement status unavailable" });
   }
   assert.equal(at(Number.MAX_SAFE_INTEGER + 1, vault).done, false);
+});
+
+test("a proof request can become active and disappear without settling the batch", () => {
+  const task = { what: "span", first: 10, last: 12 };
+  const status = { vault: { seq: 10 }, to_prove: [task] };
+  const read = () => settlementProgress(12, status, true);
+  assert.deepEqual(read(), { done: false, progress: "Proof requested · 2 earlier batches pending" });
+  assert.equal(settlementProgress(13, status, true).progress, "Awaiting settlement · 3 earlier batches pending");
+  status.proving = [{ ...task, provers: [0] }];
+  assert.deepEqual(read(), { done: false, progress: "Proof in progress · 2 earlier batches pending" });
+  status.proving = [{ ...task, provers: [] }];
+  assert.equal(read().progress, "Proof requested · 2 earlier batches pending");
+  status.to_prove = [];
+  assert.deepEqual(read(), { done: false, progress: "Awaiting settlement · 2 earlier batches pending" });
+  status.vault.seq = 13;
+  assert.equal(read().done, true);
+});
+
+test("a jump in the settlement cursor reports all newly observed batches", () => {
+  assert.deepEqual(settledRange(0, 1), { text: "Solana settled batch 0", seq: 0 });
+  assert.deepEqual(settledRange(10, 13), { text: "Solana settled batches 10–12", seq: 12 });
+  for (const pair of [[undefined, 10], [10, undefined], [12, 10], [10, 10], [0, Infinity], [-1, 3]]) {
+    assert.equal(settledRange(...pair), undefined);
+  }
 });
