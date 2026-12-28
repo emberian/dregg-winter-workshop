@@ -1,1 +1,2 @@
 answered-custody	panzk-ledger	lib	-	solana_squared::step::closed::custody::answered::tests::the_settlement_walk_binds_both_roots_and_refuses_omission solana_squared::step::closed::custody::decision::tests::a_paid_name_and_a_bad_named_seat_have_different_exits	light	-	--exact
+answered-custody	panzk-ledger	lib	-	solana_squared::step::closed::custody::answered::tests::one_step_child_cannot_answer_two_different_inbox_payloads	heavy	GATE_GB=32 DSIG_PIN=0 RAYON_NUM_THREADS=8	--exact --nocapture

@@ -214,7 +214,7 @@ mod tests {
         let closed = Closed::new(batch, instance, &[]).unwrap();
         let custody = Custody::new(closed, vault, vec![r.clone()], [0; 32], r.posted_slot).unwrap();
         let arena = custody.answered_arena(&ledger, before, answer.opening()).unwrap();
-        super::super::answered::tests::run(&custody, arena).unwrap();
+        super::super::answered::run(&custody, arena).unwrap();
         let s = custody.statement();
         assert_eq!(s.proved_committee_root, [0; 32]);
         assert_eq!(s.exits_sol_total, r.amount);

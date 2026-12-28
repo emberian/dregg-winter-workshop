@@ -4,6 +4,8 @@
 //! preimages of the state commitment. No change to the registered book.
 
 use super::*;
+use super::super::custody_span::CustodySpan;
+use crate::solana_squared::step::fold::Keys as FoldKeys;
 use crate::solana_squared::oblivious_directory_account::Directory;
 use crate::solana_squared::step::{closing::directory::{DirectoryMeta, Frame}, short};
 
@@ -107,8 +109,34 @@ impl Custody {
     }
 }
 
+impl CustodySpan {
+    /// The span header ends at names + 21. This cell is the alignment
+    /// padding before the verified child's main block. The child, key
+    /// registry, record and exit tapes keep their original offsets.
+    pub fn answered_arena(
+        &self, keys: &FoldKeys,
+        before: (&Ledger, DirectoryOpening<'_>), after: (&Ledger, DirectoryOpening<'_>),
+    ) -> Result<Vec<u64>, StepError> {
+        let st = self.child().statement();
+        if before.0.root() != st.pre_root || after.0.root() != st.settled_root {
+            return Err(StepError::Shape("openings of another custody span"));
+        }
+        let mut arena = self.arena(keys)?;
+        let names = arena[NAMES_AT] as usize;
+        let cell = names + 21;
+        if arena[2 * (names + 19)] as usize != cell + 1 {
+            return Err(StepError::Shape("unexpected span child offset"));
+        }
+        append_openings(&mut arena, cell, before, after)?;
+        Ok(arena)
+    }
+}
+
 #[cfg(test)]
-pub(super) mod tests {
+pub(super) use tests::run;
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use crate::solana_squared::step::account;
     use crate::solana_squared::oblivious_directory_account::FORCE_WINDOW;
@@ -185,6 +213,77 @@ pub(super) mod tests {
         for (end, tick) in [(wrong, false), (at(0, after.meta.mail_root), false), (after, true)] {
             let c = batch(Some(end), tick);
             assert!(matches!(run(&c, c.answered_arena(&ledger, before, end).unwrap()), Err(StepError::Refused)));
+        }
+    }
+
+    /// A real step child is verified in the answered span entry. Use a
+    /// fixture directory key as above. The second vault history names a
+    /// different payload under the exact same crossing and child. Its
+    /// chain and statement are correct for that history. The answer in the
+    /// ledger, however, omitted that payload, so the VM must refuse it.
+    #[test]
+    fn one_step_child_cannot_answer_two_different_inbox_payloads() {
+        use crate::solana_squared::step::closed::custody_span::ENTRY;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm");
+        let keys = FoldKeys::read(&path.join("verifier")).unwrap();
+        let bytes = include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_custody_span_answered.semstate");
+        let book = SemVmProgram::from_lean_state_book_bytes(bytes).unwrap();
+        assert_eq!(book.state_abi(), Some(StateAbi { nargs: 4, nouts: 20 }));
+        let vault = [0x6c; 32];
+        let prev = [0; 32];
+        let names = opening(&vault, [0x24; 50]);
+        let signer = Keys::new([0x67; 32]);
+        let dir = address();
+        let directory = Directory::genesis([8; 50], FORCE_WINDOW);
+        let frame = |count, root| {
+            let meta = DirectoryMeta::of_directory(&directory, count, root, ZERO);
+            let frame = Frame {
+                directory: Frame::directory_leaf(&directory, meta.commitment()),
+                studio: [5; 4], doors: [6; 4], config: [7; 4],
+            };
+            DirectoryOpening { directory: &directory, meta, frame }
+        };
+        let posted = |body: &[u8]| {
+            let mut r = InboxRecordV3 {
+                seq: 0, posted_slot: 9, mint: [0; 32], amount: 0, refund_to: [12; 32],
+                l2_recipient: oblivious_naming::ledger::ACCOUNT, kind: vault::INBOX_KIND_DEPOSIT,
+                decimals: 0, payload_hash: vault::inbox_payload_hash_v3(&HostKeccak256, body), chain: prev,
+            };
+            r.chain = vault::inbox_chain_link_v3(&HostKeccak256, &prev, r.seq, r.posted_slot, &r.mint,
+                r.amount, &r.refund_to, &r.l2_recipient, r.kind, r.decimals, &r.payload_hash);
+            r
+        };
+        let ordered = posted(b"first");
+        let omitted = posted(b"second");
+        assert_eq!(crossing_of(&ordered), crossing_of(&omitted));
+        assert_ne!(ordered.chain, omitted.chain);
+        let before = frame(0, ZERO);
+        let after = frame(1, advance(ZERO, std::slice::from_ref(&ordered)));
+        let pre = Ledger::genesis(vec![(dir, account(&signer.vk(), &before.frame.commitment()))], &[]).unwrap();
+        let mut b = Batch::new(names.instance(), &pre);
+        b.deposit_back(dir, ordered.amount, key(&ordered.refund_to)).unwrap();
+        let salt = after.meta.mail_root;
+        let tx = tx_of(&salt, &[], [dir].into_iter());
+        let commitment = after.frame.commitment();
+        let moves = Moves::lamports(0);
+        let sig = signer.sign(0, &b.leg_digest(&tx, &dir, &commitment, &moves).unwrap()).unwrap();
+        let leg = StepLeg { key: dir, commitment, moves, auth: Auth::Signed(sig) };
+        b.transaction(&Transaction { salt, legs: vec![leg], ..Transaction::default() }).unwrap();
+        let (child, post) = b.prove_child("small", [0x47; 32]).unwrap();
+        for (record, good) in [(ordered, true), (omitted, false)] {
+            let span = CustodySpan::new(child.clone(), vault, names, &pre, vec![record], prev, 10).unwrap();
+            let statement = span.statement();
+            assert_eq!(statement.proved_committee_root, [0; 32]);
+            let arena = span.answered_arena(&keys, (&pre, before), (&post, after)).unwrap();
+            let run = book.execute_with_args(ENTRY, 0, 0, &key(&vault), FUEL, pre.root(), arena).unwrap();
+            if good {
+                assert_eq!(run.statement.outcome, SemOutcome::Ok);
+                let st = &run.statement;
+                let words = [&st.args[..], &st.pre_root, &st.settled_root, &st.outs].concat();
+                assert_eq!(words, statement.to_words());
+            } else {
+                assert_ne!(run.statement.outcome, SemOutcome::Ok);
+            }
         }
     }
 }

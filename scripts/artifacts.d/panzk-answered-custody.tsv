@@ -1,1 +1,3 @@
 panzk/answered-custody	lean	panzk/lean	ssq-relay-emit	--answered-book @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_answered.semstate panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_answered.digest	12	-
+panzk/answered-custody-span	cmd	panzk/lean	sh -c 'lake build -q ssq-relay-emit && .lake/build/bin/ssq-relay-emit --answered-book "$1" $(cat "$1/verifier/keys.txt")' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_span_answered.semstate panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_custody_span_answered.digest	8	panzk/fold-keys
+# reviewed-command	panzk/answered-custody-span	47980e8159302f3e18202ef3
