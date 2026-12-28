@@ -9,7 +9,7 @@ import { sol, units } from "../src/format.ts";
 
 const deposit = 100_000_000n;
 
-const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxkrZBG";
+const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
 /** A deployment's test on Devnet: the operator's key, which VISITOR_FUNDER_KEY names, sends the visitor 0.2 SOL with the `solana` program at VISITOR_SOLANA. So does a rehearsal's on a Solana of this machine. On no other cluster. */
 export async function fundByKey(net, address, env = process.env, run = promisify(execFile)) {

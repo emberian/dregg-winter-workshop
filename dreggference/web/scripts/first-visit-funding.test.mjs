@@ -36,7 +36,7 @@ test("a deployment's key pays a visitor on Devnet or on this machine's Solana, a
   assert.equal(await fundByKey(net, "visitor", {}, run), false);
   await assert.rejects(fundByKey(net, "visitor", env, run), /pays on Devnet/);
   assert.deepEqual(ran, []);
-  genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxkrZBG";
+  genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
   assert.equal(await fundByKey(net, "visitor", env, run), true);
   genesis = "a validator of this machine";
   await assert.rejects(fundByKey(net, "visitor", env, run), /pays on Devnet/);
