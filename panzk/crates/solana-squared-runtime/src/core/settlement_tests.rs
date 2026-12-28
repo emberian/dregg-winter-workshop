@@ -350,7 +350,7 @@ mod custody {
         assert!(!before.can_self_propose());
         let mut b = Bus {
             made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![],
-            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None,
+            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None,
         };
         let (maker, worker) = (PeerId::Sequencer, PeerId::Prover(0));
         (0..3).map(PeerId::Committee).chain([maker, worker]).for_each(|p| b.up(p));
@@ -419,7 +419,7 @@ mod custody {
         let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
         let mut b = Bus {
             made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![],
-            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None,
+            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None,
         };
         let maker = PeerId::Sequencer;
         (0..3).map(PeerId::Committee).chain([maker, PeerId::Prover(0)]).for_each(|p| b.up(p));

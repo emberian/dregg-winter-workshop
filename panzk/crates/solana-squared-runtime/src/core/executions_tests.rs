@@ -51,7 +51,7 @@ fn counting(dir: &std::path::Path) -> Bus {
     }
     Bus {
         made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![],
-        certified: vec![], custody: vec![], submissions: vec![], lost_reply: None,
+        certified: vec![], custody: vec![], submissions: vec![], lost_reply: None, drops: None,
     }
 }
 
