@@ -1434,8 +1434,65 @@ theorem ends31_spec :
   · rw [hcF, hfac, V_at' hd, hfold (by simp [F0, List.map_map])]
     rfl
 
+/-! ## The first region, and the constants -/
+
+theorem E_slot (l s : Nat) : E d w l (slot s) = cell d 9 w l s := by
+  rw [E_eq]
+  have h0 : Limbs.eval d {} = 0 := hd.zero
+  simp only [slot, terms, List.foldr_cons, List.foldr_nil, Term.eval, LaneRef.resolve, hd.frob, h0, Nat.pow_zero]
+  rw [show cell d 9 w l s ^ 1 = cell d 9 w l s by rw [Semiring.pow_succ, Semiring.pow_zero]; grind]
+  grind
+
+/-- **The first region**: the weight of `wiring_spec`, and its row that is layer `l + 1`'s final sum-check check. -/
+theorem layerA_spec (hnz : cell d 9 w 0 aNz = 1) :
+    Spec d w 0 layerA fun wr => ∀ l, On 0 l →
+      let X := fun i => E d w l (slot (aX + i))
+      let U := fun i => E d w l (slot (aUX + i))
+      (E d w l wr.w = S 25 (fun b => weights X (E d w l (slot aBeta)) b * lanes X U (piSrc b)) ∧
+      (∀ i, i < 8 → Own (at' wr.lo i) ∧ E d w l (at' wr.lo i) = eqT [X 0, X 1, X 2] i) ∧
+      (∀ i, i < 8 → Own (at' wr.hi i) ∧ E d w l (at' wr.hi i) = eqT [X 3, X 4, X 5] i) ∧
+      ∀ b, b < 25 → Own (at' wr.lanes b) ∧ E d w l (at' wr.lanes b) = weights X (E d w l (slot aBeta)) b) ∧
+      E d w l (slot aEnd) = E d w l wr.w * E d w (l + (kbLane0 + 1)) (slot bF) := by
+  unfold layerA
+  refine .bind (wiring_spec hd _ _ _ (fun _ => own_slot _) (fun _ => own_slot _) rfl) fun wr =>
+    .bind (mul_spec hd _ _) fun f => .bind (check_spec hd hnz _) fun _ => .pure fun hc hf hw l hl => ⟨hw l hl, ?_⟩
+  have e := hc l hl
+  have ef := hf.2.2 l hl
+  dsimp only at ef
+  have es : E d w l (slotAt bF (kbLane0 + 1)) = E d w (l + (kbLane0 + 1)) (slot bF) := by
+    have : slotAt bF (kbLane0 + 1) = { terms := [{ slot := bF, lane := .shift (kbLane0 + 1) }] } := rfl
+    rw [this, E_eq, E_eq]
+    simp only [slot, terms, List.foldr_cons, List.foldr_nil, Term.eval, LaneRef.resolve]
+    rw [show ((l : Int) + ((kbLane0 : Int) + 1)).toNat = l + (kbLane0 + 1) by omega]
+  rw [E_add hd, ef, es] at e
+  have := hd.char2 (E d w l (slot aEnd))
+  grind
+
+/-- **The constants**: the switch of the checks is one, and the round-constant slots of layer `l` hold the bits of the
+round constant of layer `l + 1` (none after the last). -/
+theorem constants_spec (h : ∀ q ∈ constants, q.Holds d 9 w) :
+    cell d 9 w 0 aNz = 1 ∧ ∀ l, l < layers → ∀ i, i < 7 → E d w (kbLane0 + l) (slot (bRc + i)) =
+      if l < 11 ∧ (rc (22 - l)).toNat.testBit (rcBits.getD i 0) then 1 else 0 := by
+  have z0 : ∀ l, E d w l ({} : Lin) = 0 := E_zero hd
+  refine ⟨?_, fun l hl i hi => ?_⟩
+  · have e := h _ List.mem_cons_self 0 (Nat.le_refl _) (by decide)
+    change E d w 0 {} * E d w 0 {} + E d w 0 (slot aNz + unit) = 0 at e
+    rw [z0, E_add hd, E_unit hd, E_slot hd] at e
+    have := hd.char2 (cell d 9 w 0 aNz)
+    grind
+  · have mem : ({ start := kbLane0 + l, count := 1, c := slot (bRc + i) + (if l < 11 ∧ (rc (22 - l)).toNat.testBit
+        (rcBits.getD i 0) then unit else zero) } : Row) ∈ constants :=
+      List.mem_cons_of_mem _ (List.mem_flatMap.2 ⟨l, List.mem_range.2 hl, List.mem_map.2 ⟨i, List.mem_range.2 hi, rfl⟩⟩)
+    have e := h _ mem (kbLane0 + l) (Nat.le_refl _) (show kbLane0 + l < kbLane0 + l + 1 by omega)
+    change E d w _ {} * E d w _ {} + E d w _ (slot (bRc + i) + _) = 0 at e
+    rw [z0, E_add hd] at e
+    have := hd.char2 (E d w (kbLane0 + l) (slot (bRc + i)))
+    split at e
+    · rw [E_unit hd] at e; rw [if_pos (by assumption)]; grind
+    · rw [E_zero hd] at e; rw [if_neg (by assumption)]; grind
+
 #assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
   powers_spec horner_spec embed_val readBit_spec constantWeights_spec layerB_spec emul_spec echeck_spec
-  eprod_spec ends31_spec
+  eprod_spec ends31_spec E_slot layerA_spec constants_spec
 
 end Dsig.Sheetpan.KeccakRowsSound
