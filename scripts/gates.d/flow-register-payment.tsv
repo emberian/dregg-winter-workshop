@@ -1,0 +1,1 @@
+flow-register-payment	solana-squared-runtime	lib	-	core::flow::successor::finality::tests::settled_register_then_payment	heavy	GATE_GB=16 RUST_MIN_STACK=67108864 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture --test-threads=1

@@ -2,10 +2,14 @@
 //! One weighted network. The first two batches close the old window. A
 //! third settles without orders. One case leaves that header empty, the
 //! other writes the executed candidate into the staged Step accounts.
+//! The paid case then uses one remaining position after a cold replay.
+//! The owner-to-Step key map and checked ceremony are test inputs. This
+//! does not register those keys or activate any running producer.
 
 use super::*;
 use crate::core::flow::register::{Installation, Proposal, Vote};
-use crate::book::PublicItem;
+use crate::book::{DeskState, PublicItem};
+use crate::wire::ShieldedRecordWire;
 use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
 use dsig_solana_wire::claim_run::dg;
 use panzk_zkvm::solana_squared::{
@@ -87,7 +91,9 @@ fn certify(
         load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key")))
     }).collect::<Result<Vec<_>, _>>()?;
     let proposer = keys.iter().find(|k| k.verifying_key().to_bytes() == owner).ok_or("missing proposer")?;
-    let digest = PublicPart::digest(&public.to_bytes());
+    // The lock names the original inputs, before share publication or payment.
+    let digest = PublicPart::digest(&public.inputs());
+    assert_eq!(PublicPart::locked(&public.to_bytes())?, digest);
     let (prev, pair) = chain.before(seq).ok_or("missing parent")?;
     let lane = c.com.lane(seq, 0);
     let named = proposed_by(&digest, &owner, public.slot, Some(0));
@@ -277,15 +283,23 @@ impl Voters {
     }
 }
 
+struct Reopened {
+    votes: Vec<Vote>,
+    published: Vec<u8>,
+    head: DeskState,
+    funded: Vec<ShieldedRecordWire>,
+}
+
 // Reconstruct every path after restart. Only the externally pinned voter
 // installation survives. No signing keys or account table are needed.
-fn reopen_votes(c: &Common, dir: &Path, rows: &[Header], installation: &Installation) -> Result<(Vec<Vote>, Vec<u8>), String> {
+fn reopen_votes(c: &Common, dir: &Path, rows: &[Header], installation: &Installation) -> Result<Reopened, String> {
     let scope = installation.scope().ok_or("invalid pin")?;
     let verifier = tempfile::tempdir_in(dir).map_err(why)?;
     let mut env = Env::new(&c.manifest, None, verifier.path())?;
     let mut head = (*c.genesis).clone();
     let mut votes: Vec<_> = (0..3).map(|index| Vote { index, paths: Default::default() }).collect();
     let mut published = Vec::new();
+    let mut funded = Vec::new();
     if rows.len() != 3 { return Err("expected the three fixture headers".into()); }
     for (i, h) in rows.iter().enumerate() {
         let raw = fs::read(dir.join(format!("script-{i}"))).map_err(why)?;
@@ -300,23 +314,41 @@ fn reopen_votes(c: &Common, dir: &Path, rows: &[Header], installation: &Installa
             let id = home_of(&vk, None, &scope, u64::from(vote.index));
             vote.paths[i] = b.after.ledger.open(&id).to_bytes();
         }
+        // Each header replaces the latest record set. Recover the faucet
+        // outputs while replaying the checked funding header.
+        if i == 1 {
+            funded = b.after.records.pool.clone();
+        }
         head = b.after;
         published = script.public;
     }
-    Ok((votes, published))
+    Ok(Reopened { votes, published, head, funded })
 }
 
 #[test]
 fn settled_restart() -> Result<(), String> {
-    exercise(false)
+    exercise(Scenario::Empty)
 }
 
 #[test]
 fn settled_register_restart() -> Result<(), String> {
-    exercise(true)
+    exercise(Scenario::Registered)
 }
 
-fn exercise(register: bool) -> Result<(), String> {
+#[test]
+fn settled_register_then_payment() -> Result<(), String> {
+    exercise(Scenario::Paid)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Empty,
+    Registered,
+    Paid,
+}
+
+fn exercise(case: Scenario) -> Result<(), String> {
+    let register = case != Scenario::Empty;
     let tmp = tempfile::tempdir().map_err(why)?;
     let dir = tmp.path();
     let (made, m, old, next, out, checked) = GeneratedCluster::weighted_flow_fixture(dir);
@@ -347,6 +379,7 @@ fn exercise(register: bool) -> Result<(), String> {
         assert_eq!(seen.pending_deposits.is_empty(), n != 0);
         let items = match (register, n) {
             (true, 0) => voters.actions(head.ledger.slot + 1, None),
+            (true, 1) if case == Scenario::Paid => Env::funded_pair_items(&m, &made, &head)?,
             (true, 2) => voters.actions(head.ledger.slot + 1, Some(observed.unwrap().0)),
             _ => vec![],
         };
@@ -404,7 +437,7 @@ fn exercise(register: bool) -> Result<(), String> {
     assert_eq!(got.at_cut(), at_cut);
     assert_eq!(super::super::eligible(&got, &installation, &[], &[]), None);
     if register {
-        let (mut votes, published) = reopen_votes(c, dir, &rows, &installation)?;
+        let Reopened { mut votes, published, .. } = reopen_votes(c, dir, &rows, &installation)?;
         assert!(super::super::eligible(&got, &installation, &votes, &[]).is_none());
         let accepts = |v: &[Vote]| super::super::eligible(&got, &installation, v, &published);
         assert_eq!(accepts(&votes), Some(3));
@@ -505,7 +538,117 @@ fn exercise(register: bool) -> Result<(), String> {
     assert!(err.contains("a signature"), "{err}");
     drop(bad_lock);
     fs::rename(saved, lock).map_err(why)?;
-    let complete = opened()?;
+    let mut complete = opened()?;
     assert_eq!(settled(&candidate, &rows, &complete.common, &l1, &image)?.through(), got.through());
+    if case == Scenario::Paid {
+        // Discard every previous verdict. Only a fresh replay and the
+        // current finalized bank can qualify the first post-anchor batch.
+        let c = &mut complete.common;
+        let Reopened { votes, published, head, funded } = reopen_votes(c, dir, &rows, &installation)?;
+        let checked = files.check(c)?;
+        let receipt = settled(&checked, &rows, c, &l1, &image)?;
+        let first = super::super::eligible(&receipt, &installation, &votes, &published)
+            .ok_or("no eligible Flow successor")?;
+        assert_eq!(first, 3);
+        assert_eq!(receipt.through().number, first);
+        assert_eq!(head.seq, first);
+        assert_eq!(head.ledger.commitment(), rows[2].post_state);
+        assert_eq!(head.trail, rows[2].leaves(&HostKeccak256));
+        assert_eq!(funded.len(), 6);
+        assert!(c.flow_at(first, false).is_err());
+
+        let grant = checked.claim();
+        let deal = staged(files.next, grant)?;
+        let pool = super::super::Window::checked(&grant.policy, grant.successor, &deal,
+            PoolEnv::of(&m)?.ok_or("missing original pool")?)?.pool;
+        assert!(crate::inputs::pool_opens_sums_at(&pool, first));
+        assert!(!crate::inputs::pool_opens_sums_at(&pool, first + 1));
+        let (public, paid) = Env::paid_pair(&m, &made, &out, &pool, &head, &deal, &funded)?;
+        assert_eq!(public.flow_items, [0, 1]);
+        assert!(public.flow_paid_hex.is_some());
+
+        // Use a private verifier environment. The restarted live-role
+        // configuration retains its original, now expired deal.
+        let pay_env = tempfile::tempdir_in(dir).map_err(why)?;
+        let mut env = Env::new(&m, None, pay_env.path())?;
+        env.pool = Some(pool);
+        // Prove the actual batch whose spends, payouts and change were
+        // checked by the wallets. Archive before attempting settlement.
+        fs::write(dir.join("header-3"), paid.header.to_bytes()).map_err(why)?;
+        fs::write(dir.join("script-3"), paid.script.to_bytes()).map_err(why)?;
+        assert_eq!(paid.header.seq, first);
+        assert_eq!(paid.header.prev_state, rows[2].post_state);
+        assert_eq!(paid.results.len(), 2);
+        assert!(paid.results.iter().all(Result::is_ok) && !paid.flow_owed);
+        assert_eq!(paid.after.spent.len(), head.spent.len() + 4);
+        assert_eq!(paid.after.leaves.len(), head.leaves.len() + 6);
+        let replayed = crate::book::again(&mut env, &head, &paid.script, &paid.header)?;
+        assert_eq!(replayed.to_bytes(), paid.after.to_bytes());
+
+        let members = made.committee.iter().enumerate().map(|(i, file)| {
+            let cfg = RoleConfig {
+                flow_secret_file: Some(dir.join(format!("first/{i}/keys/committee-{i}.flow.key"))),
+                ..RoleConfig::load(file)?
+            };
+            NodeCore::open(&cfg, &m)
+        }).collect::<Result<Vec<_>, _>>()?;
+        l1.warp_slots(m.slot_len)?;
+        let block = certify(&l1, c, &members, &made, &public, &paid.header)?;
+        let mut all = rows.clone();
+        all.push(paid.header);
+        assert!(settled(&checked, &all, c, &l1, &image).is_err());
+        settle_one(&l1, &m, &env, &paid, block)?;
+        assert!(settled(&checked, &rows, c, &l1, &image).is_err());
+        let historical = settled(&checked, &all, c, &l1, &image)?;
+        assert_eq!(historical.through().number, grant.successor.end);
+        assert_eq!(historical.header(first), Some(&paid.header));
+        assert_eq!(super::super::eligible(&historical, &installation, &votes, &published), None);
+        assert!(c.flow_at(first, false).is_err());
+        // Retain only comparison values. Recover the paid state without
+        // the assembled batch, its publication or the replayed head.
+        let expected = blake3::hash(&paid.after.to_bytes());
+        let records = paid.after.records.pool.clone();
+        drop((paid, public, replayed, env, members, head, complete));
+        let observer = opened()?;
+        let c = &observer.common;
+        let checked = files.check(c)?;
+        let restored = (0..4).map(|n| files.header(n)).collect::<Result<Vec<_>, _>>()?;
+        let history = settled(&checked, &restored, c, &l1, &image)?;
+        let Reopened { votes, published, head, .. } = reopen_votes(c, dir, &restored[..3], &installation)?;
+        assert_eq!(super::super::eligible(&history, &installation, &votes, &published), None);
+        let grant = checked.claim();
+        let deal = staged(files.next, grant)?;
+        let pool = super::super::Window::checked(&grant.policy, grant.successor, &deal,
+            PoolEnv::of(&m)?.ok_or("missing original pool")?)?.pool;
+        let block = c.chain.as_ref().and_then(|k| k.block(first)).ok_or("missing paid block")?;
+        let recover = || -> Result<DeskState, String> {
+            let raw = fs::read(dir.join("script-3")).map_err(why)?;
+            let script = Script::from_bytes(&raw).ok_or("invalid paid script")?;
+            if script.to_bytes() != raw || PublicPart::locked(&script.public)? != block.public {
+                return Err("different paid publication".into());
+            }
+            let scratch = tempfile::tempdir_in(dir).map_err(why)?;
+            let mut env = Env::new(&m, None, scratch.path())?;
+            env.pool = Some(pool.clone());
+            crate::book::again(&mut env, &head, &script, &restored[3])
+        };
+        // A real, canonical earlier script cannot stand in for this payment.
+        let script = dir.join("script-3");
+        let saved = dir.join("saved-payment");
+        fs::rename(&script, &saved).map_err(why)?;
+        assert!(recover().is_err());
+        fs::copy(dir.join("script-2"), &script).map_err(why)?;
+        assert_eq!(recover().err().unwrap(), "different paid publication");
+        fs::rename(saved, script).map_err(why)?;
+        let recovered = recover()?;
+        assert_eq!(blake3::hash(&recovered.to_bytes()), expected);
+        assert_eq!(recovered.records.pool, records);
+        assert_eq!(recovered.spent.len(), head.spent.len() + 4);
+        assert_eq!(recovered.leaves.len(), head.leaves.len() + 6);
+        assert!(Cut::at(&recovered).settled(&l1.observe_vault()?));
+        assert!(c.flow_at(first, false).is_err());
+        eprintln!("Flow register: recovered the paid state and all six note records after a second restart");
+        eprintln!("Flow register: two paid orders at {first}, four spends, four payouts and two change notes, finalized through {}, earlier authorization expired", historical.through().number);
+    }
     Ok(())
 }
