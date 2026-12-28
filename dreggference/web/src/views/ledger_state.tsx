@@ -7,6 +7,7 @@ import { available } from "../lib/action_outcome";
 import { type Action, address, titles } from "../lib/protocol_actions";
 import { type Child, directory, objectHref } from "../objects";
 import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
+import { LedgerPayment } from "./ledger_payment";
 import { verifiedAccount } from "./explorer/account";
 import { ActionForm, download } from "./protocol_actions";
 
@@ -54,6 +55,7 @@ export function LedgerState(p: { chain: Chain; child?: Child }) {
   const child = () => selected()?.path.startsWith("/child/") ? selected()!.path.slice(7) : undefined;
   const actions: Action[] = ["settle_child", "settle_below", "across_instances"];
   return <>
+    <Show when={!p.child}><LedgerPayment chain={p.chain} /></Show>
     <Panel title="Ledger state" side={<Show when={selected()}><button type="button" disabled={state.loading} onClick={() => void refetch()}>Refresh</button></Show>}>
       <Show when={p.chain.network()?.solana}>
       <Show when={p.child} fallback={<div class="form">

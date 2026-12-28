@@ -92,6 +92,20 @@ The invoice and answer are public. Use a short, unique reference without private
 
 Each signature uses a one-time key. Once both have signed, the payment may settle even if nobody tells you. If a submission is interrupted, check the receipt and reuse the same two files. The ledger can take that transaction only once. If the node is ahead of the finalized vault, let it catch up. Check promptly, before either account is used again. The receipt checks the transaction and both resulting balances and nonces, so a later movement may make the exact effects impossible to confirm from the current state. A missing receipt alone is no reason to sign a replacement.
 
+### Check and submit from the browser
+
+Open **Apps → Child ledgers** (`#/apps/ledgers`). Make a public pin yourself, once per child and proof network, from the same trusted local setup you use for signing.
+
+```sh
+solana-squared ledger pin $N --in "$CHILD" > pin.json
+```
+
+In **Check a child payment**, select your own pin, enter an independently trusted Solana RPC and add `request.json`. Never accept the pin or the RPC from the invoice sender. Only use this on a trusted copy of the application. The RPC must allow browser reads of the finalized vault. The browser checks the parent opening and all ledgers along the pinned path, then checks the credit signature and shows the exact terms.
+
+Alice can sign with the command in step 2. Keep the child key and its signing journal on that machine. Either participant can now add `answer.json` and check both signatures. To submit, enter the child operator’s HTTPS address and select **Submit signed payment**. Only the two signed legs and their transaction details go to the operator. Check again with the same files after settlement. The browser reports settlement only after verifying the transaction and its effects under the finalized parent. If the operator or RPC does not allow browser calls, use the CLI with the same files.
+
+### Direct payment
+
 For a direct payment without an invoice, Alice signs first and Bob signs the credit at acceptance.
 
 ```sh

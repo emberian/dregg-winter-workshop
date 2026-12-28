@@ -28,6 +28,14 @@ use solana_squared_node::{
     l1,
 };
 
+// Compile the public reader against precisely the same state types as
+// escape-wasm's frozen_reader. No wasm toolchain needed for this parity test.
+mod frozen_reader {
+    pub use panzk_zkvm::solana_squared::{VkAccount, net, step::Ledger};
+}
+#[path = "../../../../dreggference/web/wallet-ext/escape-wasm/src/ledger_payment.rs"]
+mod browser;
+
 fn hex(k: &Root) -> String {
     hex::encode(address_of(k))
 }
@@ -84,6 +92,7 @@ impl Server {
         b[..8].copy_from_slice(vault::VAULT_SEED);
         b[vault::V_EXECUTION..vault::V_EXECUTION + 32].copy_from_slice(&l1::execution_name(m).unwrap());
         b[vault::V_STATE..vault::V_LAST_BATCH].copy_from_slice(&wide(&ledger.root()));
+        b[vault::V_INBOX..vault::V_INBOX_CHAIN].copy_from_slice(&ledger.inbox.to_le_bytes());
         self.vault = json!({
             "owner":bs58::encode(m.program_id().unwrap()).into_string(), "executable":false, "lamports":1,
             "data":[STANDARD.encode(b), "base64"],
@@ -94,6 +103,7 @@ impl Server {
             json!({
                 "key_hex":hex(k), "account_hex":hex::encode(ledger.get(k).unwrap().to_bytes()),
                 "opening_hex":hex::encode(ledger.open(k).to_bytes()),
+                "escape":{"one_time":hex::encode(ledger.escape(k, dsig_solana_wire::wind_out::ONE_TIME).unwrap())},
             }),
         );
         for p in [&path[..1], &path[..]] {
@@ -120,9 +130,8 @@ async fn named_child_payment() {
         max_seqs: 8,
         max_rounds: 1,
         ticket_bits: 0,
-        tickets: 0,
+        tickets: 8,
         pool: false,
-        relays: Some(0),
         no_lattice_tibe: true,
         ..KeygenOptions::new(dir.path().join("network"))
     })
@@ -193,6 +202,36 @@ async fn named_child_payment() {
     assert_ne!(journal("bob"), unused);
     save("request.json", &req);
     let review = || run(&["review", "--request", "request.json"]);
+    let pin = run(&["pin"]).unwrap();
+    let web = |request: &Value, answer: Option<&Value>, change: &str| {
+        let s = server.lock().unwrap();
+        let mut b = STANDARD.decode(s.vault["data"][0].as_str().unwrap()).unwrap();
+        let mut input = json!({
+            "pin":pin, "request": request.to_string(), "answer":answer.map(Value::to_string),
+            "vault":hex::encode(m.vault_address().unwrap()), "owner":hex::encode(m.program_id().unwrap()), "executable":false,
+            "opening":s.get[&format!("/light/account/{}", hex(&path[0]))]["escape"]["one_time"],
+            "snapshots":[s.get[&format!("/ledger/{}", hex(&path[0]))],s.get[&format!("/ledger/{named}")]]
+        });
+        match change {
+            "" => (),
+            "network" => b[vault::V_EXECUTION] ^= 1,
+            "frozen" => b[vault::V_FROZEN] = 1,
+            "opening" => input["opening"] = json!("01"),
+            "prefix" => input["snapshots"][0]["state_hex"] = input["snapshots"][1]["state_hex"].clone(),
+            "duplicate" => input["request"] = json!(request.to_string().replacen('{', "{\"credit_hex\":\"00\",", 1)),
+            "owner" | "vault" => input[change] = json!(to),
+            "executable" => input[change] = json!(true),
+            _ => panic!("unknown mutation"),
+        }
+        browser::check(serde_json::from_value(input).unwrap(), &b)
+    };
+    let reviewed = web(&req, None, "").unwrap();
+    assert_eq!(reviewed["state"], "request");
+    assert_eq!(reviewed["total"], "128");
+    assert!(reviewed["body"].is_null());
+    for change in ["owner", "vault", "executable", "network", "frozen", "opening", "prefix", "duplicate"] {
+        assert!(web(&req, None, change).is_err(), "browser trusted {change}");
+    }
     let display = review().unwrap();
     assert!(display.contains("order 14") && display.contains("total debit 128 lamports") && display.contains(&named));
     let pay = |who: &str, payee: &str, n: &str, cap: &str, reference: &str| {
@@ -227,6 +266,7 @@ async fn named_child_payment() {
         let mut bad = req.clone();
         bad["terms"][field] = json!(value);
         save("request.json", &bad);
+        assert!(web(&bad, None, "").is_err(), "browser trusted request {field}");
         assert!(review().is_err(), "accepted changed {field}");
     }
     let mut bad = req.clone();
@@ -248,6 +288,7 @@ async fn named_child_payment() {
             let mut s = server.lock().unwrap();
             std::mem::replace(&mut s.get.get_mut(&child_url).unwrap()[field], json!(from))
         };
+        assert!(web(&req, None, "").is_err(), "browser trusted node {field}");
         assert!(authorize().is_err(), "accepted node's {field}");
         server.lock().unwrap().get.get_mut(&child_url).unwrap()[field] = old;
     }
@@ -261,15 +302,20 @@ async fn named_child_payment() {
         let mut bad = answer.clone();
         bad[field] = value;
         save("answer.json", &bad);
+        assert!(web(&req, Some(&bad), "").is_err(), "browser trusted answer {field}");
         assert!(accept().is_err(), "accepted changed {field}");
     }
     assert!(server.lock().unwrap().posted.is_empty());
     save("answer.json", &answer);
     assert!(accept().unwrap().contains("Submitted"));
     assert!(receipt().unwrap_err().contains("not found"));
+    let checked = web(&req, Some(&answer), "").unwrap();
+    assert_eq!(checked["state"], "authorized");
     let act: Act = {
         let s = server.lock().unwrap();
         assert_eq!(s.posted.len(), 1);
+        // A trip through JS Number would round the transaction's u64 words.
+        assert_eq!(serde_json::from_str::<Value>(checked["body"].as_str().unwrap()).unwrap(), s.posted[0]);
         serde_json::from_value(s.posted[0].clone()).unwrap()
     };
     let Act::Move { salt, legs, exits, fee } = &act else { panic!("not a payment") };
@@ -301,8 +347,14 @@ async fn named_child_payment() {
         s.publish(m, &code, &path, settled.clone());
         std::mem::replace(&mut s.vault, old)
     };
+    assert!(web(&req, Some(&answer), "").unwrap_err().contains("finalized vault"));
     assert!(receipt().unwrap_err().contains("finalized vault"));
     server.lock().unwrap().vault = settled_vault;
+    let confirmed = web(&req, Some(&answer), "").unwrap();
+    assert_eq!(confirmed["state"], "settled");
+    assert_eq!(confirmed["transaction"], hex(&tx));
+    assert!(confirmed["body"].is_null());
+    assert!(web(&req, None, "").is_err());
     assert!(receipt().unwrap().contains("Settled through the parent vault"));
     assert!(accept().unwrap_err().contains("already settled"));
     assert_eq!(server.lock().unwrap().posted.len(), 1);
@@ -313,5 +365,6 @@ async fn named_child_payment() {
     changed.ledger = enclosing(parent.instance(), &code, path[1], &other.ledger);
     changed.below.insert(path[1], Arc::new(other));
     server.lock().unwrap().publish(m, &code, &path, changed);
+    assert!(web(&req, Some(&answer), "").unwrap_err().contains("exact payment effects"));
     assert!(receipt().unwrap_err().contains("exact payment effects"));
 }

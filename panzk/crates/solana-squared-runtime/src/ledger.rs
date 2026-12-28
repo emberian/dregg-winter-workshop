@@ -990,6 +990,11 @@ pub enum LedgerCmd {
         #[arg(long)]
         reference: String,
     },
+    /// Save this child’s public proof settings for independent browser checks.
+    Pin {
+        #[command(flatten)]
+        at: At,
+    },
     /// Verify the recipient's signed request and show the payment without signing.
     Review {
         #[command(flatten)]
@@ -1079,6 +1084,7 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
         LedgerCmd::Request { at, key, payer, lamports, fee, reference } => {
             payment::View::load(&at)?.request(&key, root_of("--payer", &payer)?, lamports, fee, reference)?;
         }
+        LedgerCmd::Pin { at } => payment::View::pin(&at)?,
         LedgerCmd::Review { at, request } => payment::View::load(&at)?.review(&request)?,
         LedgerCmd::Pay { at, key, payee, lamports, request, reference, max_fee } => {
             let payee = root_of("--payee", &payee)?;

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { Show, createSignal } from "solid-js";
+import { Solana, Unconfirmed, baseUrl } from "../../wallet-ext/src/node";
+import { address32, base58 } from "../../wallet-ext/src/wire";
+import { type Chain, asked } from "../chain";
+import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
+
+type Inputs = {
+  pin: File | undefined;
+  request: File | undefined;
+  answer: File | undefined;
+  rpc: string;
+};
+type Checked = {
+  state: "request" | "authorized" | "settled";
+  terms: { ledger: string; payer: string; payee: string; lamports: string; fee: string; reference: string };
+  total: string;
+  parentSequence: string;
+  transaction: string;
+  body: string | null;
+};
+type Vault = { owner: string; executable: boolean; data: [string, string] };
+type Snapshot = { address: string; instance: string; code: string; commitment: string; state_hex: string };
+
+async function read(file: File) {
+  if (file.size > 65536) throw new Error("Use a ledger payment file up to 64 KiB.");
+  return new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+}
+
+async function verify(chain: Chain, inputs: Inputs) {
+  const network = chain.network(), node = chain.node();
+  if (!network || !inputs.pin || !inputs.request) throw new Error("Connect to the parent network and choose your own pin and the request.");
+  const pin = await read(inputs.pin);
+  const settings = JSON.parse(pin) as { vault: string; bridge: string; parent: string; ledger: string };
+  if (network.vault !== settings.vault || network.bridge !== settings.bridge || network.instance !== settings.parent ||
+    typeof settings.ledger !== "string" || !/^[0-9a-f]{64}(\/[0-9a-f]{64}){0,2}$/.test(settings.ledger))
+    throw new Error("Your pin must name this network and a child ledger.");
+  const path = settings.ledger.split("/");
+  const request = await read(inputs.request), answer = inputs.answer ? await read(inputs.answer) : null;
+  // The pinned path alone chooses the public queries. Never take a URL
+  // from a request, or fall back to a node proxy for the finalized root.
+  const rpc = new Solana(inputs.rpc);
+  const [account, snapshots, { escapeCall }] = await Promise.all([
+    node.account(path[0]!),
+    Promise.all(path.map(async (_, i) => {
+      const { address, code, instance, commitment, state_hex } = await asked<Snapshot>(node, "/ledger/" + path.slice(0, i + 1).join("/"));
+      return { address, code, instance, commitment, state_hex };
+    })),
+    import("../escape"),
+  ]);
+  const opening = account?.escape.one_time;
+  if (!opening) throw new Error("The node did not open the first child under its parent.");
+  const { value } = await rpc.ask<{ value: Vault | null }>("getAccountInfo", base58(network.vault), { commitment: "finalized", encoding: "base64" });
+  if (!value || value.data[1] !== "base64" || value.executable !== false || value.owner !== base58(network.bridge))
+    throw new Error("This RPC did not return your program’s finalized vault.");
+  const result = await escapeCall<Checked>({ ledgerPayment: {
+    pin, request, answer, vault: network.vault, owner: address32(value.owner), executable: value.executable, opening, snapshots,
+  } }, Uint8Array.from(atob(value.data[0]), c => c.charCodeAt(0)));
+  if (network !== chain.network() || node.url !== chain.node().url) throw new Error("The network changed. Check again.");
+  return { result, network, url: node.url, inputs };
+}
+
+export function LedgerPayment(p: { chain: Chain }) {
+  const [inputs, change] = createSignal<Inputs>({ pin: undefined, request: undefined, answer: undefined, rpc: "" });
+  const [checked, set] = createSignal<Awaited<ReturnType<typeof verify>>>();
+  const [operator, to] = createSignal("");
+  function current() {
+    const v = checked();
+    return v && v.inputs === inputs() && v.network === p.chain.network() && v.url === p.chain.node().url ? v.result : undefined;
+  }
+  const review = doing(async () => {
+    set(undefined);
+    submit.clear();
+    const v = await verify(p.chain, inputs());
+    if (v.inputs === inputs()) set(v);
+  });
+  const submit = doing(async () => {
+    const previous = current(), target = baseUrl(operator(), "child operator");
+    if (!previous?.body || previous.state !== "authorized" || new URL(target).search || new URL(target).hash)
+      throw new Error("Check both signatures and enter the operator’s base URL.");
+    // Recheck at submission. A different ledger state, another file, or
+    // an edited operator must never send a previously reviewed form.
+    const fresh = await verify(p.chain, inputs());
+    if (current() !== previous || target !== baseUrl(operator(), "child operator") || fresh.result.body !== previous.body ||
+      fresh.result.state !== "authorized" || fresh.result.transaction !== previous.transaction)
+      throw new Error("The payment or ledger changed. Check again before submitting.");
+    try {
+      const r = await fetch(target + "/act", { method: "POST", body: previous.body, headers: { "Content-Type": "application/json" },
+        credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(20_000) });
+      if (!r.ok || (await r.json() as { ok?: unknown }).ok === undefined) throw new Error();
+    } catch {
+      throw new Unconfirmed("Check the receipt with the same files before retrying.");
+    }
+    return "Submitted to the operator. Check again after the parent settles.";
+  });
+  function update(fields: Partial<Inputs>) {
+    set(undefined);
+    review.clear();
+    submit.clear();
+    change({ ...inputs(), ...fields });
+  }
+  const busy = () => review.state().is === "busy" || submit.state().is === "busy";
+  const pick = (name: string, field: "pin" | "request" | "answer") => <label class="field"><span>{name}</span>
+    <input type="file" accept=".json,application/json" disabled={busy()} onChange={e => update({ [field]: e.currentTarget.files?.[0] })} />
+  </label>;
+  return <Panel title="Check a child payment" note="Review a signed request, submit both signatures or verify a receipt through the parent vault.">
+    <div class="form">
+      <p>Make your own pin with <code>solana-squared ledger pin --network network.toml --in &lt;ledger&gt; &gt; pin.json</code>.
+        {" "}Never use a pin or RPC supplied with an invoice. Keep your secret key and signing journal out of this form.</p>
+      {pick("Your ledger pin", "pin")}
+      <Field name="Your trusted Solana RPC" value={inputs().rpc} set={rpc => update({ rpc })} placeholder="https://…"
+        help="This RPC supplies the finalized vault directly. The connected node supplies public account openings." />
+      {pick("Signed request", "request")}
+      {pick("Payer’s answer (optional)", "answer")}
+      <Go of={review} name={inputs().answer ? "Check signatures and settlement" : "Review request"} busy="Checking the parent and child…" disabled={busy()} />
+    </div>
+    <Show when={current()} keyed>{v => <>
+      <h3>{v.state === "settled" ? "Settled through the parent" : v.state === "authorized" ? "Both parties signed · awaiting settlement" : "Signed by the payee"}</h3>
+      <Facts of={[
+        ["Reference", <bdi>{v.terms.reference}</bdi>], ["Payee receives", v.terms.lamports + " lamports"],
+        ["Fee", v.terms.fee + " lamports"], ["Payer spends", v.total + " lamports"],
+        ["From", <Copy text={v.terms.payer} what="payer" />], ["To", <Copy text={v.terms.payee} what="payee" />],
+        ["Ledger", <Copy text={v.terms.ledger} what="ledger path" />], ["Transaction", <Copy text={v.transaction} what="transaction" />],
+        ["Finalized parent sequence", v.parentSequence],
+      ]} />
+      <Show when={v.state === "request"}>
+        <p>Confirm the ledger, payee, amount and reference separately. Sign locally with <code>ledger pay --request</code> and your agreed fee limit. Add the answer above.</p>
+      </Show>
+      <Show when={v.state === "authorized"}>
+        <div class="form">
+          <Field name="Child operator" value={operator()} set={s => { to(s); submit.clear(); }} placeholder="https://…"
+            help="The operator receives the two signed legs. Either signer can submit. Only the finalized parent confirms settlement." />
+          <Go of={submit} name="Submit signed payment" busy="Rechecking and submitting…" disabled={busy() || !operator().trim()} />
+        </div>
+      </Show>
+    </>}</Show>
+  </Panel>;
+}

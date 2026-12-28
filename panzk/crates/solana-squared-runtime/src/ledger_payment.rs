@@ -6,46 +6,12 @@
 use super::*;
 use crate::l1::{self, HttpRpc, L1Rpc};
 use crate::wire::BinReader;
-use dsig_field::keccak::digest50_framed;
-use dsig_solana_wire::{bridge_vault as vault, ledger_run::update_of};
-use panzk_zkvm::solana_squared::step::{LIMIT, Signature, settle::Opening, sig_ok};
+use dsig_solana_wire::bridge_vault as vault;
+use panzk_zkvm::solana_squared::step::{Signature, settle::Opening, sig_ok};
 
-const KIND: &str = "solana-squared-ledger-request-v1";
-
-// This order, compact JSON and decimal strings are the v1 salt preimage.
-// Even though a step transaction names its participants and exits, it
-// doesn't itself commit to the fee, reference or how much each side gets.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Terms {
-    kind: String,
-    execution: String,
-    ledger: String,
-    instance: String,
-    payer: String,
-    payee: String,
-    lamports: String,
-    fee: String,
-    reference: String,
-    payer_before: String,
-    payee_before: String,
-    slot: String,
-    nonce: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequestFile {
-    terms: Terms,
-    credit_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Answer {
-    transaction: String,
-    debit_hex: String,
-}
+#[path = "ledger_payment_wire.rs"]
+mod wire;
+use wire::{Answer, KIND, RequestFile, Terms, Transfer, amounts, participant, transfer};
 
 pub(super) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, String> {
     use std::io::Read as _;
@@ -55,33 +21,6 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, Str
         return Err("a ledger payment file exceeds 64 KiB".into());
     }
     serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))
-}
-
-fn decimal(s: &str) -> Result<u64, String> {
-    s.parse::<u64>().ok().filter(|n| n.to_string() == s).ok_or_else(|| "expected an unsigned decimal amount or slot".into())
-}
-
-fn address(s: &str) -> Result<Root, String> {
-    let k = key_of(&decode_hex_exact("ledger payment address", s)?);
-    if hex_of(&k) != s {
-        return Err("expected a canonical hex address".into());
-    }
-    Ok(k)
-}
-
-fn reference(s: &str) -> Result<(), String> {
-    if !(1..=80).contains(&s.len()) || s.trim() != s || !s.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-        return Err("use a reference of 1 to 80 printable ASCII characters without outer spaces".into());
-    }
-    Ok(())
-}
-
-fn amounts(lamports: u64, fee: u64) -> Result<[i64; 2], String> {
-    let total = lamports
-        .checked_add(fee)
-        .filter(|n| *n < LIMIT && lamports != 0)
-        .ok_or("the payment must be positive and the debit including the fee must fit the ledger")?;
-    Ok([-(total as i64), lamports as i64])
 }
 
 /// The independent starting point is the finalized vault at the manifest's
@@ -156,7 +95,7 @@ pub(super) struct View {
 }
 
 impl View {
-    pub(super) fn load(at: &At) -> Result<Self, String> {
+    fn local(at: &At) -> Result<(NetworkManifest, Vec<Root>), String> {
         if at.network.to_str().is_some_and(|p| p.starts_with("http://") || p.starts_with("https://")) {
             return Err("use a trusted local network.toml for ledger payments".into());
         }
@@ -165,7 +104,29 @@ impl View {
         if at.ledger.split('/').any(str::is_empty) {
             return Err("--in needs a named child ledger".into());
         }
+        Ok((m, path))
+    }
+
+    pub(super) fn load(at: &At) -> Result<Self, String> {
+        let (m, path) = Self::local(at)?;
         Self::open(&m, at.node.as_deref().unwrap_or(&m.light_client_url), &path)
+    }
+
+    /// Export public trust settings from the same local proof setup as
+    /// signing. Never put RPC credentials, a key or a node URL in this file.
+    pub(super) fn pin(at: &At) -> Result<(), String> {
+        let (m, path) = Self::local(at)?;
+        let v = Self::open(&m, at.node.as_deref().unwrap_or(&m.light_client_url), &path)?;
+        println!(
+            "{}",
+            json!({
+                "kind": "solana-squared-ledger-pin-v1", "ledger": v.path,
+                "vault": hex::encode(m.vault_address()?), "bridge": hex::encode(m.program_id()?),
+                "parent": hex_of(&m.step_chain()?.instance()), "execution": v.execution,
+                "tree": hex_of(&v.code.tree), "program": hex_of(&Code::program())
+            })
+        );
+        Ok(())
     }
 
     pub(super) fn open(m: &NetworkManifest, node: &str, path: &[Root]) -> Result<Self, String> {
@@ -189,29 +150,6 @@ impl View {
         Ok(Self { execution: hex::encode(execution), path: path.iter().map(hex_of).collect::<Vec<_>>().join("/"), of: net.chain(path), code: net.code, ledger })
     }
 
-    fn participant(&self, k: &Root) -> Result<(&VkAccount, u64), String> {
-        let a = self.ledger.get(k).ok_or("open both accounts in this child first")?;
-        let v = a.as_vk().filter(|v| v.floor.is_none() && v.commitment == wide(&PLAIN)).ok_or("a payment needs two plain key accounts")?;
-        Ok((v, u64::try_from(net(&a.holds(), NATIVE)).map_err(|_| "invalid balance")?))
-    }
-
-    fn transfer(&self, terms: &Terms) -> Result<Transfer, String> {
-        if terms.kind != KIND || terms.execution != self.execution || terms.ledger != self.path || terms.instance != hex_of(&self.of.instance()) {
-            return Err("request for another child ledger or proof network".into());
-        }
-        reference(&terms.reference)?;
-        address(&terms.nonce)?;
-        let keys = [address(&terms.payer)?, address(&terms.payee)?];
-        let fee = decimal(&terms.fee)?;
-        let moves = amounts(decimal(&terms.lamports)?, fee)?;
-        let before = [decimal(&terms.payer_before)?, decimal(&terms.payee_before)?];
-        let slot = decimal(&terms.slot)?;
-        let encoded = serde_json::to_vec(terms).map_err(|e| e.to_string())?;
-        let hash = digest50_framed(KIND.as_bytes(), &[&encoded]);
-        let salt = key_of(hash.first_chunk().expect("32 bytes"));
-        Transfer::new(keys, before, moves, slot, salt, fee)
-    }
-
     fn replay(&self, act: &Act) -> Result<(), String> {
         let kept = Kept { ledger: self.ledger.clone(), ..Kept::default() };
         let n = Next::of(&self.of, &self.code, &kept, &[], std::slice::from_ref(act))?;
@@ -223,76 +161,16 @@ impl View {
     }
 }
 
-struct Transfer {
-    keys: [Root; 2],
-    before: [u64; 2],
-    moves: [i64; 2],
-    slot: u64,
-    salt: Root,
-    tx: Root,
-    fee: u64,
-}
-
 impl Transfer {
-    fn new(keys: [Root; 2], before: [u64; 2], moves: [i64; 2], slot: u64, salt: Root, fee: u64) -> Result<Self, String> {
-        if keys[0] == keys[1] || before[0] >= LIMIT || before[0] < moves[0].unsigned_abs() || before[1].checked_add_signed(moves[1]).is_none_or(|n| n >= LIMIT)
-        {
-            return Err("use distinct accounts with sufficient funds and room for the payment".into());
-        }
-        let tx = tx_of(&salt, &[], keys.into_iter());
-        Ok(Self { keys, before, moves, slot, salt, tx, fee })
-    }
-
-    fn pending(&self, v: &View) -> Result<(), String> {
-        if v.ledger.is_done(&self.tx) {
-            return Err("this payment has already settled".into());
-        }
-        if v.ledger.slot != self.slot
-            || v.ledger.fees.checked_add(self.fee).is_none_or(|n| n >= LIMIT)
-            || [v.participant(&self.keys[0])?.1, v.participant(&self.keys[1])?.1] != self.before
-        {
-            return Err("the ledger moved since this request. Ask for a fresh request".into());
-        }
-        Ok(())
-    }
-
     fn sign(&self, v: &View, holder: &Holder, side: usize) -> Result<String, String> {
         if holder.account != self.keys[side] {
             return Err("the request names a different holder".into());
         }
-        let (now, _) = v.participant(&holder.account)?;
+        let (now, _) = participant(&v.ledger, &holder.account)?;
         if holder.due(now)? {
             return Err("run ledger open to change this account's key first".into());
         }
         Ok(word(holder, &v.of.instance(), self.tx, now, self.slot, self.moves[side])?.auth_hex)
-    }
-
-    fn verify(&self, v: &View, side: usize, auth: &str, settled: bool) -> Result<(), String> {
-        let (now, balance) = v.participant(&self.keys[side])?;
-        let signature = Signature::from_bytes(&unhex("payment signature", auth)?).ok_or("invalid payment signature")?;
-        let nonce = signature.nonce;
-        if settled {
-            if nonce.checked_add(1) != Some(now.nonce) || self.before[side].checked_add_signed(self.moves[side]) != Some(balance) {
-                return Err("cannot confirm the exact payment effects. An account has a different balance or nonce".into());
-            }
-        } else if nonce.checked_sub(now.nonce).and_then(|skip| update_of(now.nonce, skip)) != Some(nonce) {
-            return Err("the signature is for a stale or unavailable nonce".into());
-        }
-        let vk = narrow(&now.vk).ok_or("invalid verification key")?;
-        let leg = Claim::Leg {
-            tx: self.tx,
-            key: self.keys[side],
-            commitment: PLAIN,
-            moves: Moves::lamports(self.moves[side]),
-            before: PLAIN,
-            vk,
-            nonce,
-            slot: self.slot,
-        };
-        if !sig_ok(&vk, nonce, &leg.digest(&v.of.instance()).ok_or("invalid payment leg")?, &signature) {
-            return Err("the signature does not authorize this payment".into());
-        }
-        Ok(())
     }
 
     fn act(&self, debit: &str, credit: &str) -> Act {
@@ -331,13 +209,13 @@ impl View {
             lamports: lamports.to_string(),
             fee: fee.to_string(),
             reference,
-            payer_before: self.participant(&payer)?.1.to_string(),
-            payee_before: self.participant(&holder.account)?.1.to_string(),
+            payer_before: participant(&self.ledger, &payer)?.1.to_string(),
+            payee_before: participant(&self.ledger, &holder.account)?.1.to_string(),
             slot: self.ledger.slot.to_string(),
             nonce: hex_of(&salt()?),
         };
-        let t = self.transfer(&terms)?;
-        t.pending(self)?;
+        let t = transfer(&self.execution, &self.path, &self.of.instance(), &terms)?;
+        t.pending(&self.ledger)?;
         let credit_hex = t.sign(self, &holder, 1)?;
         eprintln!("Credit signed. The payer can submit once they sign.\n{}", t.summary(self, &terms.reference));
         println!("{}", serde_json::to_string_pretty(&RequestFile { terms, credit_hex }).map_err(|e| e.to_string())?);
@@ -346,15 +224,15 @@ impl View {
 
     fn checked(&self, file: &Path, settled: bool) -> Result<(RequestFile, Transfer), String> {
         let request: RequestFile = read(file)?;
-        let t = self.transfer(&request.terms)?;
+        let t = transfer(&self.execution, &self.path, &self.of.instance(), &request.terms)?;
         if settled {
             if !self.ledger.is_done(&t.tx) {
                 return Err("payment not found in the finalized ledger".into());
             }
         } else {
-            t.pending(self)?;
+            t.pending(&self.ledger)?;
         }
-        t.verify(self, 1, &request.credit_hex, settled)?;
+        t.verify(&self.ledger, &self.of.instance(), 1, &request.credit_hex, settled)?;
         Ok((request, t))
     }
 
@@ -388,7 +266,7 @@ impl View {
         if answer.transaction != hex_of(&t.tx) {
             return Err("this answer is for another request".into());
         }
-        t.verify(self, 0, &answer.debit_hex, to.is_none())?;
+        t.verify(&self.ledger, &self.of.instance(), 0, &answer.debit_hex, to.is_none())?;
         let summary = t.summary(self, &req.terms.reference);
         if let Some(url) = to {
             let act = t.act(&answer.debit_hex, &req.credit_hex);
@@ -406,9 +284,9 @@ impl View {
 // only the form pay produces, and verify its debit before using a fresh key.
 impl View {
     fn direct(&self, keys: [Root; 2], n: u64, salt: Root) -> Result<Transfer, String> {
-        let before = [self.participant(&keys[0])?.1, self.participant(&keys[1])?.1];
+        let before = [participant(&self.ledger, &keys[0])?.1, participant(&self.ledger, &keys[1])?.1];
         let t = Transfer::new(keys, before, amounts(n, 0)?, self.ledger.slot, salt, 0)?;
-        t.pending(self)?;
+        t.pending(&self.ledger)?;
         Ok(t)
     }
 
@@ -427,7 +305,7 @@ impl View {
         if *a != t.act(&from.auth_hex, "") {
             return Err("a direct payment needs one matching debit and credit, no fee or exits".into());
         }
-        t.verify(self, 0, &from.auth_hex, false)?;
+        t.verify(&self.ledger, &self.of.instance(), 0, &from.auth_hex, false)?;
         let signed = t.act(&from.auth_hex, &t.sign(self, h, 1)?);
         self.replay(&signed)?;
         Ok(signed)

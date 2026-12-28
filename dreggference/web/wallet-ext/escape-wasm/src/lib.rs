@@ -2,7 +2,7 @@
 //! Dedicated lazy-loaded frozen-vault exit module (`escape.wasm` / `escape.threads.wasm`).
 //!
 //! Keeps `wallet.wasm` (340 kB Brotli cap) and `prover.wasm` (1.6 MB Brotli cap) untouched:
-//! browsers fetch this module only when a user opens the frozen-vault exit door (`#/you/escape`).
+//! browsers also fetch this public reader on demand to check a child payment.
 //!
 //! Exports the same interface as `names-wasm` and `art-wasm`:
 //! * `ssq_prove`: proves private notes (SOL + bridged tokens) from a zeroized `SSQESCN1` job
@@ -60,6 +60,7 @@ pub mod shielded_note;
 #[path = "../../../webgpu-prover/wasm/src/device.rs"]
 pub mod device;
 
+mod ledger_payment;
 pub mod note_frames;
 pub mod notes;
 pub mod tx;
@@ -86,6 +87,8 @@ enum Call {
         #[serde(default)]
         notes_account_hex: Option<String>,
     },
+    /// Check a signed child request or receipt against a finalized vault.
+    LedgerPayment(Box<ledger_payment::Input>),
     /// Parse raw on-chain `VaultV3` bytes (blob argument) directly from Solana RPC.
     VaultV3 {
         #[serde(default)]
@@ -201,6 +204,7 @@ impl Desk {
                     vec![],
                 ))
             }
+            Call::LedgerPayment(input) => Ok((ledger_payment::check(*input, blob)?, vec![])),
             Call::VaultV3 { current_slot } => {
                 let v = dsig_solana_wire::bridge_vault::VaultV3::from_bytes(blob)
                     .ok_or("account bytes are not a VaultV3 account")?;
