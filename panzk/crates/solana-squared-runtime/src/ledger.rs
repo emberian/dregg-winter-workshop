@@ -995,7 +995,16 @@ pub enum LedgerCmd {
         #[command(flatten)]
         at: At,
     },
-    /// Verify the recipient's signed request and show the payment without signing.
+    /// Verify and pack a request and optional answer into one public payment file.
+    Envelope {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        payment: Option<PathBuf>,
+    },
+    /// Check a request or payment envelope and show its current status without signing.
     Review {
         #[command(flatten)]
         at: At,
@@ -1013,6 +1022,7 @@ pub enum LedgerCmd {
         payee: String,
         #[arg(long)]
         lamports: u64,
+        /// A signed request prints a separate answer. An invoice envelope prints the complete signed payment.
         #[arg(long, requires = "reference")]
         request: Option<PathBuf>,
         #[arg(long, requires = "request")]
@@ -1027,11 +1037,13 @@ pub enum LedgerCmd {
         at: At,
         #[arg(long)]
         to: String,
-        #[arg(long, required_unless_present = "request", conflicts_with = "request")]
+        /// Only for a direct offer without an invoice.
+        #[arg(long, conflicts_with = "request")]
         key: Option<PathBuf>,
-        /// The original signed request, kept by its maker.
+        /// Match this original request. Required for a separate answer.
         #[arg(long)]
         request: Option<PathBuf>,
+        /// Signed envelope, separate answer or direct offer.
         #[arg(long)]
         payment: PathBuf,
     },
@@ -1040,7 +1052,8 @@ pub enum LedgerCmd {
         #[command(flatten)]
         at: At,
         #[arg(long)]
-        request: PathBuf,
+        request: Option<PathBuf>,
+        /// Signed envelope, or a separate answer with --request.
         #[arg(long)]
         payment: PathBuf,
     },
@@ -1085,6 +1098,7 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
             payment::View::load(&at)?.request(&key, root_of("--payer", &payer)?, lamports, fee, reference)?;
         }
         LedgerCmd::Pin { at } => payment::View::pin(&at)?,
+        LedgerCmd::Envelope { at, request, payment } => payment::View::load(&at)?.envelope(&request, payment.as_deref())?,
         LedgerCmd::Review { at, request } => payment::View::load(&at)?.review(&request)?,
         LedgerCmd::Pay { at, key, payee, lamports, request, reference, max_fee } => {
             let payee = root_of("--payee", &payee)?;
@@ -1096,13 +1110,13 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
             }
         }
         LedgerCmd::Accept { at, to, key, request, payment } => {
-            if let Some(file) = request {
-                payment::View::load(&at)?.finish(&file, &payment, Some(&to))?;
+            if let Some(key) = key {
+                println!("{}", User::new(&at, Some(&to), &key)?.accept(payment::read(&payment)?)?);
             } else {
-                println!("{}", User::new(&at, Some(&to), &key.ok_or("--key is required")?)?.accept(payment::read(&payment)?)?);
+                payment::View::load(&at)?.finish(request.as_deref(), &payment, Some(&to))?;
             }
         }
-        LedgerCmd::Receipt { at, request, payment } => payment::View::load(&at)?.finish(&request, &payment, None)?,
+        LedgerCmd::Receipt { at, request, payment } => payment::View::load(&at)?.finish(request.as_deref(), &payment, None)?,
         LedgerCmd::Withdraw { at, to, key, lamports, solana } => {
             let u = User::new(&at, Some(&to), &key)?;
             match solana {

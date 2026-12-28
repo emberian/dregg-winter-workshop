@@ -11,7 +11,7 @@ use panzk_zkvm::solana_squared::step::{Signature, settle::Opening, sig_ok};
 
 #[path = "ledger_payment_wire.rs"]
 mod wire;
-use wire::{Answer, KIND, RequestFile, Terms, Transfer, amounts, participant, transfer};
+use wire::{Answer, Document, KIND, RequestFile, Terms, Transfer, amounts, participant, transfer};
 
 pub(super) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, String> {
     use std::io::Read as _;
@@ -222,28 +222,36 @@ impl View {
         Ok(())
     }
 
-    fn checked(&self, file: &Path, settled: bool) -> Result<(RequestFile, Transfer), String> {
-        let request: RequestFile = read(file)?;
-        let t = transfer(&self.execution, &self.path, &self.of.instance(), &request.terms)?;
-        if settled {
-            if !self.ledger.is_done(&t.tx) {
-                return Err("payment not found in the finalized ledger".into());
-            }
-        } else {
-            t.pending(&self.ledger)?;
-        }
-        t.verify(&self.ledger, &self.of.instance(), 1, &request.credit_hex, settled)?;
-        Ok((request, t))
+    pub(super) fn envelope(&self, request: &Path, payment: Option<&Path>) -> Result<(), String> {
+        let file = read::<Document>(request)?.open(payment.map(read).transpose()?)?;
+        file.check(&self.execution, &self.path, &self.of.instance(), &self.ledger)?;
+        println!("{}", file.encode()?);
+        Ok(())
     }
 
     pub(super) fn review(&self, file: &Path) -> Result<(), String> {
-        let (req, t) = self.checked(file, false)?;
-        println!("Verified request\n{}", t.summary(self, &req.terms.reference));
+        let file = read::<Document>(file)?.open(None)?;
+        let (t, settled) = file.check(&self.execution, &self.path, &self.of.instance(), &self.ledger)?;
+        let state = if settled {
+            "Settled through the parent vault"
+        } else if file.answer.is_some() {
+            "Both parties signed. Awaiting settlement"
+        } else {
+            "Verified request"
+        };
+        println!("{state}\n{}", t.summary(self, &file.request.terms.reference));
         Ok(())
     }
 
     pub(super) fn pay(&self, file: &Path, key: &Path, payee: Root, lamports: u64, reference: &str, max_fee: u64) -> Result<(), String> {
-        let (req, t) = self.checked(file, false)?;
+        let input: Document = read(file)?;
+        let portable = matches!(input, Document::Envelope(_));
+        let mut payment = input.open(None)?;
+        if payment.answer.is_some() {
+            return Err("this payment already contains an answer. Check it without signing again".into());
+        }
+        let (t, _) = payment.check(&self.execution, &self.path, &self.of.instance(), &self.ledger)?;
+        let req = &payment.request;
         if payee != t.keys[1] || lamports != t.moves[1] as u64 || reference != req.terms.reference {
             return Err("the requested payee, amount or reference differs from your approval".into());
         }
@@ -254,25 +262,38 @@ impl View {
         let debit_hex = t.sign(self, &holder, 0)?;
         self.replay(&t.act(&debit_hex, &req.credit_hex))?;
         eprintln!("Authorized payment\n{}", t.summary(self, reference));
-        println!("{}", serde_json::to_string_pretty(&Answer { transaction: hex_of(&t.tx), debit_hex }).map_err(|e| e.to_string())?);
+        let answer = Answer { transaction: hex_of(&t.tx), debit_hex };
+        if portable {
+            payment.answer = Some(answer);
+            println!("{}", payment.encode()?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?);
+        }
         Ok(())
     }
 
     /// Accept submits an already co-signed transaction. Receipt instead
     /// checks it in finalized state, without contacting the operator.
-    pub(super) fn finish(&self, request: &Path, payment: &Path, to: Option<&str>) -> Result<(), String> {
-        let (req, t) = self.checked(request, to.is_none())?;
-        let answer: Answer = read(payment)?;
-        if answer.transaction != hex_of(&t.tx) {
-            return Err("this answer is for another request".into());
-        }
-        t.verify(&self.ledger, &self.of.instance(), 0, &answer.debit_hex, to.is_none())?;
+    pub(super) fn finish(&self, request: Option<&Path>, payment: &Path, to: Option<&str>) -> Result<(), String> {
+        let payment: Document = read(payment)?;
+        let file = match request {
+            Some(original) => read::<Document>(original)?.open(Some(payment))?,
+            None => payment.open(None)?,
+        };
+        let answer = file.answer.as_ref().ok_or("missing payer's answer")?;
+        let (t, settled) = file.check(&self.execution, &self.path, &self.of.instance(), &self.ledger)?;
+        let req = &file.request;
         let summary = t.summary(self, &req.terms.reference);
         if let Some(url) = to {
+            if settled {
+                return Err("this payment has already settled".into());
+            }
             let act = t.act(&answer.debit_hex, &req.credit_hex);
             self.replay(&act)?;
             ask(&format!("{}/act", url.trim_end_matches('/')), Some(&serde_json::to_value(act).map_err(|e| e.to_string())?))?;
             println!("Submitted. Check settlement with ledger receipt.\n{summary}");
+        } else if !settled {
+            return Err("payment not found in the finalized ledger".into());
         } else {
             println!("Settled through the parent vault\n{summary}");
         }

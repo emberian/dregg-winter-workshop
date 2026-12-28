@@ -51,6 +51,19 @@ case "$1" in
       exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
     fi
     exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
+  scripts/ledger-payment-check.mjs)
+    (
+      flock 9
+      cd "$root"
+      node dreggference/web/scripts/cargo-cache.mjs "$CARGO_TARGET_DIR"
+      export SSQ_COMMIT="$SOURCE_COMMIT" LEDGER_WEB="$page"
+      export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+      cargo test --locked --release -p solana-squared-node --test ledger_payment \
+        child_payment_in_chromium -- --ignored --exact --nocapture \
+        | tee "$BROWSER_STAGE/ledger-payment.log"
+    ) 9>"$CARGO_TARGET_DIR/node.lock"
+    grep -q '^test result: ok. 1 passed;' "$BROWSER_STAGE/ledger-payment.log"
+    echo 'ledger-payment pass 1' ;;
   scripts/frozen-network.mjs)
     : "${SOLANA_SQUARED_SBF_SO:?}" "${DSIG_SOLANA_SBF_SO:?}"
     test -s "$SOLANA_SQUARED_SBF_SO"

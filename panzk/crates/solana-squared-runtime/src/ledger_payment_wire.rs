@@ -21,7 +21,7 @@ pub(super) const KIND: &str = "solana-squared-ledger-request-v1";
 // This order, compact JSON and decimal strings are the v1 salt preimage.
 // Even though a step transaction names its participants and exits, it
 // doesn't itself commit to the fee, reference or how much each side gets.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Terms {
     pub(super) kind: String,
@@ -39,7 +39,7 @@ pub(super) struct Terms {
     pub(super) nonce: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestFile {
     pub(super) terms: Terms,
@@ -51,6 +51,76 @@ pub(super) struct RequestFile {
 pub(super) struct Answer {
     pub(super) transaction: String,
     pub(super) debit_hex: String,
+}
+
+// Transport only. Neither a pin, URL, action nor a receipt assertion belongs
+// here. Deserialize directly into the signed types so duplicate fields fail
+// before either the CLI or the browser can normalize the file.
+const ENVELOPE: &str = "solana-squared-ledger-payment-v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Envelope {
+    kind: String,
+    pub(super) request: RequestFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) answer: Option<Answer>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Document {
+    Request(RequestFile),
+    Answer(Answer),
+    Envelope(Envelope),
+}
+
+impl Document {
+    pub(super) fn open(self, extra: Option<Self>) -> Result<Envelope, String> {
+        let mut file = match self {
+            Self::Request(request) => Envelope { kind: ENVELOPE.into(), request, answer: None },
+            Self::Envelope(e) if e.kind == ENVELOPE => e,
+            Self::Envelope(_) => return Err("unknown ledger payment format".into()),
+            Self::Answer(_) => return Err("supply the original request with a separate answer".into()),
+        };
+        if let Some(other) = extra {
+            if file.answer.is_some() {
+                return Err("this payment already contains an answer. Use one file".into());
+            }
+            file.answer = Some(match other {
+                Self::Answer(answer) => answer,
+                // The payee can also match a returned payment to the exact
+                // original they kept, including their own credit signature.
+                Self::Envelope(e) if e.kind == ENVELOPE && e.request == file.request => e.answer.ok_or("missing payer's answer")?,
+                _ => return Err("the payment does not match the original request".into()),
+            });
+        }
+        Ok(file)
+    }
+}
+
+impl Envelope {
+    pub(super) fn encode(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn check(&self, execution: &str, path: &str, instance: &Root, ledger: &Ledger) -> Result<(Transfer, bool), String> {
+        let t = transfer(execution, path, instance, &self.request.terms)?;
+        let settled = ledger.is_done(&t.tx);
+        if !settled {
+            t.pending(ledger)?;
+        }
+        t.verify(ledger, instance, 1, &self.request.credit_hex, settled)?;
+        if let Some(answer) = &self.answer {
+            if answer.transaction != hex_of(&t.tx) {
+                return Err("this answer is for another request".into());
+            }
+            t.verify(ledger, instance, 0, &answer.debit_hex, settled)?;
+        } else if settled {
+            return Err("add the payer’s answer to check both signatures and the receipt".into());
+        }
+        Ok((t, settled))
+    }
 }
 
 fn decimal(s: &str) -> Result<u64, String> {

@@ -60,49 +60,60 @@ Bob wants 50,000,000 lamports from Alice for order 14. Both have run `ledger ope
 
 Use a trusted local `network.toml` for a network with recursive proof roots and its matching verifier files. The node supplies account openings. The CLI checks them against the finalized vault through the Solana RPC in the manifest or your own `SOLANA_SQUARED_L1_RPC_URL`. Choose that RPC independently of the node and the invoice. Only the operator's address is needed to submit.
 
-1. Bob signs the exact credit and sends Alice the resulting file by any channel. He keeps his original.
+1. Bob signs the exact credit, keeps the request and sends Alice **invoice.json**. The second command checks the request and packages it without signing again.
 
    ```sh
    solana-squared ledger request $N --in "$CHILD" --key bob.key --payer "$ALICE" \
      --lamports 50000000 --reference "order 14" > request.json
+   solana-squared ledger envelope $N --in "$CHILD" --request request.json > invoice.json
    ```
 
-2. Alice verifies Bob's signature and reviews the recipient, reference, fee and total debit. She enters the agreed details herself when she pays. She sends Bob `answer.json`.
+2. Alice reviews the invoice in the browser or with the first command below. She checks Bob’s identity, the child, amount, reference and fee against their agreement. She signs locally and returns **payment.json**. It includes Bob’s original signed request and her answer.
 
    ```sh
-   solana-squared ledger review $N --in "$CHILD" --request request.json
-   solana-squared ledger pay $N --in "$CHILD" --key alice.key --request request.json \
-     --payee "$BOB" --lamports 50000000 --reference "order 14" --max-fee 0 > answer.json
+   solana-squared ledger review $N --in "$CHILD" --request invoice.json
+   solana-squared ledger pay $N --in "$CHILD" --key alice.key --request invoice.json \
+     --payee "$BOB" --lamports 50000000 --reference "order 14" --max-fee 0 > payment.json
    ```
 
-3. Bob checks the answer against his original and sends the jointly signed payment to the child operator. Anyone with both files can do this. Neither file gives the operator a key.
+3. Bob matches the returned payment to his original and submits it. Anyone with the signed payment can submit it with just `--payment payment.json` and the network, child and operator options.
 
    ```sh
    solana-squared ledger accept $N --in "$CHILD" --to "$OPERATOR" \
-     --request request.json --payment answer.json
+     --request request.json --payment payment.json
    ```
 
-4. Submission only puts the payment in line. After the operator proves the batch and the parent settles it, either party can check the receipt without contacting the operator.
+4. Submission only puts the payment in line. After the child batch settles through its parent, either party can reopen the same file and check the receipt without contacting the operator.
 
    ```sh
-   solana-squared ledger receipt $N --in "$CHILD" --request request.json --payment answer.json
+   solana-squared ledger receipt $N --in "$CHILD" --payment payment.json
    ```
 
-The invoice and answer are public. Use a short, unique reference without private details. Both `--fee` on the request and `--max-fee` on payment default to zero. An agreed child fee comes out of Alice's account on top of the credit. The operator pays the parent proof fee separately.
+The files are public. Use a short, unique reference without private details. Both `--fee` on the request and `--max-fee` on payment default to zero. An agreed child fee comes out of Alice's account on top of the credit. The operator pays the parent proof fee separately.
 
-Each signature uses a one-time key. Once both have signed, the payment may settle even if nobody tells you. If a submission is interrupted, check the receipt and reuse the same two files. The ledger can take that transaction only once. If the node is ahead of the finalized vault, let it catch up. Check promptly, before either account is used again. The receipt checks the transaction and both resulting balances and nonces, so a later movement may make the exact effects impossible to confirm from the current state. A missing receipt alone is no reason to sign a replacement.
+Each signature uses a one-time key. Once both have signed, the payment may settle even if nobody tells you. If a submission is interrupted, check the receipt and reuse the same payment file. The ledger can take that transaction only once. If the node is ahead of the finalized vault, let it catch up. Check promptly, before either account is used again. The receipt checks the transaction and both resulting balances and nonces, so a later movement may make the exact effects impossible to confirm from the current state. A missing receipt alone is no reason to sign a replacement.
+
+**Already have two files?** Paying a plain `request.json` still produces a separate answer. Keep using `--request request.json --payment answer.json` with `accept` and `receipt`, or combine them without another signature.
+
+```sh
+solana-squared ledger envelope $N --in "$CHILD" --request request.json --payment answer.json > payment.json
+```
 
 ### Check and submit from the browser
 
-Open **Apps → Child ledgers** (`#/apps/ledgers`). Make a public pin yourself, once per child and proof network, from the same trusted local setup you use for signing.
+Open **Apps → Child ledgers** (`#/apps/ledgers`) on a trusted copy of the application. Make your own public pin once per child and proof network from the trusted local setup you use for signing.
 
 ```sh
 solana-squared ledger pin $N --in "$CHILD" > pin.json
 ```
 
-In **Check a child payment**, select your own pin, enter an independently trusted Solana RPC and add `request.json`. Never accept the pin or the RPC from the invoice sender. Only use this on a trusted copy of the application. The RPC must allow browser reads of the finalized vault. The browser checks the parent opening and all ledgers along the pinned path, then checks the credit signature and shows the exact terms.
+In **Check a child payment**, choose your pin and enter your trusted Solana RPC. Obtain both independently of the sender. Keep your secret key and signing journal on the signing machine. Choose the invoice or payment file and select **Check payment**. The browser checks the finalized vault directly with the RPC, then verifies the parent opening, every child in your pinned path and the signatures.
 
-Alice can sign with the command in step 2. Keep the child key and its signing journal on that machine. Either participant can now add `answer.json` and check both signatures. To submit, enter the child operator’s HTTPS address and select **Submit signed payment**. Only the two signed legs and their transaction details go to the operator. Check again with the same files after settlement. The browser reports settlement only after verifying the transaction and its effects under the finalized parent. If the operator or RPC does not allow browser calls, use the CLI with the same files.
+* **Signed by the payee** means you can download the invoice, even if you opened a plain request. Use the downloaded filename in step 2 and send the payer’s output back to the payee.
+* **Both parties signed** means you can download or return the complete payment. Compare the transaction ID with the original invoice. For separate files, open the request, choose **Add a separate answer** and check the pair. To submit, enter the child operator’s HTTPS address and select **Submit signed payment**. Only the two signed legs and transaction details go to the operator.
+* **Settled through the parent** means the reader checked the transaction and its exact effects under the finalized vault. The file contains the signatures. Opening it later checks the current state again, even on another device with its own pin and RPC.
+
+If browser access to the RPC or operator is unavailable, use the CLI with the same files.
 
 ### Direct payment
 

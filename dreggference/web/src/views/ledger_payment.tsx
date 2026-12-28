@@ -4,6 +4,7 @@ import { Solana, Unconfirmed, baseUrl } from "../../wallet-ext/src/node";
 import { address32, base58 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
 import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
+import { download } from "./protocol_actions";
 
 type Inputs = {
   pin: File | undefined;
@@ -18,6 +19,7 @@ type Checked = {
   parentSequence: string;
   transaction: string;
   body: string | null;
+  envelope: string;
 };
 type Vault = { owner: string; executable: boolean; data: [string, string] };
 type Snapshot = { address: string; instance: string; code: string; commitment: string; state_hex: string };
@@ -29,7 +31,7 @@ async function read(file: File) {
 
 async function verify(chain: Chain, inputs: Inputs) {
   const network = chain.network(), node = chain.node();
-  if (!network || !inputs.pin || !inputs.request) throw new Error("Connect to the parent network and choose your own pin and the request.");
+  if (!network || !inputs.pin || !inputs.request) throw new Error("Connect to the parent network and choose your own pin and a payment file.");
   const pin = await read(inputs.pin);
   const settings = JSON.parse(pin) as { vault: string; bridge: string; parent: string; ledger: string };
   if (network.vault !== settings.vault || network.bridge !== settings.bridge || network.instance !== settings.parent ||
@@ -56,6 +58,7 @@ async function verify(chain: Chain, inputs: Inputs) {
   const result = await escapeCall<Checked>({ ledgerPayment: {
     pin, request, answer, vault: network.vault, owner: address32(value.owner), executable: value.executable, opening, snapshots,
   } }, Uint8Array.from(atob(value.data[0]), c => c.charCodeAt(0)));
+  if (typeof result.envelope !== "string") throw new Error("Reload the updated payment reader or use the CLI.");
   if (network !== chain.network() || node.url !== chain.node().url) throw new Error("The network changed. Check again.");
   return { result, network, url: node.url, inputs };
 }
@@ -64,6 +67,7 @@ export function LedgerPayment(p: { chain: Chain }) {
   const [inputs, change] = createSignal<Inputs>({ pin: undefined, request: undefined, answer: undefined, rpc: "" });
   const [checked, set] = createSignal<Awaited<ReturnType<typeof verify>>>();
   const [operator, to] = createSignal("");
+  const [separate, split] = createSignal(false);
   function current() {
     const v = checked();
     return v && v.inputs === inputs() && v.network === p.chain.network() && v.url === p.chain.node().url ? v.result : undefined;
@@ -89,7 +93,7 @@ export function LedgerPayment(p: { chain: Chain }) {
         credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(20_000) });
       if (!r.ok || (await r.json() as { ok?: unknown }).ok === undefined) throw new Error();
     } catch {
-      throw new Unconfirmed("Check the receipt with the same files before retrying.");
+      throw new Unconfirmed("Reopen the same payment to check settlement before retrying.");
     }
     return "Submitted to the operator. Check again after the parent settles.";
   });
@@ -97,22 +101,28 @@ export function LedgerPayment(p: { chain: Chain }) {
     set(undefined);
     review.clear();
     submit.clear();
+    to("");
     change({ ...inputs(), ...fields });
   }
   const busy = () => review.state().is === "busy" || submit.state().is === "busy";
   const pick = (name: string, field: "pin" | "request" | "answer") => <label class="field"><span>{name}</span>
     <input type="file" accept=".json,application/json" disabled={busy()} onChange={e => update({ [field]: e.currentTarget.files?.[0] })} />
   </label>;
-  return <Panel title="Check a child payment" note="Review a signed request, submit both signatures or verify a receipt through the parent vault.">
+  return <Panel title="Check a child payment" note="Open an invoice or a signed payment. Reopen the same file after settlement to check your receipt.">
     <div class="form">
       <p>Make your own pin with <code>solana-squared ledger pin --network network.toml --in &lt;ledger&gt; &gt; pin.json</code>.
         {" "}Never use a pin or RPC supplied with an invoice. Keep your secret key and signing journal out of this form.</p>
       {pick("Your ledger pin", "pin")}
       <Field name="Your trusted Solana RPC" value={inputs().rpc} set={rpc => update({ rpc })} placeholder="https://…"
         help="This RPC supplies the finalized vault directly. The connected node supplies public account openings." />
-      {pick("Signed request", "request")}
-      {pick("Payer’s answer (optional)", "answer")}
-      <Go of={review} name={inputs().answer ? "Check signatures and settlement" : "Review request"} busy="Checking the parent and child…" disabled={busy()} />
+      {pick("Invoice or payment file", "request")}
+      <div><button type="button" class="text" aria-expanded={separate()} disabled={busy()} onClick={() => {
+        split(!separate());
+        update({ answer: undefined });
+      }}>{separate() ? "Use one file" : "Add a separate answer"}</button></div>
+      <Show when={separate()}>{pick("Payer’s answer", "answer")}</Show>
+      <Go of={review} name="Check payment" busy="Checking the parent and child…"
+        disabled={busy() || !inputs().pin || !inputs().rpc.trim() || !inputs().request || (separate() && !inputs().answer)} />
     </div>
     <Show when={current()} keyed>{v => <>
       <h3>{v.state === "settled" ? "Settled through the parent" : v.state === "authorized" ? "Both parties signed · awaiting settlement" : "Signed by the payee"}</h3>
@@ -123,10 +133,20 @@ export function LedgerPayment(p: { chain: Chain }) {
         ["Ledger", <Copy text={v.terms.ledger} what="ledger path" />], ["Transaction", <Copy text={v.transaction} what="transaction" />],
         ["Finalized parent sequence", v.parentSequence],
       ]} />
+      <button type="button" disabled={busy()} onClick={() => download(
+        (v.state === "request" ? "invoice-" : "payment-") + v.transaction + ".json", v.envelope
+      )}>{v.state === "request" ? "Download invoice" : "Download signed payment"}</button>
       <Show when={v.state === "request"}>
-        <p>Confirm the ledger, payee, amount and reference separately. Sign locally with <code>ledger pay --request</code> and your agreed fee limit. Add the answer above.</p>
+        <p>Send the invoice to the payer. Confirm the ledger, payee, amount, fee and reference separately.
+          {" "}The payer signs the downloaded invoice locally with <code>ledger pay --request</code> and returns the resulting payment file.</p>
+      </Show>
+      <Show when={v.state === "settled"}>
+        <p>Both signatures, balances and nonces match the finalized payment. The file holds the signatures.
+          {" "}Later account activity can prevent another check of these exact balances.</p>
       </Show>
       <Show when={v.state === "authorized"}>
+        <p>Anyone with this public file can submit the payment. Compare the transaction with the original invoice.
+          {" "}Reopen the file with your own pin and RPC to check the receipt before either account moves again.</p>
         <div class="form">
           <Field name="Child operator" value={operator()} set={s => { to(s); submit.clear(); }} placeholder="https://…"
             help="The operator receives the two signed legs. Either signer can submit. Only the finalized parent confirms settlement." />

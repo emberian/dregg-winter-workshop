@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use solana_squared_node::{
     below::{Act, Below, Entry, Kept, Next, Settle},
     book::{PLAIN, address_of},
-    cli::{KeygenOptions, generate_cluster_configs},
+    cli::{GeneratedCluster, KeygenOptions, generate_cluster_configs},
     config::NetworkManifest,
     core::rooms_dir,
     holder::Holder,
@@ -121,8 +121,42 @@ fn enclosing(inst: Root, code: &Code, key: Root, child: &Ledger) -> Ledger {
     b.ledger().clone()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn named_child_payment() {
+struct Client {
+    dir: tempfile::TempDir,
+    made: GeneratedCluster,
+    url: String,
+    named: String,
+}
+
+impl Client {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .current_dir(self.dir.path())
+            .env(l1::RPC_URL, &self.url)
+            .arg("ledger")
+            .args(args)
+            .arg("--network")
+            .arg(&self.made.network)
+            .args(["--node", &self.url, "--in", &self.named])
+            .output()
+            .unwrap();
+        if out.status.success() { Ok(String::from_utf8(out.stdout).unwrap()) } else { Err(String::from_utf8(out.stderr).unwrap()) }
+    }
+}
+
+struct Funded {
+    cli: Client,
+    server: Arc<Mutex<Server>>,
+    code: Code,
+    path: [Root; 2],
+    alice: Holder,
+    bob: Holder,
+    dep: Entry,
+    kept: Kept,
+    outer: Kept,
+}
+
+async fn funded() -> Funded {
     let dir = tempfile::tempdir().unwrap();
     let server = Arc::new(Mutex::new(Server::default()));
     let url = Server::listen(server.clone()).await;
@@ -155,26 +189,24 @@ async fn named_child_payment() {
     let outer =
         Kept { ledger: enclosing(parent.instance(), &code, path[1], &kept.ledger), below: Below::from([(path[1], Arc::new(kept.clone()))]), batches: 1 };
     server.lock().unwrap().publish(m, &code, &path, outer.clone());
-    let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_solana-squared"))
-            .current_dir(dir.path())
-            .env(l1::RPC_URL, &url)
-            .arg("ledger")
-            .args(args)
-            .arg("--network")
-            .arg(&made.network)
-            .args(["--node", &url, "--in", &named])
-            .output()
-            .unwrap();
-        if out.status.success() { Ok(String::from_utf8(out.stdout).unwrap()) } else { Err(String::from_utf8(out.stderr).unwrap()) }
-    };
+    Funded { cli: Client { dir, made, url, named }, server, code, path, alice, bob, dep, kept, outer }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_child_payment() {
+    let Funded { cli, server, code, path, alice, bob, dep, kept, outer } = funded().await;
+    let Client { dir, made, url, named } = &cli;
+    let m = &made.manifest;
+    let parent = child::below(&m.step_chain().unwrap(), &path[0]);
+    let of = child::below(&parent, &path[1]);
+    let run = |args: &[&str]| cli.run(args);
     let save = |file: &str, value: &Value| fs::write(dir.path().join(file), value.to_string()).unwrap();
     let journal = |who: &str| fs::read(dir.path().join(format!("{who}.signed"))).unwrap();
     let [from, to] = [alice.account, bob.account].map(|k| hex(&k));
     // A direct offer still uses the original commands. Mutating it must
     // neither consume a recipient nonce nor send anything to the operator.
     let offer: Value = serde_json::from_str(&run(&["pay", "--key", "alice", "--payee", &to, "--lamports", "10"]).unwrap()).unwrap();
-    let direct = || run(&["accept", "--key", "bob", "--to", &url, "--payment", "direct.json"]);
+    let direct = || run(&["accept", "--key", "bob", "--to", url, "--payment", "direct.json"]);
     let fresh = journal("bob");
     for change in 0..6 {
         let mut bad = offer.clone();
@@ -219,6 +251,7 @@ async fn named_child_payment() {
             "opening" => input["opening"] = json!("01"),
             "prefix" => input["snapshots"][0]["state_hex"] = input["snapshots"][1]["state_hex"].clone(),
             "duplicate" => input["request"] = json!(request.to_string().replacen('{', "{\"credit_hex\":\"00\",", 1)),
+            "duplicate_answer" => input["request"] = json!(request.to_string().replacen('{', r#"{"answer":null,"#, 1)),
             "owner" | "vault" => input[change] = json!(to),
             "executable" => input[change] = json!(true),
             _ => panic!("unknown mutation"),
@@ -233,11 +266,52 @@ async fn named_child_payment() {
         assert!(web(&req, None, change).is_err(), "browser trusted {change}");
     }
     let display = review().unwrap();
-    assert!(display.contains("order 14") && display.contains("total debit 128 lamports") && display.contains(&named));
+    assert!(display.contains("order 14") && display.contains("total debit 128 lamports") && display.contains(named.as_str()));
     let pay = |who: &str, payee: &str, n: &str, cap: &str, reference: &str| {
         run(&["pay", "--key", who, "--payee", payee, "--lamports", n, "--request", "request.json", "--max-fee", cap, "--reference", reference])
     };
     let authorize = || pay("alice", &to, "125", "3", "order 14");
+    // A second invoice has the same visible terms but its own signed nonce.
+    // Start from the browser export, pay on the CLI and return just one file.
+    let other: Value = serde_json::from_str(&request("125", "3").unwrap()).unwrap();
+    let invoice = web(&other, None, "").unwrap()["envelope"].as_str().unwrap().to_owned();
+    fs::write(dir.path().join("invoice.json"), &invoice).unwrap();
+    assert_eq!(run(&["envelope", "--request", "invoice.json"]).unwrap().trim_end(), invoice);
+    assert!(run(&["review", "--request", "invoice.json"]).unwrap().contains("Verified request"));
+    let pay_file = |name: &str| {
+        run(&["pay", "--key", "alice", "--payee", &to, "--lamports", "125", "--request", name, "--max-fee", "3", "--reference", "order 14"])
+    };
+    let returned: Value = serde_json::from_str(&pay_file("invoice.json").unwrap()).unwrap();
+    assert_eq!(returned["request"], other);
+    let signed = web(&returned, None, "").unwrap();
+    assert_eq!(signed["state"], "authorized");
+    assert_eq!(signed["transaction"], returned["answer"]["transaction"]);
+    save("returned.json", &returned);
+    assert!(run(&["review", "--request", "returned.json"]).unwrap().contains("Both parties signed"));
+    assert!(run(&["accept", "--to", url, "--request", "request.json", "--payment", "returned.json"]).unwrap_err().contains("does not match"));
+    assert!(web(&req, Some(&returned), "").is_err());
+    assert!(web(&returned, Some(&returned["answer"]), "").is_err());
+    assert!(web(&returned, None, "duplicate_answer").is_err());
+    assert!(web(&returned, None, "network").is_err());
+    assert!(web(&returned, None, "prefix").is_err());
+    let held = journal("alice");
+    assert!(pay_file("returned.json").unwrap_err().contains("already contains"));
+    for field in ["pin", "rpc", "operator", "key", "journal", "state", "body", "kind"] {
+        let mut bad = returned.clone();
+        bad[field] = json!("untrusted");
+        save("bad.json", &bad);
+        assert!(web(&bad, None, "").is_err(), "browser accepted {field} in a payment");
+        assert!(run(&["accept", "--to", url, "--payment", "bad.json"]).is_err(), "CLI accepted {field}");
+    }
+    let mut mixed = returned.clone();
+    mixed["request"] = req.clone();
+    save("bad.json", &mixed);
+    assert!(web(&mixed, None, "").unwrap_err().contains("another request"));
+    assert!(run(&["accept", "--to", url, "--payment", "bad.json"]).unwrap_err().contains("another request"));
+    mixed["answer"]["transaction"] = reviewed["transaction"].clone();
+    assert!(web(&mixed, None, "").unwrap_err().contains("signature"));
+    assert_eq!(journal("alice"), held);
+    assert!(server.lock().unwrap().posted.is_empty());
     let unused = journal("alice");
     assert!(
         run(&["pay", "--key", "alice", "--payee", &to, "--lamports", "125", "--request", "request.json", "--reference", "order 14"])
@@ -296,7 +370,7 @@ async fn named_child_payment() {
     let answer: Value = serde_json::from_str(&authorize().unwrap()).unwrap();
     assert_ne!(journal("alice"), unused);
     assert!(server.lock().unwrap().posted.is_empty());
-    let accept = || run(&["accept", "--to", &url, "--request", "request.json", "--payment", "answer.json"]);
+    let accept = || run(&["accept", "--to", url, "--request", "request.json", "--payment", "answer.json"]);
     let receipt = || run(&["receipt", "--request", "request.json", "--payment", "answer.json"]);
     for (field, value) in [("transaction", json!(to)), ("debit_hex", req["credit_hex"].clone()), ("exits", json!([])), ("fee", json!("4"))] {
         let mut bad = answer.clone();
@@ -311,6 +385,22 @@ async fn named_child_payment() {
     assert!(receipt().unwrap_err().contains("not found"));
     let checked = web(&req, Some(&answer), "").unwrap();
     assert_eq!(checked["state"], "authorized");
+    // Pack the original two files on the CLI. Exporting from the public
+    // reader must yield the same document and the same exact submission.
+    let packed = run(&["envelope", "--request", "request.json", "--payment", "answer.json"]).unwrap();
+    assert_eq!(packed.trim_end(), checked["envelope"].as_str().unwrap());
+    let payment: Value = serde_json::from_str(&packed).unwrap();
+    assert_eq!(payment, json!({"kind":"solana-squared-ledger-payment-v1","request":req,"answer":answer}));
+    assert_eq!(web(&payment, None, "").unwrap(), checked);
+    assert_eq!(web(&req, Some(&payment), "").unwrap(), checked);
+    fs::write(dir.path().join("payment.json"), checked["envelope"].as_str().unwrap()).unwrap();
+    let reopen = || run(&["receipt", "--payment", "payment.json"]);
+    assert!(reopen().unwrap_err().contains("not found"));
+    let sink = Arc::new(Mutex::new(Server::default()));
+    let target = Server::listen(sink.clone()).await;
+    let submit = || run(&["accept", "--to", &target, "--payment", "payment.json"]);
+    assert!(submit().unwrap().contains("Submitted"));
+    assert_eq!(sink.lock().unwrap().posted, server.lock().unwrap().posted);
     let act: Act = {
         let s = server.lock().unwrap();
         assert_eq!(s.posted.len(), 1);
@@ -349,11 +439,18 @@ async fn named_child_payment() {
     };
     assert!(web(&req, Some(&answer), "").unwrap_err().contains("finalized vault"));
     assert!(receipt().unwrap_err().contains("finalized vault"));
+    assert!(web(&payment, None, "").unwrap_err().contains("finalized vault"));
     server.lock().unwrap().vault = settled_vault;
     let confirmed = web(&req, Some(&answer), "").unwrap();
     assert_eq!(confirmed["state"], "settled");
     assert_eq!(confirmed["transaction"], hex(&tx));
     assert!(confirmed["body"].is_null());
+    assert_eq!(web(&payment, None, "").unwrap(), confirmed);
+    assert_eq!(confirmed["envelope"], checked["envelope"]);
+    assert!(reopen().unwrap().contains(&hex(&tx)));
+    assert!(run(&["receipt", "--request", "request.json", "--payment", "payment.json"]).unwrap().contains(&hex(&tx)));
+    assert!(submit().unwrap_err().contains("already settled"));
+    assert_eq!(sink.lock().unwrap().posted.len(), 1);
     assert!(web(&req, None, "").is_err());
     assert!(receipt().unwrap().contains("Settled through the parent vault"));
     assert!(accept().unwrap_err().contains("already settled"));
@@ -367,4 +464,69 @@ async fn named_child_payment() {
     server.lock().unwrap().publish(m, &code, &path, changed);
     assert!(web(&req, Some(&answer), "").unwrap_err().contains("exact payment effects"));
     assert!(receipt().unwrap_err().contains("exact payment effects"));
+    assert!(reopen().unwrap_err().contains("exact payment effects"));
+    assert!(web(&payment, None, "").unwrap_err().contains("exact payment effects"));
+}
+
+// Only public files and public chain data cross the browser boundary. The
+// CLI signs the browser's download on disk and later checks its return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/browser-gate.sh supplies the web build and Playwright"]
+async fn child_payment_in_chromium() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let Funded { cli, server, code, path, alice, bob, kept, .. } = funded().await;
+    let [from, to] = [alice.account, bob.account].map(|k| hex(&k));
+    let request = cli.run(&["request", "--key", "bob", "--payer", &from, "--lamports", "125", "--fee", "3", "--reference", "order 14"]).unwrap();
+    let pin = cli.run(&["pin"]).unwrap();
+    let public = || {
+        let s = server.lock().unwrap();
+        json!({"vault":s.vault, "get":s.get})
+    };
+    let mut driver = Command::new("node")
+        .current_dir(std::env::var_os("LEDGER_WEB").expect("path to dreggference/web"))
+        .arg("scripts/ledger-payment-check.mjs")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(driver.stdout.take().unwrap()).lines();
+    let mut exchange = |data: Value| -> Value {
+        writeln!(driver.stdin.as_mut().unwrap(), "{data}").unwrap();
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            if let Some(reply) = line.strip_prefix("payment ") {
+                return serde_json::from_str(reply).unwrap();
+            }
+            println!("{line}");
+        }
+        panic!("Chromium ended before returning the payment file")
+    };
+    let invoice = exchange(json!({"pin":pin, "request":request, "chain":public()}));
+    fs::write(cli.dir.path().join("invoice.json"), invoice.as_str().unwrap()).unwrap();
+    let payment = cli.run(&["pay", "--key", "alice", "--payee", &to, "--request", "invoice.json",
+        "--lamports", "125", "--reference", "order 14", "--max-fee", "3"]).unwrap();
+    let returned = exchange(json!({"payment":payment}));
+    fs::write(cli.dir.path().join("returned.json"), returned["file"].as_str().unwrap()).unwrap();
+    assert_eq!(payment.trim_end(), returned["file"].as_str().unwrap());
+    cli.run(&["accept", "--to", &cli.url, "--request", "invoice.json", "--payment", "returned.json"]).unwrap();
+    let receipt = || cli.run(&["receipt", "--payment", "returned.json"]);
+    assert!(receipt().unwrap_err().contains("not found"));
+    // Compare at full u64 precision, before applying that exact act. The
+    // other test covers proving this transition against the parent claim.
+    let body: Value = serde_json::from_str(returned["body"].as_str().unwrap()).unwrap();
+    assert_eq!(server.lock().unwrap().posted, [body.clone()]);
+    let m = &cli.made.manifest;
+    let parent = child::below(&m.step_chain().unwrap(), &path[0]);
+    let of = child::below(&parent, &path[1]);
+    let next = Next::of(&of, &code, &kept, &[], &[serde_json::from_value(body).unwrap()]).unwrap();
+    next.batch.run().unwrap();
+    assert!(next.claims().is_empty());
+    let outer = Kept {
+        ledger: enclosing(parent.instance(), &code, path[1], &next.after.ledger),
+        below: Below::from([(path[1], Arc::new(next.after))]),
+        batches: 2,
+    };
+    server.lock().unwrap().publish(m, &code, &path, outer);
+    let checked = exchange(public());
+    assert!(receipt().unwrap().contains(checked["transaction"].as_str().unwrap()));
+    assert!(driver.wait().unwrap().success());
 }

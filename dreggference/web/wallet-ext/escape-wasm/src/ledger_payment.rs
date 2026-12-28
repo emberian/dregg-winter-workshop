@@ -22,7 +22,7 @@ mod keys;
 use keys::{Signature, sig_ok};
 #[path = "../../../../../panzk/crates/solana-squared-runtime/src/ledger_payment_wire.rs"]
 mod wire;
-use wire::{Answer, RequestFile, address, hex_of, transfer};
+use wire::{Document, address, hex_of};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,20 +121,11 @@ pub fn check(input: Input, b: &[u8]) -> Result<Value, String> {
         ledger = snapshot.open(key, &instance, &pin.tree, &account.commitment)?;
     }
 
-    let request: RequestFile = file(&input.request)?;
-    let t = transfer(&pin.execution, &pin.ledger, &instance, &request.terms)?;
-    let settled = ledger.is_done(&t.tx);
-    if !settled {
-        t.pending(&ledger)?;
-    }
-    t.verify(&ledger, &instance, 1, &request.credit_hex, settled)?;
+    let payment = file::<Document>(&input.request)?.open(input.answer.as_deref().map(file).transpose()?)?;
+    let (t, settled) = payment.check(&pin.execution, &pin.ledger, &instance, &ledger)?;
+    let request = &payment.request;
     let mut body = None;
-    let state = if let Some(text) = &input.answer {
-        let answer: Answer = file(text)?;
-        if answer.transaction != hex_of(&t.tx) {
-            return Err("The answer is for a different request.".into());
-        }
-        t.verify(&ledger, &instance, 0, &answer.debit_hex, settled)?;
+    let state = if let Some(answer) = &payment.answer {
         if settled {
             "settled"
         } else {
@@ -151,11 +142,9 @@ pub fn check(input: Input, b: &[u8]) -> Result<Value, String> {
             );
             "authorized"
         }
-    } else if settled {
-        return Err("Add the payer’s answer to check both signatures and the receipt.".into());
     } else {
         "request"
     };
-    Ok(json!({"state":state, "terms":request.terms, "body":body, "transaction":hex_of(&t.tx),
+    Ok(json!({"state":state, "terms":request.terms, "envelope":payment.encode()?, "body":body, "transaction":hex_of(&t.tx),
         "total":t.moves[0].unsigned_abs().to_string(), "parentSequence":word(vault::V_SEQ).to_string()}))
 }
