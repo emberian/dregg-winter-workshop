@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Compiler.StructuredKernels
-import PanZk.Zkvm.SovereignRebalancer
+import PanZk.Zkvm.SovereignBrainBook.Layout
 import PanZk.Zkvm.SovereignBrainBook.Program
 
 /-!
@@ -23,6 +23,7 @@ def main (args : List String) : IO UInt32 := do
   for (name, cfg) in [("rebalancer", Rebalancer.defaultCfg), ("rebalancer_alt", Rebalancer.altCfg)] do
     let some c := Rebalancer.circuit cfg
       | do IO.eprintln s!"{name}: RvsdgSlab.ofRegion failed"; return 1
+    let c := fullSegment c
     let files := Dsig.Compiler.StructuredKernels.artifact name inCount (some c)
     if files.length ≠ 2 then
       IO.eprintln s!"{name}: missing run order"
