@@ -78,13 +78,25 @@ private theorem state_bound {CallOk : SRec → Prop} {V : Nat → Word} {g : W .
   intro _ _ _ _ ⟨_, h, e⟩
   exact ⟨by omega, h, e⟩
 
-private def window (found : Word) (raw body : Bytes) : Prop :=
-  ∃ left right : Bytes, body = left ++ raw ++ right ∧ (found = 1#64 → left = [])
+/-- The successful scanner invocation at the beginning of a nonempty
+capture, with its caller's immutable inputs. Both depth counters agree
+with the pinned path length and no earlier capture has started. -/
+def StartsAt (big : SemBook) (mem : Heap) (sp : SpongeRel)
+    (h : Word × Word × Word × Word × Word × Word) (pos : Nat) : Prop :=
+  ∃ y : SRec, BookSem big mem sp y ∧ y.region = 28#64 ∧ y.status = 0#64 ∧
+    header y = h ∧ y.arg0.toNat = pos ∧ pos < y.arg1.toNat ∧
+    y.carry.getD 1 0#64 = 0#64 ∧ y.carry.getD 10 0#64 = 0#64 ∧
+    y.carry.getD 3 0#64 = y.carry.getD 6 0#64 ∧
+    y.carry.getD 4 0#64 = y.carry.getD 6 0#64
 
-private theorem empty_window (found : Word) (body : Bytes) : window found [] body :=
-  ⟨[], body, rfl, fun _ => rfl⟩
+private def window (found : Word) (raw body : Bytes) (here : Nat → Prop) : Prop :=
+  ∃ left right : Bytes, body = left ++ raw ++ right ∧ (found = 1#64 → left = []) ∧
+    (found = 0#64 → raw ≠ [] → here left.length)
 
-private def receipt (mem : Heap) (H : Comp) (Q : Asked) (cell : Nat) (x : SRec) : Prop :=
+private theorem empty_window (found : Word) (body : Bytes) {here : Nat → Prop} : window found [] body here :=
+  ⟨[], body, rfl, (fun _ => rfl), fun _ h => (h rfl).elim⟩
+
+private def receipt (big : SemBook) (sp : SpongeRel) (mem : Heap) (H : Comp) (Q : Asked) (cell : Nat) (x : SRec) : Prop :=
   (x.carry.getD 10 0#64 = 2#64 → recAt mem (BitVec.ofNat 64 cell) = dgAt x.carry 17) ∧
   ∀ pre : Bytes, (x.carry.getD 1 0#64).toNat < 8 → x.carry.getD 10 0#64 ≠ 2#64 →
     Packing H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
@@ -92,7 +104,8 @@ private def receipt (mem : Heap) (H : Comp) (Q : Asked) (cell : Nat) (x : SRec) 
       (dgAt x.carry 17) pre →
     pre.length ≤ x.arg0.toNat → x.arg0.toNat ≤ x.arg1.toNat →
     ∃ rest : Bytes,
-      window (x.carry.getD 10 0#64) rest (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat)) ∧
+      window (x.carry.getD 10 0#64) rest (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat))
+          (fun k => StartsAt big mem sp (header x) (x.arg0.toNat + k)) ∧
       Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
         (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest)
 
@@ -106,10 +119,11 @@ private theorem begin_receipt {CallOk : SRec → Prop} {V : Nat → Word} {g : W
       pre.length ≤ x.arg0.toNat → x.arg0.toNat ≤ x.arg1.toNat →
       SemBWP mem sp CallOk V g gv n es prog (fun _ _ _ =>
         ∃ rest : Bytes,
-          window (x.carry.getD 10 0#64) rest (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat)) ∧
+          window (x.carry.getD 10 0#64) rest (streamBytes mem (x.carry.getD 0 0#64) x.arg0.toNat (x.arg1.toNat - x.arg0.toNat))
+          (fun k => StartsAt big mem sp (header x) (x.arg0.toNat + k)) ∧
           Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
             (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest))) :
-    SemBWP mem sp CallOk V g gv n es prog (fun _ _ _ => receipt mem H Q cell x) :=
+    SemBWP mem sp CallOk V g gv n es prog (fun _ _ _ => receipt big sp mem H Q cell x) :=
   ⟨fun l a b d e f => ⟨done, fun pre st u p i j => (go pre st u p i j).hold l a b d e f⟩⟩
 
 private def suffix (m : Heap) (base i j : Word) : Bytes :=
@@ -119,13 +133,15 @@ private theorem progress {base i j found : Word} {pre : Bytes} {wait emit start 
     (lt : i.toNat < j.toNat) (small : pre.length ≤ i.toNat)
     (stall : wait = true → emit = false)
     (on : emit = true → start = true ∨ found = 1#64)
-    (keep : found = 1#64 → wait = false → emit = true) :
+    (keep : found = 1#64 → wait = false → emit = true)
+    (first : start = true → emit = true) {atPos : Nat → Prop}
+    (hit : start = true → atPos i.toNat) :
     let b := streamByte mem base i.toNat
     let pre' := if emit then pre ++ [b] else pre
     let i' := if wait then i else i + 1#64
     pre'.length ≤ i'.toNat ∧ i'.toNat ≤ j.toNat ∧
-    ∀ rest : Bytes, window (if start then 1#64 else found) rest (suffix mem base i' j) →
-      ∃ more : Bytes, window found more (suffix mem base i j) ∧ pre ++ more = pre' ++ rest := by
+    ∀ rest : Bytes, window (if start then 1#64 else found) rest (suffix mem base i' j) (fun k => atPos (i'.toNat + k)) →
+      ∃ more : Bytes, window found more (suffix mem base i j) (fun k => atPos (i.toNat + k)) ∧ pre ++ more = pre' ++ rest := by
   have next : (i + 1#64).toNat = i.toNat + 1 := by
     have bound := j.isLt
     rw [BitVec.toNat_add]
@@ -136,36 +152,50 @@ private theorem progress {base i j found : Word} {pre : Bytes} {wait emit start 
   cases wait
   · cases emit
     · refine ⟨by simp [next] <;> omega, by simp [next] <;> omega, ?_⟩
-      rintro rest ⟨l, r, eq, _⟩
-      refine ⟨rest, ⟨streamByte mem base i.toNat :: l, r, ?_, ?_⟩, rfl⟩
+      rintro rest ⟨l, r, eq, _, later⟩
+      refine ⟨rest, ⟨streamByte mem base i.toNat :: l, r, ?_, ?_, ?_⟩, rfl⟩
       · change suffix mem base (i + 1#64) j = _ at eq
         rw [succ, eq]; rfl
       · intro live; exact absurd (keep live rfl) (by decide)
+      · intro initial ne
+        have off : ¬start = true := fun s => absurd (first s) (by decide)
+        have e := later (by rw [ite_eq_right off, initial]) ne
+        change atPos ((i + 1#64).toNat + l.length) at e
+        rw [next, Nat.add_assoc, Nat.add_comm 1] at e
+        exact e
     · refine ⟨?_, by simp [next] <;> omega, ?_⟩
       · simp only [ite_true, Bool.false_eq_true, ite_false, List.length_append, List.length_singleton]
         omega
-      rintro rest ⟨l, r, eq, left⟩
+      rintro rest ⟨l, r, eq, left, later⟩
       have el : l = [] := left (by
         rcases on rfl with s | e
         · rw [ite_eq_left s]
         · simp [e])
       subst l
-      refine ⟨streamByte mem base i.toNat :: rest, ⟨[], r, ?_, fun _ => rfl⟩, ?_⟩
+      refine ⟨streamByte mem base i.toNat :: rest, ⟨[], r, ?_, (fun _ => rfl), ?_⟩, ?_⟩
       · change suffix mem base (i + 1#64) j = _ at eq
         rw [succ, eq]; rfl
+      · intro initial _
+        exact hit ((on rfl).resolve_right (by rw [initial]; decide))
       · simp
   · simp only [stall rfl, ite_true, Bool.false_eq_true, ite_false]
     refine ⟨small, Nat.le_of_lt lt, ?_⟩
-    rintro rest ⟨l, r, eq, left⟩
-    exact ⟨rest, ⟨l, r, eq, fun h => left (by simp [h])⟩, rfl⟩
+    rintro rest ⟨l, r, eq, left, later⟩
+    refine ⟨rest, ⟨l, r, eq, (fun h => left (by simp [h])), ?_⟩, rfl⟩
+    intro initial ne
+    have off : ¬start = true := fun s => absurd (first s) (by rw [stall rfl]; decide)
+    exact later (by rw [ite_eq_right off, initial]) ne
 
 private theorem join_receipt {x c : SRec} {pre : Bytes} {wait emit finish start : Bool}
-    (next : receipt mem H Q cell c) (lt : x.arg0.toNat < x.arg1.toNat)
+    (next : receipt big sp mem H Q cell c) (lt : x.arg0.toNat < x.arg1.toNat)
     (openNow : x.carry.getD 10 0#64 ≠ 2#64)
     (small : pre.length ≤ x.arg0.toNat)
     (stall : wait = true → emit = false)
     (on : emit = true → start = true ∨ x.carry.getD 10 0#64 = 1#64)
     (keep : x.carry.getD 10 0#64 = 1#64 → wait = false → emit = true)
+    (first : start = true → emit = true)
+    (hit : start = true → StartsAt big mem sp (header x) x.arg0.toNat)
+    (hdr : header c = header x)
     (state : (c.carry.getD 1 0#64).toNat < 8)
     (pos : c.arg0 = if wait then x.arg0 else x.arg0 + 1#64)
     (lim : c.arg1 = x.arg1) (base : c.carry.getD 0 0#64 = x.carry.getD 0 0#64)
@@ -178,10 +208,11 @@ private theorem join_receipt {x c : SRec} {pre : Bytes} {wait emit finish start 
         (dgAt c.carry 17) raw
       else Packing H Q (c.carry.getD 16 0#64) (c.carry.getD 15 0#64)
         (c.carry.getD 12 0#64) (c.carry.getD 13 0#64) (c.carry.getD 14 0#64) (dgAt c.carry 17) raw) :
-    ∃ rest : Bytes, window (x.carry.getD 10 0#64) rest (suffix mem (x.carry.getD 0 0#64) x.arg0 x.arg1) ∧
+    ∃ rest : Bytes, window (x.carry.getD 10 0#64) rest (suffix mem (x.carry.getD 0 0#64) x.arg0 x.arg1)
+      (fun k => StartsAt big mem sp (header x) (x.arg0.toNat + k)) ∧
       Captured H Q (x.carry.getD 16 0#64) (x.carry.getD 15 0#64)
         (recAt mem (BitVec.ofNat 64 cell)) (pre ++ rest) := by
-  have step := progress (mem := mem) (base := x.carry.getD 0 0#64) lt small stall on keep
+  have step := progress (mem := mem) (base := x.carry.getD 0 0#64) lt small stall on keep first (atPos := StartsAt big mem sp (header x)) hit
   dsimp only at step out
   rw [← pos] at step
   obtain ⟨a, b, join⟩ := step
@@ -199,7 +230,7 @@ private theorem join_receipt {x c : SRec} {pre : Bytes} {wait emit finish start 
       · decide
       · exact openNow
     obtain ⟨rest, sub, captured⟩ := next.2 _ state busy out a (by rw [lim]; exact b)
-    rw [base, lim, cap, ite_eq_right notDone] at sub
+    rw [base, lim, cap, ite_eq_right notDone, hdr] at sub
     obtain ⟨more, sub', eq⟩ := join rest sub
     exact ⟨more, sub', by rw [eq]; exact captured⟩
 
@@ -299,8 +330,8 @@ private theorem marker_or_bwp {CallOk : SRec → Prop} {V : Nat → Word} {g : W
 
 private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     {r : SRec} (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64) :
-    receipt mem H Q cell r := by
-  refine induct_run hb hd hr ok (receipt mem H Q cell) ?_
+    receipt big sp mem H Q cell r := by
+  refine induct_run hb hd hr ok (receipt big sp mem H Q cell) ?_
   intro x run reg status V es v0 v1 vc
   refine begin_receipt (closed_digest hb hs run reg status) ?_
   intro pre st busy pack small bound
@@ -371,9 +402,18 @@ private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q s
   intro notSkip _ _ _ ⟨_, _, _, hns⟩
   capAnd active ha
   capAnd a0 ha0
-  iterate 5 capSkip
-  refine marker_bwp.step ?_
-  intro start _ _ _ _
+  refine (SemBWP.of_semWP (wp_eqW (Nat.lt_of_lt_of_le (inputs 5 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 8 (by decide)) (by jsonIdx)))).step ?_
+  intro depthHere _ _ _ ⟨_, _, _, dh⟩
+  refine (SemBWP.of_semWP (wp_eqW (Nat.lt_of_lt_of_le (inputs 6 (by decide)) (by jsonIdx))
+    (Nat.lt_of_lt_of_le (inputs 8 (by decide)) (by jsonIdx)))).step ?_
+  intro matchHere _ _ _ ⟨_, _, _, mh⟩
+  capAnd both db
+  refine (SemBWP.of_semWP (wp_eqW (Nat.lt_of_lt_of_le (inputs 12 (by decide)) (by jsonIdx))
+    (by jsonIdx))).step ?_
+  intro empty _ _ _ ⟨_, _, _, eh⟩
+  capAnd ready dr
+  capAnd start ds
   capOr capNow capV
   iterate 13 capSkip
   capAnd a1 ha1
@@ -464,6 +504,21 @@ private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q s
       maskOf_getLsbD_zero, live, Bool.true_and, cap_bit, started, decide_true,
       Bool.or_true, Bool.and_true]
     exact active_emit _ _ _ _ _ _ _ sm key1 key7 after5
+  have first : (V start.id).getLsbD 0 = true → (V emit.id).getLsbD 0 = true := by
+    intro h
+    have a := h
+    rw [ds, BitVec.getLsbD_and, Bool.and_eq_true] at a
+    simp only [hem, hen, he0, capV, BitVec.getLsbD_or, BitVec.getLsbD_and, a.1, h, Bool.true_or,
+      Bool.true_and]
+  have hit : (V start.id).getLsbD 0 = true → StartsAt big mem sp (header x) x.arg0.toNat := by
+    intro h
+    simp only [ds, ha0, dr, db, dh, mh, eh, h0, BitVec.getLsbD_and, Bool.and_eq_true,
+      maskOf_getLsbD_zero, decide_eq_true_eq, vz] at h
+    refine ⟨x, run, reg, status, rfl, rfl, lt, ?_, ?_, ?_, ?_⟩
+    · exact (vc 1 (by decide)).symm.trans h.1.2
+    · exact (vc 10 (by decide)).symm.trans h.2.2
+    · exact (vc 3 (by decide)).symm.trans (h.2.1.1.trans (vc 6 (by decide)))
+    · exact (vc 4 (by decide)).symm.trans (h.2.1.2.trans (vc 6 (by decide)))
   have accEq : (dwAt 19).v V = dgAt x.carry 17 :=
     Dg.ext (vc 17 (by decide)) (vc 18 (by decide)) (vc 19 (by decide)) (vc 20 (by decide))
   rw [← vc 12 (by decide)] at space
@@ -517,7 +572,13 @@ private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q s
     have bnd := bo.mono le
     simp only [DW.v, look _ bnd.a, look _ bnd.b, look _ bnd.c, look _ bnd.d]
   refine join_receipt (start := (V start.id).getLsbD 0)
-    (finish := (V finish.id).getLsbD 0) (ih cr cs) lt busy small stall on keep ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    (finish := (V finish.id).getLsbD 0) (ih cr cs) lt busy small stall on keep first hit ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+  · unfold header
+    rw [cb, cc]
+    change (es'.v 1, es'.v (2+0), es'.v (2+5), es'.v (2+6), es'.v (2+15), es'.v (2+16)) = _
+    rw [input 1 (by decide), input (2+0) (by decide), input (2+5) (by decide), input (2+6) (by decide),
+      input (2+15) (by decide), input (2+16) (by decide), v1, vc 0 (by decide), vc 5 (by decide),
+      vc 6 (by decide), vc 15 (by decide), vc 16 (by decide)]
   · rw [cc]
     change (es'.v newState.id).toNat < 8
     rw [look newState.id (by jsonIdx)]; exact stateV
@@ -547,6 +608,31 @@ private theorem receipt_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q s
 /-- The actual accepted reader returns the digest of a contiguous
 interval of body bytes. All words belong to this one sequence and the
 length is the full byte count, even if the word budget is zero. -/
+theorem located_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
+    {r : SRec} (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64)
+    {base path segments count room len : Word} {acc : Dg}
+    (args : r.carry = initialCarry base path segments count room len acc)
+    (bound : r.arg0.toNat ≤ r.arg1.toNat)
+    (hc : count = if room = 0#64 then 0#64 else 1#64)
+    (ha : if room = 0#64 then acc = Dg.zero else
+      acc = H Dg.zero ⟨len, 0#64, 0#64, 0#64⟩ ∧ Q Dg.zero ⟨len, 0#64, 0#64, 0#64⟩) :
+    ∃ raw l t : Bytes,
+      streamBytes mem base r.arg0.toNat (r.arg1.toNat - r.arg0.toNat) = l ++ raw ++ t ∧
+      (raw ≠ [] → StartsAt big mem sp (r.arg1, base, path, segments, room, len) (r.arg0.toNat + l.length)) ∧
+      Captured H Q len room (recAt mem (BitVec.ofNat 64 cell)) raw := by
+  have h := (receipt_of_run hb hs hd hr ok).2
+  unfold header at h
+  rw [args] at h
+  obtain ⟨raw, ⟨l, r', eq, _, found⟩, cap⟩ := h [] (by change (0#64 : Word).toNat < 8; decide)
+    (by change (0#64 : Word) ≠ 2#64; decide) (Packing.start hc ha) (Nat.zero_le _) bound
+  exact ⟨raw, l, r', eq, found rfl, cap⟩
+
+#assert_std_axioms located_of_run
+#print axioms located_of_run
+
+/-- The actual accepted reader returns the digest of a contiguous
+interval of body bytes. All words belong to this one sequence and the
+length is the full byte count, even if the word budget is zero. -/
 theorem interval_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     {r : SRec} (hd : BookSem big mem sp r) (hr : r.region = 28#64) (ok : r.status = 0#64)
     {base path segments count room len : Word} {acc : Dg}
@@ -557,11 +643,8 @@ theorem interval_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
       acc = H Dg.zero ⟨len, 0#64, 0#64, 0#64⟩ ∧ Q Dg.zero ⟨len, 0#64, 0#64, 0#64⟩) :
     ∃ raw : Bytes, (∃ l r' : Bytes, streamBytes mem base r.arg0.toNat (r.arg1.toNat - r.arg0.toNat) = l ++ raw ++ r') ∧
       Captured H Q len room (recAt mem (BitVec.ofNat 64 cell)) raw := by
-  have h := (receipt_of_run hb hs hd hr ok).2
-  rw [args] at h
-  obtain ⟨raw, ⟨l, r', eq, _⟩, cap⟩ := h [] (by change (0#64 : Word).toNat < 8; decide)
-    (by change (0#64 : Word) ≠ 2#64; decide) (Packing.start hc ha) (Nat.zero_le _) bound
-  exact ⟨raw, ⟨l, r', eq⟩, cap⟩
+  obtain ⟨raw, l, t, eq, _, cap⟩ := located_of_run hb hs hd hr ok args bound hc ha
+  exact ⟨raw, ⟨l, t, eq⟩, cap⟩
 
 #assert_std_axioms interval_of_run
 #print axioms interval_of_run
