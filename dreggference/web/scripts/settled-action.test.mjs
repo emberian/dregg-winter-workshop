@@ -5,11 +5,12 @@ import { steps } from "../src/batch.ts";
 import { signedAction } from "./settled-action.mjs";
 
 function update(tag, nonce, skip, far) {
-  const tape = Buffer.alloc(68 * 8);
+  // Twenty header words, four tag words and 36 words of leg or upgrade.
+  const end = 20 + 4 + 36, tape = Buffer.alloc((end + 4) * 8);
   tape.writeBigUInt64LE(tag, 20 * 8);
   tape.writeBigUInt64LE(nonce, (24 + 9) * 8);
   tape.writeBigUInt64LE((far << 11n) | (skip << 1n) | 1n, (24 + 31) * 8);
-  tape.writeBigUInt64LE(3n, 64 * 8);
+  tape.writeBigUInt64LE(3n, end * 8);
   return steps(tape.toString("hex"), () => "")[0].items[0];
 }
 
