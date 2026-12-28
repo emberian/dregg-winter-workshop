@@ -207,6 +207,8 @@ choice! {
     pub enum Operation {
         /// `seq`: its number in the queue, where others of the same message go before it.
         Force { envelope: Bytes, slot: Num, seq: Option<Num> },
+        /// A single paid instruction for this ledger, signed by its payer through the inbox.
+        PostProgram { program: H32, message: Bytes, amount: Num },
         Deposit { to: H32, amount: Num, mint: H32, decimals: u8 },
         Claim { batch: Num, index: Num, outbox: Bytes, mint: H32, recipient: H32, amount: Num, decimals: u8, siblings: [H32; 11] },
         Close { seq: Num, record: Bytes },
@@ -260,7 +262,7 @@ impl Custody {
         };
         let mut effects = vec![info("Solana vault", base58(&key))];
         let (accounts, data): (Vec<v::V3AccountMeta>, Vec<u8>) = match &self.operation {
-            Force { .. } | Deposit { .. } => {
+            Force { .. } | PostProgram { .. } | Deposit { .. } => {
                 let inbox_seq = match &self.operation {
                     Force { seq: Some(n), .. } if n.0 >= a.inbox_seq() && n.0 - a.inbox_seq() < MOST_PIECES as u64 => n.0,
                     Force { seq: Some(_), .. } => return Err("not a next number of the inbox".into()),
@@ -285,6 +287,14 @@ impl Custody {
                             envelope.0.len(), a.epoch(), window
                         )));
                         (SYSTEM, 0, 0, payer, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, envelope.0.as_slice())
+                    }
+                    PostProgram { program, message, amount } => {
+                        if word(a.0, v::V3_LAG_SLOTS) & v::VAULT_FLAG_ALLOW_FORCED_PUBLIC_TX == 0
+                            || amount.0 == 0 || message.0.len() > v::MAX_INBOX_V3_PAYLOAD {
+                            return Err("no paid program entry".into());
+                        }
+                        crate::solana::posted(&message.0, pins, &payer, &program.0, &mut effects)?;
+                        (SYSTEM, amount.0, 0, payer, v::INBOX_KIND_FORCED_PUBLIC_TX, message.0.as_slice())
                     }
                     Deposit { to, amount, mint, decimals } => {
                         if amount.0 == 0 { return Err("empty deposit".into()); }

@@ -466,8 +466,10 @@ export type MarketStanding = { address: string; account: NodeAccount | null; not
 export type ForcedWindow = { epoch: string; slot: string; window: string; key: string; columns: { member: number; key: string; path: string }[] };
 /** A Solana program that somebody deployed on the ledger. `lacks`: the syscalls of Solana that it has in it and the ledger does not answer. */
 export type Deployment = { address_hex: string; name_hex: string; bytes: number; version: number; lacks: string[]; lamports: string };
-/** `calls`: whether the proof of a batch takes calls. */
-export type Deployments = { runs: boolean; calls: boolean; lifetime_hex: string | null; perByte: string; overhead: string; mostBytes: number; programs: Deployment[] };
+/** A direct signature and a paid inbox entry are separate routes. */
+export type Deployments = { runs: boolean; calls: boolean; queuedCalls?: boolean; lifetime_hex: string | null; perByte: string; overhead: string; mostBytes: number; programs: Deployment[] };
+export type MessageCheck = { units: number; fee: number; accounts: { address: string; owner: string; lamports: number; data_hex: string }[] };
+export type MessageStatus = { entry: number; status: "waiting" | "in a batch" | "settled"; settled_through: number; taken_through: number; frozen: boolean };
 /** What a file would be on the ledger, by the loader of the node that was asked. */
 export type ProgramQuote = { address_hex: string; account: (number | string)[]; name: (number | string)[]; name_hex: string; file_hex: string; bytes: number; price: string; version: number; lacks: string[] };
 
@@ -482,7 +484,7 @@ export class Node {
         await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
       }
     };
-    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check", "/praod/prepare", "/solana/programs/check"].includes(path);
+    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check", "/praod/prepare", "/solana/programs/check", "/messages/check"].includes(path);
     try {
       const v = await again([300, 1_000, 2_000]);
       if (typeof v.error === "string") throw refusal(v.error);
@@ -534,6 +536,11 @@ export class Node {
       try { return await this.#ask("/next"); } catch (e) { if (!(e instanceof Unanswered) || !e.message.endsWith("does not say which batch is next") || Date.now() >= end) throw e; }
   }
   agents(): Promise<Agent[]> { return this.#ask("/agents"); }
+  /** Ask what a paid inbox entry would do without submitting it. */
+  checkMessage(message: string, amount: bigint): Promise<MessageCheck> {
+    return this.#ask("/messages/check", actionJson({ message_hex: message, lamports: new U64(amount) }));
+  }
+  messageStatus(entry: bigint): Promise<MessageStatus> { return this.#ask("/messages/" + entry); }
   /** The Solana programs that were deployed on the ledger, and what a file would be there. Reading a file changes nothing, and it is as long as a proof. */
   programs(): Promise<Deployments> { return this.#ask("/solana/programs"); }
   /** `null` where none was deployed. */

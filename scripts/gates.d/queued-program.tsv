@@ -1,0 +1,2 @@
+queued-program-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:queued_program	-	payer_signs_only_its_pinned_program_or_assign	light	-	--exact
+queued-program-page	tree:dreggference/web	node	-	scripts/queued-program.test.mjs	light	-	-

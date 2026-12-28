@@ -5,12 +5,15 @@ import { Show, createResource, createSignal } from "solid-js";
 import type { Deployment, Deployments, ProgramQuote } from "../../wallet-ext/src/node";
 import { MOST_PROGRAM, addressOf, programPrice, readAccounts, readData } from "../../wallet-ext/src/programs";
 import { hex, unhex } from "../../wallet-ext/src/wire";
+import { supported } from "../../wallet-ext/src/program_queue";
+import { QueuedProgram, localQueue } from "./queued_program";
 import type { Chain } from "../chain";
 import { base58, count, said, short, size, sol, units } from "../format";
 import type { Session } from "../session";
 import { Copy, type Fact, Facts, Field, Go, Panel, Rows, doing } from "../ui";
 
 type Here = { chain: Chain; session: Session };
+const direct = (chain: Chain, view: Deployments) => view.calls === true && chain.network()?.l1Proofs?.room !== "custody-span";
 const href = (address: string) => "#/apps/solana/" + address;
 
 /** What nobody finds out before it is too late unless it is said here. */
@@ -27,8 +30,9 @@ const lacks = (l: readonly string[]): Fact[] => l.length ? [["The ledger does no
 
 function Deploy(p: Here & { priced: Deployments; then: () => void }) {
   const { chain, session } = p;
+  const callable = (version: number) => direct(chain, p.priced) || (localQueue(p, p.priced) && supported(version));
   const [file, setFile] = createSignal<{ note: string; bytes: Uint8Array<ArrayBuffer> }>(), [number, setNumber] = createSignal("0");
-  const [quote, setQuote] = createSignal<ProgramQuote>(), [made, setMade] = createSignal<string>();
+  const [quote, setQuote] = createSignal<ProgramQuote>(), [made, setMade] = createSignal<ProgramQuote>();
   let input: HTMLInputElement | undefined;
   const look = doing(async () => {
     const f = file(), n = number().trim();
@@ -43,7 +47,7 @@ function Deploy(p: Here & { priced: Deployments; then: () => void }) {
     if (!f || !q) return;
     const n = BigInt(number().trim());
     await session.actEntry(l => l.deployProgram(f.bytes, n, q), true);
-    setMade(q.address_hex); setQuote(undefined); setFile(undefined);
+    setMade(q); setQuote(undefined); setFile(undefined);
     if (input) input.value = "";
     p.then();
   });
@@ -72,13 +76,13 @@ function Deploy(p: Here & { priced: Deployments; then: () => void }) {
         ]} />
         <Forever />
         <Show when={session.me()} fallback={<p><a href="#/you">Open your wallet</a> to deploy it.</p>}>
-          <Show when={!p.priced.calls}><p class="fine" role="status">Nobody can call a program on this network yet, and the payment is not given back.</p></Show>
+          <Show when={!callable(q().version)}><p class="fine" role="status">Nobody can call a program on this network yet, and the payment is not given back.</p></Show>
           <Go of={deploy} name={`Deploy for ${sol(programPrice(q().bytes))}`} busy="Waiting for its batch…" />
         </Show>
       </>}</Show>
     </form>
     <Show when={made()}>{at => <p class="outcome" data-is="done" role="status">
-      The program is in the ledger, and its deployment is final when Solana settles its batch. {p.priced.calls ? <>It runs from the next batch on. <a href={href(at())}>Call it</a></> : <>Nobody can call it until this network’s proof takes calls. <a href={href(at())}>See it</a></>}
+      The program is in the ledger, and its deployment is final when Solana settles its batch. {callable(at().version) ? <>It runs from the next batch on. <a href={href(at().address_hex)}>Call it</a></> : <>Nobody can call it until this network’s proof takes calls. <a href={href(at().address_hex)}>See it</a></>}
     </p>}</Show>
     <p class="fine">A program that has its own address compiled in (<code>declare_id!</code>, and so every Anchor program) needs its address before it is built. That goes with the command
       line: <code>solana-squared solana-program reserve</code>, then <code>deploy --at</code>.</p>
@@ -127,7 +131,7 @@ function OneProgram(p: Here & { address: string }) {
   const { chain, session } = p;
   const mine = () => session.me() && session.ledger().wallet.account?.publicKey;
   const [got] = createResource(() => chain.network() && [p.address, chain.state()?.batches].join(" "),
-    async () => { try { const [of, all] = await Promise.all([chain.node().program(p.address), chain.node().programs()]); return { of, calls: all.calls }; } catch (e) { return { error: said(e) }; } });
+    async (): Promise<{ of: (Deployment & { elf_hex: string }) | null; all: Deployments } | { error: string }> => { try { const [of, all] = await Promise.all([chain.node().program(p.address), chain.node().programs()]); return { of, all }; } catch (e) { return { error: said(e) }; } });
   const answer = () => { const g = got.latest; return g && "of" in g ? g : undefined; };
   const trouble = () => { const g = got.latest; return g && "error" in g ? g.error : undefined; };
   const [has] = createResource(() => { const me = mine(); return me && [me, chain.state()?.batches].join(" "); },
@@ -169,7 +173,7 @@ function OneProgram(p: Here & { address: string }) {
             ["Name in the ledger", <Copy text={d().name_hex} what="the program’s name" />], ["Holds", sol(d().lamports)], ...lacks(d().lacks)]} />
           <p class="fine">Nobody can change it. The wallet does not know what it does: read its source, build it, and compare the name that solana-squared solana-program check gives your file with the one above before you give it anything.</p>
         </Panel>
-        <Show when={a().calls} fallback={<Panel title="Call it"><p>The proof of this network’s batches does not take calls of programs yet. Until it does nobody can call this one.</p></Panel>}><Panel title="Call it" note="One instruction, which your Solana address signs. It pays 5,000 lamports out of what it has in this ledger.">
+        <Show when={direct(chain, a().all)} fallback={<QueuedProgram chain={chain} session={session} address={p.address} deployed={d()} view={a().all} />}><Panel title="Call it" note="One instruction, which your Solana address signs. It pays 5,000 lamports out of what it has in this ledger.">
           <Show when={mine()} fallback={<p class="empty"><a href="#/you">Open your wallet</a> to call a program.</p>}>{me => <>
             <Facts of={[["Your address", <Copy text={base58(me())} what="your Solana address" />], has.latest === "0" ? ["It has here", "Nothing", "bad"] : ["It has here", has.latest === undefined ? "…" : sol(has.latest)]]} />
             <Show when={has.latest === "0"}><form class="form" onInput={payIn.clear} onSubmit={e => e.preventDefault()}>
@@ -210,9 +214,9 @@ export function SolanaPrograms(p: Here & { at: string }) {
     <Show when={trouble()}>{why => <p class="banner" role="alert">{why()}</p>}</Show>
     <Show when={all()} fallback={<Show when={!trouble()}><p class="empty" role="status">Reading the ledger…</p></Show>}>{l =>
       <Show when={l().runs} fallback={<p class="empty">Nobody deploys programs on this network: its vault is of the older kind, whose ledger runs none.</p>}><div class="columns">
-        <Show when={!l().calls}><p class="banner" role="status">The proof of this network’s batches does not take calls of programs yet. You can deploy one, and nobody can call it until the proof does.</p></Show>
+        <Show when={!direct(chain, l()) && !localQueue(p, l())}><p class="banner" role="status">The proof of this network’s batches does not take calls of programs yet. You can deploy one, and nobody can call it until the proof does.</p></Show>
         <Deploy chain={chain} session={session} priced={l()} then={() => void refetch()} />
-        <Panel title="Deployed here" note={l().calls ? "Anybody deployed these, and anybody calls them." : "Anybody deployed these."}>
+        <Panel title="Deployed here" note={direct(chain, l()) ? "Anybody deployed these, and anybody calls them." : "Anybody deployed these."}>
           <Show when={l().programs.length} fallback={<p class="empty">None yet.</p>}>
             <Rows each={l().programs} by={(x: Deployment) => x.address_hex}>{x =>
               <p><a href={href(x.address_hex)} class="mono">{short(base58(x.address_hex), 8, 8)}</a> <small>{size(x.bytes)}, sBPF version {x.version}</small></p>}</Rows>

@@ -359,6 +359,37 @@ impl Message {
     }
 }
 
+/// The inbox authorizes its payer alone. This is deliberately separate from
+/// ordinary Solana signing, which never accepts a raw ENQUEUE or Assign.
+pub(crate) fn posted(bytes: &[u8], pins: &Pins, payer: &Address, program: &Address, out: &mut Vec<Effect>) -> Result<(), String> {
+    let bad = "invalid posted instruction";
+    let m = Message::parse(bytes).ok_or(bad)?;
+    let [ix] = m.instructions.as_slice() else { return Err(bad.into()) };
+    let target = m.key(ix.program)?;
+    let writable = m.keys.len().checked_sub(bytes[2] as usize).ok_or(bad)?;
+    if !pins.solana.is_some_and(|c| m.is_of(&c.0)) || message_signers(bytes) != Some(core::slice::from_ref(payer))
+        || ix.program < writable || ix.accounts.len() >= 128 || program == payer || pins.runs(program)
+        || [SYSTEM, BRIDGE, BUDGET, TOKEN, TOKEN_2022, ASSOCIATED, ED25519, MEMO].contains(program) {
+        return Err(bad.into());
+    }
+    out.push(info("Fee payer", base58(payer)));
+    if *target == SYSTEM {
+        if m.keys.len() != 2 || ix.accounts != [0] || ix.data.strip_prefix(&[1, 0, 0, 0]) != Some(program.as_slice()) {
+            return Err(bad.into());
+        }
+        out.push(danger("System Assign", format!("Give this ledger account and all it holds to {}", base58(program))));
+    } else {
+        if target != program { return Err(bad.into()); }
+        out.push(danger("Calls a program", format!("{} may spend your entire balance here", base58(program))));
+    }
+    for &i in &ix.accounts {
+        let label = if i == 0 { "Writable signer" } else if i < writable { "Writable" } else { "Read only" };
+        out.push(info(label, base58(m.key(i)?)));
+    }
+    out.push(info("Instruction bytes", hex(&ix.data)));
+    Ok(())
+}
+
 /// On this bridge the vault checks the openings itself. The same opcode on a receipt-based
 /// vault can mean something else. The wallet reads only the forms it submits and shows where
 /// they pay, even when the opening travels in a separate account.

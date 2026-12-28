@@ -923,6 +923,13 @@ export class Wallet {
         return this.core.call<Record<string, unknown>>({ authorize: { request: { portExit }, pins, shown, random: random() } });
       }));
     }
+    const op = (request.custody as { operation?: Record<string, unknown> } | undefined)?.operation;
+    if (op?.postProgram !== undefined) {
+      const n = await this.network();
+      if (!this.own || chain !== "solana:localnet" || !n || !isLoopbackUrl(n.rpc) || !isLoopbackUrl(n.sequencer) ||
+          n.proved !== true || n.l1Proofs?.room !== "custody-span" || n.vault !== pins.vault || n.solana !== pins.solana)
+        throw new Error("Paid program entries require the embedded wallet on a local custody span.");
+    }
     if (request.settleFlowOrder) {
       // Ask for the public list, never an individual escrow. The wallet verifies the
       // entire list against the account opening before computing either payout.

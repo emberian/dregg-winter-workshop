@@ -5,7 +5,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
-import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed } from "./node.ts";
+import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, clusterOf, isLoopbackUrl } from "./node.ts";
 import { evidence } from "./tape.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
@@ -312,7 +312,7 @@ export class CleanVault {
     if (!me) throw new Error("The wallet is locked.");
     const made = operations.map(operation => {
       const custody = encode({ vault: s.data, operation, blockhash, token2022, tokenAccount });
-      return { custody, transaction: w.core.call<string>({ vaultTransaction: { pins: this.#pins, custody, me } }) };
+      return { custody, transaction: w.core.call<string>({ vaultTransaction: { pins: { ...this.#pins, solana: n.solana }, custody, me } }) };
     });
     const together = operations.length > 1 && by?.signAll ? await by.signAll(made.map(m => m.transaction)) : undefined;
     const out: Uint8Array[] = [];
@@ -347,6 +347,48 @@ export class CleanVault {
         if (BigInt(s.head.inboxSeq) <= BigInt(inboxSeq) || s.head.epoch !== start.head.epoch) throw e;
       }
     }
+  }
+
+  /** Quote a single local paid entry against the pinned V3 account. The
+   * high bit of V3_LAG_SLOTS admits kind 1. V3_FORCED_FEE uses 56 bits. */
+  async #programSnapshot() {
+    const n = this.#network;
+    if (!isLoopbackUrl(n.rpc) || !isLoopbackUrl(n.sequencer) || !n.solana || n.proved !== true ||
+        n.l1Proofs?.room !== "custody-span" || await clusterOf(n) !== "solana:localnet")
+      throw new Error("This queue requires a local proof network.");
+    const s = await this.#read();
+    if (s.head.frozen || !(s.data[383]! & 128) || s.head.inboxSeq === "18446744073709551615")
+      throw new Error("The vault is closed to paid messages.");
+    return s;
+  }
+
+  async programEntry(payer: string, bytes: number) {
+    const s = await this.#programSnapshot();
+    const fee = new DataView(s.data.buffer, s.data.byteOffset).getBigUint64(416, true) & 0x00ff_ffff_ffff_ffffn;
+    const [rent, balance] = await Promise.all([this.#rpc.rent(200 + bytes), this.#rpc.balance(base58(payer))]);
+    return { inboxSeq: s.head.inboxSeq, inbox: s.head.inbox, fee, rent, balance };
+  }
+
+  /** No re-signing for a different position. Only this wallet may sign, and
+   * both the unsigned transaction and the signature are checked before RPC. */
+  async postProgram(post: { program: string; message: string; amount: bigint; payer: string; inbox: string },
+                    current: () => void, sending: (signature: string) => void): Promise<void> {
+    const { payer, program, message, amount } = post;
+    const s = await this.#programSnapshot();
+    if (s.head.inbox !== post.inbox || this.#wallet.account?.publicKey !== payer)
+      throw new Error("The queue or payer changed. Check again.");
+    const hash = address32(await this.#rpc.blockhash());
+    current();
+    const [tx] = await this.#sign(s, [{ postProgram: { program, message, amount } }], hash);
+    if (!tx || (tx[0] !== 1 && tx[0] !== 0x81)) throw new Error("Expected one signature.");
+    const v1 = tx[0] === 0x81, sig = v1 ? tx.slice(-64) : tx.slice(1, 65);
+    const key = await crypto.subtle.importKey("raw", Uint8Array.from(unhex(payer)), "Ed25519", false, ["verify"]);
+    if (!await crypto.subtle.verify("Ed25519", key, sig, v1 ? tx.slice(0, -64) : tx.slice(65)))
+      throw new Error("The payer did not sign this transaction.");
+    current();
+    const id = base58(hex(sig));
+    sending(id);
+    if (await this.#rpc.send(tx) !== id) throw new Unconfirmed("The RPC returned a different signature.");
   }
 
   /** Deposit SOL or SPL tokens. The wallet funds the first reserve, if needed. */
