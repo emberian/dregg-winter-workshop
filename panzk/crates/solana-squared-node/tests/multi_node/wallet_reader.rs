@@ -46,7 +46,11 @@ fn a_wallet_reads_this_node_and_the_next_one() {
     let (_, slot) = n.still();
 
     let state = n.get("/state");
-    call("verifyLight", json!({ "anchor": network["anchor"] }), &unhex(&state["light"])).unwrap();
+    let package = solana_squared_node::net::state_light::decode(&state, |p| Ok(n.get(p))).unwrap();
+    let legacy = n.get("/state?leaves=0&spent=0&records=0");
+    assert_eq!(legacy["batches"], state["batches"]);
+    assert!(package == unhex(&legacy["light"]), "a full cursor read must give the same package in hex");
+    call("verifyLight", json!({ "anchor": network["anchor"] }), &package).unwrap();
     let of = &state["of"];
     let held = both("holdingsWithScope", of, |of| json!({ "of": of, "pins": pins }));
     assert_eq!(held[0].as_array().unwrap().len(), 2, "the faucet's two notes");

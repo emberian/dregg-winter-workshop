@@ -2,7 +2,7 @@
 // A node of a SolanaSquared network, and a Solana RPC, over HTTP. What they answer is data: what it is worth is for `ledger.ts` to
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
 import type { NodeDesk, NodeTree } from "./credentials.ts";
-import type { Published } from "./tape.ts";
+import { evidence, type Published } from "./tape.ts";
 import { readState } from "./record-history.ts";
 import { concat, encode, hex, unhex } from "./wire.ts";
 
@@ -569,8 +569,38 @@ export class Node {
   lightNotes(): Promise<Record<string, unknown>> { return this.#ask("/light/notes"); }
   /** The last batch, and the shielded account whole. Behind relays, always ask uniformly so successive circuits share no cursor. */
   async state(): Promise<NodeState> {
-    if (knownBehindRelays(this.url)) return this.#ask("/state");
-    return readState(this.url, path => this.#ask(path));
+    // Resolve before readState can cache a prefix, including on a full
+    // retry. The wallet still verifies the recovered bytes against its anchor.
+    const get = async (path: string) => {
+      const state = await this.#ask<NodeState>(path);
+      const light = state.light;
+      if (light === undefined) return state;
+      if (typeof light !== "string") throw new Error("Invalid light package.");
+      if (light.length % 2 === 0 && !/[^0-9a-f]/.test(light)) return state;
+      let bytes: Uint8Array;
+      if (light.startsWith("base64:")) {
+        const body = light.slice("base64:".length);
+        if (!body.length || body.length > 2048000) throw new Error("Invalid base64 light package length.");
+        const binary = atob(body);
+        // atob accepts missing padding, whitespace and nonzero pad bits.
+        if (btoa(binary) !== body) throw new Error("Invalid base64 light package.");
+        bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+      } else {
+        const pin = /^batch:(0|[1-9][0-9]{0,19}):([0-9a-f]{64})$/.exec(light);
+        if (!pin || (BigInt(pin[1]!) + 1n).toString() !== state.batches) throw new Error("Invalid light batch reference.");
+        // Derive a local path. A reply cannot redirect the wallet off its gateway.
+        const batch = await this.batch(BigInt(pin[1]!));
+        if (batch?.seq !== pin[1]) throw new Error("Wrong light batch.");
+        bytes = evidence(batch).package;
+        const digest = await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes));
+        if (hex(new Uint8Array(digest)) !== pin[2]) throw new Error("Batch differs from the state light package.");
+      }
+      let packageHex = "";
+      for (let i = 0; i < bytes.length; i += 16384) packageHex += hex(bytes.subarray(i, i + 16384));
+      return { ...state, light: packageHex };
+    };
+    if (knownBehindRelays(this.url)) return get("/state");
+    return readState(this.url, get);
   }
   /** Ask for a slot-bound program proof. The wallet supplies the signature separately. */
   preparePayment(request: Record<string, unknown>): Promise<import("./praod.ts").Prepared> {

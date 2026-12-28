@@ -15,7 +15,7 @@
 //! **Provers outside.** `GET /v1/prover/lease` and `POST /v1/prover/submit`, signed by the prover's key, which may be any ([`crate::prove`]).
 //!
 //! **Wallets.** `/network`, `/state`, `/next`, `/quote`, `/faucet`, `/swap`, `/renew` and `/exit` take and give the JSON of the Solana² Cipherclerk and the
-//! web desk: bytes in hex, 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
+//! web desk: bytes in hex (see [`state_light`] for large packages), 64-bit numbers in decimal strings, `{"ok": …}` or `{"error": "…"}`. A light client passes what
 //! changes the ledger on to the sequencer and answers the rest itself.
 //!
 //! **Credentials.** What the ledger's doors have is under `/credentials` ([`crate::doors`]). Whoever wants to be enrolled or paid is passed on to the node with the issuer ([`crate::credentials`]).
@@ -69,6 +69,7 @@ use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, Rp
 
 #[path = "peer_frame.rs"]
 mod frame;
+pub mod state_light;
 pub use frame::Receiver;
 #[path = "flow_collection.rs"]
 mod flow_collection;
@@ -2206,7 +2207,8 @@ impl Server {
                 },
                 "/state" => match (query_num(q, "leaves"), query_num(q, "spent"), query_num(q, "records")) {
                     (Ok(leaves), Ok(spent), Ok(records)) => self.asked(RpcRequest::GetDeskStateSince { leaves, spent, records }).await,
-                    _ => self.asked(RpcRequest::GetDeskState).await,
+                    _ => self.ask(RpcRequest::GetDeskState).await
+                        .map_or_else(|r| r, |r| answer(state_light::compact(r))),
                 },
                 "/light/notes" => {
                     let had = ["leaves", "spent", "records"].map(|n| query_num(q, n).unwrap_or(0));

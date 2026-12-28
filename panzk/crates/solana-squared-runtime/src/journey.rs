@@ -665,7 +665,7 @@ impl Journey {
             let s = self.ask("/state", None)?;
             Ok((s["of"]["recordsWhole"] != false).then_some(s))
         })?;
-        verify_light_package(&self.m.handoff()?, &unhex(&state["light"])?)?;
+        verify_light_package(&self.m.handoff()?, &crate::net::state_light::decode(&state, |p| self.ask(p, None))?)?;
         let (mine, _) = to.scan(&state, pool_env.amm.asset)?;
         let found = mine.iter().find(|(_, o)| o.note.commitment() == note.commitment());
         if found.is_none_or(|(_, o)| o.note.amount != amount) {

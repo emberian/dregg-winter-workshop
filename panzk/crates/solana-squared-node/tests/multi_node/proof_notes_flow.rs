@@ -116,7 +116,8 @@ fn check_wallet_reader(n: &Net, network: &Value, pins: &Value, min_notes: usize)
     let state = n.get("/state");
     assert!(state["of"]["proofMode"].is_string(), "state.of.proofMode must be present: {}", state["of"]["proofMode"]);
     assert!(state["openedNotes"].is_array(), "state.openedNotes must be present");
-    wallet_call("verifyLight", json!({ "anchor": network["anchor"] }), &unhex(&state["light"]))
+    let package = solana_squared_node::net::state_light::decode(&state, |p| Ok(n.get(p))).unwrap();
+    wallet_call("verifyLight", json!({ "anchor": network["anchor"] }), &package)
         .expect("wallet-wasm verifyLight on venues proof network");
 
     let of = &state["of"];

@@ -546,7 +546,8 @@ fn notes_trade_and_leave(n: &Net) {
         let notes = of["leaves"].as_array().unwrap().iter().chain(of["records"].as_array().unwrap().iter().map(|r| &r["ciphertext"]));
         assert!(notes.map(text).all(|x| !said.contains(x)), "{said}");
     }
-    light::verify(&n.m().handoff().unwrap().to_bytes(), &unhex(&s["light"])).unwrap();
+    let package = solana_squared_node::net::state_light::decode(&s, |p| ask("GET", &format!("{}{p}", n.gateway), None)).unwrap();
+    light::verify(&n.m().handoff().unwrap().to_bytes(), &package).unwrap();
 
     let (inst_scope, profile) = (amm::scope(&n.inst, &env.notes), n.m().bin_profile());
     let give = 1_000_000_000u64;

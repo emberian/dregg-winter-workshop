@@ -3,19 +3,41 @@
 What a node answers. A wallet asks a light client, which answers reads itself and passes on to the sequencer what changes the ledger.
 
 * Most answers carry `ok` or `error`. A pending swap returns HTTP 202 with only `pending`. `/metrics` is text, and `/rpc` has its own shape.
-* Bytes are lower-case hex without `0x`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
+* Bytes are lower-case hex without `0x`, except for large light packages on `GET /state`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
 * On a public network put `/node` in front of each path: `https://<host>/node/state`. The column **Front** says what `solana-squared front` lets through.
 * [A follower](following.md), which anybody runs, answers `/network`, `/manifest`, `/status`, `/ready`, `/health`, `/light/batch` and `/light/account` in the same way.
 * A light client's answers come with their evidence. Check them against the committee's entry in `anchor`, as the wallet does.
 
 ## Read
 
+### Light evidence on `GET /state`
+
+`ok.light` describes the last certified batch. Always verify the complete package against the network anchor.
+The wallet's `Node.state()` resolves the following forms to the original hex before handing them to the verifier.
+
+* Below 1 MiB of evidence, the field is lower-case hex as before. An empty string means there is no package.
+* From 1 MiB through 1,500 KiB, remove the `base64:` prefix and decode standard padded RFC 4648 base64.
+* Above 1,500 KiB, `batch:<seq>:<sha256>` identifies the package. Require the decimal sequence to equal
+  `batches - 1`. Ask the same gateway for `GET /light/batch/<seq>`. Reconstruct the package from its hand-offs,
+  header, certificate and availability sample, as the wallet does in `tape.evidence`. Check the returned sequence
+  and the lower-case SHA-256 of the binary package against the reference. If the batch is unavailable or either
+  check fails, reject this snapshot. The digest binds the two responses. The light verifier still checks the
+  certificate and the sample.
+
+This keeps large evidence out of a status read. A client resolving the reference downloads the full batch,
+including its published data, and can transfer more in total. Other fields such as note history can grow independently.
+For a complete snapshot with the package in hex in one request, use `GET /state?leaves=0&spent=0&records=0`.
+All three-cursor requests retain the original encoding. Update hex-only clients or switch them to this request
+before serving large snapshots. Older clients using plain `/state` cannot decode either tagged form.
+
+### Read endpoints
+
 | Request | Front | Answer |
 |---|---|---|
 | `GET /network` | yes | What a client pins: `name`, `rpc` (Solana's), `sequencer`, `bridge` (the vault program), `vault`, `chain`, `instance`, `solana`, `programs`, `anchor`, `oneTime`, `sealers`. Every network reports `settledBy` as `proof`, `l1Proved` as `true` and the proof room in `l1Proofs.room`. Check capabilities such as `names`, `studio`, `markets` and `layers` separately. Treat an absent capability as unavailable. In particular, the node omits `agents` and `contracts` when the proof room cannot cover their writes. Where Solana runs beside the network, as at the Playground, `rpc` is an address of the operator's machine: ask that Solana through `POST /solana` |
 | `GET /manifest` | yes | The network's manifest: the vault, the committee with its registrations, the genesis ledger. Every command with `--manifest` or `--network` takes the front's address in place of a file, and `solana-squared manifest --manifest https://<host>/node --out network.toml` keeps a copy |
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
-| `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
+| `GET /state` | yes | The last batch's light evidence, inline or by reference as described above. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
 | `GET /status` | yes | How the node stands: [fields](#status). When the front configures `follower`, it adds `X-Solana2-Exit: 1` (exposed via `Access-Control-Expose-Headers`) |
 | `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An Ed25519 key or a program signs for that slot alone, so ask right before. A one-time key signs for the last slot that its signature is good in, some slots after this one ([`auth_hex`](#one-time-signatures)) For private swaps see [proposal coverage](#private-order-coverage). |
 | `GET /health` | yes | The process runs |
