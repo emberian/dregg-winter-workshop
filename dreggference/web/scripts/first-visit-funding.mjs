@@ -11,12 +11,12 @@ const deposit = 100_000_000n;
 
 const DEVNET = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxkrZBG";
 
-/** A deployment's test on Devnet: the operator's key, which VISITOR_FUNDER_KEY names, sends the visitor 0.2 SOL with the `solana` program at VISITOR_SOLANA. On no other cluster. */
-export async function fundOnDevnet(net, address, env = process.env, run = promisify(execFile)) {
+/** A deployment's test on Devnet: the operator's key, which VISITOR_FUNDER_KEY names, sends the visitor 0.2 SOL with the `solana` program at VISITOR_SOLANA. So does a rehearsal's on a Solana of this machine. On no other cluster. */
+export async function fundByKey(net, address, env = process.env, run = promisify(execFile)) {
   if (!env.VISITOR_FUNDER_KEY) return false;
   const genesis = await getJson(net.rpc, { method: "POST", redirect: "error", headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getGenesisHash" }) });
-  assert.equal(genesis, DEVNET, "VISITOR_FUNDER_KEY pays on Devnet alone");
+  assert.ok(genesis === DEVNET || /^http:\/\/127\.0\.0\.1:\d+\/?$/.test(net.rpc), "VISITOR_FUNDER_KEY pays on Devnet, or on a Solana of this machine");
   await run(env.VISITOR_SOLANA || "solana", ["--url", net.rpc, "--keypair", env.VISITOR_FUNDER_KEY, "transfer", "--allow-unfunded-recipient", "--commitment", "confirmed", address, "0.2"], { timeout: 120_000 });
   return true;
 }
@@ -52,7 +52,7 @@ export async function visitDeposit({ page, site, net, address, lamports, until, 
     const value = await balance(here);
     return value.endsWith(" SOL") && units(value.slice(0, -4).replaceAll(",", ""), 9);
   });
-  if (await lamports(address) === 0 && (await fundVisit(site, net, address) || await fundOnDevnet(net, address))) {
+  if (await lamports(address) === 0 && (await fundVisit(site, net, address) || await fundByKey(net, address))) {
     await until("the visitor's own SOL is there", async () => await lamports(address) >= 200_000_000);
   }
   const had = await lamports(address);
