@@ -9,8 +9,8 @@
 //!   - `Renew` (any asset inside MASP), `Exit` (SOL to L1), and `SolPay` (SOL on `Step`) on
 //!     `ClosingBook` lane 18 (`boundProg`), AND
 //!   - `RightPay` (arbitrary non-native `DRGRIGHT/v1` / multi-asset bearer right `(home, kind)`)
-//!     atomically across `ClosingBook` lane 18 (`boundProg`) + lane 19 (`rightsProg`) with ZERO
-//!     modifications to `ClosingBook` or `Step`!
+//!     with the bound claim on lane 18 and a separate signed rights book on lane 19.
+//!     The MASP run alone does not settle the counterparties’ claims.
 
 use dsig_field::keccak::digest50_to_words;
 use dsig_solana_wire::ledger_run::Crossing;
@@ -301,6 +301,12 @@ pub struct MaspLegCandidate {
     pub arena: Vec<u64>,
 }
 
+// The Rust View carries 12 rows and a u32 count, even with a separately
+// named wide verifier. At equality the book needs row 12 and a u64 count.
+fn room_for_three(next: u32) -> bool {
+    next < (1u32 << (2 * POOL5_QUAD_DEPTH)) - 3
+}
+
 impl MaspLegCandidate {
     /// Prepare an execution arena for `PanZk.Zkvm.SolanaSquared.MaspLeg` using detached
     /// `GlobalSpend` witnesses (stateless validator compatible!).
@@ -335,8 +341,7 @@ impl MaspLegCandidate {
     fn with_terms(
         before: &View, place: Place, op: MaspSpendOp, spend: &Spend, runs: &[GlobalSpend], small: &Descriptor, terms: MaspTerms,
     ) -> Result<Self, StepError> {
-        let cap: u32 = 1u32 << (2 * POOL5_QUAD_DEPTH);
-        if before.notes.shape().0 > cap - 3 {
+        if !room_for_three(before.notes.note_count()) {
             return Err(StepError::Refused);
         }
         if runs.len() != 2
@@ -644,6 +649,134 @@ mod tests {
             ledger = batch.ledger;
             assert_eq!(short(&ledger.get(&cell_masp.key()).unwrap().as_vk().unwrap().commitment)[0], out);
             assert_eq!(short(&ledger.get(&cell_bob.key()).unwrap().as_vk().unwrap().commitment)[0], out);
+        }
+    }
+
+    #[test]
+    fn d12_three_outputs_stay_below_the_wide_frontier() {
+        assert!(room_for_three((1 << 24) - 4));
+        assert!(!room_for_three((1 << 24) - 3));
+        assert!(!room_for_three(u32::MAX));
+    }
+
+    // Keep the note proof, the ledger claim and both emitted programs on one transaction.
+    // This exercises the inner books. Submission and wrapping are separate checks.
+    #[test]
+    fn masp_right_pay_runs_both_books_and_binds_the_spend() {
+        use dreggference_wire::pool5::{DrgPool5Note, Pool5InputWitness, Pool5SpendWitness, SparsePool5Tree};
+        use dreggference_wire::pool5_banked::{BankedCircuit, bank_map};
+        use crate::solana_squared::{
+            shielded_amm::{Opening, Shielded},
+            shielded_note::{Owned, Spending, owner_of},
+            step::{closing::descriptor, rights_proof::{Signed, said}},
+        };
+        let dir = std::env::var_os("SSQ_VERIFIER_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/verifier").into());
+        let program = masp_leg_program_from_bytes(&std::fs::read(dir.parent().unwrap().join("masp_leg.semstate")).unwrap()).unwrap();
+        let small = descriptor(&dir, "pool5").unwrap();
+        let key = ShieldedKey::masp([0; 50], [0, 0], 1, 16, None);
+        let pk = MaspTerms::small(&key, &small).unwrap().proven_key(descriptor(&dir, "masp_leg").unwrap().digest());
+        let (inst, acct, bob, home) = ([9; 4], [1, 16, 32, 48], [2, 64, 80, 96], [161, 0, 0, 1]);
+        let (kind, out) = (7, 650);
+        let tx = |post| {
+            let leg = |key, commitment| StepLeg { key, commitment, moves: Moves::default(), auth: Auth::Claimed };
+            let rights = StepRightsBook::transfer(home, kind, acct, bob, out).unwrap();
+            RightsTx::new(10, vec![leg(acct, post)], vec![leg(bob, ZERO)], rights, 0).unwrap()
+        };
+        let draft = tx(ZERO);
+        let rights = RightsTxWitness::from_rights_tx(10, &[acct, bob], acct, home, kind, out, &draft).unwrap();
+        let op = MaspSpendOp::RightPay { home, kind, out, rights };
+        let asset = note_asset(derive_drg_right_sub_asset(&wide(&home), kind));
+        let (sk, guard) = ([1; 32], [2; 32]);
+        let note = |amount, salt| DrgPool5Note::standard(asset, amount, owner_of(&sk, &guard), [salt; 24]);
+        let own = |note| Owned { key: sk, guard, note };
+        let (a, b) = (own(note(600, 1)), own(note(400, 2)));
+        let other = DrgPool5Note::standard(note_asset(8), 900, owner_of(&sk, &guard), [6; 24]);
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        let (i, _) = tree.insert(a.note.commitment()).unwrap();
+        tree.insert(other.commitment()).unwrap();
+        let (j, _) = tree.insert(b.note.commitment()).unwrap();
+        let pool = Shielded::new(key, inst, acct, 0).shield(vec![a.note, other, b.note], 0,
+            Opening { exits: vec![], keys: vec![acct] }, 1).unwrap().after;
+        let scope = pool.scope();
+        let binding = op.binding(&scope);
+        let made = [note(250, 3), note(80, 4), note(20, 5)];
+        let total = |notes: &[DrgPool5Note], id| -> i64 {
+            notes.iter().filter(|n| n.asset_id == id).map(|n| n.amount as i64).sum()
+        };
+        let delta = |id| total(&made, id) - total(&[a.note, b.note], id);
+        assert_eq!(delta(asset), -650);
+        assert_eq!(delta(note_asset(NATIVE)), 0);
+        assert_eq!(delta(other.asset_id), 0);
+        let spending = Spending::new(scope, binding, &a, i, &tree, made, out).unwrap().with_second(&b, j, &tree).unwrap();
+        let spend = spending.prove_machine([31; 32]).unwrap();
+        let (_, runs) = stage_masp(&GlobalArchive::new(), &spend).unwrap();
+        let mut after = pool.view().clone();
+        after.spend(&spend.nullifiers, &runs).unwrap();
+        after.add(spend.made).unwrap();
+        after.close();
+        let t = tx(after.commitment());
+        assert_eq!(draft.digest(), t.digest());
+        let keys = Keys::new([3; 32]);
+        let cell = |owner: Root, n| {
+            let c = OwingPort { home, kind, owner };
+            (c.key(), account(&c.vk(), &[n, owner[1], owner[2], owner[3]]))
+        };
+        let start = Ledger::genesis(vec![(acct, account(&pk.bound_vk(), &pool.commitment())),
+            (bob, account(&keys.vk(), &ZERO)), cell(acct, 1000), cell(bob, 0)], &[]).unwrap();
+        let mut batch = Batch::new(inst, &start);
+        t.append(&mut batch).unwrap();
+        for (owner, expected) in [(acct, 350), (bob, 650)] {
+            let id = OwingPort { home, kind, owner }.key();
+            assert_eq!(short(&batch.ledger.get(&id).unwrap().as_vk().unwrap().commitment)[0], expected);
+        }
+        let claims = batch.claims();
+        let place = Place::of(&inst, &claims[0]).unwrap();
+        let signed = Signed { by: keys.sign(0, &said(&inst, &claims[1], 99).unwrap()).unwrap(), until: 99 };
+        let checked = rights_proof::run(&inst, &ZERO, &t, claims, &[&pk], &[signed]).unwrap();
+        assert_eq!(checked.statement.outs, [&[0][..], &place.tx].concat());
+        let c = MaspLegCandidate::prepare_small(pool.view(), &key, place, op, &spend, &runs, &small).unwrap();
+        let exec = c.execute(&program).unwrap();
+        assert_eq!(exec.statement.outs, [&[3, 0, 0][..], &place.outs()].concat());
+        assert_eq!(exec.statement.settled_root, after.commitment());
+        assert_eq!(exec.activation_counts[9], 1);
+        assert!(exec.activation_counts[10] > 0);
+        assert_eq!(exec.activation_counts[11], t.names().len());
+
+        // A satisfying trace for precisely the child's public words, including both
+        // real inputs. Check it against the emitted slab independently of the prover.
+        let input = |o: Owned, at| Pool5InputWitness {
+            note: o.note, is_dummy: false, leaf_idx: at as u64, sk_spend: o.key,
+            guardian_policy_root: o.guard, path: tree.opening(at).unwrap().0,
+        };
+        let (public, flat) = Pool5SpendWitness {
+            depth: POOL5_QUAD_DEPTH, pool_root: spending.root, pool_scope: scope,
+            tx_asset_id: asset, in_notes: [input(a, i), input(b, j)], out_notes: made, pub_out: out, binding,
+        }.build_statement_and_trace().unwrap();
+        let mut trace = bank_map(BankedCircuit::Spend, POOL5_QUAD_DEPTH).unwrap().bank(&flat).unwrap();
+        let base = 2 * c.arena[18] as usize;
+        let start = base + 2 * c.arena[base + 9] as usize + 4;
+        let public_words = &exec.arena_words[start..start + 37];
+        assert_eq!(public_words, public.public_words());
+        assert_eq!(&exec.arena_words[start + 37..start + 41], &words(&binding));
+        spend_circuit().check_witness(public_words, &trace).unwrap();
+        for i in [28, 32] {
+            let mut wrong = public_words.to_vec();
+            wrong[i] ^= 1;
+            // Keep the witness framing consistent. The circuit itself must refuse.
+            let at = spend_circuit().pub_io_words()[i];
+            trace[at] = wrong[i];
+            assert!(matches!(spend_circuit().check_witness(&wrong, &trace),
+                Err(dsig_slab::slab_circuit::SlabCircuitError::Unsatisfied { .. })));
+            trace[at] = public_words[i];
+        }
+        // Mutate the arena after preparation. Require an actual guest trap, so
+        // a disagreement with the Rust expected outputs cannot pass the test.
+        for i in [16, 19, 2 * (RIGHTS_AT + 2), 2 * RIGHTS_NAMES_AT, start + 28, start + 32] {
+            let mut arena = c.arena.clone();
+            arena[i] ^= 1;
+            let bad = program.execute_with_args(9, 0, 0, &c.terms.commitment(), FUEL, c.before, arena).unwrap();
+            assert_eq!(bad.statement.outcome, SemOutcome::Trap, "arena word {i}");
         }
     }
 }
