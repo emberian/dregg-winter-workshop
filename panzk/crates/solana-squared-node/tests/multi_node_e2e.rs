@@ -123,6 +123,32 @@ mod engine {
 include!("multi_node/network.rs");
 use ports::block;
 
+/// Two members are the smallest committee with a names directory. Its setup alone must
+/// get batch zero through the prover, committee and L1, without any demo traffic.
+#[test]
+fn the_names_directory_settles_batch_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = LocalnetOptions {
+        committee_size: 2,
+        fault_bound: 0,
+        provers: 1,
+        relays: Some(0),
+        pool: false,
+        max_seqs: 8,
+        base_port: free_ports(),
+        program: Some(vault_program()),
+        binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()),
+        ..LocalnetOptions::new(dir.path().join("net"))
+    };
+    // localnet_up waits for the signed setup to reach every member and the gateway.
+    let n = Net::of(on_keygen_thread(|| localnet_up(&options)).unwrap(), dir);
+    assert!(n.m().execution.program_calls());
+    assert!(n.m().directory_toprf_key_commit_hex.is_some());
+    let vault = n.see();
+    assert!(!vault.frozen && vault.seq > 0, "L1 still expects batch {}, frozen={}", vault.seq, vault.frozen);
+    println!("names directory settled on L1, next batch {}", vault.seq);
+}
+
 /// Many that look for ports at once each get their own, and the ports are free.
 #[test]
 fn the_ports_of_a_network_are_its_own() {

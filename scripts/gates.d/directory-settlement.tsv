@@ -1,0 +1,1 @@
+directory-settlement	solana-squared-node	test:multi_node_e2e	-	the_names_directory_settles_batch_zero	light	GATE_GB=12 DSIG_PIN=0 SSQ_USE_GPU=0	--exact --nocapture
