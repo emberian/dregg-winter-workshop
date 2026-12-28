@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The roles that hold no promise of their own: the prover, the watchtower and the light client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 use dsig_solana_wire::bridge_vault::ANCHOR_SEAL_BYTES;
@@ -34,7 +34,17 @@ const OWN_JOB: u64 = 1 << 63;
 /// For how long a prover says that it is still at a job. No proof takes so long on a machine that is any use for it, so after that another may have the job.
 const LONGEST_PROOF_MS: u64 = 600_000;
 
+/// So many results a prover keeps. Each is some megabytes at most.
+const KEPT: usize = 16;
+
 // --- The prover ---
+
+/// What came of a job, and when each was sent it last.
+struct Done {
+    id: u64,
+    msg: WireMsg,
+    sent: BTreeMap<PeerId, u64>,
+}
 
 /// Takes jobs from the sequencer one at a time. Anybody may settle what the committee certified, and when who made a batch does not ([`RESCUE`]), a prover does.
 pub(super) struct Worker {
@@ -45,9 +55,9 @@ pub(super) struct Worker {
     said_ms: u64,
     /// Work on this job since assignment or the last renewal. A tick alone says nothing about the prover thread.
     moved: bool,
-    /// The last result, for a sequencer that did not get it, and when each was sent it last.
-    done: Option<(u64, WireMsg)>,
-    sent: BTreeMap<PeerId, u64>,
+    /// The last results, for a maker that did not get one, or that wants the same proof as another did: every producer gives the jobs of a batch that waits for L1. With only the last of them kept, a
+    /// quick proof put a directory's out of mind, and the four minutes of that were spent again.
+    done: VecDeque<Done>,
     asked_ms: Option<u64>,
     /// Whom it asked and has no answer of yet, and when.
     open: BTreeMap<PeerId, u64>,
@@ -81,7 +91,24 @@ impl Worker {
     }
 
     pub(super) fn new(id: u32) -> Self {
-        Worker { id, busy: None, said_ms: 0, moved: false, done: None, sent: BTreeMap::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+        Worker { id, busy: None, said_ms: 0, moved: false, done: VecDeque::new(), asked_ms: None, open: BTreeMap::new(), asked: 0, of: PeerId::Sequencer, strips: BTreeMap::new(), waits: None, rescue: None, proved: None }
+    }
+
+    /// The result of the job `id` goes to whoever gave it, and is kept.
+    fn keep_result(&mut self, id: u64, msg: WireMsg, now_ms: u64) {
+        self.done.retain(|d| d.id != id);
+        self.done.truncate(KEPT - 1);
+        self.done.push_front(Done { id, msg, sent: BTreeMap::from([(self.of, now_ms)]) });
+    }
+
+    /// What `from` is sent for a job that is done already, or no message while it may be on its way there: a proof is megabytes, and is not sent once for every time that the job is given.
+    fn result_for(&mut self, from: PeerId, id: u64, now_ms: u64, round_ms: u64) -> Option<Option<WireMsg>> {
+        let d = self.done.iter_mut().find(|d| d.id == id)?;
+        if d.sent.get(&from).is_some_and(|at| now_ms.saturating_sub(*at) < round_ms) {
+            return Some(None);
+        }
+        d.sent.insert(from, now_ms);
+        Some(Some(d.msg.clone()))
     }
 
     pub(super) fn status(&self) -> Value {
@@ -233,8 +260,7 @@ impl Worker {
             return Ok(vec![NodeEffect::SubmitL1(action)]);
         }
         let msg = WireMsg::SubmitProverOutput { output: o };
-        self.done = Some((id, msg.clone()));
-        self.sent = BTreeMap::from([(self.of, c.now_ms)]);
+        self.keep_result(id, msg.clone(), c.now_ms);
         self.asked_ms = None;
         Ok(vec![send(self.of, msg)])
     }
@@ -264,13 +290,8 @@ impl Worker {
                     }
                 }
                 let id = job.id() & !OWN_JOB;
-                if let Some((_, msg)) = self.done.as_ref().filter(|d| d.0 == id) {
-                    // It may be on its way there: a proof is megabytes, and is not sent once for every time that the job is given.
-                    if self.sent.get(&from).is_some_and(|at| c.now_ms.saturating_sub(*at) < c.round_ms) {
-                        return Ok(vec![]);
-                    }
-                    self.sent.insert(from, c.now_ms);
-                    return Ok(vec![send(from, msg.clone())]);
+                if let Some(again) = self.result_for(from, id, c.now_ms, c.round_ms) {
+                    return Ok(again.map(|msg| send(from, msg)).into_iter().collect());
                 }
                 if self.busy.is_some() {
                     return Ok(vec![]);
@@ -854,6 +875,30 @@ mod tests {
         assert_eq!(Some(kept.data.as_ptr()), ptr);
         assert_eq!(kept.data, strip.data);
         assert!(!worker.remember_strip(strip.to_msg(), |_| panic!("checked twice")).unwrap());
+    }
+
+    /// Another producer asks for a proof that this prover made for the first, after quick ones of later batches: it is sent the one that is there.
+    #[test]
+    fn a_proof_made_for_one_producer_is_there_for_the_next() {
+        let output = |job_id: u64| WireMsg::SubmitProverOutput {
+            output: ProverOutput::Folded { job_id, prover_id: 1, first_seq: job_id, mid_seq: job_id, last_seq: job_id, child: vec![7; 9] },
+        };
+        let of = |m: Option<Option<WireMsg>>| match m.expect("the prover has it").expect("it is not on its way") {
+            WireMsg::SubmitProverOutput { output: ProverOutput::Folded { job_id, .. } } => job_id,
+            _ => panic!("something else"),
+        };
+        let (mut w, first, second) = (Worker::new(1), PeerId::Producer(1), PeerId::Producer(2));
+        w.of = first;
+        for id in 0..KEPT as u64 {
+            w.keep_result(id, output(id), 1_000);
+        }
+        assert_eq!(of(w.result_for(second, 0, 1_001, 500)), 0);
+        assert!(w.result_for(second, 0, 1_002, 500).unwrap().is_none() && w.result_for(first, 0, 1_002, 500).unwrap().is_none(), "sent to both a moment ago");
+        assert_eq!(of(w.result_for(second, 0, 1_501, 500)), 0);
+        // It keeps no more than so many, and lets go of the oldest.
+        w.keep_result(99, output(99), 2_000);
+        assert!(w.result_for(second, 0, 3_000, 500).is_none() && w.done.len() == KEPT);
+        assert_eq!(of(w.result_for(second, 1, 3_000, 500)), 1);
     }
 
     fn two_blocks(key: &SigningKey) -> Twice {
