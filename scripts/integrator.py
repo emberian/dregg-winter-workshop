@@ -791,18 +791,20 @@ def emit(commit):
         doing("lean", f"{label} at {commit[:9]}")
         lg = d / f"{label}.log"
         command = "lake build -q --log-level=error " + " ".join(targets)
+        deadline = time.monotonic() + 45 * 60
         rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 45 * 60, src / proj, env, "integ-lean", weight=400)
         secs += s
         for target in targets:
             path = lean_exe_path(proj, target)
-            if (src / path).is_file():
-                if not rc:
-                    continue
-                # A project can build one gate and fail another. Check the
-                # surviving files with Lake before releasing any of them.
+            present = (src / path).is_file()
+            if present and not rc:
+                continue
+            # Probe surviving targets against the original project deadline.
+            left = int(deadline - time.monotonic())
+            if present and rc != 124 and left > 0:
                 check = f"{label}-{target}"
                 status, elapsed, _, _ = step("lean", check, f"lake build -q --no-build {target}", d / f"{check}.log",
-                                              BUILD_MEM, 120, src / proj, env, "integ-lean", weight=400)
+                                              BUILD_MEM, min(120, left), src / proj, env, "integ-lean", weight=400)
                 secs += elapsed
                 if not status:
                     continue

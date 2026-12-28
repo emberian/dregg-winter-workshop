@@ -725,19 +725,27 @@ class Shares(unittest.TestCase):
         self.assertTrue(all(n.values()), n)
 
     def test_project_deadline_does_not_prevent_a_second_project(self):
-        limits = []
+        limits, clock = [], [0]
         def step(who, name, cmd, lg, mem, limit, cwd, *args, **kwargs):
             if name == "emit":
                 raise StopIteration
             limits.append((name, limit))
-            return (124 if name == "build-first" else 0, 1, 0, False)
+            if name == "build-first":
+                clock[0] += 2680
+                return (1, 2680, 0, False)
+            clock[0] += limit
+            return (124, limit, 0, False)
         with tempfile.TemporaryDirectory() as d, patch.multiple(I, LEAN=Path(d), ROOT=Path(d), LOOP=Path(d)), \
                 patch.object(I, "tree_gb", return_value=0), patch.object(I, "uniting", return_value=None), \
-                patch.object(I, "gate_lean_exes", return_value=[("first", "a"), ("second", "b")]), \
+                patch.object(I, "gate_lean_exes", return_value=[("first", "a"), ("first", "b"), ("second", "c")]), \
                 patch.object(I, "doing"), patch.object(I, "art_jobs", return_value=[]), patch.object(I, "step", step):
-            with self.assertRaises(StopIteration):
+            for project, exe in [("first", "a"), ("first", "b"), ("second", "c")]:
+                old = Path(d) / "src" / I.lean_exe_path(project, exe)
+                old.parent.mkdir(exist_ok=True, parents=True)
+                old.touch()
+            with patch.object(I.time, "monotonic", side_effect=lambda: clock[0]), self.assertRaises(StopIteration):
                 I.emit("commit")
-        self.assertEqual(limits, [("build-first", 2700), ("build-second", 2700)])
+        self.assertEqual(limits, [("build-first", 2700), ("build-first-a", 20), ("build-second", 2700)])
 
     def test_a_feature_set_does_not_wait_for_the_files_of_red_jobs(self):
         red = [f"red{i}" for i in range(I.FEW + 1)]
