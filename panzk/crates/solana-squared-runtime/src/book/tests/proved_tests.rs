@@ -1438,3 +1438,17 @@ fn payword_proved_pool_open_close_and_expiry() {
         assert!(replay.results[0].is_err());
     }
 }
+
+/// Two orders of one account that sealed entries held, opened in one batch: the first holds the account, and the second is left shut for the next batch, where nothing is before it, as anything that
+/// a batch has no room for. Until 2026-12-28 a batch that opened both dropped the second ("the account already moves in this batch: send it for the next"), and its entry was done with.
+#[test]
+fn a_second_opened_order_of_one_account_waits_for_the_next_batch() {
+    let mut s = Street::new();
+    let (first, second) = (s.order(0, false, SOL, 1), s.order(0, false, 2 * SOL, 1));
+    let opened = |m: &[&MempoolAction]| Opened { messages: m.iter().map(|a| serde_json::to_vec(a).unwrap()).collect(), ..Opened::default() };
+    let e = Draft::begin(&mut s.t.sequencer, &s.t.state, &[], &opened(&[&first, &second])).err().expect("a batch that opens an order it has no room for");
+    assert!(e.starts_with(NO_ROOM) && e.contains("already moves"), "{e}");
+    // Each by itself has a batch to itself.
+    Draft::begin(&mut s.t.sequencer, &s.t.state, &[], &opened(&[&first])).unwrap();
+    Draft::begin(&mut s.t.sequencer, &s.t.state, &[], &opened(&[&second])).unwrap();
+}

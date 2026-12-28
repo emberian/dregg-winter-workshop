@@ -280,6 +280,12 @@ const SPARE_CLAIMS: usize = 12 << 10;
 /// How an error begins that says that a draft is full.
 pub(crate) const NO_ROOM: &str = "the batch has no room left";
 
+/// Whether `e` says that an action has no room in this batch and would have in the next: [`NO_ROOM`], and each count that a batch has at most, or an account that moves in it already
+/// ("send it for the next").
+fn wants_the_next(e: &str) -> bool {
+    e.starts_with(NO_ROOM) || e.contains("send it for the next")
+}
+
 /// What the checks of a batch came to: of proofs, and of the room that they leave. The rest of a batch is a function of these, its script and the state before it.
 #[derive(Default)]
 enum Checks {
@@ -5561,7 +5567,7 @@ impl Draft {
     }
 
     /// The same, with what the batch opens of sealed entries, `opened`: their messages run in their order, before anything of the maker's choice. What the ledger refuses of them does nothing. A batch opens
-    /// no more than it has room for (`Err`, which begins with [`NO_ROOM`]): its maker leaves the last ones shut, or takes in fewer of L1's entries. A message that has no room where there is nothing beside it
+    /// no more than it has room for (`Err`, which begins with [`NO_ROOM`], also where a count is full or an account moves already: [`wants_the_next`]): its maker leaves the last ones shut, or takes in fewer of L1's entries. A message that has no room where there is nothing beside it
     /// fits no batch, and does nothing either.
     pub(crate) fn begin(env: &mut Env, state: &DeskState, entries: &[Entry], opened: &Opened) -> Result<Self, String> {
         let mut d = Self::new(env, state, entries)?;
@@ -5588,7 +5594,10 @@ impl Draft {
             d.unjudged = None;
             match r {
                 Ok(()) => alone = false,
-                Err(e) if e.starts_with(NO_ROOM) && !alone => return Err(e),
+                // A count that is full, or an account that moves already, is as much no room as the proof's tiles: what came before it could have taken it.
+                Err(e) if !alone && wants_the_next(&e) => {
+                    return Err(if e.starts_with(NO_ROOM) { e } else { format!("{NO_ROOM} for what a sealed entry holds, beside what was opened before it: {e}") });
+                }
                 Err(_) => {}
             }
         }
