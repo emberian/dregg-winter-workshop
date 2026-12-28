@@ -6,20 +6,21 @@ import PanZk.Zkvm.PublicHttpsRecords
 
 /-! # Interfaces of the directory response readers
 
-These are contracts to prove for the shared public HTTPS regions. The
-entry uses a response close, a tree and a pair of readers. The tree
-contract supplies both the root and a check against an early close.
-Together with the close position and the sentinel checked by the entry,
-`PublicHttps.same_records` identifies the opened and signed lists.
+The record opener supplies the canonical TLS headers and the last
+advice position. Region 24 first gives `PublicHttps.treeLayoutC`.
+The sentinel and the exclusion of early closes let
+`PublicHttps.same_records` identify the opened and signed lists.
+Only then does `PublicHttps.treeTop_of_opened` give the full root.
 
-Both readers must use one interpretation of the response bytes. The
-definition of `Reading` alone asserts no agreement with `strictReading`.
+The JSON contract is `jsonAtPathC` in `JsonAtPath.lean`. The caller
+supplies the path, the body offset bound and the first compression
+query. The scanner does not have to reconstruct the path padding.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.DirectoryWebChild
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine PanZk.Zkvm.SemBookWP
-open PanZk.Zkvm.SolanaSquared.Book (Word Dg Comp Asked recAt chain ChainIn w64)
+open PanZk.Zkvm.SolanaSquared.Book (recAt w64)
 open PanZk.Zkvm.SolanaSquared.DirectoryWebAttested (Reading)
 open PanZk.Zkvm.FpPcsLink (shifted)
 open PanZk.WitnessedCall (Bytes PathSeg toU8 ByteRange leWords appStream realPrimitives)
@@ -88,24 +89,5 @@ def PathAt (mem : Heap) : BitVec 64 → List PathSeg → Prop
 text, at most `room` of them. -/
 def valueWords (raw : Bytes) (room : Nat) : List (BitVec 64) :=
   (leWords ((raw.length + 7) / 8) raw).take room
-
-/-- Region `28` (`json_extract`), `arg0 = pos`, `arg1 = rlen`, carried the 22 words of its header, called
-at the body's start with an empty stack, nothing found, one word counted (the length `cs 16`, already in
-the carried digest `cs 17 .. 20 = H 0 ⟨cs 16, 0, 0, 0⟩`) and room for `cs 15 ≥ 1` words: the path laid at
-`cs 5` has `cs 6` segments, `R` finds a text `raw` of `cs 16` bytes as the value at that path in the stream
-bytes from `pos` to `rlen`, and the hash record in cells `38, 39` is the chain of the length and `raw`'s
-words, every block of it asked. -/
-def jsonValueC (R : Reading) (H : Comp) (Q : Asked) : RegionContract := fun mem pos rlen cs _ =>
-  (∀ i, 1 ≤ i → i < 5 → cs.getD i 0#64 = 0#64) → (∀ i, 7 ≤ i → i < 14 → cs.getD i 0#64 = 0#64) →
-  cs.getD 14 0#64 = 1#64 → 1 ≤ (cs.getD 15 0#64).toNat → cs.getD 21 0#64 = 0#64 →
-  (⟨cs.getD 17 0#64, cs.getD 18 0#64, cs.getD 19 0#64, cs.getD 20 0#64⟩ : Dg) =
-    H Dg.zero ⟨cs.getD 16 0#64, 0#64, 0#64, 0#64⟩ →
-    ∃ (path : List PathSeg) (raw : Bytes),
-      path.length = (cs.getD 6 0#64).toNat ∧ PathAt mem (cs.getD 5 0#64) path ∧
-      raw.length = (cs.getD 16 0#64).toNat ∧ ByteRange raw ∧
-      R.value (streamBytes mem (cs.getD 0 0#64) pos.toNat (rlen.toNat - pos.toNat)) path raw ∧
-      (let blocks : List Dg := ⟨cs.getD 16 0#64, 0#64, 0#64, 0#64⟩ ::
-          (valueWords raw ((cs.getD 15 0#64).toNat - 1)).map fun w => (⟨w, 0#64, 0#64, 0#64⟩ : Dg)
-       recAt mem (BitVec.ofNat 64 cWebWords) = chain H blocks ∧ ChainIn H Q Dg.zero blocks)
 
 end PanZk.Zkvm.SolanaSquared.DirectoryWebChild
