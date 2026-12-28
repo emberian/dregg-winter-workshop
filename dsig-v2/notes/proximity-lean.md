@@ -1,5 +1,39 @@
 # The opening's proximity hypothesis and the outside Lean formalizations (2026-12-12)
 
+## Update of 2026-12-27
+
+The survey below records the options as of December 12. The Mathlib project
+`lean-proximity` now imports Dsig in its `DsigProximityBridge` library.
+The main Dsig and SolanaLift projects still build without Mathlib. ArkLib and
+cslib-frontier still keep their bivariate polynomial definitions in separate roots.
+
+* [The field](../lean-proximity/DsigProximityBridge/Field.lean) uses the spine's
+  operations and enumeration. [The two proximity calculations](../lean-proximity/DsigProximityBridge/Formula.lean)
+  agree for every field width and shape, including failed checks.
+  [At `lastWireRows[7]` over `bin192`](../lean-proximity/DsigProximityBridge/Accounting.lean)
+  both return a list bound of 76 and the same error numerator.
+* [The query proof](../lean-proximity/DsigProximityBridge/Query.lean) transfers
+  the model's bounds to the lists sampled by the spine. The initial word is fixed.
+  Each strategy for the final coefficients may have its own adaptive tree, fixed
+  before the fold coins and query indices are drawn.
+* [The custody theorem](../lean-proximity/DsigProximityBridge.lean)
+  `cwyz26_custody_row26_bin192` gives `CWYZ26_AffineBaseFoldSound` for the canopy
+  checker and the caller's members, for every pair of batching coins and with
+  no collision exception. [The first path](../lean/Dsig/Spine/BinPcsQueryRange.lean)
+  checks each query index. The theorem takes a consistent tower and nonzero
+  scales. Its `CustodyFibers` premise relates each authenticated opening whose
+  fold succeeds to the adaptive tree. At most 76 members must cover the folded
+  close polynomials on each length-14 list of coin pairs. The member representing
+  a given polynomial may vary with that list.
+
+[Tower existence](../lean-proximity/DsigProximityBridge/Tower.lean) and the
+accepting zero-polynomial example establish that the **model** can accept at
+these dimensions. To obtain `CustodyOpening.Site.ListEvidence`, one must still
+identify the verifier domain, establish the fiber correspondence on its paths
+and supply covering members with honest sum-check data for the claim.
+
+## Survey of 2026-12-12
+
 `Dsig.Spine.CWYZ26_AffineBaseFoldSound` (`lean/Dsig/Spine/Batch.lean`) is the unproved hypothesis of
 `binPcs_opening_sound`. `lean/Dsig/Spine/BinPcsVerifySound.lean` lists four things a proof of it needs
 for the running query phase: (1) the Johnson list bound (`[CWYZ26]` Lemma 3.2), (2) `[CWYZ26]`
