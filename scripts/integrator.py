@@ -95,7 +95,8 @@ TREES = ROOT / "trees"                               # a batch's tree for each b
 FLOOR_GB = 10 if FORGE else 30                       # no step starts with less free on /
 BUILD_FLOOR_GB = 10 if FORGE else 40                 # nor a build of tests: hbox's last gigabytes are for the emission and other lanes
 LIGHT_JOBS, LIGHT_S, MERGED_S = 5 if FORGE else 11 if LIGHT_BOX else 4, 300, 240 if LIGHT_PART else 1500      # one gate's limit; of one executable for all its gates
-MEM_SUM = 5 if FORGE else 16 if LIGHT_BOX else 100 if BOX else 48                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
+LIGHT_CAP_GB, GPU_CAP_GB = 16, 48
+MEM_SUM = 5 if FORGE else LIGHT_CAP_GB if LIGHT_BOX else 100 if BOX else GPU_CAP_GB                         # GB: the most one light run may have; on forge a gate that needs more goes to hbox (`elsewhere`)
 ASKED_GB = 10                                        # and a lane's request, which nothing else can run
 PART = 20                                            # gates of one executable in one run
 # GB: what the light runs beside each other needed last time, together. Not on forge: there each start asks the machine itself (step_once), and a run
@@ -491,6 +492,7 @@ class Memory:
 
     def __init__(self):
         self.free, self.cv = MEM_CHARGE, threading.Condition()
+        self.waiting = []
 
     def run(self, key, go, guess=2300):
         """`go(cap)` with a cap in GB, until it is not stopped for memory or had MEM_SUM. `guess` is the MiB of one that has not run."""
@@ -499,8 +501,14 @@ class Memory:
         while True:
             charge = min(cap, max(1, -(-need // 1024)))
             with self.cv:
-                self.cv.wait_for(lambda: self.free >= charge)
+                # Once a worker has taken a gate, let it accumulate its share. Otherwise
+                # a stream of small tests can keep a 48 GB network waiting indefinitely.
+                ticket = object()
+                self.waiting.append(ticket)
+                self.cv.wait_for(lambda: self.waiting[0] is ticket and self.free >= charge)
+                self.waiting.pop(0)
                 self.free -= charge
+                self.cv.notify_all()
             try:
                 res = go(f"{cap}G")
             finally:
@@ -2184,8 +2192,10 @@ NEEDS_A_USER = {"dark-fhe-active"}          # it tests what a directory refuses,
 
 def lent(g):
     """Every second plain one goes to the machine of the light gates. On 2026-12-27 some 210 stood in line on the box of the heavy ones at its load
-    limit for hours, and the other was half idle. One that does not fit there goes back by `elsewhere`."""
-    return plain_heavy(g) and share(g) == 0 and g["crate"] not in NEEDS_A_USER
+    limit for hours, and the other was half idle. Check the destination's cap on every host. The light
+    server has no away worker and only_away excludes oversized rows before their first run."""
+    return (plain_heavy(g) and share(g) == 0 and g["crate"] not in NEEDS_A_USER
+            and says(g["env"], 0) <= LIGHT_CAP_GB * 1024)
 
 
 # Of the other half hbox takes these. The tests of the node and of the runtime stay on the box: with them a target is 100 GB, more than hbox's disk has.
@@ -2200,7 +2210,8 @@ def for_hbox(g):
 def only_hbox(g):
     """Of what forge cannot run, what no other machine of ours can: it needs the GPU, or data of hbox's /tank. The drivers of the GPU's crates are there too."""
     data = [x for x in shlex.split(g["env"]) if "/tank/" in x and f"{LEAN}/src/" not in x]      # also a list of directories, of which another machine of ours has the second
-    return on_gpu(g["line"]) or bool(data) or "vulkan" in g["features"] or plain_heavy(g) and share(g) == 1 and g["crate"] in HBOX_CRATES
+    return on_gpu(g["line"]) or bool(data) or "vulkan" in g["features"] or (
+        plain_heavy(g) and share(g) == 1 and g["crate"] in HBOX_CRATES and says(g["env"], 0) <= GPU_CAP_GB * 1024)
 
 
 RED_S = 3600                 # what is built apart, and seldom, is built again this soon while a gate of it is not green

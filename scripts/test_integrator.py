@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -518,6 +519,48 @@ class Shares(unittest.TestCase):
         self.assertTrue(I.for_hbox(self.gate(next(n for n in range(200) if n not in lent))))
         for k in ({"env": "X=/tank/a"}, {"features": "last-proof"}, {"target": "browser"}, {"crate": "path:x"}, {"class": "light"}, {"request": "r"}, {"crate": "dark-fhe-active"}):
             self.assertFalse(I.lent(g | k), k)
+
+    def test_a_lent_gate_must_fit_the_destination(self):
+        for share, limit in ((0, I.LIGHT_CAP_GB), (1, I.GPU_CAP_GB)):
+            with patch.object(I, "share", return_value=share):
+                fits = self.gate(1, crate="panzk-ledger", env=f"GATE_GB={limit} DSIG_PIN=0")
+                self.assertEqual(I.lent(fits), share == 0)
+                self.assertEqual(I.only_hbox(fits), share == 1)
+                large = fits | {"env": f"DSIG_PIN=0 GATE_GB={limit + 1}"}
+                self.assertTrue(I.for_hbox(large))
+                self.assertFalse(I.only_hbox(large))
+
+    def test_a_waiting_network_gets_memory_before_later_small_jobs(self):
+        with patch.object(I, "MEM_SUM", 100), patch.object(I, "S", {"need": {}}):
+            memory = I.Memory()
+            memory.free = 10
+            order = []
+            waiting = threading.Event()
+            wait = memory.cv.wait_for
+
+            def observed(predicate):
+                waiting.set()
+                return wait(predicate)
+
+            def job(key, gb):
+                def run(cap):
+                    order.append(key)
+                    return {"status": "green", "peak": 1024}
+                memory.run(key, run, gb * 1024)
+
+            with patch.object(memory.cv, "wait_for", observed):
+                threads = [threading.Thread(target=job, args=pair, daemon=True) for pair in (("network", 48), ("small", 1))]
+                for t in threads:
+                    waiting.clear()
+                    t.start()
+                    self.assertTrue(waiting.wait(5))
+                with memory.cv:
+                    memory.free += 38
+                    memory.cv.notify_all()
+                for t in threads:
+                    t.join(5)
+            self.assertEqual(order, ["network", "small"])
+            self.assertEqual(memory.free, 48)
 
     def test_each_plain_heavy_gate_has_one_machine(self):
         n = {"light": 0, "hbox": 0, "box": 0}
