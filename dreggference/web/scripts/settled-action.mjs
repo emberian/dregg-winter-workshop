@@ -49,16 +49,40 @@ async function vault(net) {
 
 // The most recent proof-settled header must agree with Solana. Other visitors can
 // close batches in between: walk back over their verified state transitions.
-export async function marketReceipt(ask, from, payment, venue, cost, tx) {
-  const checker = await core(), net = await ask("/network"), raw = await vault(net);
+export async function* settledBatches(ask, net, from) {
+  const checker = await core(), raw = await vault(net);
   const end = BigInt(checker.call("vault", raw).settled);
-  assert.ok(end > from, "no L1 settlement since the order");
+  assert.ok(end > from, "no L1 settlement since the action");
   let next;
   for (let seq = end - 1n; seq >= from; seq--) {
     const { head, light, tape } = await published(checker, net.anchor, ask, seq);
     if (next) assert.equal(head.postState, next.prevState);
     else checker.call({ settledVault: { anchor: net.anchor, light: light.length } }, concat([light, raw]));
     next = head;
+    yield { head, tape, end };
+  }
+}
+
+// A public payment floor moves in a pair with one signed wallet leg.
+// Funding can put the wallet first. Both orders must bind the same amounts.
+export function treasuryTransfers(tape, address) {
+  const transfers = [];
+  for (const t of tape) {
+    const program = t.items.find(i => i.is === "leg" && i.account === address);
+    if (!program) continue;
+    const wallet = t.items.find(i => i.is === "leg" && i.account !== address);
+    assert.ok(t.digest && wallet?.signed && !program.signed, "expected a contract and a signing account");
+    assert.equal(t.items.length, 3, "extra item in treasury payment");
+    assert.equal(t.items.find(i => i.is === "fee")?.lamports, 0n);
+    for (const leg of [wallet, program]) assert.deepEqual([leg.asset, leg.amount], ["0", 0n]);
+    assert.equal(wallet.lamports, -program.lamports);
+    transfers.push({ nonce: program.nonce, account: wallet.account, lamports: wallet.lamports, tx: t.digest });
+  }
+  return transfers;
+}
+
+export async function marketReceipt(ask, from, payment, venue, cost, tx) {
+  for await (const { head, tape, end } of settledBatches(ask, await ask("/network"), from)) {
     for (const t of tape) {
       if (!t.digest || (tx && tx !== t.digest)) continue;
       const leg = account => t.items.find(i => i.is === "leg" && i.account === account);

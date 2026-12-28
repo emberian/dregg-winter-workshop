@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { steps } from "../src/batch.ts";
-import { signedAction } from "./settled-action.mjs";
+import { signedAction, treasuryTransfers } from "./settled-action.mjs";
 
 function update(tag, nonce, skip, far) {
   // Twenty header words, four tag words and 36 words of leg or upgrade.
@@ -36,4 +36,23 @@ test("read the wire nonce and all four owner words losslessly, refusing a trunca
   assert.equal(owner, "ff".repeat(8) + "01" + "00".repeat(23));
   assert.equal(nonce, 55n);
   assert.throws(() => read(signature.subarray(0, -1)));
+});
+
+test("treasury receipts require the signed counterparty in the same zero-fee transaction", () => {
+  const leg = { is: "leg", asset: "0", amount: 0n };
+  const treasury = { ...leg, account: "floor", nonce: 1n, lamports: -9000n, signed: false };
+  const finder = { ...leg, account: "finder", nonce: 0n, lamports: 9000n, signed: true };
+  const fee = { is: "fee", lamports: 0n };
+  const tx = (...items) => ({ digest: "tx", items });
+  const read = (...items) => treasuryTransfers([tx(...items)], "floor");
+  const paid = [{ nonce: 1n, account: "finder", lamports: 9000n, tx: "tx" }];
+  assert.deepEqual(read(treasury, finder, fee), paid);
+  assert.deepEqual(read(finder, treasury, fee), paid);
+  assert.deepEqual(read(finder, fee), []);
+  assert.throws(() => treasuryTransfers([tx(treasury, fee), tx(finder, fee)], "floor"));
+  for (const change of [{ signed: false }, { lamports: 9001n }, { asset: "1" }, { amount: 1n }, { account: "floor" }])
+    assert.throws(() => read(treasury, { ...finder, ...change }, fee));
+  assert.throws(() => read({ ...treasury, signed: true }, finder, fee));
+  assert.throws(() => read(treasury, finder, { ...fee, lamports: 1n }));
+  assert.throws(() => read(treasury, finder, finder, fee));
 });

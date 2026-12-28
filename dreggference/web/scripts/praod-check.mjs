@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Run in dreggference/web. With SITE use a real proof network, funded
-// faucet and an independent praod-hunt process. --recording exercises
-// the Solid view, Ledger, one-time approval boundary, and HTTP wire with
+// faucet and an independent praod-hunt process. On a fresh localnet,
+// --hunter --withdraw also takes the released principal out to Solana.
+// --recording exercises the Solid view, Ledger, approval and HTTP wire with
 // deterministic replies. It makes no claim about cryptographic settlement.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
-import { openDialogs, fundedAccount, readyNode, recordNode, getJson, waitForSettlement } from "./demo-checks.mjs";
+import { openDialogs, fundedAccount, readyNode, recordNode, getJson, solanaKey, waitForSettlement } from "./demo-checks.mjs";
+import { waitForProof } from "./kept-settlement.mjs";
+import { settledBatches, signedAction, treasuryTransfers } from "./settled-action.mjs";
+import { Solana } from "../wallet-ext/src/node.ts";
 
 const recording = process.argv.includes("--recording");
+const runHunter = process.argv.includes("--hunter"), withdraw = process.argv.includes("--withdraw");
+assert(!recording || !runHunter, "A recording cannot run the hunter.");
+assert(!withdraw || runHunter, "Withdrawal requires --hunter on a localnet.");
 const { chromium } = await import(process.env.PLAYWRIGHT || "playwright");
 const local = process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM, args: ["--disable-dev-shm-usage"] } : {};
 const browser = await chromium.launch({ headless: true, ...local });
@@ -22,8 +29,7 @@ const word = n => n.toString(16).padStart(2, "0").repeat(32);
 const le = n => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b.toString("hex"); };
 const zero = n => "00".repeat(n);
 const site = process.env.SITE?.replace(/\/$/, "");
-let server, finder;
-const runHunter = process.argv.includes("--hunter");
+let server, finder, hunterBatch;
 // What a visitor waits for, in seconds from the click, and a picture of what the page then shows where H7_SHOTS names a directory.
 const took = {}, shots = process.env.H7_SHOTS;
 let clock = Date.now();
@@ -53,8 +59,71 @@ async function runFinder(address, node) {
   const result = JSON.parse(await run("praod-hunt", ...args, "--artifacts", H7_ARTIFACTS, "--contract", address, "--once"));
   assert.equal(result.submitted, address);
   assert.equal(result.finder, finder);
-  assert.equal(result.prize, "9000");
+  assert.deepEqual([result.oldCost, result.newCost, result.prize], ["12", "3", "9000"]);
+  hunterBatch = BigInt(result.receipt.seq);
   await step("finder searched, proved and sent the improvement");
+}
+
+// Pin the network to the hunter's local file before using the wallet or RPC.
+async function localChecks(node, net) {
+  const config = await readFile(process.env.H7_NETWORK, "utf8");
+  const { execution } = await getJson(node + "/manifest");
+  for (const [field, value] of Object.entries({ handoff_hex: net.anchor, program_id_hex: net.bridge,
+    vault_address_hex: net.vault, l1_rpc_url: net.rpc, room: execution.room, root: execution.root })) {
+    assert.ok(value && config.split("\n").includes(`${field} = "${value}"`), "wrong network pin " + field);
+  }
+  if (withdraw) assert.match(net.rpc, /^http:\/\/127\.0\.0\.1:\d+\/?$/);
+  return { net, execution, ask: path => getJson(node + path) };
+}
+
+// Verify each published batch back from the actual L1 vault. An upgrade
+// notice and a count of settled batches cannot establish who got paid.
+async function payments(node, checks, address, owner, from) {
+  const moves = [];
+  for await (const { head, tape } of settledBatches(checks.ask, checks.net, from)) {
+    moves.unshift(...treasuryTransfers(tape, address).map(m => ({ ...m, seq: BigInt(head.seq) })));
+  }
+  assert.deepEqual(moves.map(m => [m.nonce, m.account, m.lamports]), [
+    [0n, owner, -8_409_056n], [1n, finder, 9_000n], [2n, owner, 4_200_028n], [3n, owner, 4_200_028n],
+  ]);
+  assert.equal(moves[1].seq, hunterBatch);
+  for (const { seq, tx, account, lamports } of moves) {
+    await waitForProof(node, seq, checks.execution, timeout);
+    console.log("Settled", String(seq), tx, account, String(lamports), "lamports");
+  }
+}
+
+async function payOnSolana(page, node, checks, owner) {
+  const l1 = new Solana(checks.net.rpc), to = solanaKey();
+  assert.equal(await l1.balance(to.address), 0n);
+  await page.evaluate(() => location.hash = "#/you/pay");
+  await page.getByRole("button", { name: "Withdraw", exact: true }).first().click();
+  await page.getByLabel("Amount").first().fill("0.008400056");
+  await page.getByLabel("Solana address").first().fill(to.address);
+  const [receipt] = await Promise.all([
+    page.waitForResponse(r => r.ok() && r.request().method() === "POST" && r.url().endsWith("/submit")),
+    page.locator("main .go button", { hasText: "Withdraw" }).first().click(),
+  ]);
+  const { ok } = await receipt.json(), seq = BigInt(ok.seq), sent = signedAction(receipt);
+  assert.equal(sent.owner, owner);
+  const dest = to.publicKey.toString("hex");
+  assert.deepEqual([sent.action.exit_recipient_hex, sent.action.lamports], [dest, 8_400_056n]);
+  await waitForProof(node, seq, checks.execution, timeout);
+  let matched = false;
+  for await (const { head, tape } of settledBatches(checks.ask, checks.net, seq)) {
+    if (BigInt(head.seq) !== seq) continue;
+    matched = tape.some(t => t.digest && t.items.some(i => i.is === "exit" && i.to === dest && i.lamports === 8_400_056n)
+      && t.items.some(i => i.is === "leg" && i.signed && i.account === owner && i.nonce === sent.nonce && i.lamports === -8_405_056n));
+  }
+  assert.ok(matched, "missing signed withdrawal in settled batch");
+  for (const end = Date.now() + timeout; ; await delay(750)) {
+    const paid = await l1.balance(to.address);
+    if (paid || Date.now() >= end) {
+      assert.equal(paid, 8_400_056n);
+      console.log("Solana paid", String(paid), "lamports to", to.address, "from batch", ok.seq);
+      return;
+    }
+  }
 }
 
 const errors = [], actions = [], prepares = [];
@@ -120,7 +189,7 @@ try {
   page.setDefaultTimeout(timeout);
   page.on("pageerror", e => { errors.push(e.message); console.error(e.message); });
   await page.addInitScript(openDialogs);
-  let node;
+  let node, checks;
   if (recording) {
     const handle = (_, res) => {
       res.setHeader("Content-Type", "text/html");
@@ -138,6 +207,7 @@ try {
     node = await readyNode(site, process.env.NODE, timeout);
     const net = await getJson(node + "/network");
     assert(net.provenTreasuries && net.oneTime);
+    if (runHunter) checks = await localChecks(node, net);
     await page.addInitScript(url => localStorage.setItem("solana2/node", url), node);
     await page.goto(site + "/");
     await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: /^Open (a |passkey )?wallet$/ }).click();
@@ -165,6 +235,7 @@ try {
   assert(await button("Deploy and fund").isDisabled(), "excess pot");
   await page.getByLabel("Bounty escrow").fill("0.000009");
   await step("form filled", page);
+  const from = checks && BigInt((await checks.ask("/state")).batches);
   await press("Deploy and fund", "0.008409056 SOL");
   await came(page.waitForURL(/#\/apps\/optimize\/[a-f0-9]{64}$/));
   const address = page.url().split("/").at(-1);
@@ -196,7 +267,11 @@ try {
   await step("page shows the improvement", page);
   const now = async () => (recording ? state() : await getJson(node + "/state")).provenContracts.find(c => c.address === address);
   const improved = await now();
-  if (finder) assert.equal(improved.lastUpgrade.finder, finder);
+  if (finder) {
+    assert.equal(improved.lastUpgrade.finder, finder);
+    assert.notEqual(finder, improved.owner);
+    assert.equal(BigInt(improved.lastUpgrade.batch), hunterBatch);
+  }
   assert.equal(improved.lastUpgrade.paid, "9000");
   assert.match(improved.lastUpgrade.proofHash, /^[0-9a-f]{64}$/);
   assert.equal(improved.bounty, "0");
@@ -217,7 +292,12 @@ try {
   if (recording) assert.deepEqual(actions.map(r => [r.pay, r.first]), [[0, false], [4200028, false], [4200028, true]]);
   else {
     await waitForSettlement(node, (await getJson(node + "/state")).batches, timeout);
+    if (checks) await payments(node, checks, address, improved.owner, from);
     await step("the last batch settled on L1", page);
+    if (withdraw) {
+      await payOnSolana(page, node, checks, improved.owner);
+      await step("Solana paid the released principal", page);
+    }
   }
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ mode: recording ? "recording" : "live", browser: browser.version(), address, released: final.released, old: "12", cost: final.cost, bounty: final.bounty, took }));
