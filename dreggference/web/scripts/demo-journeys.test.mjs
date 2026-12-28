@@ -128,6 +128,7 @@ async function visitor(t, who, all, { key } = {}) {
   // What is on a page is there at once or not at all. What waits for a batch says so with `batch`.
   context.setDefaultTimeout(45_000);
   await context.addInitScript(node => {
+    if (location.href === "about:blank") return;
     localStorage.setItem("solana2/node", node);
     if (navigator.clipboard) navigator.clipboard.writeText = async text => { window.__copied = text; };
     // The console says that the page's policy refused something, and this says what and where.
@@ -811,6 +812,20 @@ row("crossing: SOL of the wallet's own address on Solana moved in, and moved bac
   await until("Solana has what was moved back", async () => { await v.noFailure(); return await lamportsOnSolana(solana) - had >= 100_000_000; });
   await until("the account has the rest", async () => await here.innerText() === sol(initial + 199_995_000n));
   await v.end();
+});
+
+// This row consumes the first slot of an empty book and makes real withdrawals on localnet.
+// Run it alone with DEMO_ONLY=shared_book. The general walk can visit an already active network.
+row("shared_book: two makers, one sweep, three withdrawals", async (t, visitor) => {
+  if (!only) return t.skip("select shared_book alone on a fresh localnet");
+  assert.equal(only.length, 1);
+  for (const url of [SITE, NODE, net.rpc]) {
+    assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname), "shared_book needs an isolated localnet");
+  }
+  proofNetwork(net, await ask("/manifest"), await ask("/status"));
+  const { walkSharedBook } = await import("./shared-book-check.mjs");
+  await walkSharedBook({ t, visitor, ask, until, net, sol, airdrop, lamportsOnSolana, solanaKey, base58,
+    settle: async () => waitForSettlement(NODE, (await ask("/state")).batches, T) });
 });
 
 row("ladder: a lot bought from the price ladder at the price quoted, and sold back to it", async (t, visitor) => {

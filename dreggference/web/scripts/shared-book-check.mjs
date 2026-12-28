@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Same market as multi_node/shared_book_localnet.rs. Each participant uses the
+// website in a fresh browser context. Only the observer reads the batch tape.
+import assert from "node:assert/strict";
+
+const FEE = 5_000n, LOT = 25_000_000n, SOLD = 62_500_001n;
+const GROSS = 6n * LOT + 5n * (SOLD - LOT);
+const TOLL = (GROSS + 999n) / 1000n, PAID = GROSS - TOLL;
+const LEAST = (PAID * 995n + 999n) / 1000n;
+const bids = [[0, 4n], [0, 5n], [1, 5n], [1, 6n]];
+const hex = /^(?!0{64}$)[a-f0-9]{64}$/;
+
+function address(words) {
+  assert.equal(words.length, 4);
+  const b = Buffer.alloc(32);
+  words.forEach((w, i) => b.writeBigUInt64LE(w, 8 * i));
+  return b.toString("hex");
+}
+
+// An advance of the settlement cursor or even an equal payment by a
+// different maker does not identify this order. Check both assets, the
+// account's own signed nonce, and the book's position in the sequence.
+export function bookTransfer(tape, { owner, nonce, action }, { book, asset, position, cash, tokens }) {
+  assert.match(owner, hex);
+  assert.notEqual(owner, book);
+  assert.match(book, hex);
+  assert.match(asset, /^[1-9][0-9]*$/);
+  assert.equal(address(action.book ?? action.venue), book);
+  assert.equal(action.once, nonce);
+  assert.equal(action.fee, FEE);
+  assert.equal(typeof action.until, "bigint");
+  const matches = tape.filter(tx => tx.items.some(x => x.is === "leg" && x.account === owner && x.nonce === nonce));
+  assert.equal(matches.length, 1, "expected one transaction for the signed nonce");
+  const [{ digest, items }] = matches;
+  assert.match(digest, hex);
+  assert.equal(items.length, 3);
+  const [venue, wallet, fee] = items;
+  const read = leg => [leg.is, leg.account, leg.nonce, leg.signed, leg.asset, leg.amount, leg.lamports];
+  assert.deepEqual(read(venue), ["leg", book, position, false, asset, -tokens, -cash]);
+  assert.deepEqual(read(wallet), ["leg", owner, nonce, true, asset, tokens, cash - FEE]);
+  assert.equal(wallet.until, action.until);
+  assert.deepEqual([fee.is, fee.lamports], ["fee", FEE]);
+  return digest;
+}
+
+// Price priority takes 4 before 2 and 3. At the tied price the older offer
+// must fill in full. Even an exhausted offer occupies its place until paid.
+export function checkBook(view, book, owners, posted, swept, collected = []) {
+  const all = view.books.filter(b => b.shared);
+  assert.equal(all.length, 1);
+  const [b] = all;
+  assert.deepEqual([b.address, b.proofMode, b.l1Proved, b.batchStepLimit, b.nextOrderId],
+    [book, "l1_proof", true, 3, String(posted + 1)]);
+  const active = b.slots.filter(s => s.maker !== 0);
+  assert.equal(active.length, posted - collected.length);
+  const paid = [0n, LOT, SOLD - 2n * LOT, LOT];
+  for (let i = 0; i < posted; i++) {
+    if (collected.includes(i + 1)) continue;
+    const s = active.find(s => s.orderId === String(i + 1));
+    assert.ok(s, "missing offer " + (i + 1));
+    const [maker, price] = bids[i], owed = swept ? paid[i] : 0n;
+    assert.deepEqual([b.makers[s.maker - 1], s.seq, s.ask, s.price, s.qty, s.owed],
+      [owners[maker], String(i), false, String(price * 1_000_000n), String(LOT - owed), String(owed)]);
+  }
+  return b;
+}
+
+export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop, lamportsOnSolana, solanaKey, base58, settle }) {
+  const { settledBatches, signedAction } = await import("./settled-action.mjs");
+  const market = () => ask("/markets"), m = await market();
+  assert.deepEqual([m.l1Proved, m.feeParts, m.clmm.proofMode, m.clmm.l1Proved, m.openSharedBook?.proofMode],
+    [true, "10", "l1_proof", true, "l1_proof"]);
+  assert.ok(!m.books.some(b => b.shared), "use a fresh market");
+  const book = m.openSharedBook.address, house = m.books.find(b => b.house).address;
+  const route = addr => "markets/book/" + base58(addr), clmm = "markets/clmm/" + base58(m.clmm.address);
+  assert.equal(net.oneTime, true);
+  const wallets = [], owners = [], digests = new Set();
+  let position = 0n, retained = 0n, held = 0n;
+  const button = (at, name) => at.getByRole("button", { name, exact: typeof name === "string" });
+  const decimal = n => sol(n).split(" ")[0];
+  const isMarket = req => req.method() === "POST" && req.url().endsWith("/market");
+  for (const who of ["first maker", "second maker", "seller"]) {
+    const v = await visitor(who), cash = await v.account(), { solana } = await v.addresses();
+    const deposit = wallets.length < 2 ? 300_000_000n : 500_000_000n;
+    await airdrop(solana, 1_000_000_000);
+    await v.go("you/crossing");
+    await until(who + " sees the airdrop", async () => await v.panel("On Solana").locator("p.amount").innerText().catch(() => "") === "1 SOL");
+    await v.page.getByLabel("Amount").first().fill(decimal(deposit));
+    await button(v.page.locator("main .moves"), "Deposit to Solana²").click();
+    const here = v.panel("On Solana²").locator("p.amount");
+    await until(who + " funds the wallet", async () => {
+      await v.noFailure();
+      return await here.innerText().catch(() => "") === sol(cash + deposit);
+    });
+    await settle();
+    const w = { ...v, cash: cash + deposit, tokens: 0n, posts: 0, receipts: [], solana };
+    v.page.on("request", req => { if (isMarket(req)) w.posts++; });
+    wallets.push(w);
+  }
+  assert.equal(new Set(wallets.map(w => w.solana)).size, 3);
+
+  async function reopen(w) {
+    const before = w.posts;
+    await w.go("you");
+    await w.page.reload();
+    await until(w.who + " recovers " + sol(w.cash), () => w.holds(w.cash));
+    assert.equal((await w.addresses()).solana, w.solana);
+    for (const { seq, delta, title } of w.receipts) {
+      const item = w.page.locator(".activity > li").filter({
+        has: w.page.getByRole("link", { name: "batch " + seq, exact: true }),
+      }).filter({ has: w.page.getByText(title, { exact: true }) });
+      await until(w.who + " sees the settled receipt for batch " + seq, async () => {
+        const found = item.locator("small").filter({ hasText: /^Settled on Solana,/ });
+        return await found.count() === 1 && await found.isVisible();
+      });
+      await item.getByText((delta < 0n ? "−" : "+") + sol(delta < 0n ? -delta : delta), { exact: true }).waitFor();
+      await item.getByText(/Fee of 0.000005 SOL/).waitFor();
+    }
+    assert.equal(w.posts, before, "reopening must not place another order");
+  }
+
+  async function submit(w, press, expected, change) {
+    const from = BigInt((await ask("/state")).batches);
+    let response;
+    const see = r => { if (isMarket(r.request()) && r.ok()) response = r; };
+    w.page.on("response", see);
+    try {
+      await press.click();
+      await until(w.who + " sends " + expected.act, async () => { await w.noFailure(); return response; });
+    } finally { w.page.off("response", see); }
+    const ok = (await response.json()).ok;
+    assert.equal(ok?.proofMode, "l1_proof");
+    const signed = signedAction(response), { owner, nonce, action } = signed;
+    assert.equal(action.signer_pubkey_hex, "");
+    assert.equal(action.fee, FEE);
+    for (const [key, value] of Object.entries(expected)) assert.equal(action[key], value, key);
+    const i = wallets.indexOf(w);
+    owners[i] ??= owner;
+    assert.equal(owner, owners[i]);
+    assert.ok(!owners.some((x, j) => j !== i && x === owner), "two wallets shared an account");
+    await until("the order enters a batch", async () => BigInt((await ask("/state")).batches) > from);
+    await settle();
+    if (!change) {
+      assert.equal(address(action.venue), m.clmm.address);
+      assert.ok(BigInt(ok.paid) > 3n * LOT, "the seller needs inventory for four offers");
+      w.tokens = BigInt(ok.paid);
+      w.cash -= action.amount + FEE;
+      return;
+    }
+    const [cash, tokens] = change;
+    assert.equal(ok.filled, true);
+    if (expected.act === "quote") assert.deepEqual(ok.gained, change.map(String));
+    else assert.deepEqual([ok.paid, ok.proofSteps], [String(PAID), 3]);
+    let tx;
+    for await (const { head, tape } of settledBatches(ask, net, from)) {
+      if (!tape.some(step => step.items.some(x => x.is === "leg" && x.account === owner && x.nonce === nonce))) continue;
+      assert.equal(tx, undefined);
+      tx = bookTransfer(tape, signed, { book, asset: m.asset, position, cash, tokens });
+      const title = action.act === "order" ? "Order to a book" : action.qty ? "Offer in an order book" : "Offer taken out";
+      w.receipts.push({ seq: head.seq, delta: cash - FEE, title });
+      t.diagnostic(w.who + " settled in batch " + head.seq + " tx " + tx + " cash " + cash + " tokens " + tokens);
+    }
+    assert.ok(tx && !digests.has(tx), "missing or repeated settled transfer");
+    digests.add(tx);
+    position++;
+    w.cash += cash - FEE;
+    w.tokens += tokens;
+    retained -= cash;
+    held -= tokens;
+  }
+
+  const seller = wallets[2];
+  await seller.go(clmm);
+  const pool = seller.panel("Trade with the pool");
+  await pool.getByLabel("Give", { exact: true }).fill("0.4");
+  await pool.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+  await submit(seller, button(pool, "Place the order"), { act: "order", sell: false, amount: 400_000_000n });
+  const bought = seller.tokens;
+  await reopen(seller);
+
+  for (const [i, [maker, price]] of bids.entries()) {
+    const w = wallets[maker];
+    await w.go(route(i ? book : house));
+    const panel = w.panel(i ? "Shared offers" : "Start the shared book");
+    await button(panel, "Buy tUSD").click();
+    await panel.getByLabel(/^Amount/).fill("25");
+    await panel.getByLabel(/^Price/).fill(decimal(price * 1_000_000n));
+    await submit(w, button(panel, "Leave the offer"),
+      { act: "quote", ask: false, slot: BigInt(i + 1), qty: LOT, price: price * 1_000_000n }, [-price * LOT, 0n]);
+    checkBook(await market(), book, owners, i + 1, false);
+    await reopen(w);
+    // Neither maker observes the take. Recovery has to reread the book.
+    if (i === 1 || i === 3) await w.page.goto("about:blank");
+  }
+
+  await seller.go(clmm);
+  await button(pool, "Turn it around").click();
+  await pool.locator("summary", { hasText: "Compare public quotes" }).click();
+  const give = pool.getByLabel("Give", { exact: true });
+  await give.fill("75.000001");
+  const shared = pool.locator("li").filter({ hasText: "Shared book" });
+  await shared.getByText(/Needs more than three offers/).waitFor();
+  assert.equal(await shared.getByRole("button").count(), 0);
+  await give.fill("62.500001");
+  await shared.getByText(sol(PAID) + " · minimum " + sol(LEAST), { exact: true }).waitFor();
+  await button(shared, /^Review Shared book /).click();
+  const review = seller.panel("Review public order");
+  await review.getByText("3 offers", { exact: true }).waitFor();
+  await review.getByText("0.005 SOL/tUSD", { exact: true }).waitFor();
+  await submit(seller, button(review, "Place the order"),
+    { act: "order", sell: true, amount: SOLD, limit: "5000000", least: LEAST }, [PAID, -SOLD]);
+  checkBook(await market(), book, owners, 4, true);
+  await reopen(seller);
+
+  const collected = [];
+  for (const [id, remaining, proceeds] of [
+    [3, "12.499999", [62_499_995n, 12_500_001n]], [1, "25", [100_000_000n, 0n]],
+    [2, "0", [0n, LOT]], [4, "0", [0n, LOT]],
+  ]) {
+    const [maker, price] = bids[id - 1], w = wallets[maker];
+    await reopen(w);
+    await w.go(route(book));
+    const rows = w.panel("Shared offers").locator("ul.log li");
+    const row = rows.filter({ hasText: "Buys " + remaining + " tUSD at " + sol(price * 1_000_000n) });
+    await row.waitFor();
+    assert.equal(await rows.count(), 2 - collected.filter(n => bids[n - 1][0] === maker).length);
+    await submit(w, button(row, remaining === "0" ? "Collect proceeds" : "Cancel and collect"),
+      { act: "quote", slot: BigInt(id), price: 0n, qty: 0n }, proceeds);
+    collected.push(id);
+    checkBook(await market(), book, owners, 4, true, collected);
+  }
+  assert.equal(digests.size, 9);
+  assert.deepEqual([held, retained], [0n, TOLL]);
+  assert.deepEqual(wallets.map(w => w.tokens), [LOT, SOLD - LOT, bought - SOLD]);
+
+  const destinations = new Set();
+  for (const [i, amount] of [100_000_000n, 62_499_995n, PAID].entries()) {
+    const w = wallets[i], to = solanaKey().address;
+    await reopen(w);
+    assert.equal(await lamportsOnSolana(to), 0);
+    destinations.add(to);
+    await w.go("you/pay");
+    await button(w.page, "Withdraw").first().click();
+    await w.page.getByLabel("Amount").first().fill(decimal(amount));
+    await w.page.getByLabel("Solana address").first().fill(to);
+    await w.page.locator("main .go button", { hasText: "Withdraw" }).first().click();
+    await until(w.who + " receives " + sol(amount) + " on Solana", async () => {
+      await w.noFailure();
+      return BigInt(await lamportsOnSolana(to)) === amount;
+    });
+    await settle();
+    w.cash -= amount + FEE;
+    await reopen(w);
+    await w.end();
+    t.diagnostic(w.who + " withdrew " + sol(amount) + " to " + to);
+  }
+  assert.equal(destinations.size, 3);
+}
