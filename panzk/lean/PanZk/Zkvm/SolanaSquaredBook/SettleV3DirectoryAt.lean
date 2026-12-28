@@ -28,6 +28,15 @@ def WholeAt (H : Comp) (Q : Asked) (root : Dg) : Prop :=
   ∃ (f : Nat → Dg) (done reg count totals : Dg), WholeIn H Q f ∧ ChainIn H Q Dg.zero [mapRoot H f, done, count] ∧
       ChainIn H Q Dg.zero [chain H [mapRoot H f, done, count], reg, totals] ∧ root = chain H [chain H [mapRoot H f, done, count], reg, totals]
 
+/-- Use the ledger invariants already available to the settlement theorem. -/
+theorem WholeAt.of_state {H : Comp} {Q : Asked} {s : L2State}
+    (w : StateIn H Q s) (r : RootIn H Q s) : WholeAt H Q (rootOf H s) := by
+  refine ⟨accLeaf H s.accounts, mapRoot H (setLeaf H s.done), mapRoot H (setLeaf H s.registry),
+    ⟨w64 s.fees, w64 s.inbox, 0#64, 0#64⟩, ⟨vaultW s.vault, w64 s.slot, w64 s.bondPool, 0#64⟩,
+    w.ledger.tree, r.1, ?_, ?_⟩
+  · simpa only [header, commit, nar_wide] using r.2
+  · simp only [rootOf, headerRoot, header, commit, nar_wide]
+
 /-- **One root has one directory**: the root of a ledger whose accounts are a whole map. -/
 theorem DirectoryAt.unique {H : Comp} {Q : Asked} (nb : ¬ Broken H Q) {dir root : Dg} {d e : DirectoryView}
     (ledger : WholeAt H Q root)
@@ -104,32 +113,47 @@ def viewOf (l : List Dg) : DirectoryView := ⟨l.getD 0 Dg.zero, l.getD 1 Dg.zer
 section
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel} {mem : Heap} {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask} {gVal : Bool}
 
+/-- The three cells re-read by the count check are those of the very
+same authenticated header. -/
+def EndpointAt (mem : Heap) (p : Word) (d : DirectoryView) : Prop :=
+  d.mode = pairAt mem (p + 12#64) ∧ d.port = pairAt mem (p + 16#64) ∧
+  d.answers = (mem (p + 36#64)).2
+
 theorem pairsM_bwp : ∀ (k : Nat) {p : W .u64} {n : Nat} {es : ESt}, p.id < n →
-    SemBWP mem sponge CallOk V g gVal n es (pairsM p k) (fun o n' _ => n ≤ n' ∧ o.length = k ∧ ∀ x ∈ o, x.Lt n')
-  | 0, _, _, _, _ => .pure fun _ _ _ => ⟨Nat.le_refl _, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    SemBWP mem sponge CallOk V g gVal n es (pairsM p k) (fun o n' _ => n ≤ n' ∧ o.length = k ∧
+      (∀ x ∈ o, x.Lt n') ∧ (gVal = true → ∀ i, i < k → ∀ z, (o.getD i z).v V = pairAt mem (V p.id + w64 (2*i))))
+  | 0, _, _, _, _ => .pure fun _ _ _ =>
+      ⟨Nat.le_refl _, rfl, fun _ h => absurd h List.not_mem_nil, fun _ i hi => by omega⟩
   | k + 1, p, n, es, hp => by
     unfold pairsM
     refine SemBWP.step (sv3a_readPair hp) ?_
-    intro x _ _ _ ⟨_, hx, _⟩
-    bstep q _h
+    intro x _ _ _ ⟨_, hx, val⟩
+    bstep q hq
     refine SemBWP.step (pairsM_bwp k (by wlt)) ?_
-    intro l _ _ _ ⟨_, len, all⟩
-    refine .pure fun _ _ _ => ⟨by omega, by simp [len], ?_⟩
-    intro y hy
-    rcases List.mem_cons.1 hy with rfl | hy
-    · exact hx.mono (by omega)
-    · exact all y hy
+    intro l _ _ _ ⟨_, len, all, values⟩
+    refine .pure fun _ _ _ => ⟨by omega, by simp [len], ?_, ?_⟩
+    · intro y hy
+      rcases List.mem_cons.1 hy with rfl | hy
+      · exact hx.mono (by omega)
+      · exact all y hy
+    · intro on i hi z
+      cases i with
+      | zero => simpa [w64] using val on
+      | succ i =>
+        rw [List.getD_cons_succ, values on i (by omega) z, hq, BitVec.add_assoc]
+        rw [show 2 * (i + 1) = 2 + 2 * i by omega, MlDsaBook.w64_add] <;> rfl
 
 set_option maxHeartbeats 2000000 in
 theorem directoryAtM_bwp (hs : IsComp H Q sponge) {r : Nat} (hr : r < 2 ^ 64) (dir : Dg)
     (lane : ∀ c, CallOk c → c.status = 0#64 → c.region.toNat = r → openedC H Q mem c.arg0 c.arg1 c.carry c.ret)
     {root : DW} {p zero : W .u64} {n : Nat} {es : ESt} (hroot : root.Lt n) (hp : p.id < n) (hz : zero.id < n) (h0 : V zero.id = 0#64) :
     SemBWP mem sponge CallOk V g true n es (directoryAtM r dir root p zero) (fun o n' _ => n ≤ n' ∧ o.length = 6 ∧ (∀ x ∈ o, x.Lt n') ∧
-      DirectoryAt H Q dir (root.v V) (viewOf (o.map (DW.v V)))) := by
+      DirectoryAt H Q dir (root.v V) (viewOf (o.map (DW.v V))) ∧
+      EndpointAt mem (V p.id) (viewOf (o.map (DW.v V)))) := by
   unfold directoryAtM
   dsimp only
   refine SemBWP.step (pairsM_bwp 21 hp) ?_
-  intro l n₁ _ _ ⟨le₁, len, all⟩
+  intro l n₁ _ _ ⟨le₁, len, all, values⟩
   have hx : ∀ i, (l.getD i ⟨zero, zero, zero, zero⟩).Lt n₁ := fun i => by
     by_cases h : i < l.length
     · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]; exact all _ (List.getElem_mem h)
@@ -181,28 +205,36 @@ theorem directoryAtM_bwp (hs : IsComp H Q sponge) {r : Nat} (hr : r < 2 ^ 64) (d
   rw [e6.1] at e7
   rw [e1.1] at e2
   rw [e7.1] at put
-  refine .pure fun _ _ _ => ⟨by omega, rfl, by dall, ?_⟩
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  refine .pure fun _ _ _ => ⟨by omega, rfl, by dall, ?_, values rfl 6 (by decide) z,
+    values rfl 8 (by decide) z, congrArg Dg.b (values rfl 18 (by decide) z)⟩
   exact ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, e1.2, e2.2, e3.symm.trans e2.1, e7.2, put, e5.2, e4.2, rfl, e6.2, rfl⟩
 
 set_option maxHeartbeats 2000000 in
 /-- **What the comparison shows**, in any book that has the two lanes. -/
-theorem directoryM_bwp (hs : IsComp H Q sponge) {rO rA : Nat} (hO : rO < 2 ^ 64) (hA : rA < 2 ^ 64) {cell : Word}
+theorem directoryM_endpoints (hs : IsComp H Q sponge) {rO rA : Nat} (hO : rO < 2 ^ 64) (hA : rA < 2 ^ 64) {cell : Word}
     (lane : ∀ c, CallOk c → c.status = 0#64 → c.region.toNat = rO → openedC H Q mem c.arg0 c.arg1 c.carry c.ret)
     (fold : ∀ c, CallOk c → c.status = 0#64 → c.region.toNat = rA → answeredC H Q directoryKey mem c.arg0 c.arg1 c.carry c.ret)
     {names nrec rtape zero : W .u64} {pre post : DW} {n : Nat} {es : ESt} (h0 : V zero.id = 0#64) (hw : names.id < n ∧ nrec.id < n ∧ rtape.id < n ∧ zero.id < n)
     (hd : pre.Lt n ∧ post.Lt n) :
     SemBWP mem sponge CallOk V g true n es (directoryM rO rA cell names nrec rtape zero pre post) (fun _ n' _ => n ≤ n' ∧
-      DirectoryAnswers H Q directoryKey (pre.v V) (post.v V) (recordsAt mem (V nrec.id).toNat (V rtape.id))) := by
+      DirectoryAnswers H Q directoryKey (pre.v V) (post.v V) (recordsAt mem (V nrec.id).toNat (V rtape.id)) ∧
+      ∃ d e : DirectoryView, DirectoryAt H Q directoryKey (pre.v V) d ∧ DirectoryAt H Q directoryKey (post.v V) e ∧
+        EndpointAt mem (mem (V names.id + cell)).1 d ∧ EndpointAt mem (mem (V names.id + cell)).2 e) := by
   obtain ⟨_, _, _, _⟩ := hw
   obtain ⟨_, _⟩ := hd
   unfold directoryM
   dsimp only
-  bstep h _h1
-  bstep t _h2
+  bstep h h1
+  refine (bwp_consReadW (by wlt)).step ?_
+  intro ⟨p, q⟩ _ _ _ ⟨_, hp, hq, hdr, _⟩
+  dsimp only [W.toConsPtr] at hp hq hdr ⊢
+  have hdr := hdr rfl
+  rw [h1] at hdr
   refine SemBWP.step (directoryAtM_bwp hs hO directoryKey lane (by dlt) (by wlt) (by wlt) h0) ?_
-  intro a _ _ _ ⟨_, la, ba, da⟩
+  intro a _ _ _ ⟨_, la, ba, da, ea⟩
   refine SemBWP.step (directoryAtM_bwp hs hO directoryKey lane (by dlt) (by wlt) (by wlt) h0) ?_
-  intro b _ _ _ ⟨_, lb, bb, db⟩
+  intro b _ _ _ ⟨_, lb, bb, db, eb⟩
   match a, la with
   | [a0, a1, a2, a3, a4, a5], _ =>
   match b, lb with
@@ -223,10 +255,23 @@ theorem directoryM_bwp (hs : IsComp H Q sponge) {rO rA : Nat} (hO : rO < 2 ^ 64)
   have call := (fold _ (call rfl) rfl (by rw [k1, BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hA)).2
   have call : ChainIn H Q (a4.v V) (answersOf (addressed directoryKey (recordsAt mem (V nrec.id).toNat (V rtape.id)))) ∧
       recAt mem (V o.id) = chainFrom H (a4.v V) (answersOf (addressed directoryKey (recordsAt mem (V nrec.id).toNat (V rtape.id)))) := call
-  exact ⟨by omega, _, _, da, db, e1 rfl, e2 rfl, call.1, ((e4 rfl).trans e3).trans call.2⟩
+  rw [hdr.1] at ea
+  rw [hdr.2] at eb
+  exact ⟨by omega, ⟨_, _, da, db, e1 rfl, e2 rfl, call.1, ((e4 rfl).trans e3).trans call.2⟩,
+    _, _, da, db, ea, eb⟩
+
+theorem directoryM_bwp (hs : IsComp H Q sponge) {rO rA : Nat} (hO : rO < 2 ^ 64) (hA : rA < 2 ^ 64) {cell : Word}
+    (lane : ∀ c, CallOk c → c.status = 0#64 → c.region.toNat = rO → openedC H Q mem c.arg0 c.arg1 c.carry c.ret)
+    (fold : ∀ c, CallOk c → c.status = 0#64 → c.region.toNat = rA → answeredC H Q directoryKey mem c.arg0 c.arg1 c.carry c.ret)
+    {names nrec rtape zero : W .u64} {pre post : DW} {n : Nat} {es : ESt} (h0 : V zero.id = 0#64) (hw : names.id < n ∧ nrec.id < n ∧ rtape.id < n ∧ zero.id < n)
+    (hd : pre.Lt n ∧ post.Lt n) :
+    SemBWP mem sponge CallOk V g true n es (directoryM rO rA cell names nrec rtape zero pre post) (fun _ n' _ => n ≤ n' ∧
+      DirectoryAnswers H Q directoryKey (pre.v V) (post.v V) (recordsAt mem (V nrec.id).toNat (V rtape.id))) := by
+  refine (directoryM_endpoints hs hO hA lane fold h0 hw hd).weaken ?_
+  exact fun _ _ _ _ result => ⟨result.1, result.2.1⟩
 
 end
 
-#assert_std_axioms DirectoryAt.unique DirectoryAnswers.extend DirectoryAnswers.no_omission pairsM_bwp directoryAtM_bwp directoryM_bwp
+#assert_std_axioms WholeAt.of_state DirectoryAt.unique DirectoryAnswers.extend DirectoryAnswers.no_omission pairsM_bwp directoryAtM_bwp directoryM_endpoints directoryM_bwp
 
 end PanZk.Zkvm.SolanaSquared.Book
