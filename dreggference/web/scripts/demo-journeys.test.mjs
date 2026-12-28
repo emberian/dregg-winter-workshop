@@ -494,9 +494,15 @@ row("tree: a handle's owner gives somebody a name below, who is paid by it, and 
   };
   const [teamAt, aliceAt] = [await register(team, "team/hq", /^@[0-9a-f]{64}\/team\/hq$/), await register(alice, "me/alice", /^@[0-9a-f]{64}\/me\/alice$/)];
   await register(org, handle, "@" + handle);
+  const manage = async (v, at) => {
+    const own = v.panel("Your name");
+    if (!await own.getByRole("button", { name: "Close @" + at, exact: true }).count())
+      await own.getByRole("button", { name: "Manage @" + at, exact: true }).click();
+    return v.panel("Names under @" + at);
+  };
   /** `v`, who has `at`, gives the name `below` to the owner path `to`. */
   const give = async (v, at, below, to) => {
-    const names = v.panel("Names under @" + at);
+    const names = await manage(v, at);
     await field(names, "Name below").fill(below);
     await field(names, "Owner path").fill("@" + to);
     await v.said(names, "Add the name", /is there once the batch settles/);
@@ -541,7 +547,7 @@ row("tree: a handle's owner gives somebody a name below, who is paid by it, and 
 
   // The organization takes the team out, and alice, whom it never named, is gone from under it too.
   await org.go("apps/names");
-  const names = org.panel("Names under @" + handle);
+  const names = await manage(org, handle);
   await names.getByRole("button", { name: "Remove", exact: true }).click();
   await names.getByText("Nobody has a name under this one.").waitFor(batch);
   await pay();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names under names: what a name's owner has in its record, and the receipts of look-ups, which anybody checks under a batch's header.
-import { For, Match, Show, Switch, createResource, createSignal } from "solid-js";
+import { For, Match, Show, Switch, createResource, createSignal, onCleanup } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type CheckedReceipt, type Right, type Slot, type Written, childOf, isLabel, isSlotName, keeps, mask, rightsOf, why } from "../../wallet-ext/src/name-tree";
 import type { Shown } from "../../wallet-ext/src/name-tree";
@@ -36,32 +36,58 @@ export function Ports(p: { of: Person }) {
 
 /** The record of a name of this wallet: who is under it, and what it opens. Each change is a new record that the owner signs, and the directory has it after a batch. */
 export function Record(p: { chain: Chain; session: Session; name: string }) {
-  const { session } = p;
-  const [got, { refetch }] = createResource(() => p.name, async name => {
+  const { session, chain, name } = p, ledger = session.ledger(), network = chain.network(), me = session.me();
+  const route = session.view()?.network.node;
+  let active = true;
+  onCleanup(() => { active = false; });
+  const scoped = /^[0-9a-f]{64}\//.test(name);
+  const current = (batch?: string) => {
+    if (!active || !network || network !== chain.network() || !me || me.address !== session.me()?.address ||
+        session.ledger() !== ledger || route !== session.view()?.network.node || !session.view()?.names.includes(name))
+      throw new Error("The wallet or network changed. Open the name again.");
+    const head = chain.light();
+    if (batch !== undefined && (!head || "error" in head || BigInt(batch) < BigInt(head.seq)))
+      throw new Error("The directory is behind the checked ledger. Open the name again.");
+  };
+  const read = async () => {
+    current();
     const r = await session.resolve("@" + name);
     if (r.kind === "Ended") throw new Error(why(r.names, r.ended));
-    if (r.kind !== "Lookup" || !r.of?.place) throw new Error("This name has no record that can be changed here.");
-    return r.of;
-  });
-  const slots = () => got.error ? undefined : got()?.place?.slots;
+    if (r.kind !== "Lookup" || !r.of?.place || !r.of.receipt || r.of.name !== name || r.of.warning)
+      throw new Error("This name has no record that can be changed here.");
+    const { place, receipt, owner } = r.of;
+    current(receipt.batch);
+    const lease = session.view()?.activity.find(e => e.name === name && e.lease && e.status === "done")?.lease;
+    const ours = scoped ? owner === name.slice(0, 64) : lease
+      ? owner === lease.principalPin && place.key === lease.nameKey : place.solana === me?.publicKey;
+    if (!ours || place.owner !== owner || place.mode !== (scoped ? 1 : 2) || place.sequence !== r.of.changes)
+      throw new Error("The directory record no longer matches this wallet.");
+    return { place, batch: receipt.batch };
+  };
+  const [got, { refetch }] = createResource(read);
+  const slots = () => got.error || got.loading ? undefined : got()?.place.slots;
   const [segment, setSegment] = createSignal(""), [child, setChild] = createSignal(""), [allowed, setAllowed] = createSignal<Right[]>(["pay", "chain", "agent"]);
   const [agent, setAgent] = createSignal(""), [progress, setProgress] = createSignal("");
   /** Write the record again, with other slots. What it says is read anew first: a change made elsewhere is not undone. */
   const write = async (change: (now: Written[]) => Written[]) => {
-    const r = await session.resolve("@" + p.name), of = r.kind === "Lookup" ? r.of : undefined, place = of?.place;
-    if (!of || !place) throw new Error("The record of @" + p.name + " cannot be read now.");
-    if (place.sequence !== got()?.place?.sequence) { void refetch(); throw new Error("The record has changed since you opened this page. Look at it again."); }
-    const slots = change(keeps(place)), q = place.mode === 2 ? await session.ledger().wallet.directoryQuote?.() : undefined;
-    if (place.mode === 2 && !q) throw new Error("Open the embedded wallet to change a handle’s record.");
-    setProgress("Waiting for a batch…");
+    if (progress() || got.loading || got.error || !got()) throw new Error("Wait for the record to finish loading.");
+    const prior = got()!.place;
+    setProgress("Checking the record…");
     try {
-      const path = /^[0-9a-f]{64}\//.test(p.name) ? p.name.slice(65) : p.name;
-      await session.act(l => l.takeName(path, {
-        mode: place.mode === 2 ? "global_handle" : "scoped_public", slots, recordSeq: BigInt(place.sequence) + 1n, expiry: place.expiry,
+      const { place, batch } = await read();
+      if (place.owner !== prior.owner || place.key !== prior.key || place.sequence !== prior.sequence ||
+          place.authority !== prior.authority || place.expiry !== prior.expiry)
+        throw new Error("The record has changed. Open the name again to review it.");
+      const slots = change(keeps(place)), q = scoped ? undefined : await ledger.wallet.directoryQuote?.();
+      if (!scoped && !q) throw new Error("Open the embedded wallet to change a handle’s record.");
+      current(batch);
+      setProgress("Waiting for a batch…");
+      await session.act(l => l.takeName(scoped ? name.slice(65) : name, {
+        mode: scoped ? "scoped_public" : "global_handle", slots, recordSeq: BigInt(place.sequence) + 1n, expiry: place.expiry,
         ...(q ? { evaluation: { automatic: true as const, committee: q.committee } } : {}),
       }));
+      if (active) void refetch();
     } finally { setProgress(""); }
-    void refetch();
   };
   const mount = doing(async () => {
     const name = segment().trim().toLowerCase(), of = childOf(child());
@@ -82,6 +108,7 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   const custody = (address: string, key: string) => write(now => [...now.filter(s => s.slot !== "custody"), { slot: "custody", charter: address, digest: key.slice(0, 64) }]);
   const mounts = () => (slots() ?? []).filter(s => s.slot === "mount"), has = (k: Slot["slot"]) => slots()?.some(s => s.slot === k);
   return <Panel title={"Names under @" + p.name} note="You decide who has a name under yours, without asking anybody. Taking one out ends every name below it.">
+    <Show when={got.loading}><p role="status">Checking the directory for @{name}…</p></Show>
     <Show when={got.error}><p class="outcome" data-is="failed" role="alert">{said(got.error)} <button type="button" class="text" onClick={() => void refetch()}>Try again</button></p></Show>
     <Show when={slots()}>
       <Show when={mounts().length} fallback={<p class="empty">Nobody has a name under this one.</p>}><ul class="rows"><For each={mounts()}>{m => {

@@ -83,6 +83,9 @@ export function YourName(p: { chain: Chain; session: Session }) {
     const leases = entries.filter(e => e.lease && e.status === "unconfirmed");
     return last?.status === "unconfirmed" && !entries.some(e => e.id === last.id && e.status !== "working") ? [last, ...leases] : leases;
   };
+  // A record editor opens a fresh private directory query. Listing saved
+  // names or refreshing a payment receipt should never open one.
+  const [editing, edit] = createSignal<string>();
   const [direct, setDirect] = createSignal<string>();
   const check = doing(async () => {
     const id = direct(), l = session.ledger();
@@ -100,7 +103,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
     () => session.me() && p.chain.network() ? session.me()!.address + "/" + p.chain.network()!.vault + "/" + p.chain.network()!.instance : undefined,
     async (_, { refetching }): Promise<DirectoryQuote | { error: string }> => {
       clearTimeout(again);
-      if (!refetching) { setSaved([]); setAlternative(undefined); setLatest(undefined); setDirect(undefined); check.clear(); }
+      if (!refetching) { edit(undefined); setSaved([]); setAlternative(undefined); setLatest(undefined); setDirect(undefined); check.clear(); }
       let quotes = false;
       try {
         const l = session.ledger(), wallet = l.wallet;
@@ -220,9 +223,12 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const busy = () => run.state().is === "busy" || inbox.state().is === "busy" || check.state().is === "busy";
   const alreadyPending = () => bare() && pending().some(e => e.name === name().trim().replace(/^@/, "").toLowerCase());
   const payment = (name: string) => session.view()?.activity.find(e => e.name === name && e.lease && e.status === "done" && e.seq && e.moved);
-  return <Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
+  return <><Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
     <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Private payments to it are notes of this wallet</small>
       <Show when={payment(n)}>{e => <p class="fine">Lease payment of {sol(-BigInt(e().moved!))} in batch {e().seq}.</p>}</Show>
+      <button type="button" aria-expanded={editing() === n} onClick={() => edit(editing() === n ? undefined : n)}>
+        {editing() === n ? "Close" : "Manage"} @{n}
+      </button>
     </div></li>}</For></ul></Show>
     <For each={pending()}>{e => <div class="form">
       <p role="status" class="outcome" data-is="unconfirmed">{e.detail}</p>
@@ -292,7 +298,11 @@ export function YourName(p: { chain: Chain; session: Session }) {
         </div>}</For>
       </details>
     </Show>
-  </Panel>;
+  </Panel>
+    <Show when={names().find(n => n === editing())} keyed>{n =>
+      <Record chain={p.chain} session={session} name={n} />
+    }</Show>
+  </>;
 }
 
 /** The people the user saved. */
@@ -753,7 +763,6 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
         <Show when={directoryWrite(p.chain, "directoryV2")} fallback={<p class="empty" role="status">You can look up names. {directoryReadiness(p.chain, "directoryV2") === "awaiting_setup" ? "Registration is waiting for directory setup." : "Registration requires a proof for the directory on this network."}</p>}>
           <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
             <YourName chain={p.chain} session={session} />
-            <For each={session.view()?.names ?? []}>{n => <Record chain={p.chain} session={session} name={n} />}</For>
           </Show>
         </Show>
       </Show>

@@ -82,6 +82,8 @@ case "$1" in
     ) 9>"$CARGO_TARGET_DIR/node.lock"
     node "$1" --stage-bin "$BROWSER_STAGE/frozen_escape_stage" --cli-bin "$BROWSER_STAGE/solana-squared-escape"
     echo 'frozen-escape pass 1' ;;
+  scripts/name-editor-check.mjs)
+    exec node --test --test-reporter=spec "$1" ;;
   wallet-ext/passkey-check.mjs)
     node "$1" --wasm src/wasm
     echo 'passkey pass 1' ;;
