@@ -123,10 +123,22 @@ pub fn files() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Those that [`Keys::read`] takes where they are there, of the directory of all programs `dir`. The digest of its keys, which a network's manifest names, is of them too:
-/// whoever sends [`files`] to another machine sends these with them, or that machine is of another tree.
+/// Additional venue registrations shipped when present. Existing installations
+/// only need their original descriptors. Each venue key binds its own shape.
+pub fn additional_venues(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use super::super::venue_circuit::general::margin_plan;
+    [margin_plan::STRIDED_SHAPE].into_iter()
+        .map(|name| std::path::Path::new("verifier").join(name).join("verifier.desc"))
+        .filter(|f| dir.join(f).is_file()).collect()
+}
+
+/// Send the joined execution descriptors read by [`Keys::read`] and any
+/// additional venue descriptors alongside [`files`]. Only the former enter
+/// the digest of the tree.
 pub fn beside(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    super::sbpf_closing::JOINED.iter().map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).filter(|f| dir.join(f).exists()).collect()
+    super::sbpf_closing::JOINED.iter()
+        .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
+        .filter(|f| dir.join(f).exists()).chain(additional_venues(dir)).collect()
 }
 /// `wallet_authority_account::SHAPE`, of a crate above this one.
 const WALLET_AUTHORITY: &str = "wallet-authority";

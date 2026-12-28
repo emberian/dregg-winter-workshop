@@ -2688,6 +2688,8 @@ pub struct SemVmProgram {
     name: String,
     regions: Vec<SemRegion>,
     static_reads: Vec<StaticReads>,
+    /// Explicit transparent wiring choice for a new verifier registration.
+    stride_short_products: bool,
     hash_kind: HashSpongeKind,
     root_mode: StateRootMode,
     /// [`Self::book_digest`].
@@ -2957,7 +2959,19 @@ impl SemVmProgram {
             }
         }
         let static_reads = Self::check_static_reads(&regions)?;
-        Ok(Self { name: name.into(), regions, static_reads, hash_kind, root_mode, book_digest, channels: Vec::new(), own_entries: None })
+        Ok(Self {
+            name: name.into(), regions, static_reads, stride_short_products: false,
+            hash_kind, root_mode, book_digest, channels: Vec::new(), own_entries: None,
+        })
+    }
+
+    /// Use strided copies also for short runs of repeated transparent products.
+    /// This changes the explicit wiring header and hence the transcript. Choose
+    /// it on both sides of a separate descriptor registration. The loaded book,
+    /// public inputs, witness placement and hiding mode stay the same.
+    pub fn with_strided_products(mut self) -> Self {
+        self.stride_short_products = true;
+        self
     }
 
     /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
@@ -5309,7 +5323,7 @@ impl SemVmProgram {
                 }
                 let rco = SimdWordAndCo::bound(layout, &format!("r{k}"), &r.system, lv)
                     .map_err(|e| SemVmError::Layout(format!("r{k}: {e:?}")))?;
-                mul_wiring::wire_region(&mut w, layout, &rco, mul_seg, slot, &r.muls);
+                mul_wiring::wire_region(&mut w, layout, &rco, mul_seg, slot, &r.muls, self.stride_short_products);
                 slot += rco.num_lanes() * r.muls.len();
             }
         }

@@ -191,6 +191,10 @@ fn run() -> Result<(), Failed> {
                 use panzk_zkvm::solana_squared::venue_circuit::general::margin_plan;
                 write(&format!("verifier/{}", margin_plan::SHAPE), &mut || Ok(margin_plan::shape_files()?))?;
             }
+            "general-margin-vault-strided" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general::margin_plan;
+                write(&format!("verifier/{}", margin_plan::STRIDED_SHAPE), &mut || Ok(margin_plan::strided_shape_files()?))?;
+            }
             "general-partition" => {
                 use panzk_zkvm::solana_squared::venue_circuit::general::margin_plan;
                 write(&format!("verifier/{}", margin_plan::PARTITION_SHAPE), &mut || Ok(margin_plan::partition_shape_files()?))?;

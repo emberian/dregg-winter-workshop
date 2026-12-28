@@ -1,0 +1,1 @@
+margin-pair	panzk-zkvm	test:general_venue	-	general_margin_vault_strided_wire_and_recursive_pairs	heavy	GATE_GB=30	--exact --nocapture --test-threads=1

@@ -283,6 +283,21 @@ fn general_dealer_closes_binary_and_bspline_and_refuses_missing_rights_leg() {
 ///    permissionlessly via Action 6 (`expire_observe`).
 #[test]
 fn general_margin_vault_closes_fund_and_partition_observe_release() {
+    margin_vault_cases(false);
+}
+
+/// Exercise the ordinary wire path as well as the local bound path. In the
+/// original room a local pair can fit even when its transmitted leg cannot.
+#[test]
+fn general_margin_vault_strided_wire_and_recursive_pairs() {
+    margin_vault_cases(true);
+}
+
+fn margin_vault_cases(strided: bool) {
+    use panzk_zkvm::solana_squared::step::{
+        closing::{Companion, Excess, ProgramPlan, ProgramRefusal, ProvenLeg, Resource, Scope},
+        fold::Child,
+    };
     use panzk_zkvm::solana_squared::{
         market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window},
         partition_key::{Basis, MarketKey, Outcome},
@@ -291,7 +306,13 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
     };
 
     let dir = verifier_dir();
-    let margin_shape = descriptor(&dir, margin_plan::SHAPE).unwrap();
+    let original = descriptor(&dir, margin_plan::SHAPE).unwrap();
+    let margin_shape = if strided {
+        descriptor(&dir, margin_plan::STRIDED_SHAPE).unwrap()
+    } else {
+        original.clone()
+    };
+    let vault_run = |run| if strided { margin_plan::strided(run).unwrap() } else { run };
     let part_shape = descriptor(&dir, margin_plan::PARTITION_SHAPE).unwrap();
     let (book, keys) = (closing_book(), Keys::read(&dir).unwrap());
 
@@ -331,6 +352,57 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
     let escrow = margin_plan::Escrow::new(&markets, &position, posted, &cert).unwrap();
 
     let escrow_vk = escrow.key(margin_shape.digest()).bound_vk();
+    let original_key = escrow.key(original.digest());
+    let original_limit = ProgramRefusal::Limit(Scope::Program, Excess {
+        resource: Resource::Lane(7), required: 2386, limit: 2048,
+    });
+    let small = ProgramPlan::new(&keys, "small", 0).unwrap();
+    assert_eq!(small.bound(&original, &original_key, Companion::Raw), Err(original_limit));
+    if strided {
+        assert_ne!(original_key.bound_vk(), escrow_vk);
+        assert_eq!(small.bound(&margin_shape, &original_key, Companion::Raw), Err(ProgramRefusal::Registry));
+    }
+
+    // The issuer follows an actual closing. The vault legs sit next to the
+    // original batch, with the issuer still to be discharged on release.
+    let check_pair = |raw: &str, child: &Child, claim: &Claim, leg: &ProvenLeg, companion: Companion, left: usize| {
+        let budget = ProgramPlan::new(&keys, raw, 0).unwrap();
+        let (program, wire) = match companion {
+            Companion::Raw => {
+                let estimate = budget.bound(&margin_shape, &leg.key, companion).unwrap();
+                estimate.check_left(left).unwrap();
+                (estimate.program, estimate.wire)
+            }
+            Companion::Closing => leg.key.rights_after_closing(margin_plan::partition_book(), &part_shape, &keys).unwrap(),
+            Companion::Fold => unreachable!(),
+        };
+        let bytes = leg.node_bytes().unwrap();
+        let call = ProgramCall::from_node_bytes(&bytes).unwrap();
+        call.check_node(&INST, claim).unwrap();
+        assert!(!call.requires_first());
+        if companion == Companion::Raw {
+            let mut wrong = claim.clone();
+            let Claim::Leg { vk, .. } = &mut wrong else { panic!("expected a vault claim") };
+            *vk = original_key.bound_vk();
+            assert!(call.check_node(&INST, &wrong).is_err());
+        }
+        let measured = budget.program(&call, companion).unwrap();
+        assert_eq!(measured.program, program);
+        assert_eq!((measured.wire.min, measured.wire.max), (bytes.len(), bytes.len()));
+        assert!((wire.min..=wire.max).contains(&bytes.len()));
+        let mut shown = vec![Shown::Transmitted(claim, &call)];
+        shown.extend(std::iter::repeat_n(Shown::Left, left));
+        let exec = book.run(&INST, &keys, child, &shown).unwrap();
+        let actual = SemTileCounts::of(&exec);
+        assert!(actual.fits(&room()));
+        assert_eq!(actual.activations[..9], measured.pair.lanes);
+        assert_eq!(actual.activations[13], left);
+        assert_eq!(actual.activations[18], 1);
+        assert!(actual.arena_words <= measured.pair.arena_words);
+        assert_eq!(exec.statement.outs[1..5] == ZERO, left == 0);
+        eprintln!("margin {raw} {companion:?} left={left} {measured:?} actual={actual:?}");
+        call
+    };
     let part_terms = margin_plan::partition_terms(&market_key);
     let part_key = ProvenKey {
         shapes: vec![part_shape.digest(), venue::RIGHTS_MARK],
@@ -348,11 +420,14 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
     // 3. Failure (settled, sets = 5): owed = 150, refund = 150 -> unilateral
     //    Claimant-only release (Refund withholds signature) followed by Action 2
     //    unilateral Refund pickup in ClosingBook.
-    for (label, is_expired, unilateral, outcome, sets, ticks, seed_base) in [
+    let cases = [
         ("zero_payout_loser_no_sig", false, false, Outcome::Valid(250), 5u64, 1usize, 70u8),
         ("action6_zero_set_expired", true, false, Outcome::Failure, 0u64, 3usize, 80u8),
         ("unilateral_withheld_sig", false, true, Outcome::Failure, 5u64, 1usize, 85u8),
-    ] {
+    ];
+    // Retain every original case. The last includes all three vault actions.
+    let cases = if strided { std::slice::from_ref(&cases[2]) } else { &cases[..] };
+    for &(label, is_expired, unilateral, outcome, sets, ticks, seed_base) in cases {
         let pay = market_key.pays(&outcome).unwrap();
         let part_before = if is_expired {
             margin_plan::partition_commitment(part_terms, sets, None)
@@ -394,15 +469,22 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
         .unwrap();
         assert_eq!(b1.claims().len(), 1, "{label}");
         let fund_claim = b1.claims()[0].clone();
-        let fund_run = escrow.fund(Place::of(&INST, &fund_claim).unwrap()).unwrap();
+        let fund_run = vault_run(escrow.fund(Place::of(&INST, &fund_claim).unwrap()).unwrap());
         let fund_leg = fund_run.bound(&INST, &fund_claim, &margin_shape, margin_plan::room(), [seed_base; 32]).unwrap();
         let (batch1, funded_ledger) = b1.prove_child("small", [seed_base + 1; 32]).unwrap();
         let exec1 = book.run(&INST, &keys, &batch1, &[Shown::Bound(&fund_claim, &fund_leg)]).unwrap();
         assert_eq!(exec1.statement.outs[1..5], ZERO, "{label}: fund");
         assert_eq!(exec1.activation_counts[18], 1, "{label}: fund");
         assert!(SemTileCounts::of(&exec1).fits(&room()), "{label}: fund fits");
+        if strided {
+            check_pair("small", &batch1, &fund_claim, &fund_leg, Companion::Raw, 0);
+        } else {
+            let call = ProgramCall::from_node_bytes(&fund_leg.node_bytes().unwrap()).unwrap();
+            assert_eq!(small.program(&call, Companion::Raw), Err(original_limit));
+            assert_eq!(call.check_node(&INST, &fund_claim), Err(original_limit.to_string()));
+        }
 
-        // Step 2: Release escrow + observe/expire partition in ONE ClosingBook run.
+        // Step 2: Release escrow, then close the partition observation or expiry.
         let mut b2 = Batch::new(INST, &funded_ledger);
         for _ in 0..ticks {
             b2.tick();
@@ -412,6 +494,7 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
         } else {
             (escrow.release(escrow_addr, &[outcome]).unwrap(), None)
         };
+        if unilateral { assert!(pickup.is_some(), "the waiting beneficiary must have a pickup"); }
         let escrow_rel_moves = Moves { lamports: -(plan.out_amount() as i64), asset: 0, amount: 0 };
         let mut legs = vec![
             StepLeg { key: escrow_addr, commitment: plan.after(), moves: escrow_rel_moves, auth: Auth::Claimed },
@@ -427,7 +510,7 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
         assert_eq!(b2.claims().len(), 2, "{label}");
         let esc_claim = b2.claims()[0].clone();
         let part_claim = b2.claims()[1].clone();
-        let rel_run = plan.release(Place::of(&INST, &esc_claim).unwrap()).unwrap();
+        let rel_run = vault_run(plan.release(Place::of(&INST, &esc_claim).unwrap()).unwrap());
         let esc_leg = rel_run.bound(&INST, &esc_claim, &margin_shape, margin_plan::room(), [seed_base + 2; 32]).unwrap();
         let part_leg = if is_expired {
             plan.bound_expire_observation(
@@ -458,14 +541,17 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
             .unwrap()
         };
         let (batch2, after_rel_ledger) = b2.prove_child("open", [seed_base + 4; 32]).unwrap();
-        // Close both bound legs across two recursive ClosingBook steps so each
-        // step stays comfortably inside closing::room() (229,376 gates / 4,608 word checks).
+        let transmitted = strided.then(|| check_pair("open", &batch2, &esc_claim, &esc_leg, Companion::Raw, 1));
+        let release = match &transmitted {
+            Some(call) => Shown::Transmitted(&esc_claim, call),
+            None => Shown::Bound(&esc_claim, &esc_leg),
+        };
         let child2a = book
             .prove_child(
                 &INST,
                 &keys,
                 &batch2,
-                &[Shown::Bound(&esc_claim, &esc_leg), Shown::Left],
+                &[release, Shown::Left],
                 [seed_base + 7; 32],
             )
             .unwrap();
@@ -480,6 +566,9 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
         assert_eq!(exec2b.statement.outs[1..5], ZERO, "{label}: release settled to ZERO");
         assert_eq!(exec2b.activation_counts[18], 1, "{label}: partition leg closed");
         assert!(SemTileCounts::of(&exec2b).fits(&room()), "{label}: partition close fits");
+        if strided {
+            check_pair("open", &child2a, &part_claim, &part_leg, Companion::Closing, 0);
+        }
 
         // Step 3 (unilateral case): counterparty collects its remaining share via
         // Action 2 `pickup` in ClosingBook without the first party signing or re-observing!
@@ -502,13 +591,16 @@ fn general_margin_vault_closes_fund_and_partition_observe_release() {
             .unwrap();
             assert_eq!(b3.claims().len(), 1, "{label}: pickup");
             let pu_claim = b3.claims()[0].clone();
-            let pu_run = pu.run(Place::of(&INST, &pu_claim).unwrap()).unwrap();
+            let pu_run = vault_run(pu.run(Place::of(&INST, &pu_claim).unwrap()).unwrap());
             let pu_leg = pu_run.bound(&INST, &pu_claim, &margin_shape, margin_plan::room(), [seed_base + 5; 32]).unwrap();
             let (batch3, _) = b3.prove_child("small", [seed_base + 6; 32]).unwrap();
             let exec3 = book.run(&INST, &keys, &batch3, &[Shown::Bound(&pu_claim, &pu_leg)]).unwrap();
             assert_eq!(exec3.statement.outs[1..5], ZERO, "{label}: pickup");
             assert_eq!(exec3.activation_counts[18], 1, "{label}: pickup");
             assert!(SemTileCounts::of(&exec3).fits(&room()), "{label}: pickup fits");
+            if strided {
+                check_pair("small", &batch3, &pu_claim, &pu_leg, Companion::Raw, 0);
+            }
         }
     }
 }

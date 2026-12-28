@@ -3431,14 +3431,15 @@ pub(crate) fn folding() -> Result<(), String> {
 /// The room of a proof of a batch that is folded, or of what a ledger inside another did.
 pub(crate) const SPAN_ROOM: &str = fold::ROOMS[1];
 
-/// The descriptor of the shape `name`, which is among the files that a machine without a checkout is sent ([`fold::files`]). One that is not is refused where there is a checkout too,
-/// so that the first test which reads it says so, and not the first machine that lacks it.
+/// Read only descriptors shipped to a machine without a checkout. Additional
+/// venue registrations travel via [`fold::beside`] when installed.
 pub(crate) fn installed(name: &str) -> Result<Descriptor, String> {
     let file = std::path::Path::new("verifier").join(name).join("verifier.desc");
-    if !fold::files().contains(&file) {
+    let dir = sem_vm_dir()?;
+    if !fold::files().contains(&file) && !fold::additional_venues(&dir).contains(&file) {
         return Err(format!("{} is not among the files that a node is sent: name it in step::fold::files", file.display()));
     }
-    closing::descriptor(&sem_vm_dir()?.join("verifier"), name)
+    closing::descriptor(&dir.join("verifier"), name)
 }
 
 /// The shape of the proofs of a pool's orders that a batch's proof takes in ([`panzk_zkvm::solana_squared::fission_child`]).

@@ -4,7 +4,13 @@
 fn a_machine_has_what_folds_need_or_is_told() {
     let rooms = super::super::rooms_dir();
     let (from, there) = (rooms.parent().unwrap(), tempfile::tempdir().unwrap());
-    let files = panzk_zkvm::solana_squared::step::fold::files();
+    use panzk_zkvm::solana_squared::{step::fold, venue_circuit::general::margin_plan};
+    let files = fold::files();
+    let path = std::path::Path::new("verifier").join(margin_plan::STRIDED_SHAPE).join("verifier.desc");
+    assert!(!files.contains(&path));
+    assert_eq!(fold::beside(from).iter().filter(|p| **p == path).count(), 1);
+    assert_ne!(super::super::installed(margin_plan::STRIDED_SHAPE).unwrap().digest(),
+        super::super::installed(margin_plan::SHAPE).unwrap().digest());
     let expected = ["lob-personal", "general_dealer", "general_autopoietic", "general_partition",
         "general_partition_hall", "general_partition_feed"];
     for name in expected {
@@ -16,6 +22,7 @@ fn a_machine_has_what_folds_need_or_is_told() {
         std::fs::create_dir_all(there.path().join(f).parent().unwrap()).unwrap();
         std::fs::copy(from.join(f), there.path().join(f)).unwrap();
     }
+    assert!(!fold::beside(there.path()).contains(&path));
     super::super::folding_in(there.path()).unwrap();
     use panzk_zkvm::solana_squared::{fission_lob::{personal, shared}, step::closing};
     assert!(super::super::installed("unlisted-order-book").is_err_and(|e| e.contains("step::fold::files")));

@@ -32,6 +32,18 @@ pub fn book() -> &'static SemVmProgram {
     BOOK.get_or_init(|| load(include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/general_margin_vault.semstate"), 17))
 }
 
+/// Use the same vault program and room under the separate [`STRIDED_SHAPE`]
+/// registration. Only the product copy list changes. In particular an issuer
+/// observation must retain its own program identity and rights mark.
+pub fn strided(mut run: Run) -> Result<Run, String> {
+    if !std::ptr::eq(run.program, book()) {
+        return Err("expected a margin vault run".into());
+    }
+    static STRIDED: OnceLock<SemVmProgram> = OnceLock::new();
+    run.program = STRIDED.get_or_init(|| book().clone().with_strided_products());
+    Ok(run)
+}
+
 pub fn partition_book() -> &'static SemVmProgram {
     // Run::key recognizes this issuer by identity and appends RIGHTS_MARK.
     super::partition_feed::issuer()
@@ -398,9 +410,12 @@ impl Plan {
     }
 }
 
-/// The default deployment room. Other room sizes have different
-/// descriptors. The public admission check measures both directions.
+/// Original literal wiring, retained for keys that already name it.
 pub const SHAPE: &str = "general_margin_vault";
+/// Each facet and release item has one four-word product. Instead of
+/// 4 * (128 + 64) individual copies the verifier reads eight strides.
+/// The transcript changes, so new escrows bind this descriptor separately.
+pub const STRIDED_SHAPE: &str = "general_margin_vault_strided";
 pub const PARTITION_SHAPE: &str = "general_partition";
 
 pub fn room() -> &'static SemTileCounts {
@@ -462,6 +477,15 @@ fn example() -> Result<(Run, Run, Run), String> {
 
 pub fn shape_files() -> Result<Vec<(&'static str, String)>, String> {
     let (fund, release, _) = example()?;
+    vault_files(fund, release)
+}
+
+pub fn strided_shape_files() -> Result<Vec<(&'static str, String)>, String> {
+    let (fund, release, _) = example()?;
+    vault_files(strided(fund)?, strided(release)?)
+}
+
+fn vault_files(fund: Run, release: Run) -> Result<Vec<(&'static str, String)>, String> {
     if !SemTileCounts::of(&release.execute()?).fits(room()) {
         return Err("the registered margin room cannot release a position".into());
     }
@@ -526,6 +550,35 @@ mod tests {
                 read: Read::Whole(Bits::word(0)), window: Window { start: 100, every: 1, count: 3 }, stat: Stat::Last,
             }),
         }
+    }
+
+    #[test]
+    fn strided_vault_keeps_the_full_certificate_and_rejects_literal_proofs() {
+        // Five distinct thresholds on the same observation give 15 rows
+        // and six columns. A room cut to 64 facets would lose this position.
+        let markets = [1, 2, 3, 4, 5].map(|i| ([i; 4], market(100 * i)));
+        let position = Position {
+            salt: [88; 4], coef: vec![vec![-1, 0]; markets.len()], prompt: false,
+            destinations: Some([Destination::Account([8; 4]), Destination::Account([9; 4])]),
+        };
+        let terms = markets.iter().map(|(_, m)| Terms::of(m).unwrap()).collect();
+        let (posted, cert) = Book::new(terms, position.coef.clone(), false).unwrap().solve().unwrap();
+        let escrow = Escrow::new(&markets, &position, posted, &cert).unwrap();
+        let place = Place { tx: [99; 4], nonce: 0, slot: 7, key: [7; 4], inst: [6; 4] };
+        let fund = escrow.fund(place).unwrap();
+        let counts = SemTileCounts::of(&fund.execute().unwrap());
+        assert_eq!(counts.activations[1], 90);
+        assert!(counts.fits(room()));
+        let mut literal = fund.prove(room(), [72; 32]).unwrap();
+        let mut compact = strided(fund).unwrap().prove(room(), [72; 32]).unwrap();
+        assert_eq!(literal.statement, compact.statement);
+        assert_eq!(literal.proof.trace_shape, compact.proof.trace_shape);
+        std::mem::swap(&mut literal.program, &mut compact.program);
+        assert!(literal.verify().is_err());
+        assert!(compact.verify().is_err());
+
+        let (_, _, issuer) = example().unwrap();
+        assert!(strided(issuer).is_err());
     }
 
     #[test]

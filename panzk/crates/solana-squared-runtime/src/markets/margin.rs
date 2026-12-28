@@ -85,9 +85,39 @@ pub struct Record {
 
 pub type Positions = BTreeMap<Root, Record>;
 
+// Only a fresh signature can select a new escrow. Existing positions
+// recover the program from the bound account, never from the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultProfile { Original, Strided }
+
+impl VaultProfile {
+    fn name(self) -> &'static str {
+        match self { Self::Original => vault::SHAPE, Self::Strided => vault::STRIDED_SHAPE }
+    }
+
+    fn identify(escrow: &Escrow<'_>, home: Root, vk: Root) -> Result<(Self, Root), String> {
+        let (kind, shape) = [Self::Strided, Self::Original].into_iter().find_map(|kind| {
+            let shape = core::bearer_descriptor(kind.name()).ok()?.digest();
+            (escrow.key(shape).bound_vk() == vk).then_some((kind, shape))
+        }).ok_or("unsupported margin vault key")?;
+        if home != home_of(&vk, None, &escrow.initial(), 0) {
+            return Err("wrong margin vault home".into());
+        }
+        Ok((kind, shape))
+    }
+
+    fn prepare(self, run: Run) -> Result<Run, String> {
+        match self { Self::Original => Ok(run), Self::Strided => vault::strided(run) }
+    }
+}
+
 // The manifest pins the issuer and feed descriptors. Each user-created
 // escrow additionally pins the installed vault descriptor in its own key.
 pub(crate) fn profile(env: &Env) -> Result<Root, String> {
+    checked_profile(env, VaultProfile::Strided)
+}
+
+fn checked_profile(env: &Env, kind: VaultProfile) -> Result<Root, String> {
     if !env.proved || !env.claimless || env.custody_room || !env.venues || !core::has_roots(env.profile())
         || env.pool.as_ref().is_none_or(|p| p.proved.is_none()) {
         return Err("margin requires a recursive venues proof network".into());
@@ -99,7 +129,8 @@ pub(crate) fn profile(env: &Env) -> Result<Root, String> {
         || env.code_below()?.tree != core::tree_keys()?.digest() {
         return Err("margin proof keys differ from the network's".into());
     }
-    let vault = core::bearer_descriptor(vault::SHAPE)?;
+    let vault = core::bearer_descriptor(kind.name())
+        .map_err(|_| "The margin proof key is not installed on this node.")?;
     // A descriptor may be installed but too large for ordinary programs.
     // Do not offer a wallet an unusable shape before it chooses terms.
     for desc in [&vault, &issuer] {
@@ -188,12 +219,12 @@ impl Model {
         Ok(cash::settle(self.posted, &self.position.coef, &[pair(0), pair(1)])?)
     }
 
-    fn backed(&self, m: &Markets, ledger: &Ledger, home: Root, stage: Stage, shape: Root) -> Result<u64, String> {
+    fn backed(&self, m: &Markets, ledger: &Ledger, home: Root, stage: Stage) -> Result<(VaultProfile, Root, u64), String> {
         let escrow = self.escrow()?;
-        let vk = escrow.key(shape).bound_vk();
         let a = vk_account(ledger, &home)?;
-        if home != home_of(&vk, None, &escrow.initial(), 0) || a.floor.is_some()
-            || a.vk != wide(&vk) || !ledger.is_registered(&vk) {
+        let vk = narrow(&a.vk).ok_or("invalid margin vault key")?;
+        let (kind, shape) = VaultProfile::identify(&escrow, home, vk)?;
+        if a.vk != wide(&vk) || a.floor.is_some() || !ledger.is_registered(&vk) {
             return Err("wrong margin vault key".into());
         }
         let (nonce, commitment, locked) = match stage {
@@ -216,20 +247,20 @@ impl Model {
         if a.nonce != nonce || a.commitment != wide(&commitment) || net(&a.port, NATIVE) < i128::from(locked) {
             return Err("wrong margin balance, nonce or commitment".into());
         }
-        Ok(locked)
+        Ok((kind, shape, locked))
     }
 }
 
 pub fn backed(e: &MarketsEnv, m: &Markets, ledger: &Ledger) -> bool {
     if m.margin_positions.is_empty() { return true; }
-    let Ok(desc) = core::bearer_descriptor(vault::SHAPE) else { return false };
     m.margin_positions.len() <= claims::MOST_COVERS && m.margin_positions.iter().all(|(&home, r)|
-        r.model(e, m, ledger).and_then(|model| model.backed(m, ledger, home, r.stage, desc.digest())).is_ok())
+        r.model(e, m, ledger).and_then(|model| model.backed(m, ledger, home, r.stage)).is_ok())
 }
 
 pub(crate) fn mode(env: &Env, m: &Markets, ledger: &Ledger, home: Root, r: &Record) -> ProofMode {
-    if let Ok(shape) = profile(env) && let Some(e) = &env.markets
-        && let Ok(model) = r.model(e, m, ledger) && model.backed(m, ledger, home, r.stage, shape).is_ok() {
+    if let Some(e) = &env.markets && let Ok(model) = r.model(e, m, ledger)
+        && let Ok((kind, shape, _)) = model.backed(m, ledger, home, r.stage)
+        && checked_profile(env, kind) == Ok(shape) {
         ProofMode::L1Proof
     } else {
         ProofMode::Unproved
@@ -292,13 +323,18 @@ fn details(r: &Record, model: &Model, home: Root, shape: Root, locked: u64, paid
 pub fn view(env: &Env, e: &MarketsEnv, m: &Markets, ledger: &Ledger) -> Vec<Value> {
     m.margin_positions.iter().map(|(&home, r)| {
         let opened = || -> Result<Value, String> {
-            let shape = profile(env)?;
             let model = r.model(e, m, ledger)?;
-            let locked = model.backed(m, ledger, home, r.stage, shape)?;
+            let (kind, shape, locked) = model.backed(m, ledger, home, r.stage)?;
             let paid = model.outcomes(m, ledger.slot).ok().map(|o| model.paid(&o)).transpose()?;
             let mut row = details(r, &model, home, shape, locked, paid)?;
             row["salt"] = json!(hex_key(&r.salt));
-            row["proofMode"] = json!(ProofMode::L1Proof);
+            // Keep a legacy opening readable even if its own proof
+            // cannot be admitted on this installation.
+            row["proofMode"] = json!(if checked_profile(env, kind) == Ok(shape) {
+                ProofMode::L1Proof
+            } else {
+                ProofMode::Unproved
+            });
             Ok(row)
         };
         opened().unwrap_or_else(|_| json!({"address":hex_key(&home), "proofMode":ProofMode::Unproved}))
@@ -306,6 +342,7 @@ pub fn view(env: &Env, e: &MarketsEnv, m: &Markets, ledger: &Ledger) -> Vec<Valu
 }
 
 struct Plan {
+    kind: VaultProfile,
     tx: Transaction,
     runs: Vec<Run>,
     create: Option<(Root, Root)>,
@@ -324,14 +361,13 @@ fn place(env: &Env, slot: u64, key: Root, tx: Root, nonce: u64) -> Place {
     Place { inst: env.inst, key, slot, tx, nonce }
 }
 
-fn spec(i: usize) -> (&'static str, &'static SemTileCounts) {
-    if i == 0 { (vault::SHAPE, vault::room()) } else { (vault::PARTITION_SHAPE, vault::partition_room()) }
+fn spec(kind: VaultProfile, i: usize) -> (&'static str, &'static SemTileCounts) {
+    if i == 0 { (kind.name(), vault::room()) } else { (vault::PARTITION_SHAPE, vault::partition_room()) }
 }
 
 // Construct the quote and the transaction with the same opening. Changes
 // are confined to the caller's private copy until the whole order succeeds.
 fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, preview: bool) -> Result<Plan, String> {
-    let shape = profile(env)?;
     let e = env.markets.as_ref().ok_or("no markets")?;
     let owner = order.owner_key;
     let (signer, nonce) = beneficiary(l, &owner)?;
@@ -340,8 +376,10 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
     let keys = core::tree_keys()?;
     let mut runs = vec![];
     let mut create = None;
-    let (home, salt, fee, cash, mut info) = match &order.action {
+    let (kind, home, salt, fee, cash, mut info) = match &order.action {
         Action::Fund { markets, coef, claimant, salt, fee, posted } => {
+            let kind = VaultProfile::Strided;
+            let shape = checked_profile(env, kind)?;
             let r = Record {
                 markets: [key(&markets[0])?, key(&markets[1])?], coef: *coef, payer: owner,
                 claimant: key(claimant)?, salt: *salt, stage: Stage::Funded,
@@ -374,11 +412,11 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
                 m.margin_positions.remove(&old);
             }
             let tx = tx_of(salt, &[], [home, owner].into_iter());
-            runs.push(escrow.fund(place(env, slot, home, tx, 0))?);
+            runs.push(kind.prepare(escrow.fund(place(env, slot, home, tx, 0))?)?);
             create = Some((vk, escrow.initial()));
             let info = details(&r, &model, home, shape, model.posted, None)?;
             m.margin_positions.insert(home, r);
-            (home, *salt, *fee, -(total as i64), info)
+            (kind, home, *salt, *fee, -(total as i64), info)
         }
         Action::Release { escrow_hex, only } => {
             let home = key(escrow_hex)?;
@@ -388,7 +426,8 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
                 return Err("margin share already paid".into());
             }
             let model = r.model(e, m, l)?;
-            let locked = model.backed(m, l, home, r.stage, shape)?;
+            let (kind, shape, locked) = model.backed(m, l, home, r.stage)?;
+            if checked_profile(env, kind)? != shape { return Err("wrong installed margin proof key".into()); }
             let results = model.outcomes(m, slot)?;
             let paid = model.paid(&results)?;
             let escrow = model.escrow()?;
@@ -400,7 +439,7 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
                     return Err("no positive margin credit to this account".into());
                 }
                 let tx = release.tx();
-                runs.push(release.release(place(env, slot, home, tx, 1))?);
+                runs.push(kind.prepare(release.release(place(env, slot, home, tx, 1))?)?);
                 for (i, (issuer, market)) in model.markets.iter().enumerate() {
                     let state = &mut m.bearer.get_mut(issuer).ok_or("missing margin issuer")?.issuer;
                     let at = place(env, slot, *issuer, tx, vk_account(l, issuer)?.nonce);
@@ -423,14 +462,14 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
                 if pickup.recipient() != owner || pickup.amount() != locked {
                     return Err("wrong margin pickup".into());
                 }
-                runs.push(pickup.run(place(env, slot, home, pickup.tx(), 2))?);
+                runs.push(kind.prepare(pickup.run(place(env, slot, home, pickup.tx(), 2))?)?);
                 r.stage = Stage::Closed;
                 (pickup.salt(), pickup.amount())
             };
             let left = locked.checked_sub(amount).ok_or("margin debit exceeds collateral")?;
             let info = details(&r, &model, home, shape, left, Some(paid))?;
             m.margin_positions.insert(home, r);
-            (home, salt, 0, amount as i64, info)
+            (kind, home, salt, 0, amount as i64, info)
         }
     };
 
@@ -447,7 +486,7 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
     let digest = tx.digest();
     let budget = ProgramPlan::new(&keys, core::SPAN_ROOM, 0).map_err(why)?;
     for (i, run) in runs.iter().enumerate() {
-        let (name, room) = spec(i);
+        let (name, room) = spec(kind, i);
         let desc = core::bearer_descriptor(name)?;
         let g = &tx.legs[i];
         let (vk, before, nonce) = if i == 0 && let Some((vk, initial)) = create {
@@ -479,7 +518,7 @@ fn plan(env: &Env, m: &mut Markets, l: &Ledger, slot: u64, order: &Order, previe
         "closes":row.stage == Stage::Closed, "proofMode":ProofMode::L1Proof,
     });
     info.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
-    Ok(Plan { tx, runs, create, info })
+    Ok(Plan { kind, tx, runs, create, info })
 }
 
 pub fn quote(env: &Env, m: &Markets, ledger: &Ledger, order: &Order) -> Result<Value, String> {
@@ -503,7 +542,7 @@ impl Work {
         self.run_shown(&p.tx, vec![None; p.runs.len()])?;
         self.mark_recursive();
         for (i, run) in p.runs.into_iter().enumerate() {
-            let (name, room) = spec(i);
+            let (name, room) = spec(p.kind, i);
             let desc = core::bearer_descriptor(name)?;
             let claim = &self.batch.claims()[first + i];
             run.check_leg(&env.inst, claim, desc.digest())?;
@@ -522,4 +561,36 @@ impl Work {
         self.state.markets = Some(m);
         Ok(p.info)
     }
+}
+
+#[test]
+fn original_and_strided_openings_keep_their_own_keys_and_homes() {
+    use panzk_zkvm::solana_squared::venue_circuit::general::partition_feed::Anchor;
+    let feed = Anchor { time: 13, reporters: [[7; 4], [8; 4], [9; 4]] };
+    let markets = [3, 7].map(|cut| ([cut; 4], PartitionKey {
+        basis: Basis::Ranges { cuts: vec![cut] }, q: 101, rule: feed.rule(),
+        opens: 10, deadline: 18, epoch_slots: 1_000, hall: None,
+    }));
+    let position = Position { salt: [29; 4], coef: vec![vec![-1, 0], vec![0, -1]], prompt: false,
+        destinations: Some([Destination::Account([11; 4]), Destination::Account([12; 4])]) };
+    let terms = markets.iter().map(|(_, k)| cash::Terms::of(k).unwrap()).collect();
+    let (posted, cert) = Book::new(terms, position.coef.clone(), false).unwrap().solve().unwrap();
+    let escrow = Escrow::new(&markets, &position, posted, &cert).unwrap();
+    let desc = core::bearer_descriptor(vault::STRIDED_SHAPE).unwrap();
+    let (budget, wire) = FixedDemand::ordinary_single_shape(&desc).unwrap();
+    eprintln!("strided margin shape {} {budget:?} {wire:?}", hex_key(&desc.digest()));
+    let [old, new] = [VaultProfile::Original, VaultProfile::Strided].map(|kind| {
+        let shape = core::bearer_descriptor(kind.name()).unwrap().digest();
+        let vk = escrow.key(shape).bound_vk();
+        let home = home_of(&vk, None, &escrow.initial(), 0);
+        assert_eq!(VaultProfile::identify(&escrow, home, vk).unwrap(), (kind, shape));
+        (home, vk)
+    });
+    assert_ne!(old.0, new.0);
+    assert_ne!(old.1, new.1);
+    assert!(VaultProfile::identify(&escrow, old.0, new.1).is_err());
+    assert!(VaultProfile::identify(&escrow, new.0, old.1).is_err());
+    let unknown = escrow.key([1; 4]).bound_vk();
+    let home = home_of(&unknown, None, &escrow.initial(), 0);
+    assert_eq!(VaultProfile::identify(&escrow, home, unknown).unwrap_err(), "unsupported margin vault key");
 }

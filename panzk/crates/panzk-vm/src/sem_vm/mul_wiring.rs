@@ -10,15 +10,17 @@ pub(super) fn wire_region(
     intmul: SegId,
     first_slot: usize,
     muls: &[WordMulBinding],
+    stride_short: bool,
 ) {
     let lanes = region.num_lanes();
     let dst = |slot: usize, k: usize| layout.position(intmul, (4 * slot + k) << 6);
     // Changing lists renumbers the constraints and changes the transcript. Leave
-    // short runs (including the installed descriptors) byte for byte as before.
+    // short runs byte for byte as before unless a separate registration
+    // requests them. A strided record takes six words, a literal pair two.
     // Bound the carry states after stripping the power of two from the step,
     // and stay inside WiringC's 16-bit count of strided records.
     let step = 4 * muls.len();
-    if lanes >= 1024 && step != 0 && step >> step.trailing_zeros() <= 3
+    if (lanes >= 1024 || (stride_short && lanes >= 4)) && step != 0 && step >> step.trailing_zeros() <= 3
         && wiring.strided_copies.len() + step < 1 << 16
     {
         let src_stride = region.bit_position(layout, 1, 0, 0) - region.bit_position(layout, 0, 0, 0);
@@ -150,7 +152,7 @@ mod tests {
         let old_words = old.transparent_shape(&layout);
         let encoded = start.elapsed();
         let start = Instant::now();
-        wire_region(&mut w, &layout, &region, seg, 0, &muls);
+        wire_region(&mut w, &layout, &region, seg, 0, &muls, false);
         let compact = start.elapsed();
         let new_words = w.transparent_shape(&layout);
         eprintln!("lending multiplier: literal {generated:?} + shape {encoded:?} ({} words), strided {compact:?} + shape {:?} ({} words)",
@@ -174,6 +176,50 @@ mod tests {
         }
     }
 
+    // general_margin_vault, regions 1 and 7. Preserve both literal runs by
+    // default. A separate registration can encode the same 192 slots in
+    // eight columns. The second region starts where the first ended.
+    #[test]
+    fn short_products_require_a_separate_registration() {
+        let layout = Layout::new(&[("r1", 20), ("r7", 19), ("pad1", 19), ("pad2", 17),
+            ("pad3", 16), ("intmul", 16)]).unwrap();
+        let seg = layout.id("intmul").unwrap();
+        let sys = WordSystem::new(96);
+        let (mut old, mut new) = (Wiring::default(), Wiring::default());
+        for (name, log, slot, b) in [("r1", 7, 0, 27), ("r7", 6, 128, 30)] {
+            let region = SimdWordAndCo::bound(&layout, name, &sys, log).unwrap();
+            let muls = [WordMulBinding { a_word: 32, b_word: b, lo_word: 33, hi_word: 34 }];
+            wire_region(&mut old, &layout, &region, seg, slot, &muls, false);
+            wire_region(&mut new, &layout, &region, seg, slot, &muls, true);
+        }
+        assert_eq!(old.word_copies.len(), 768);
+        assert!(old.strided_copies.is_empty());
+        assert_eq!(new.strided_copies.len(), 8);
+        assert!(new.word_copies.is_empty());
+        for (i, sc) in new.strided_copies.iter().enumerate() {
+            let (slot, count, b) = if i < 4 { (0, 128, 27) } else { (128, 64, 30) };
+            assert_eq!((sc.count, sc.bit_width), (count, 64));
+            for lane in 0..count {
+                let src = 128 * (slot + lane) + [32, b, 33, 34][i % 4];
+                let dst = 35840 + 4 * (slot + lane) + i % 4;
+                assert_eq!(old.word_copies[dst - 35840], (src, dst));
+                assert_eq!((sc.src_bit + lane * sc.src_stride, sc.dst_bit + lane * sc.dst_stride), (64 * src, 64 * dst));
+            }
+        }
+        let mut words: Vec<_> = (0..layout.words()).map(|k| k as u64 + 1).collect();
+        for &(p, q) in &old.word_copies {
+            words[q] = words[p];
+        }
+        let tx = || BinTranscript::new(b"short-products");
+        for (registered, other) in [(&old, &new), (&new, &old)] {
+            let co = registered.explicit().over::<BinExt192>();
+            let (proof, claims) = co.prove(&Bits { layout: &layout, words: &words },
+                &mut XofRng::from_seed([3; 32]), &mut tx()).unwrap();
+            assert_eq!(co.verify(&layout, &proof, &mut tx()).unwrap(), claims);
+            assert!(other.explicit().over::<BinExt192>().verify(&layout, &proof, &mut tx()).is_err());
+        }
+    }
+
     #[test]
     fn unaligned_slot_weights_and_irregular_fallback() {
         let sys = WordSystem::new(13);
@@ -185,7 +231,7 @@ mod tests {
             let region = SimdWordAndCo::bound(&layout, "r", &sys, log).unwrap();
             let mut w = Wiring::default();
             // One preceding slot: the destination start is not stride aligned.
-            wire_region(&mut w, &layout, &region, layout.id("intmul").unwrap(), 1, &muls[..count]);
+            wire_region(&mut w, &layout, &region, layout.id("intmul").unwrap(), 1, &muls[..count], false);
             let old = literal(&layout, &region, 1, &muls[..count]);
             if !strided {
                 assert_eq!(w, old);
