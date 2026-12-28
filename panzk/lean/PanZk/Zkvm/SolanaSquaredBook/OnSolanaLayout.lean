@@ -91,7 +91,7 @@ private theorem blocks_append (mem : Heap) (p : Word) (k : Nat) (even : p.toNat 
   rfl
 
 theorem record_bytes (mem : Heap) (p : Word) (even : p.toNat % 2 = 0) :
-    arrBytes mem p 192 = blocksBytes (recordAt mem p) := by
+    arrBytes mem p 192 = blocksBytes (vkRecordAt mem p) := by
   have next (q : Word) (h : q.toNat % 2 = 0) : (q + 2#64).toNat % 2 = 0 := advance q 1 h
   have h1 := next p even
   have h2 := next _ h1
@@ -101,13 +101,13 @@ theorem record_bytes (mem : Heap) (p : Word) (even : p.toNat % 2 = 0) :
   rw [show 192 = 32 + (32 + (32 + (32 + (32 + 32)))) from rfl,
     blocks_append _ _ _ even, blocks_append _ _ _ h1, blocks_append _ _ _ h2,
     blocks_append _ _ _ h3, blocks_append _ _ _ h4, block_bytes _ _ h5]
-  simp only [blocksBytes, recordAt, List.flatMap_cons, List.flatMap_nil, List.append_nil, BitVec.add_assoc]
+  simp only [blocksBytes, vkRecordAt, List.flatMap_cons, List.flatMap_nil, List.append_nil, BitVec.add_assoc]
   <;> rfl
 
 /-- The put loop visits consecutive records, starting after the header. -/
 def RowsAt (mem : Heap) : Word → List Entry → Prop
   | _, [] => True
-  | p, e :: es => e.record = recordAt mem p ∧ RowsAt mem (p + 12#64) es
+  | p, e :: es => e.record = vkRecordAt mem p ∧ RowsAt mem (p + 12#64) es
 
 private theorem RowsAt.section {mem : Heap} {p : Word} {es : List Entry} (h : RowsAt mem p es)
     (even : p.toNat % 2 = 0) :

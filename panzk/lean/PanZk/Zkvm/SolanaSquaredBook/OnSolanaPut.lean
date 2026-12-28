@@ -36,7 +36,7 @@ theorem hashRecord_bwp (hs : IsComp H Q sponge) {p : W .u64} (hp : p.id < n) :
     SemBWP mem sponge CallOk V g true n es (hashRecord p) (fun o n' _ =>
       n ≤ n' ∧ (o.1.Lt n' ∧ o.2.1.Lt n' ∧ o.2.2.Lt n') ∧
       o.1.v V = recAt mem (V p.id) ∧ o.2.1.v V = H Dg.zero (o.1.v V) ∧
-      o.2.2.v V = chain H (recordAt mem (V p.id)) ∧ ChainIn H Q Dg.zero (recordAt mem (V p.id))) := by
+      o.2.2.v V = chain H (vkRecordAt mem (V p.id)) ∧ ChainIn H Q Dg.zero (vkRecordAt mem (V p.id))) := by
   unfold hashRecord
   refine SemBWP.step (readVk_bwp hp) ?_
   intro ⟨k, a, b, c, d, e⟩ _ _ _ ⟨_, ⟨hk, ha, hb, hc, hd, he⟩, read⟩
@@ -86,7 +86,7 @@ theorem putEntry_bwp {book : SemBook} {K : BookContracts book}
     (hsib : sib.id < n) (hf : flag.id < n) (hr : root.Lt n) :
     SemBWP mem sponge (ContractCallOk K mem) V g true n es (putEntry p old sib flag root) (fun o n' _ =>
       n ≤ n' ∧ (o.1.Lt n' ∧ o.2.Lt n') ∧
-        Step H Q (root.v V) (o.1.v V) (o.2.v V) (V flag.id) (recordAt mem (V p.id))) := by
+        Step H Q (root.v V) (o.1.v V) (o.2.v V) (V flag.id) (vkRecordAt mem (V p.id))) := by
   unfold putEntry
   bstep zero hz
   bstep two ht
@@ -127,7 +127,7 @@ theorem putEntry_bwp {book : SemBook} {K : BookContracts book}
       · exact .inl rfl
       · right
         rw [prevEq]
-        apply val_of _ (by simp [recordAt]) seen
+        apply val_of _ (by simp [vkRecordAt]) seen
         rw [← equal rfl, wasEq]
         rfl
     · change (V flag.id).getLsbD 0 = true ↔ _

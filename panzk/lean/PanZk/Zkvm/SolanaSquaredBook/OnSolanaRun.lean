@@ -78,14 +78,14 @@ private theorem slice_cons :
   rw [w64_add, show w64 1 = 1#64 from rfl, BitVec.add_comm (w64 j), BitVec.add_assoc]
 
 private theorem prepend {flag : Word} {place after : Dg}
-    (step : Step H Q root after place flag (recordAt mem p))
+    (step : Step H Q root after place flag (vkRecordAt mem p))
     (bit : flag.toNat = (byteW mem flags i).toNat)
     (order : i = 0#64 ∨ placeRank previous < placeRank place)
     (next : i + 1#64 ≠ 0#64)
     (rest : Run H Q mem (p + 12#64) flags (i + 1#64) n after place post) :
     Run H Q mem p flags i (n + 1) root previous post := by
   obtain ⟨es, size, rows, bytes, sorted, puts⟩ := rest
-  let e : Entry := ⟨flag.getLsbD 0, recordAt mem p⟩
+  let e : Entry := ⟨flag.getLsbD 0, vkRecordAt mem p⟩
   have eq : flagByte e.new = byteW mem flags i := by
     have lt := step.1
     have cases : flag = 0#64 ∨ flag = 1#64 := by

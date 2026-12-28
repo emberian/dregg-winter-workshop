@@ -182,14 +182,14 @@ theorem tagM_bwp {t : W .u64} (ht : t.id < n) :
   simpa using e6
 
 /-- The six digests read by the account reader, two cells apiece. -/
-def recordAt (mem : Heap) (p : Word) : List Dg :=
+def vkRecordAt (mem : Heap) (p : Word) : List Dg :=
   [recAt mem p, recAt mem (p + 2#64), recAt mem (p + 4#64), recAt mem (p + 6#64), recAt mem (p + 8#64), recAt mem (p + 10#64)]
 
 /-- The six blocks of a record at `p`. -/
 theorem readVk_bwp {p : W .u64} (hp : p.id < n) :
     SemBWP mem sponge CallOk V g true n es (readVk p) (fun o n' _ => n ≤ n' ∧
       (o.1.Lt n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.1.Lt n' ∧ o.2.2.2.2.1.Lt n' ∧ o.2.2.2.2.2.Lt n') ∧
-      [o.1.v V, o.2.1.v V, o.2.2.1.v V, o.2.2.2.1.v V, o.2.2.2.2.1.v V, o.2.2.2.2.2.v V] = recordAt mem (V p.id)) := by
+      [o.1.v V, o.2.1.v V, o.2.2.1.v V, o.2.2.2.1.v V, o.2.2.2.2.1.v V, o.2.2.2.2.2.v V] = vkRecordAt mem (V p.id)) := by
   unfold readVk
   bfrag readD_bwp (by wlt) with k h1
   bstep p1 e1
