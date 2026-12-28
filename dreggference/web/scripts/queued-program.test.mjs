@@ -95,25 +95,19 @@ test("a node cannot declare settlement ahead of the pinned vault", () => {
 // With the release module, verify the local wallet ABI, signature and whole
 // kind-1 payload. Only the loopback RPC is simulated.
 if (process.env.WALLET_WASM) test("the vault receives only the exact signed transaction", async t => {
-  const net = { ...network }, raw = Buffer.alloc(424);
+  const { Wallet } = await import("../wallet-ext/src/wallet.ts");
+  const { createWallet, approved } = await import("../wallet-ext/src/provider.ts");
+  const { backupOf } = await import("../wallet-ext/src/vault.ts");
+  const net = { ...network, name: "Test", instance: key(2), chain: "12".repeat(50), anchor: "01".repeat(156),
+    oneTime: true, notes: false, tickets: null, sealers: null };
+  const raw = Buffer.alloc(424);
   raw.write("SSQVAULT"); raw.fill(1, 8, 40); raw.fill(2, 40, 72); raw[383] = 128;
   for (let bump = 255; bump >= 0; bump--) {
     const h = sha256(Buffer.concat([raw.subarray(0, 72), Buffer.of(bump), Buffer.alloc(32, 69), Buffer.from("ProgramDerivedAddress")]));
     if (!ed25519.utils.isValidPublicKey(h)) { net.vault = hex(h); raw[408] = bump; break; }
   }
-  const core = await Core.load(await readFile(process.env.WALLET_WASM));
-  core.open(crypto.getRandomValues(new Uint8Array(32)));
-  const account = core.call("account"), payer = account.publicKey, i = make(assign, payer);
-  let approvals = 0, sent = 0, tamper = true;
-  const wallet = { account, core, network: async () => net, approve: async request => {
-    approvals++;
-    const pins = { bridge: net.bridge, vault: net.vault, solana: net.solana };
-    const r = core.call({ review: { request, pins } });
-    assert.equal(r.refused, null);
-    const answer = core.call({ authorize: { request, pins, shown: r.shown, random: crypto.getRandomValues(new Uint8Array(32)) } });
-    if (tamper) answer.signedTransaction = answer.signedTransaction.slice(0, -2) + "ff";
-    return answer;
-  } };
+  const wasm = await readFile(process.env.WALLET_WASM);
+  let i, payer, assigned, sent = 0;
   t.mock.method(globalThis, "fetch", async (url, { body }) => {
     if (url.endsWith("/relays")) return Response.json({ ok: { relays: 0 } });
     assert.equal(url, net.rpc);
@@ -123,7 +117,9 @@ if (process.env.WALLET_WASM) test("the vault receives only the exact signed tran
       const tx = Buffer.from(params[0], "base64"), amount = Buffer.alloc(8);
       amount.writeBigUInt64LE(i.amount);
       const payload = "02" + key(0) + hex(amount) + payer + payer + "0100000000000000" + i.message;
+      assert.equal(hex(tx.subarray(69, 101)), payer);
       assert.ok(hex(tx).endsWith(payload));
+      raw.writeBigUInt64LE(BigInt(sent), 312);
       assert.ok(ed25519.verify(tx.subarray(1, 65), tx.subarray(65), Buffer.from(payer, "hex")));
       return Response.json({ result: base58(hex(tx.subarray(1, 65))) });
     }
@@ -133,15 +129,57 @@ if (process.env.WALLET_WASM) test("the vault receives only the exact signed tran
     assert.ok(method in values, method);
     return Response.json({ result: values[method] });
   });
-  const vault = new CleanVault(wallet, net);
-  const q = await vault.programEntry(payer, i.message.length / 2);
-  const send = () => vault.postProgram({ ...i, inbox: q.inbox }, () => {}, () => {});
-  await assert.rejects(send(), /changed/);
-  assert.equal(sent, 0);
-  tamper = false; await send();
-  assert.equal(sent, 1); assert.equal(approvals, 2);
-  raw[383] = 0;
-  await assert.rejects(vault.programEntry(payer, 200), /closed/);
+  // Separate keyless page and signing cores. All wallet state is ephemeral.
+  for (const assigning of [true, false]) {
+    const memory = new Map([["network", net]]);
+    const store = { get: async k => memory.get(k), set: async (k, v) => memory.set(k, v) };
+    let approvals = 0, tamper = "message";
+    const ask = async (kind, { review }) => {
+      if (kind === "permission") return true;
+      assert.equal(kind, "intent");
+      assert.equal(review.refused, null);
+      assert.ok(review.effects.some(e => e.label === (assigning ? "System Assign" : "Calls a program")));
+      approvals++;
+      return review.shown;
+    };
+    const signer = new Wallet(await Core.load(wasm), store, ask, assert.fail, () => {}, true);
+    const random = () => crypto.getRandomValues(new Uint8Array(32));
+    await signer.create(await backupOf(random()), hex(random()));
+    const provider = createWallet({ request: r => signer.serve(net.sequencer, r) });
+    await provider.features["standard:connect"].connect();
+    const wallet = { account: signer.account, core: await Core.load(wasm), network: () => signer.network(), approve: async request => {
+      const answer = await approved(provider, request), wire = answer.signedTransaction;
+      if (tamper === "message") answer.signedTransaction = wire.slice(0, -2) + "ff";
+      if (tamper === "signature") answer.signedTransaction = wire.slice(0, 2) + "00".repeat(64) + wire.slice(130);
+      return answer;
+    } };
+    payer = wallet.account.publicKey;
+    if (assigning) assigned = payer;
+    else assert.notEqual(payer, assigned);
+    i = make(assigning ? assign : { accounts: assigned + ":w\npayer:s" }, payer);
+    const vault = new CleanVault(wallet, net);
+    const q = await vault.programEntry(payer, i.message.length / 2);
+    assert.equal(q.inboxSeq, String(sent));
+    const send = () => vault.postProgram({ ...i, inbox: q.inbox }, () => {}, () => {});
+    await assert.rejects(send(), /changed/);
+    tamper = "signature";
+    await assert.rejects(send(), /did not sign/);
+    assert.equal(sent, assigning ? 0 : 1);
+    tamper = ""; await send();
+    assert.equal(sent, assigning ? 1 : 2);
+    assert.equal(approvals, 3);
+    // A stale reviewed position cannot be reused, even with the same payer.
+    await assert.rejects(send(), /queue or payer changed/);
+    raw[383] = 0;
+    await assert.rejects(vault.programEntry(payer, 200), /closed/);
+    raw[383] = 128;
+    memory.set("network", { ...net, l1Proofs: { room: "custody" } });
+    await assert.rejects(signer.serve(net.sequencer, { method: "sign", account: wallet.account.address,
+      chain: "solana:localnet", request: { custody: { operation: { postProgram: {} } } } }), /local custody span/);
+    assert.equal(approvals, 3);
+    signer.lock();
+    memory.clear();
+  }
 });
 
 // Mount the existing route on loopback. Mock only the node and the wallet
