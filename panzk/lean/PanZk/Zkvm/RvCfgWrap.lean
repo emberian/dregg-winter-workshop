@@ -11,14 +11,13 @@ statement under pinned registration terms:
 
 `outer_terms = H (H ⟨0x5353515752415031, 0, 0, 0⟩ inner_shape) inner_args`
 
-Why this exists:
-- An unwrapped RV64IMC `R_step` proof can exceed `ClosingBook::room()` (`4,608` region-7 word
-  checks, `3,145,728` arena words) and `ProgramCall::MAX_BYTES` (`8.32 MiB`).
-- Wrapping the RV64IMC child proof in ONE fixed 10-region `rvCfgWrapBook` proof produces a compact,
-  fixed-shape `LastWireProof` (under `FOLD_OPENING`) with `< 3,840` tree lanes that fits inside
-  `ClosingBook::room()`, passes `ProgramCall::node_bytes()` admission, needs NO dummy hiding policy
-  circuit, and settles end-to-end on live `L1ZkProof` vaults via `ClosingBook` lanes 18 and 19
-  (with `[wrap_desc.digest(), RIGHTS_MARK]` as the account's `bound_vk`).
+An unwrapped proof of a guest exceeds `ClosingBook::room()` (4,608 word checks of region 7, 3,145,728 arena words) and can
+exceed `ProgramCall::MAX_BYTES`, so it cannot settle on L1 by itself. This book is meant to bring it under both.
+
+Its size grows with the child's: it absorbs the child's shape and evaluates every wired copy in it. No proof of this book has
+been made. For the guest `ssq_lending_swap` (4,435 steps) the child's wiring lists 196,624 word copies, 196,608 of them the
+operands of the multiplier (8,192 slots, 8 products of 3 words). `--descriptor` did not finish on that shape in 52 minutes.
+Such a child needs its multiplier operands wired by stride, with a closed form that the verifier evaluates, or far fewer steps.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.RvCfgWrap

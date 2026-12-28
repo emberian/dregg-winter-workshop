@@ -53,4 +53,6 @@ The [contract SDK](../../rvlift/guests/src/sdk/mod.rs) is for a contract that ne
 
 Emit the book with `panzk-verifier-emit --rvcfg-portfolio-kv-leg cfg.key cfg.mosvk SLOTS DELTAS ASSET DEST`, with 1 to 8 of each of slots and deltas. The guest embeds the marker `SSQKV-PORTFOL-01`, and the other registrations refuse it. `--rvcfg-wrap DEST` emits the book that verifies one such proof and states the same roots and outputs.
 
+**Settlement limit.** Calls of the lending guest execute and prove, and cannot settle on L1 yet. One proof has a room of 4,435 guest steps and 7,621,968 arena words, over the closing room's 3,145,728. The wrapper is to bring it under that, but the descriptor of the guest proof, which the wrapper needs, did not finish in 52 minutes: its wiring lists 196,624 word copies, nearly all operands of the multiplier.
+
 [SolanaSquaredPortfolioKvLegSound](../../panzk/lean/PanZk/Zkvm/SolanaSquaredPortfolioKvLegSound.lean) states what an accepted run of the book means. `portfolioKvBook_updates_store` gives the new store and leaves every other path unchanged. `portfolioKvBook_composes_with_rightsBook` says that the deltas the contract saw are those of the signed transaction, and that every asset sums to zero in it. The refinement of the RV64 steps to the guest's machine is not part of these theorems.

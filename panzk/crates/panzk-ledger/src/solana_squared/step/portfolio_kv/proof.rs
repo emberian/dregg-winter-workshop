@@ -243,8 +243,8 @@ impl PortfolioRegistration {
 }
 
 /// 1-hop `ssq_rvcfg_wrap_v1` recursive compressor (`--rvcfg-wrap`): verifies ONE inner `<4, 17>`
-/// `LastWireProof` and produces a fixed-shape compact `LastWireProof` that fits inside
-/// `ClosingBook::room()` and `ProgramCall::MAX_BYTES`, ready for live `L1ZkProof` vault settlement!
+/// `LastWireProof` and states the same roots and outputs. No proof of it has been made: `PanZk.Zkvm.RvCfgWrap`
+/// says how large the child of the lending guest is and why its descriptor does not come out.
 pub struct RvCfgWrapper {
     wrap_book: &'static SemVmProgram,
     inner_desc: Descriptor,
@@ -274,7 +274,7 @@ impl RvCfgWrapper {
         self.wrap_book
     }
 
-    /// Default compact opening for wrapped RV64IMC proofs (fits `< 3,840` tree lanes in `root_room`).
+    /// The opening `prove` is meant for. `prove` refuses a proof whose tree lanes exceed `root_room`.
     pub fn default_opening() -> LastOpening {
         let mut opening = FOLD_OPENING;
         opening.shape.final_vars = 8;
