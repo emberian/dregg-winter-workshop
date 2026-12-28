@@ -26,6 +26,9 @@ use crate::verifier_machine::Descriptor;
 use dsig_field::keccak::digest50_to_words;
 use panzk_orders::solana_squared::step::{FUEL, chain_from};
 
+mod parent;
+pub use parent::{OrderParent, ParentInputs};
+
 mod public;
 pub use public::PublicEvidence;
 

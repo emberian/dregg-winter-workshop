@@ -330,28 +330,36 @@ fn orders_clear_and_collect() {
     assert!(batch.check(&key, &notes.scope(), PROFILE, Some(prepared.opened())).is_err());
     collect(&w, &order_key, &made.after, &l, step.ledger(), &cap, clear);
 
-    // Exercise the real transparent proof, independently checking the
-    // predecessor and the order digest computed by prepare_waiting.
+    let pins = ParentInputs {
+        notes: &notes, ledger: &l, tx: &tx, amm: &amm, pool: &pool, small: &small, settlement: &settlement,
+        opening: input, joint: &joint, public: &public,
+    };
+    let mut shifted = public;
+    shifted[7] ^= 1;
+    assert!(prepared.parent_inputs(ParentInputs { public: &shifted, ..pins }).is_err());
+    assert!(prepared.parent_inputs(ParentInputs { notes: &made.after, ..pins }).is_err());
+    let mut reversed = orders.clone();
+    reversed.swap(0, 1);
+    let different = OpeningInputs { orders: &reversed, ..input };
+    assert!(prepared.parent_inputs(ParentInputs { opening: different, ..pins }).is_err());
+    let mut wrong = shares.clone();
+    wrong[0].signature[0] ^= 1;
+    let different = OpeningInputs { shares: &wrong, ..input };
+    assert!(prepared.parent_inputs(ParentInputs { opening: different, ..pins }).is_err());
+
+    // Inspect the exact table of this one successful proof. The parent
+    // replays the proposed transaction and both account paths separately.
     let start = std::time::Instant::now();
-    let mut inspected = false;
-    let mut proof = w.prove_orders_with(book, &counts, [63; 32], |exec, table| {
-        eprintln!("Flow trace {:?} in {} logical words", table.shape, table.layout.words());
-        for seg in table.layout.segments() {
-            let range = table.layout.word_range(table.layout.id(&seg.name).unwrap());
-            eprintln!("Flow segment {} start {} length {}", seg.name, range.start, range.len());
-        }
-        let arena = table.layout.word_range(table.layout.id("arena").unwrap());
-        assert!(exec.arena_words.starts_with(&w.arena));
-        assert!(table.words[arena].starts_with(&exec.arena_words));
-        assert!(table.layout.id("entry").is_some());
-        for region in [0, 9, 10, 11] {
-            assert!(table.region_seg(region).is_some());
-        }
-        inspected = true;
-        Ok(())
-    }).unwrap();
-    assert!(inspected);
-    eprintln!("order proof in {:?}, {} bytes", start.elapsed(), proof.proof.to_bytes().len());
+    let mut result = prepared.prove_parent(pins, book, [63; 32]).unwrap();
+    eprintln!("verified Flow order parent in {:?}, {} proof bytes", start.elapsed(), result.proof().proof.to_bytes().len());
+    assert!(std::ptr::eq(prepared.public_evidence(), result.public_evidence()));
+    assert_eq!(result.prior().account_opening, w.prior.account_opening);
+    assert_eq!(result.prior().pool_opening, w.prior.pool_opening);
+    result.prior().check_accounts(l.root(), l.inbox, pool.words()).unwrap();
+    assert_eq!(result.joint(), &fields);
+    parent::check_projection(&mut result, &w);
+    write_parent(&result, &counts);
+    let mut proof = result.proof().clone();
     let verify = |pre, digest| order_key.verify(book, &counts, pre, digest, &proof);
     verify(notes.commitment(), prepared.digest()).unwrap();
     assert!(verify(w.after, prepared.digest()).is_err());
@@ -359,4 +367,34 @@ fn orders_clear_and_collect() {
     assert!(order_key.verify(book, &short_room, notes.commitment(), prepared.digest(), &proof).is_err());
     proof.proof.opening.commitment.root[0] ^= 1;
     assert!(order_key.verify(book, &counts, notes.commitment(), prepared.digest(), &proof).is_err());
+}
+
+// A private capture of this synthetic pair for the Lean parent reader.
+// Never export the full table. Use fresh files to refuse stale captures.
+fn write_parent(result: &OrderParent, counts: &SemTileCounts) {
+    use std::io::{self, BufWriter, Write};
+    let dir = std::env::var_os("FLOW_ORDER_PARENT_DIR").map(std::path::PathBuf::from);
+    let stream = |name: &str| -> Box<dyn Write> {
+        match &dir {
+            None => Box::new(io::sink()),
+            Some(d) => Box::new(BufWriter::new(std::fs::File::create_new(d.join(name)).unwrap())),
+        }
+    };
+    let mut orders = stream("orders.bin");
+    let mut table = stream("table.bin");
+    let mut header = Vec::new();
+    result.write_projection(&mut orders, &mut table, &mut header).unwrap();
+    orders.flush().unwrap();
+    table.flush().unwrap();
+    assert_eq!(header.len(), 472);
+    let fields: Vec<_> = header.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w)).collect();
+    assert_eq!(&header[..48], &OrderBook::DIGEST);
+    assert_eq!(fields[6..8], [31, 12]);
+    assert_eq!(header[64..216], result.proof().statement.to_bytes());
+    assert_eq!(fields[27..45], [12, 1, 16, 9, 11, 2, 14, 19, 10, 3, 1, 0, 1, 22, 4, u64::MAX, 0, 1]);
+    assert!(fields[45..57].iter().copied().eq(counts.activations.iter().map(|&n| n as u64)));
+    assert_eq!(fields[57..], [counts.arena_words as u64, counts.hash_ops as u64]);
+    let mut statement = stream("statement.bin");
+    statement.write_all(&header).unwrap();
+    statement.flush().unwrap();
 }
