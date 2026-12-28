@@ -204,11 +204,9 @@ impl Remote {
         };
         (config.secret_key_file, config.payer_key_file, config.member_master_seed_file) = (place(&secret), place(&payer), place(&master));
         config.step_key_file = place(&step);
-        let rounds = master.as_ref().filter(|_| network.round_keys_hex.is_some()).map(|f| format!("{f}.rounds"));
-        let slots = master.as_ref().filter(|_| network.slot_keys.as_ref().is_some_and(|k| k.separate_seed)).map(|f| format!("{f}.slots"));
-        let beacon = master.as_ref().filter(|_| network.agent_beacon.as_ref().is_some_and(|b| b.holders.iter().any(|h| h.contains(&n.index())))).map(|f| format!("{f}.{}", crate::beacon::FILE));
+        let seeds = master.iter().flat_map(|f| first_epoch_files(network, n.index(), f));
         let tibe_key = (n.role == RoleKind::Committee && network.tibe_master_pk.is_some()).then(|| format!("{OWN}/tibe-seat-{}.key", n.index()));
-        let first = master.into_iter().chain(rounds).chain(slots).chain(beacon).chain(tibe_key).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
+        let first = seeds.chain(tibe_key).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
         // A network without such a key has no file of it.
         config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));
@@ -228,6 +226,17 @@ impl Remote {
         let optional = files.beside.iter().flat_map(|b| b.split(',')).map(|f| format!("{key_dir}/{f}")).collect();
         Ok(Remote { dir, config, keys, optional, first, writes })
     }
+}
+
+/// A member's seed of the first epoch, and what `keygen` made beside it for this network. A member without one of these does its part of the first epoch without what that file opens.
+fn first_epoch_files(network: &NetworkManifest, member: u32, master: &str) -> Vec<String> {
+    let has = [
+        ("rounds", network.round_keys_hex.is_some()),
+        ("slots", network.slot_keys.as_ref().is_some_and(|k| k.separate_seed)),
+        (crate::beacon::FILE, network.agent_beacon.as_ref().is_some_and(|b| b.holders.iter().any(|h| h.contains(&member)))),
+        ("windows", network.forced_windows.is_some()),
+    ];
+    std::iter::once(master.to_string()).chain(has.into_iter().filter(|h| h.1).map(|h| format!("{master}.{}", h.0))).collect()
 }
 
 impl ClusterNodeSpec {
@@ -1020,6 +1029,19 @@ mod tests {
             member.ends_with(&format!("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' '{}'", expected_first.join(","))),
             "{member}"
         );
+    }
+
+    /// Where the vault names the keys that sealed entries of its queue are sealed to, each member's host gets the secret of its own, without which it opens none in the first epoch.
+    #[test]
+    fn a_member_is_sent_the_secret_of_its_forced_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut network = NetworkManifest::load(&cluster_of(dir.path(), |o| o).network_manifest).unwrap();
+        let sent = |n: &NetworkManifest| first_epoch_files(n, 2, "own/committee-2.master.key");
+        let windows = crate::forced_windows::first_secret(Path::new("own/committee-2.master.key")).to_str().unwrap().to_string();
+        network.forced_windows = None;
+        assert!(!sent(&network).contains(&windows));
+        network.forced_windows = Some(crate::forced_windows::FirstWindows { first_slab: 0, roots_hex: vec![] });
+        assert!(sent(&network).contains(&windows), "{:?}", sent(&network));
     }
 
     /// A unit lets its node write wherever the node says that it writes ([`RoleConfig::writes`]).
