@@ -618,8 +618,12 @@ fn a_treasury_upgrades_itself(n: &Net) -> Option<(Treasury, Candidates)> {
     };
     if n.m().step_chain().unwrap().floors.is_none() {
         assert_ne!(n.m().cipherclerk_network_json().unwrap()["contracts"], true);
-        let why = n.refused("treasury creation without proof of admission", create);
-        assert!(why.contains("a treasury's floor in an instance that names no checker"), "{why}");
+        // Even a real admission certificate cannot authorize this legacy
+        // creation on a proof network. The runtime refuses it before the
+        // kernel would look up a floor checker. refused also checks that
+        // the settled batch count and state did not change.
+        let why = n.refused("committee-checked treasury on a proof network", create);
+        assert!(why.starts_with("committee-checked Proof::Floor contract creation is disabled on L1ZkProof"), "{why}");
         return None;
     }
     // One member loses its power before the treasury is made, and does not see its circuit admitted.

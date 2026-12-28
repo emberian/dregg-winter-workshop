@@ -11,7 +11,16 @@ use super::*;
 fn committees_change_hands_and_wallets_follow() {
     let n = Net::with(|o| (o.pool, o.first_epoch, o.max_seqs, o.ticket_bits) = (false, Some(3), 4, 0));
     let alice = user(60);
+    // Directory setup occupies batch zero. Keep the three-batch first
+    // epoch: the full committee opens the account in batch one and the
+    // first deposit must close the epoch with one member already away.
+    assert!(n.m().directory_toprf_key_commit_hex.is_some());
+    assert_eq!(n.still().0, 1);
     n.open_account(&alice);
+    assert_eq!(n.still().0, 2);
+    let opened = n.served(1, 1);
+    assert_eq!((opened.header.seq, opened.header.epoch), (1, 0));
+    assert_eq!(n.shown(&account_of(&alice)).lamports, 0);
     let (to, mut paid) = (address_of(&account_of(&alice)), 0);
     let mut settle = |what: &str| {
         let seq = n.still().0;
@@ -24,7 +33,6 @@ fn committees_change_hands_and_wallets_follow() {
         assert_eq!(n.shown(&account_of(&alice)).lamports, paid);
         seq
     };
-    assert_eq!(settle("four members"), 1);
     n.of.kill("committee-3").unwrap();
     assert_eq!(settle("the last of the first epoch, without a member"), 2);
     until("the first hand-over", || (n.see().roster.to_handoff().unwrap().epoch == 1).then_some(()));
@@ -46,6 +54,8 @@ fn committees_change_hands_and_wallets_follow() {
     assert_eq!(settle("the third epoch"), 7);
     n.of.start("committee-0").unwrap();
     assert_eq!(settle("everybody"), 8);
+    assert_eq!(settle("four members after both hand-overs"), 9);
+    assert_eq!(paid, 8_000_000);
 
     let held = n.see().roster.to_handoff().unwrap();
     assert!(n.m().is_with(&held) && held.prev_closing_batch != [0; 32]);
