@@ -828,7 +828,7 @@ row("agent: a letter to an agent that nobody has the key of, its inbox closed, a
   await page.locator(`.object-list a[href="#/apps/agent/${base58(agent.address)}"]`).click();
   await panel("Spending limits").waitFor();
   if (isProvedReflex) await page.locator('[data-agent-settlement="l1_proof"]').waitFor(batch);
-  await panel("Write a letter").getByRole("button", { name: "Ask kindly", exact: true }).click();
+  await panel("Write a letter").getByRole("button", { name: "Ask for a little", exact: true }).click();
   await v.said(panel("Write a letter"), /^Send for /, /Your letter waits for the next episode/);
   // Others write to it at the same time, and may close its inbox or run its episode first. The row is about this letter, which goes by its sender.
   const has = (letters, from) => (letters ?? []).some(l => l.from === from), known = new Set([...agent.inbox, ...(agent.cut?.letters ?? []), ...(agent.last?.letters ?? [])].map(l => l.from));

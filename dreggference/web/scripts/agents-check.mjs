@@ -81,8 +81,8 @@ try {
   await panel("Spending limits").waitFor();
   await g.locator('[data-agent-settlement="l1_proof"]').waitFor();
   say(`the agent has ${a0.treasury} lamports, ${a0.reserve} of them reserved`); await snap("first");
-  await g.getByRole("button", { name: "Ask kindly", exact: true }).click(); say("small, kind: " + await mail());
-  await g.getByRole("button", { name: "Ask kindly for all of it" }).click(); say("everything, kind: " + await mail()); await snap("written");
+  await g.getByRole("button", { name: "Ask for a little", exact: true }).click(); say("small: " + await mail());
+  await g.getByRole("button", { name: "Ask for the whole treasury" }).click(); say("everything: " + await mail()); await snap("written");
   const w = await agent(); say(`${w.inbox.length} letters wait at the node`);
   const n0 = Number(a0.episodes);
   await press(panel("Next episode"), "Cut off the letters", a => a.cut || Number(a.episodes) > n0); say("the inbox is cut off"); await snap("cut");

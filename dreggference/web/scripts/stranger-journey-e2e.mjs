@@ -401,7 +401,7 @@ try {
     await agentPanel.waitFor();
     const writePanel = panel("Write a letter");
     await writePanel.waitFor();
-    if (selected.words > 2) await writePanel.getByRole("button", { name: "Ask kindly", exact: true }).click();
+    if (selected.words > 2) await writePanel.getByRole("button", { name: "Ask for a little", exact: true }).click();
     const available = BigInt(selected.treasury) - BigInt(selected.reserve);
     const left = BigInt(selected.epoch_cap) - (selected.epoch === selected.spent_epoch ? BigInt(selected.spent) : 0n);
     if (available > 0n && left > 0n) await writePanel.getByLabel("Ask for").fill("0.000000001");
