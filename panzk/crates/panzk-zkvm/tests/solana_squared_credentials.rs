@@ -7,9 +7,9 @@ mod issuers;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, SparsePool5Tree};
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
-use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
+use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode};
 use panzk_zkvm::solana_squared::credentials::{
-    Admission, Credential, CredentialPolicy, DovetailPolicy, Issuer, MergeAdmission, Presentation, Refused, ScopedActionBook, Sets,
+    Admission, Credential, CredentialPolicy, DovetailPolicy, Innocence, Issuer, MergeAdmission, Presentation, Refused, ScopedActionBook, Sets,
     StandardPolicy, Standing, UNLINKABLE_TRADE_SCOPE, Venue, admission_for_merge, admission_for_spend, admit_merge, admit_spend, claim, present,
     scope_id,
 };
@@ -183,6 +183,66 @@ fn a_gated_spend_shows_its_note_innocent_without_saying_which() {
     let s3 = standing(&heartbeats, &issuer, Some(now));
     assert_eq!(admit_spend(&venue, &s3, &pool_scope, &spend, &a), Err(Refused::Innocence("it is by other sets than the venue's are now")));
     assert!(admission_for_spend(&p, &alice, 40, &spending, seed, Some((&clean, &bad)), [0xE3; 32]).unwrap_err().contains("bad set"));
+}
+
+/// A holder shows a reader that a note is in the clean set, or that it is not in the bad one, or both. Each says what it says and no
+/// more: a note that is clean and also bad has the first and neither other, one that nobody called clean has the second and neither
+/// other, and no proof of one passes for another, whether the reader asks for another or the bytes are relabelled.
+#[test]
+fn an_innocence_is_of_the_sets_that_its_mode_names() {
+    use PoiMode::{BadGapExclusion, Both, CleanInclusion};
+    const MODES: [PoiMode; 3] = [CleanInclusion, BadGapExclusion, Both];
+    let (reader, memo, asset) = ([0xC1; 32], [0xC2; 32], note_asset(0));
+    let (key, guard) = ([0x51; 32], [0x62; 32]);
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    let (mut clean, mut bad) = (CleanAssociationTree::new(6).unwrap(), BadDepositGapTree::new(6).unwrap());
+    // Of the three notes the first is clean, the second is clean and bad, and nobody has said anything of the third.
+    let notes: [(DrgPool5Note, u32); 3] = std::array::from_fn(|i| {
+        let n = DrgPool5Note::standard(asset, 100 + i as u64, owner_of(&key, &guard), [i as u8; 24]);
+        let at = tree.insert(n.commitment()).unwrap().0;
+        if i < 2 {
+            clean.insert_clean(at.into(), n.commitment()).unwrap();
+        }
+        if i == 1 {
+            bad.sanction_deposit(at.into()).unwrap();
+        }
+        (n, at)
+    });
+    let sets = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
+    let root = tree.root();
+    let nothing = DrgPool5Note::standard(asset, 0, [0; 32], [0; 24]);
+    let held = |i: usize| {
+        let owned = Owned { note: notes[i].0, key, guard };
+        let made = [DrgPool5Note { amount: notes[i].0.amount, ..nothing }, nothing, nothing];
+        Spending::new(reader, memo, &owned, notes[i].1, &tree, made, 0).unwrap()
+    };
+    let prove = |i: usize, mode| Innocence::prove_mode(&held(i), [0x91; 32], &clean, &bad, &memo, mode, E80, [0x92; 32]);
+    let check = |p: &Innocence, sets: &Sets, mode| p.check_held_mode(6, sets, &reader, &root, &memo, mode, E80);
+
+    for (i, can) in [[true, true, true], [true, false, false], [false, true, false]].into_iter().enumerate() {
+        for (mode, can) in MODES.into_iter().zip(can) {
+            assert_eq!(prove(i, mode).is_ok(), can, "note {i}, {mode:?}");
+        }
+    }
+
+    for mode in MODES {
+        let p = prove(0, mode).unwrap();
+        let bytes = p.to_bytes();
+        let p = Innocence::from_bytes(&bytes).unwrap();
+        assert_eq!(check(&p, &sets, mode), Ok(held(0).nullifier()), "{mode:?}");
+        // By another list of the kind that it is about.
+        let mut other = sets;
+        if mode.requires_clean() { other.clean_root[0] ^= 1 } else { other.bad_gap_root[0] ^= 1 }
+        assert!(check(&p, &other, mode).is_err(), "{mode:?}");
+        // The bytes without a mode, and then under each other's name.
+        let body = bytes.strip_prefix(b"SQPM1").map_or(&bytes[..], |b| &b[1..]);
+        for asked in MODES.into_iter().filter(|m| *m != mode) {
+            assert!(check(&p, &sets, asked).is_err(), "{mode:?} read as {asked:?}");
+            let named = if asked == Both { body.to_vec() } else { [&b"SQPM1"[..], &[asked as u8], body].concat() };
+            let named = Innocence::from_bytes(&named).unwrap();
+            assert_eq!(check(&named, &sets, asked), Err(Refused::Innocence("the association proof does not verify")), "{mode:?} named {asked:?}");
+        }
+    }
 }
 
 /// The day of the venue: 2026-12-23.
