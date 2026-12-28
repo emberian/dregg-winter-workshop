@@ -391,3 +391,67 @@ fn an_agents_move_settles_on_the_lean_vault() {
     let (mut s, seq) = funds_an_agent(dir.path(), pin, &verifier);
     s.settles("an agent's move", seq);
 }
+
+/// A ledger inside the network's that opens an account in its first batch, settled above by the proof of that, with the fee of somebody above.
+fn ledger_inside(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> (Market, u64) {
+    use crate::below::{Act, Kept, Next, PROOF_FEE, Settle, Word};
+    use panzk_zkvm::solana_squared::step::{Ledger, Moves, child, claims::Claim};
+    let mut s = Market::open(dir, pin, verifier);
+    let nothing = Ledger::default().root();
+    let (of, code) = {
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        (c.env.of, *c.env.code_below().unwrap())
+    };
+    let account = home_of(&code.vk(), None, &nothing, 0);
+    s.acts(MempoolAction::CreateAccount { vk: code.vk(), commitment: nothing, number: 0, signer_pubkey_hex: None });
+    s.until("the ledger's account", |b| b.nodes[&PeerId::Sequencer].common.state().ledger.get(&account).is_some());
+    s.certified();
+    let kept = Kept::default();
+    let acts = vec![Act::Open { vk: [5; 4], commitment: PLAIN, number: 0 }];
+    let next = Next::of(&child::below(&of, &account), &code, &kept, &[], &acts).unwrap();
+    let after = next.after.ledger.root();
+    let tx = next.settles(account, 0, vec![account, s.at]).tx();
+    let ledger = &s.b.nodes[&PeerId::Sequencer].common.state().ledger;
+    let (nonce, last) = (ledger.get(&s.at).unwrap().as_vk().unwrap().nonce, ledger.slot + 60);
+    let lamports = -(PROOF_FEE as i64);
+    let leg = Claim::Leg { tx, key: s.at, commitment: PLAIN, moves: Moves::lamports(lamports), before: PLAIN, vk: s.keys.vk(), nonce, slot: last };
+    let auth_hex = hex::encode(s.keys.sign(nonce, &leg.digest(&of.instance()).unwrap()).unwrap().to_bytes_until(last));
+    let with = vec![Word { account: s.at, new_commitment: PLAIN, lamports, auth_hex, signer_pubkey_hex: None }];
+    let mut settle = Settle { account, number: 0, entries: vec![], acts, with, at: 0, fee: PROOF_FEE, proof_hex: Default::default() };
+    let mut n = 0;
+    settle.prove_programs(&of, &code, &kept, &[], || { n += 1; [n; 32] }).unwrap();
+    s.acts(MempoolAction::SettleBelow(Box::new(settle)));
+    let after = panzk_zkvm::solana_squared::step::wide(&after);
+    s.until("the batch of the ledger inside", |b| b.nodes[&PeerId::Sequencer].common.state().ledger.get(&account).unwrap().as_vk().unwrap().commitment == after);
+    let seq = s.certified();
+    (s, seq)
+}
+
+/// The members certify a settlement of a ledger inside on the Lean vault's network, and the prover's job has the proof that shows it. A payer in such a ledger reads the vault's account by its
+/// own manifest, and no other network's.
+#[test]
+fn a_ledger_inside_reaches_the_prover_of_the_lean_vault() {
+    use crate::ledger::payment::{proof_keys, settled_state};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = ledger_inside(dir.path(), [1; 32], crate::vault_program::LEAN);
+    let m = s.b.made.manifest.clone();
+    let (pin, _) = proof_keys(&m).unwrap();
+    let data = s.b.l1.vault_data().unwrap();
+    assert_eq!(settled_state(&m, &data, &pin), Ok((dsig_solana_wire::ledger_run::bytes(&m.genesis_ledger().unwrap().root()), 0)));
+    assert!(settled_state(&m, &data, &[9; 32]).is_err() && settled_state(&m, &data[1..], &pin).is_err());
+    let (job, _) = s.job();
+    let v = serde_json::to_value(&job).unwrap();
+    let shown: Vec<_> = v["span"]["batches"][seq as usize]["runs_hex"].as_array().unwrap().iter()
+        .map(|p| crate::wire::decode_claim_proof(&hex::decode(p.as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert!(matches!(shown[..], [panzk_zkvm::solana_squared::evidence::Proof::Child(_)]));
+}
+
+/// **A ledger inside settles on the vault that Lean writes.**
+#[test]
+#[ignore = "proves the ledger inside, closes its leg and makes the last proof of 2^19 rows"]
+fn a_ledger_inside_settles_on_the_lean_vault() {
+    let (pin, verifier) = span_verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = ledger_inside(dir.path(), pin, &verifier);
+    s.settles("a ledger inside", seq);
+}

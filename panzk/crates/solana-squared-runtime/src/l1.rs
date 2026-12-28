@@ -1458,7 +1458,7 @@ impl<R: L1Rpc> VaultClient<R> {
         authority_of(&a.owner, held.as_deref()).map_err(|e| format!("{id}: {e}"))
     }
 
-    fn vault_data(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn vault_data(&self) -> Result<Vec<u8>, String> {
         self.of_vault(self.account(&self.vault())?)
     }
 

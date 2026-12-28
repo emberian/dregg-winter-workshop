@@ -540,7 +540,7 @@ impl Programs {
             .ok_or_else(|| "unapproved batch verifier or circuit".into())
     }
 
-    fn pin(&self, vault: &Address, escape: bool) -> Result<Address, String> {
+    pub(crate) fn pin(&self, vault: &Address, escape: bool) -> Result<Address, String> {
         if escape {
             Ok(vault::escape_vk_hash_v3(&HostKeccak256, &self.verifier(true), &self.escape_circuit, vault))
         } else {

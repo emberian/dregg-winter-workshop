@@ -23,9 +23,17 @@ pub(crate) fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, Str
     serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// A payment needs the local verifier keys, even with a trusted manifest.
+/// A payment needs the local verifier keys, even with a trusted manifest. With the digest of the tree comes what the vault on Solana has to name: its execution, or
+/// where it is beside a verifier the pin of its batches' circuit.
 pub(crate) fn proof_keys(m: &NetworkManifest) -> Result<([u8; 32], Root), String> {
-    if m.custody.is_some() || !m.execution.program_calls() || !crate::core::has_roots(crate::config::profile_named(&m.profile)?) {
+    if let Some(p) = &m.custody {
+        let tree = crate::core::tree_keys()?.digest();
+        if !m.execution.custody_span() || m.execution.tree()? != Some(tree) || m.execution.keys()? != [p.batch_circuit] {
+            return Err("a payment needs a network whose vault takes spans of closings, under this program's keys".into());
+        }
+        return Ok((p.pin(&m.vault_address()?, false)?, tree));
+    }
+    if !m.execution.program_calls() || !crate::core::has_roots(crate::config::profile_named(&m.profile)?) {
         return Err("a payment needs a recursive proof network with a root and tree".into());
     }
     let execution = l1::execution_name(m)?;
@@ -40,10 +48,32 @@ pub(crate) fn proof_keys(m: &NetworkManifest) -> Result<([u8; 32], Root), String
     Ok((execution, tree))
 }
 
+/// The first 32 bytes of the state that the vault's account `b` has settled, and how many settlements it has had. `execution` is of [`proof_keys`].
+pub(crate) fn settled_state(m: &NetworkManifest, b: &[u8], execution: &[u8; 32]) -> Result<([u8; 32], u64), String> {
+    let other = || "the finalized vault is frozen or belongs to another proof network".to_string();
+    if let Some(p) = &m.custody {
+        let v = vault::VaultV3::from_bytes(b).filter(|v| !v.frozen && v.vk_hash == *execution && v.decider_program == p.decider).ok_or_else(other)?;
+        return Ok((v.state_root, v.batch_seq));
+    }
+    if b.len() != vault::VAULT_SPACE
+        || !b.starts_with(vault::VAULT_SEED)
+        || b[vault::V_EXECUTION..vault::V_EXECUTION + 32] != execution[..]
+        || b[vault::V_FROZEN] != 0
+    {
+        return Err(other());
+    }
+    let (state, rest) = b[vault::V_STATE..vault::V_LAST_BATCH].split_first_chunk().ok_or_else(other)?;
+    // A root's 32 bytes are a digest of 50 with zeros after them ([`wide`]).
+    if rest.iter().any(|b| *b != 0) {
+        return Err(other());
+    }
+    Ok((*state, u64::from_le_bytes(b[vault::V_SEQ..vault::V_SEQ + 8].try_into().unwrap())))
+}
+
 /// The independent starting point is the finalized vault at the manifest's
 /// Solana RPC. A current node opening may be ahead of it. Never treat a
 /// certified but unsettled batch as a payment receipt. Return the account,
-/// its authenticated ledger slot and the finalized number of batches.
+/// its authenticated ledger slot and the finalized number of settlements, which where a proof is of several batches is less than that of batches.
 pub(crate) fn finalized(m: &NetworkManifest, node: &str, key: &Root, execution: &[u8; 32]) -> Result<(Account, u64, u64), String> {
     let v = ask(&format!("{node}/light/account/{}", hex_of(key)), None)?;
     let bytes = unhex("parent account", text(&v, "account_hex")?)?;
@@ -60,18 +90,11 @@ pub(crate) fn finalized(m: &NetworkManifest, node: &str, key: &Root, execution: 
     let start = Instant::now();
     loop {
         let a = rpc.finalized_accounts(&[vault])?.pop().flatten().ok_or("no finalized vault")?;
-        let b = &a.data;
-        if a.owner != m.program_id()?
-            || a.executable
-            || b.len() != vault::VAULT_SPACE
-            || !b.starts_with(vault::VAULT_SEED)
-            || b[vault::V_EXECUTION..vault::V_EXECUTION + 32] != execution[..]
-            || b[vault::V_FROZEN] != 0
-        {
+        if a.owner != m.program_id()? || a.executable {
             return Err("the finalized vault is frozen or belongs to another proof network".into());
         }
-        let next = u64::from_le_bytes(b[vault::V_SEQ..vault::V_SEQ + 8].try_into().unwrap());
-        if b[vault::V_STATE..vault::V_LAST_BATCH] == wide(&root) {
+        let (state, next) = settled_state(m, &a.data, execution)?;
+        if state == dsig_solana_wire::ledger_run::bytes(&root) {
             return Ok((account, opening.slot(), next));
         }
         // Immediately after open, the node may already have the next
