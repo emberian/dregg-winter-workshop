@@ -149,6 +149,24 @@ structure Link where
   copy : Bool := true
   deriving Repr, Inhabited
 
+/-- For `i < count` and each `(u, v, w)` in `words`, word
+    `aBase + (i <<< aStride) + u` of `aSeg` XOR word `bBase + (i <<< bStride) + v`
+    of `bSeg` is word `cBase + (i <<< cStride) + w` of `cSeg`
+    (`LinkTripleRule`). It assigns nothing. -/
+structure XorLink where
+  aSeg : Nat
+  aBase : Nat := 0
+  aStride : Nat := 0
+  bSeg : Nat
+  bBase : Nat := 0
+  bStride : Nat := 0
+  cSeg : Nat
+  cBase : Nat := 0
+  cStride : Nat := 0
+  count : Nat := 1
+  words : List (Nat × Nat × Nat)
+  deriving Repr, Inhabited
+
 /-- One term of a 64-bit word form (`StructWordTerm`): word `word` of the
     referenced lane under the shift whose `ShiftOp::pack` is `op`. -/
 structure WTerm where
@@ -270,6 +288,7 @@ inductive Item where
   /-- An assignment only: the loader writes the destination words of these
       rows at this point and registers nothing. -/
   | assign (r : WRegion)
+  | triple (t : XorLink)
   deriving Repr, Inhabited
 
 /-- Keccak-p instances, as the call they are. -/
@@ -286,6 +305,9 @@ def Piece.regions (p : Piece) : List Region :=
 
 def Piece.links (p : Piece) : List Link :=
   p.items.filterMap fun | .link l => some l | _ => none
+
+def Piece.triples (p : Piece) : List XorLink :=
+  p.items.filterMap fun | .triple t => some t | _ => none
 
 def Piece.words (p : Piece) : List WRegion :=
   p.items.filterMap fun | .word r => some r | _ => none

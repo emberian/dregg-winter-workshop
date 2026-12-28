@@ -164,6 +164,21 @@ structure TLink where
   copy : Bool := true
   deriving Repr, Inhabited
 
+/-- A three-word link (`XorLink`): each side is segment, base and stride. -/
+structure TXorLink where
+  aSeg : Ex
+  aBase : Ex := 0
+  aStride : Ex := 0
+  bSeg : Ex
+  bBase : Ex := 0
+  bStride : Ex := 0
+  cSeg : Ex
+  cBase : Ex := 0
+  cStride : Ex := 0
+  count : Ex := 1
+  words : Many (Ex × Ex × Ex)
+  deriving Repr, Inhabited
+
 /-- A term of a word form (`WTerm`). -/
 structure TWTerm where
   word : Ex
@@ -241,6 +256,7 @@ inductive TItem where
   | publish (p : TPublish)
   | fill (l : TLink)
   | assign (r : TWRegion)
+  | triple (t : TXorLink)
   deriving Repr, Inhabited
 
 /-- Keccak-p instances, as the call they are. -/
@@ -288,6 +304,15 @@ def TLink.inst (ps env : List Nat) (l : TLink) : Link :=
     dstBase := l.dstBase.eval ps env, dstStride := l.dstStride.eval ps env,
     count := l.count.eval ps env, pairs := l.pairs.eval pairInst ps env, copy := l.copy }
 
+def tripleInst (ps env : List Nat) (p : Ex × Ex × Ex) : Nat × Nat × Nat :=
+  (p.1.eval ps env, p.2.1.eval ps env, p.2.2.eval ps env)
+
+def TXorLink.inst (ps env : List Nat) (t : TXorLink) : XorLink :=
+  { aSeg := t.aSeg.eval ps env, aBase := t.aBase.eval ps env, aStride := t.aStride.eval ps env,
+    bSeg := t.bSeg.eval ps env, bBase := t.bBase.eval ps env, bStride := t.bStride.eval ps env,
+    cSeg := t.cSeg.eval ps env, cBase := t.cBase.eval ps env, cStride := t.cStride.eval ps env,
+    count := t.count.eval ps env, words := t.words.eval tripleInst ps env }
+
 def TWTerm.inst (ps env : List Nat) (t : TWTerm) : WTerm :=
   { word := t.word.eval ps env, op := t.op.eval ps env, lane := t.lane.inst ps env }
 
@@ -327,6 +352,7 @@ def TItem.inst (ps env : List Nat) : TItem → Item
   | .publish p => .publish (p.inst ps env)
   | .fill l => .fill (l.inst ps env)
   | .assign r => .assign (r.inst ps env)
+  | .triple t => .triple (t.inst ps env)
 
 /-- A Keccak-p template instantiates to its instances' call. -/
 @[simp] theorem TItem.inst_perm (ps env : List Nat) (p : TPerm) :
@@ -453,6 +479,12 @@ def TCall.put (o : Out) (c : TCall) : Out :=
 def TPublish.put (o : Out) (p : TPublish) : Out :=
   p.pairs.put (fun o q => q.2.put (q.1.put o)) (p.seg.put o)
 
+def TXorLink.put (o : Out) (t : TXorLink) : Out :=
+  let o := t.aStride.put (t.aBase.put (t.aSeg.put o))
+  let o := t.bStride.put (t.bBase.put (t.bSeg.put o))
+  let o := t.cStride.put (t.cBase.put (t.cSeg.put o))
+  t.words.put (fun o p => p.2.2.put (p.2.1.put (p.1.put o))) (t.count.put o)
+
 def TItem.put (o : Out) : TItem → Out
   | .link l => l.put (o.push 0)
   | .region r => r.put (o.push 1)
@@ -461,6 +493,7 @@ def TItem.put (o : Out) : TItem → Out
   | .publish p => p.put (o.push 4)
   | .fill l => l.put (o.push 5)
   | .assign r => r.put (o.push 6)
+  | .triple t => t.put (o.push 7)
 
 /-- ASCII `SPG1`, little-endian. -/
 def magic : UInt64 := 0x31475053

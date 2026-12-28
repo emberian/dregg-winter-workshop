@@ -23,7 +23,7 @@
 //! So the registered rows are term for term `Gen.Tmpl.piece` of the
 //! template.
 use crate::structured::{
-    CrossSegMask, LaneRef, LinkRangeRule, RowBinExtLin, RowBinExtRegion, RowBinExtRow, RowBinExtTerm,
+    CrossSegMask, LaneRef, LinkRangeRule, LinkTripleRule, RowBinExtLin, RowBinExtRegion, RowBinExtRow, RowBinExtTerm,
     StructWordLin, StructWordRegion, StructWordRow, StructWordTerm,
 };
 use crate::unified::UnifiedStepSpec;
@@ -296,6 +296,13 @@ enum TItem {
         pairs: Many<(Ex, Ex)>,
     },
     Fill(TLink),
+    /// Words `a ^ b = c` of three segments, each side its segment, base and
+    /// stride (`Dsig.Sheetpan.XorLink`).
+    Triple {
+        sides: [[Ex; 3]; 3],
+        count: Ex,
+        words: Many<(Ex, Ex, Ex)>,
+    },
     /// Rows whose assignments run here, registered nowhere.
     Assign {
         seg: Ex,
@@ -509,6 +516,15 @@ impl Reader<'_> {
                 lane_vars: self.ex()?,
                 word_vars: self.ex()?,
                 rows: self.many(&mut Self::wrow)?,
+            },
+            7 => TItem::Triple {
+                sides: [
+                    [self.ex()?, self.ex()?, self.ex()?],
+                    [self.ex()?, self.ex()?, self.ex()?],
+                    [self.ex()?, self.ex()?, self.ex()?],
+                ],
+                count: self.ex()?,
+                words: self.many(&mut |r: &mut Self| Ok((r.ex()?, r.ex()?, r.ex()?)))?,
             },
             1 => TItem::Region {
                 seg: self.ex()?,
@@ -826,6 +842,27 @@ impl Env<'_> {
                 copy: l.copy,
             },
             TItem::Fill(l) => Item::Fill(self.rule(l)?),
+            TItem::Triple { sides: [a, b, c], count, words } => {
+                let mut word_triples = vec![];
+                self.many(
+                    words,
+                    &mut |e: &Self, (a, b, c): &(Ex, Ex, Ex)| Ok((e.size(a)?, e.size(b)?, e.size(c)?)),
+                    &mut word_triples,
+                )?;
+                Item::Triple(LinkTripleRule {
+                    a_seg: SegId(self.size(&a[0])?),
+                    a_word_base: self.size(&a[1])?,
+                    a_stride_log: self.size(&a[2])?,
+                    b_seg: SegId(self.size(&b[0])?),
+                    b_word_base: self.size(&b[1])?,
+                    b_stride_log: self.size(&b[2])?,
+                    c_seg: SegId(self.size(&c[0])?),
+                    c_word_base: self.size(&c[1])?,
+                    c_stride_log: self.size(&c[2])?,
+                    count: self.size(count)?,
+                    word_triples,
+                })
+            }
             TItem::Word {
                 seg,
                 lane_vars,
@@ -903,6 +940,7 @@ enum Item {
         copy: bool,
     },
     Fill(LinkRangeRule),
+    Triple(LinkTripleRule),
     Word {
         region: StructWordRegion,
         dst: Vec<Option<StructWordTerm>>,
@@ -1072,7 +1110,7 @@ impl Piece {
                 match item {
                     Item::Word { dst, .. } if dst.iter().all(Option::is_none) => {}
                     Item::Region { dst, .. } if matches!(table, Table::Local(_)) || dst.iter().all(Option::is_none) => {}
-                    Item::Link { copy: false, .. } => {}
+                    Item::Link { copy: false, .. } | Item::Triple(_) => {}
                     _ => return Err("Lean piece requires the whole table".into()),
                 }
             }
@@ -1114,6 +1152,12 @@ impl Piece {
                     rule.src_seg = seg(rule.src_seg)?;
                     rule.dst_seg = seg(rule.dst_seg)?;
                     copy(&rule, table.whole()?)?;
+                }
+                Item::Triple(mut rule) => {
+                    rule.a_seg = seg(rule.a_seg)?;
+                    rule.b_seg = seg(rule.b_seg)?;
+                    rule.c_seg = seg(rule.c_seg)?;
+                    spec.link_triples.push(rule);
                 }
                 Item::Word { mut region, dst } => {
                     region.seg = seg(region.seg)?;

@@ -1,16 +1,15 @@
-//! Directed ThreeStage paths. Every draw climbs from its own leaf output
+//! Directed ThreeStage paths, by the rows of `Dsig.Sheetpan.Paths.paths`
+//! (`PanZk.Zkvm.CyclePaths`). Every draw climbs from its own leaf output
 //! to the root in its route lane. Witness construction accepts arbitrary
 //! siblings. The enclosing verifier binds the route and runs KeccakCo on
 //! the tree segment. There is no witness-dependent topology.
 #[cfg(test)]
 use super::TREE_BASE;
-use crate::structured::{
-    CrossSegMask, LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T,
-};
+use super::pieces::{Rows, schedule};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::BinDigest;
 use dsig_field::keccak::{DOMAIN_NODE, keccak_p12};
-use dsig_slab::{Layout, word_ops::ShiftOp};
+use dsig_slab::Layout;
 
 use super::authenticated::PathLayout;
 #[cfg(test)]
@@ -55,114 +54,35 @@ pub(super) fn build(
         return Err("wrong ThreeStage sibling counts".into());
     }
 
-    let mut fixed = StructWordRegion::new(branches, layout.segment(branches).vars - 11, 5);
-    for (col, value) in (0u64..=21).chain([DOMAIN_NODE as u64, 1 << 63]).enumerate() {
-        fixed.push_xor(0, shape.draws, W::same(col as u32).with_const(value));
-        for q in 0..shape.draws {
-            words[b.start + q * 32 + col] = value;
-        }
-    }
-    let mut addr = StructWordRegion::new(branches, layout.segment(branches).vars - 7, 1);
-    let mut mux = StructWordRegion::new(tree, layout.segment(tree).vars - 11, 5);
-    // The parent index is also word 14 in the node preimage.
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: branches,
-        src_word_base: 2 * ADDR,
-        src_stride_log: 1,
-        dst_seg: tree,
-        dst_word_base: 32 * first,
-        dst_stride_log: 5,
-        count,
-        word_pairs: vec![(0, 14)],
-    });
-    let mut start = first;
-    // Place the last tree first so its last leaf and all its paths have
-    // the same draw stride. This keeps the entire mux region under 32 rows.
+    let ps = [
+        shape.draws,
+        instances,
+        first,
+        tree_base + shape.last[0] * shape.draws,
+        tree_base + shape.last[1] * shape.draws,
+        tree_base + shape.last[2] * shape.draws,
+        layout.segment(branches).vars,
+        layout.segment(tree).vars,
+        schedule(&shape)?,
+    ];
+    let rows = match trees {
+        1 => Rows::PathsOne,
+        3 => Rows::PathsAll,
+        _ => return Err("no paths of two trees".into()),
+    };
+    rows.install(&ps, layout, &[route, branches, tree], words, spec)?;
+    // The siblings, indices and permutations of every draw, the last tree
+    // first (`Dsig.Sheetpan.Paths.rowAt`).
+    let mut row = first;
     for stage in (0..trees).rev() {
-        let height = shape.heights[stage];
-        let leaf = tree_base + shape.last[stage] * shape.draws;
-        let base = ADDR + start - first;
-        for (column, op) in [(0, ShiftOp::Srl(1)), (1, ShiftOp::Sll(63))] {
-            addr.push_cross_and(
-                base,
-                shape.draws,
-                W::from_const(u64::MAX),
-                CrossSegMask {
-                    seg: route,
-                    lane_vars: 7,
-                    word_vars: 5,
-                    word_idx: 1 + stage as u32,
-                    lane_base: 0,
-                    op,
-                },
-                0,
-                W::same(column),
-            );
-            addr.push_xor(
-                base + shape.draws,
-                (height - 1) * shape.draws,
-                W::same(column).with_term(T::shifted(0, op, -(shape.draws as i32))),
-            );
-        }
-        // A top index of zero rules out using a wider index than the tree.
-        addr.push_xor(base + (height - 1) * shape.draws, shape.draws, W::same(0));
-
-        // For each limb: (left XOR right) AND -direction = left XOR child.
-        // The child is the output at the same draw in the preceding block.
-        let mut select = |row: usize, n: usize, previous: usize| {
-            for w in 0..6 {
-                mux.push_cross_and(
-                    row,
-                    n,
-                    W::same(w).with_term(T::same(w + 6, ShiftOp::Id)),
-                    CrossSegMask {
-                        seg: branches,
-                        lane_vars: addr.lane_vars,
-                        word_vars: 1,
-                        word_idx: 1,
-                        lane_base: ADDR + row - first,
-                        op: ShiftOp::Sar(63),
-                    },
-                    0,
-                    W::same(w).with_term(T::shifted(
-                        w,
-                        ShiftOp::Id,
-                        (instances + previous - row) as i32,
-                    )),
-                );
-            }
-        };
-        if leaf + shape.draws == start {
-            select(start, height * shape.draws, leaf);
-        } else {
-            select(start, shape.draws, leaf);
-            select(start + shape.draws, (height - 1) * shape.draws, start);
-        }
-
-        for level in 0..height {
-            let row = start + level * shape.draws;
-            // Addressed node: two digests, tree, level, parent, padding
-            // and eight zero capacity words.
-            spec.link_ranges.push(LinkRangeRule {
-                src_seg: branches,
-                src_word_base: 0,
-                src_stride_log: 5,
-                dst_seg: tree,
-                dst_word_base: 32 * row,
-                dst_stride_log: 5,
-                count: shape.draws,
-                word_pairs: [(stage, 12), (level + 1, 13), (22, 15), (23, 16)]
-                    .into_iter()
-                    .chain((17..25).map(|i| (0, i)))
-                    .collect(),
-            });
-            let prev = if level == 0 { leaf } else { row - shape.draws };
+        let mut below = tree_base + shape.last[stage] * shape.draws;
+        for level in 0..shape.heights[stage] {
             for (q, path) in paths[stage].iter().enumerate() {
                 let index = words[r.start + 32 * q + 1 + stage] >> level;
-                let at = b.start + 2 * (base + level * shape.draws + q);
+                let at = b.start + 2 * (ADDR + row - first + q);
                 words[at] = index >> 1;
                 words[at + 1] = index << 63;
-                let child = k.start + 32 * (instances + prev + q);
+                let child = k.start + 32 * (instances + below + q);
                 let side = 6 * (index as usize & 1);
                 let mut state = [0; 25];
                 state[side..side + 6].copy_from_slice(&words[child..child + 6]);
@@ -180,37 +100,28 @@ pub(super) fn build(
                 let output = input + 32 * instances;
                 words[output..output + 25].copy_from_slice(&state);
             }
+            below = row;
+            row += shape.draws;
         }
-        let last = start + (height - 1) * shape.draws;
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg: tree,
-            src_word_base: 32 * (instances + last),
-            src_stride_log: 5,
-            dst_seg: route,
-            dst_word_base: 4 + 6 * stage,
-            dst_stride_log: 5,
-            count: shape.draws,
-            word_pairs: (0..6).map(|w| (w, w)).collect(),
-        });
-        start = last + shape.draws;
     }
-    if start != first + count {
-        return Err("incorrect directed path extent".into());
-    }
-    spec.word_regions.extend([fixed, addr, mux]);
     Ok(())
 }
 
 #[test]
 fn directed_paths_match_native_and_bind_addresses() {
-    for compact in [false, true] {
-        check_paths(PathLayout::new(compact));
+    for bit_vars in [27, 28] {
+        check_paths(PathLayout::registered(bit_vars));
+        check_paths(PathLayout {
+            trees: 1,
+            ..PathLayout::registered(bit_vars)
+        });
     }
 }
 
 #[cfg(test)]
 fn check_paths(shape: PathLayout) {
-    let first = TREE_BASE + (shape.last[2] + 1) * DRAWS;
+    let trees = shape.trees;
+    let first = TREE_BASE + (shape.last[trees - 1] + 1) * DRAWS;
     use super::opening::empty;
     use dsig_binfield::merkle::bin_climb_path;
     use dsig_slab::Bits;
@@ -224,7 +135,7 @@ fn check_paths(shape: PathLayout) {
     let mut paths = vec![];
     // Route copies are independent in this unit test. The composed
     // verifier links every copy of a stage to the same commitment.
-    for (stage, height) in shape.heights.into_iter().enumerate() {
+    for (stage, height) in shape.heights.into_iter().enumerate().take(trees) {
         let mut draws = vec![];
         for q in 0..DRAWS {
             let mask = (1usize << height) - 1;
@@ -263,8 +174,8 @@ fn check_paths(shape: PathLayout) {
         )
     };
     check(&words).unwrap();
-    for stage in 0..3 {
-        let before: usize = shape.heights[stage + 1..].iter().sum();
+    for stage in 0..trees {
+        let before: usize = shape.heights[stage + 1..trees].iter().sum();
         let row = first + before * DRAWS;
         let parent = b + 2 * (ADDR + before * DRAWS);
         let leaf = k + 32 * (INSTANCES + TREE_BASE + shape.last[stage] * DRAWS);
@@ -290,11 +201,12 @@ fn check_paths(shape: PathLayout) {
     }
     // Even after recomputing the entire path, the independently supplied
     // root rejects an altered sibling under the identical specification.
-    paths[1][DRAWS - 1][shape.heights[1] - 1][47] ^= 1;
+    let last = trees - 1;
+    paths[last][DRAWS - 1][shape.heights[last] - 1][47] ^= 1;
     let mut changed = empty();
     build(&layout, &mut words, &mut changed, &paths, shape).unwrap();
     assert_eq!(spec.spec_digest(), changed.spec_digest());
     assert!(check(&words).is_err());
-    paths[2][0].pop();
+    paths[last][0].pop();
     assert!(build(&layout, &mut words, &mut empty(), &paths, shape).is_err());
 }

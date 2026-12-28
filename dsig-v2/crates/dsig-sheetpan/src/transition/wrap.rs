@@ -103,6 +103,8 @@ mod fold_arith;
 mod leaves;
 #[path = "wrap/pathdata.rs"]
 mod pathdata;
+#[path = "wrap/pieces.rs"]
+mod pieces;
 #[path = "wrap/selector.rs"]
 mod selector;
 #[path = "wrap/twiddle.rs"]

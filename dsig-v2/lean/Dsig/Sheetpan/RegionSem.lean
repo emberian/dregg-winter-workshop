@@ -69,6 +69,15 @@ def Link.Holds (seg : Nat → Seg) (l : Link) : Prop :=
     seg l.srcSeg (l.srcBase + i * 2 ^ l.srcStride + p.1) =
       seg l.dstSeg (l.dstBase + i * 2 ^ l.dstStride + p.2)
 
+def XorLink.Holds (seg : Nat → Seg) (t : XorLink) : Prop :=
+  ∀ i, i < t.count → ∀ p ∈ t.words,
+    seg t.aSeg (t.aBase + i * 2 ^ t.aStride + p.1) ^^^ seg t.bSeg (t.bBase + i * 2 ^ t.bStride + p.2.1) =
+      seg t.cSeg (t.cBase + i * 2 ^ t.cStride + p.2.2)
+
+/-- The three-word links of a piece. -/
+def Piece.Tripled (seg : Nat → Seg) (p : Piece) : Prop :=
+  ∀ t ∈ p.triples, t.Holds seg
+
 /-- All regions and links of a piece, with piece-local segment `i` read as `seg i`. -/
 def Piece.Holds (d : Decode F) (seg : Nat → Seg) (p : Piece) : Prop :=
   (∀ r ∈ p.regions, r.Holds d (seg r.seg)) ∧ ∀ l ∈ p.links, l.Holds seg
@@ -267,6 +276,16 @@ def Piece.checkLinks (seg : Nat → Seg) (p : Piece) : Bool :=
 theorem Piece.linked_of_check {seg : Nat → Seg} {p : Piece} (h : p.checkLinks seg = true) :
     p.Linked seg := by
   simpa only [Piece.Linked, Link.Holds, Piece.checkLinks, List.all_eq_true, List.mem_range,
+    decide_eq_true_eq] using h
+
+def Piece.checkTriples (seg : Nat → Seg) (p : Piece) : Bool :=
+  p.triples.all fun t => (List.range t.count).all fun i => t.words.all fun x =>
+    decide (seg t.aSeg (t.aBase + i * 2 ^ t.aStride + x.1) ^^^ seg t.bSeg (t.bBase + i * 2 ^ t.bStride + x.2.1) =
+      seg t.cSeg (t.cBase + i * 2 ^ t.cStride + x.2.2))
+
+theorem Piece.tripled_of_check {seg : Nat → Seg} {p : Piece} (h : p.checkTriples seg = true) :
+    p.Tripled seg := by
+  simpa only [Piece.Tripled, XorLink.Holds, Piece.checkTriples, List.all_eq_true, List.mem_range,
     decide_eq_true_eq] using h
 
 def Piece.checkTrace [DecidableEq F] (d : Decode F) (seg : Nat → Seg) (p : Piece) : Bool :=

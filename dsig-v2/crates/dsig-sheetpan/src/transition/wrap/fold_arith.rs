@@ -1,13 +1,13 @@
 //! Affine folding of the three independently authenticated fibers of
-//! each [6,4,4] or [6,3,3] draw. The selector consumes the first two outputs. The
+//! each draw, by the rows of `Dsig.Sheetpan.Fibers.folds`
+//! (`Dsig.Sheetpan.FibersSound.folds_fiber`). The selector consumes the first two outputs. The
 //! enclosing circuit binds the last to the queried final codeword and
 //! supplies the transcript challenges at the words [`alpha`] and [`beta`].
 
-use crate::structured::{
-    LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T,
-};
+use super::pieces::{Rows, schedule};
+use crate::structured::{LinkRangeRule, RowBinExtRegion as Region};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinExt, pcs::Subspaces};
+use dsig_binfield::BinExt;
 use dsig_slab::Layout;
 
 #[cfg(test)]
@@ -26,9 +26,11 @@ const SHARED: usize = 127;
 
 // The first eleven slots are packed base words (eight slots of input,
 // three slots of coordinates). All other slots have canonical tails.
+#[cfg(test)]
 const COORD: usize = 8 * 8;
 pub(super) const EXT: [usize; 2] = [16, 32];
 pub(super) const OUT: [usize; 3] = [110, 125, 140];
+#[cfg(test)]
 const DELTA: usize = 48;
 
 // The slot of a draw's lane that holds beta times the fold coordinate of
@@ -41,12 +43,14 @@ const fn product(slot_vars: usize) -> usize {
 
 /// The word of the first fold coin of each pair, on the shared lane of a
 /// fiber segment whose draws' lanes have `stride` word variables.
-pub(super) const fn alpha(stride: usize) -> usize {
+#[cfg(test)]
+const fn alpha(stride: usize) -> usize {
     (SHARED << stride) + 16 * 8
 }
 
 /// The word of the second fold coin of each pair ([`alpha`]).
-pub(super) const fn beta(stride: usize) -> usize {
+#[cfg(test)]
+const fn beta(stride: usize) -> usize {
     (SHARED << stride) + 32 * 8
 }
 
@@ -145,18 +149,6 @@ pub(super) fn payload(stage: usize, word: usize) -> usize {
     }
 }
 
-fn packed(word: usize) -> T {
-    T::same_gf64((word / 8) as u32, (word % 8) as u8)
-}
-
-fn shared(slot: usize) -> T {
-    T::fixed(slot as u32, 0, SHARED as u32)
-}
-
-fn term(t: T) -> L {
-    L::zero().with_term(t)
-}
-
 /// The folds of the stages `shape` authenticates. `twiddles` holds the
 /// coordinates of every draw (`twiddle::build_for`): they are a function
 /// of the draw alone, so the slots of one opening read one copy.
@@ -182,164 +174,53 @@ pub(super) fn build_for(
     if slot_vars != SLOT_VARS && (slot_vars + 1 != SLOT_VARS || shape.trees != 1) {
         return Err("a narrow fiber segment holds the first tree alone".into());
     }
-    let product = product(slot_vars);
-    let depths = shape.depths;
-    let steps: usize = depths.iter().sum();
-    let coordinates = steps + depths.len();
+    let steps: usize = shape.depths.iter().sum();
     if words.len() != layout.words() || folds.len() != steps {
         return Err("ThreeStage affine fold shape".into());
     }
-
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: twiddles,
-        src_word_base: 0,
-        src_stride_log: 5,
-        dst_seg: affine,
-        dst_word_base: COORD,
-        dst_stride_log: stride,
-        count: shape.draws,
-        word_pairs: (0..coordinates).map(|j| (j, j)).collect(),
-    });
-    for q in 0..shape.draws {
-        let a = layout.word_range(twiddles).start + (q << 5);
-        let b = layout.word_range(affine).start + (q << stride) + COORD;
-        words.copy_within(a..a + coordinates, b);
-    }
-
     let w = &mut words[layout.word_range(affine)];
     for (i, &(a, b)) in folds.iter().enumerate() {
         Region::write_slot(w, slot_vars, SHARED, 16 + i, a);
         Region::write_slot(w, slot_vars, SHARED, 32 + i, b);
     }
-
-    let mut reg = Region::new(affine, 7, slot_vars);
-    reg.packed_gf64_slots = (1 << 11) - 1;
-    // Emit the equation and fill its fresh output from exactly the
-    // same linear expressions. External wires remain independently bound.
-    let mut assign = |common: bool, slot: usize, a: L, b: L, c: L| {
-        let (start, count) = if common {
-            (SHARED, 1)
-        } else {
-            (0, shape.draws)
-        };
-        for lane in start..start + count {
-            let eval = |lin: &L| Region::eval_lin_words(lin, w, slot_vars, lane);
-            let value = eval(&a) * eval(&b) ^ eval(&c);
-            Region::write_slot(w, slot_vars, lane, slot, value);
-        }
-        reg.push_mul(start, count, a, b, c.with_same(slot as u32));
-    };
-
-    let subs = Subspaces::coset(FINAL_BITS + steps, steps + 1);
-    let delta = |s, j| BinExt::from_gf64(subs.twiddle(s, j) ^ subs.twiddle(s, 0));
-    let mut step = 0;
-    let mut delta_slot = DELTA;
-    for (stage, depth) in depths.into_iter().enumerate().take(shape.trees) {
-        // Each output tree has 2^depth - 1 products. Align its root
-        // to the shared port so reducing a fiber leaves only an unused gap.
-        let mut next = OUT[stage] + 2 - (1 << depth);
-        let mut prev = if stage == 0 { 0 } else { EXT[stage - 1] };
-        for local in 0..depth {
-            let bits = depth - local - 1;
-            let width = 1 << bits;
-            let alpha = shared(16 + step);
-            let beta = shared(32 + step);
-            // At pair u, y differs from y_base by the low bit of u
-            // and the linear part of twiddle(step+1,u/2). At the last
-            // pair y_base is the actual point, including leaf parity.
-            let y = if bits == 0 { steps + stage } else { step + 1 };
-            assign(
-                false,
-                product + step,
-                term(beta),
-                term(packed(COORD + y)),
-                L::zero(),
-            );
-            let n_delta = bits.saturating_sub(1);
-            for bit in 0..n_delta {
-                assign(
-                    true,
-                    delta_slot + bit,
-                    term(beta),
-                    L::constant(delta(step + 1, 1 << bit)),
-                    L::zero(),
-                );
-            }
-
-            for u in 0..width {
-                let mut factor = L::constant(delta(step, u))
-                    .with_term(alpha)
-                    .with_term(packed(COORD + step))
-                    .with_same((product + step) as u32);
-                if u & 1 != 0 {
-                    factor = factor.with_term(beta);
-                }
-                for bit in 0..n_delta {
-                    if (u >> (bit + 1)) & 1 != 0 {
-                        factor = factor.with_term(shared(delta_slot + bit));
-                    }
-                }
-                let src = |i: usize| {
-                    if step == 0 {
-                        packed(i)
-                    } else {
-                        T::same((prev + i) as u32)
-                    }
-                };
-                let lo = term(src(2 * u));
-                assign(
-                    false,
-                    next + u,
-                    factor,
-                    lo.clone().with_term(src(2 * u + 1)),
-                    lo,
-                );
-            }
-            delta_slot += n_delta;
-            prev = next;
-            next += width;
-            step += 1;
-        }
-        debug_assert_eq!(prev, OUT[stage]);
-    }
-    debug_assert!(shape.trees < depths.len() || step == steps);
-    debug_assert!(delta_slot <= DELTA + 16);
-    spec.binext_regions.push(reg);
-    Ok(())
+    let ps = [shape.draws, slot_vars, product(slot_vars), shape.trees, schedule(&shape)?];
+    Rows::Folds.install(&ps, layout, &[twiddles, affine], words, spec)
 }
 
+// 77 pair products, 12 beta*y and 12 shared delta products for
+// [6, 3, 3]; 85, 13 and 14 for [6, 4, 3].
 #[test]
-fn three_stage_affine_matches_native() {
-    check_affine(false, [6, 4, 4], 27, 123, 3);
-}
-
-#[test]
-fn projected_affine_matches_native() {
-    // 77 pair products + 12 beta*y + 12 shared delta products.
-    check_affine(true, [6, 3, 3], 25, 101, 3);
+fn affine_matches_native() {
+    check_affine(27, 101, 3);
+    check_affine(28, 112, 3);
 }
 
 // The first tree alone, in a fiber segment of half the slots per draw:
 // 63 pair products, 6 beta*y and 10 shared delta products.
 #[test]
 fn first_tree_affine_matches_native_in_a_narrow_segment() {
-    check_affine(true, [6, 3, 3], 25, 79, 1);
+    check_affine(27, 79, 1);
+    check_affine(28, 79, 1);
 }
 
 // The folds of the first `trees` trees, in a fiber segment of 24 variables
 // for all three and of 23 for the first alone.
 #[cfg(test)]
-fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize, trees: usize) {
-    use dsig_binfield::{GF2_64, pcs::fold_pair};
+fn check_affine(bit_vars: usize, rows: usize, trees: usize) {
+    use dsig_binfield::{
+        GF2_64,
+        pcs::{Subspaces, fold_pair},
+    };
     use dsig_slab::Bits;
 
     let slot_vars = if trees == 3 { SLOT_VARS } else { SLOT_VARS - 1 };
     let stride = slot_vars + 3;
-    let shape = |compact| PathLayout {
+    let shape = PathLayout {
         trees,
         slot_vars,
-        ..PathLayout::new(compact)
+        ..PathLayout::registered(bit_vars)
     };
+    let depths = shape.depths;
     let layout =
         Layout::new(&[("route", 18), ("twiddles", 18), ("affine", 13 + stride)]).unwrap();
     let mut words = vec![0; layout.words()];
@@ -348,6 +229,7 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize, t
     let mut sample = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
     let steps: usize = depths.iter().sum();
     let folds: Vec<_> = (0..steps).map(|_| (sample(), sample())).collect();
+    let domain = FINAL_BITS + steps;
     let subs = Subspaces::coset(domain, steps + 1);
     let mut expected = vec![];
     for q in 0..DRAWS {
@@ -400,16 +282,17 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize, t
         expected.push(results);
     }
     let mut spec = crate::transition::wrap::opening::empty();
-    super::twiddle::build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
+    super::twiddle::build_for(&layout, &mut words, &mut spec, PathLayout::registered(bit_vars)).unwrap();
     let twiddles = layout.id("twiddles").unwrap();
-    assert!(build_for(&layout, &mut words, &mut spec, &folds, twiddles, shape(!compact)).is_err());
+    let wrong = PathLayout { depths: [6, 4, 4], ..shape };
+    assert!(build_for(&layout, &mut words, &mut spec, &folds, twiddles, wrong).is_err());
     // A segment of the other width is not this shape's.
     let other = PathLayout {
         slot_vars: 2 * SLOT_VARS - 1 - slot_vars,
-        ..shape(compact)
+        ..shape
     };
     assert!(build_for(&layout, &mut words, &mut spec, &folds, twiddles, other).is_err());
-    build_for(&layout, &mut words, &mut spec, &folds, twiddles, shape(compact)).unwrap();
+    build_for(&layout, &mut words, &mut spec, &folds, twiddles, shape).unwrap();
     spec.validate(&layout).unwrap();
     assert_eq!(spec.binext_regions.last().unwrap().rows.len(), rows);
     let affine = base("affine");

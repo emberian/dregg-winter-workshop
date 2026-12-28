@@ -4,16 +4,16 @@
 //! root and evaluation claim. In one opening of several tables every slot
 //! authenticates its own table's stage-0 tree at the one set of draws, and
 //! the first slot the later trees of the combined word.
+use super::pieces::{Rows as Pieces, schedule};
 use super::{
     branch, fold_arith, leaves, pathdata, selector, sumcheck, transcript::Ports, twiddle,
 };
-use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{
     BinPcsParams, BinPcsProof,
     pcs::{OpenedFibers, TreeOpening},
 };
-use dsig_slab::{Layout, SegId, word_ops::ShiftOp};
+use dsig_slab::{Layout, SegId};
 
 pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("route", 18),
@@ -67,6 +67,16 @@ impl PathLayout {
             base: TREE_BASE,
         };
         Self::build(heights, depths, DRAWS, compact, rows, 0, 3)
+    }
+
+    /// The first slot's whole opening of a table of `bit_vars` variables.
+    #[cfg(test)]
+    pub fn registered(bit_vars: usize) -> Self {
+        let rows = Rows {
+            instances: INSTANCES,
+            base: TREE_BASE,
+        };
+        Self::for_params(&super::compact_params(bit_vars).unwrap(), rows, 0, 3).unwrap()
     }
 
     /// Word variables of a draw's lane in the slot's fiber segment.
@@ -190,7 +200,8 @@ pub(super) struct Slot {
 
 /// The authenticated paths and fiber folds of `slot`, for the opening
 /// whose stream is `t`: the draws, the fold coins and the inner roots are
-/// read from the stream's data segment.
+/// read from the stream's data segment by `Dsig.Sheetpan.Route.route`
+/// (`Dsig.Sheetpan.RouteSound.route_sound`).
 pub(super) fn wire(
     layout: &Layout,
     words: &mut [u64],
@@ -258,96 +269,21 @@ pub(super) fn wire(
         }
         spec.dynamic_positions.drain(31..43);
     }
-    let mut link = |src_seg,
-                    src_word_base,
-                    src_stride_log,
-                    dst_seg,
-                    dst_word_base,
-                    dst_stride_log,
-                    count,
-                    width| {
-        spec.link_ranges.push(LinkRangeRule {
-            src_seg,
-            src_word_base,
-            src_stride_log,
-            dst_seg,
-            dst_word_base,
-            dst_stride_log,
-            count,
-            word_pairs: (0..width).map(|i| (i, i)).collect(),
-        });
-    };
-    link(t.seg, t.query_word, 0, route, 0, 5, shape.draws, 1);
-    link(
-        t.seg,
+    // The last stage's folds go to the read ports from the slot that has them.
+    let reads = if whole { id("reads") } else { t.seg };
+    let ps = [
+        shape.draws,
+        t.query_word,
         t.alpha_word,
-        6,
-        affine,
-        fold_arith::alpha(stride),
-        3,
-        p.total_folds(),
-        5,
-    );
-    link(
-        t.seg,
         t.beta_word,
-        3,
-        affine,
-        fold_arith::beta(stride),
-        3,
-        p.total_folds(),
-        5,
-    );
-    if whole {
-        link(
-            affine,
-            fold_arith::OUT[2] * 8,
-            stride,
-            id("reads"),
-            8 * shape.reads,
-            3,
-            shape.draws,
-            5,
-        );
-    }
-    let mut indices = StructWordRegion::new(route, 7, 5);
-    let start = layout.word_range(route).start;
-    for (q, &raw) in t.raw_queries.iter().enumerate() {
-        words[start + q * 32] = raw;
-    }
-    for (stage, height) in heights.into_iter().enumerate().take(slot.trees) {
-        let shift = heights[0] - height;
-        let mask = (1u64 << height) - 1;
-        let (seg, root) = if stage == 0 {
-            slot.root
-        } else {
-            (t.seg, t.inner_root_word + (stage - 1) * 8)
-        };
-        let dst = 4 + 6 * stage;
-        link(seg, root, 0, route, dst, 0, 1, 6);
-        link(route, dst, 5, route, dst + 32, 5, shape.draws - 1, 6);
-        indices.push_and(
-            0,
-            shape.draws,
-            L::from_const(mask),
-            L::zero().with_term(T::same(
-                0,
-                if shift == 0 {
-                    ShiftOp::Id
-                } else {
-                    ShiftOp::Srl(shift as u8)
-                },
-            )),
-            L::same(1 + stage as u32),
-        );
-        let from = layout.word_range(seg).start + root;
-        for (q, &raw) in t.raw_queries.iter().enumerate() {
-            let lane = start + q * 32;
-            words[lane + 1 + stage] = (raw >> shift) & mask;
-            words.copy_within(from..from + 6, lane + dst);
-        }
-    }
-    spec.word_regions.push(indices);
+        t.inner_root_word,
+        slot.root.1,
+        stride,
+        slot.trees,
+        8 * shape.reads,
+        schedule(&shape)?,
+    ];
+    Pieces::Route.install(&ps, layout, &[t.seg, route, affine, reads, slot.root.0], words, spec)?;
     let paths = match source {
         Source::Blank => pathdata::dummy(shape),
         Source::Own(proof) => {

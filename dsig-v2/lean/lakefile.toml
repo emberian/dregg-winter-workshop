@@ -81,6 +81,11 @@ root = "SmallWoodVectors"
 name = "sheetpan-pieces"
 root = "SheetpanPieces"
 
+# The rows of the opening a cycle key verifies in circuit (dsig-sheetpan transition/wrap/pieces.rs).
+[[lean_exe]]
+name = "sheetpan-opening"
+root = "SheetpanOpening"
+
 # The rows a verified cycle leaf holds for one compiled receiver's run (dsig-sheetpan leaf_rows.rs).
 [[lean_exe]]
 name = "leaf-rows"
