@@ -68,8 +68,7 @@ fn statements(r: &Value) -> std::collections::BTreeSet<&str> {
 /// not told, and says that they are silent, that L1 stands, and which entry was to be taken in by when; it tells a person that they do not answer, and that all is whole when they are back.
 #[test]
 fn a_watcher_says_what_is_broken() {
-    // A promise is late when a window is over, which is as long as the lease: here a minute, where a network's own is ten.
-    let n = Net::with_lease(Some(300), |o| o.pool = false, |_| ());
+    let n = Net::with(|o| o.pool = false);
     let alice = user(60);
     n.open_account(&alice);
     n.deposit(&addr(&alice), 1_000_000);
@@ -99,9 +98,16 @@ fn a_watcher_says_what_is_broken() {
         n.of.kill(p).unwrap();
     }
     n.l1.deposit(3_000_000, &wide(&key_of(&addr(&alice))), None).unwrap();
+    // Silence is measured in real time. An entry is late only past its window on L1.
+    let alert = hears("is in trouble");
+    assert!(alert.contains("prover-0 does not answer.") && alert.contains("batch "), "{alert}");
+    let queue = n.see();
+    let [entry] = &queue.pending_deposits[..] else { panic!("one deposit must be waiting") };
+    let due = entry.since + queue.window;
+    assert!(queue.slot <= due && !not_told.said().contains("every promise is kept: entry"), "early at slot {}, due by {due}", queue.slot);
+    let now = n.l1.warp_slots_rpc(due - queue.slot + 1).unwrap();
+    assert_eq!(queue.asks(now), entry.index + 1);
     until("the watcher to say that a promise is not kept", || not_told.said().contains("every promise is kept: entry").then_some(()));
-    let text = hears("is in trouble");
-    assert!(text.contains("prover-0 does not answer.") && text.contains("batch "), "{text}");
     ["prover-0", "prover-1"].iter().for_each(|p| n.of.start(p).unwrap());
     ["up prover-0", "up prover-1"].iter().for_each(|l| told.tell(l));
     n.still();
@@ -109,8 +115,13 @@ fn a_watcher_says_what_is_broken() {
     [&told, &not_told].iter().for_each(|w| w.tell("stop"));
     let (well, r) = not_told.ends();
     assert!(!well && statements(&r).into_iter().eq(["a node that says it is ready is", "every promise is kept", "it goes on"]), "{r}");
+    let late = r["broken"].as_array().unwrap().iter().find(|b| b["statement"] == "every promise is kept").unwrap();
+    let said = text(&late["said"]);
+    assert!(said.contains(&format!("entry {} ", entry.index)) && said.contains(&format!("by slot {due}.")), "{said}");
+    println!("  {said}");
     let (well, r) = told.ends();
     assert!(well, "{r}");
+    assert_eq!(r["seen"]["entries"], 1, "the informed watcher saw the same deposit: {r}");
     assert_eq!(n.shown(&key_of(&addr(&alice))).lamports, 6_000_000);
 }
 
