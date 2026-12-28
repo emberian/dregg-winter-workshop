@@ -87,14 +87,27 @@ theorem pointer_eq (L : PLay) (x : Nat) : pointer L x = nameOf L x := by
     dsimp only
     rw [ite_eq_right fun h => absent ⟨_, (denotes_iff ..).1 h⟩]
 
+/-- Share the compiled shape across all word reads from this region.
+Keeping the continuation separate prevents the evaluator from moving
+compilation and segment selection inside each indexing function. -/
+@[noinline] private def prepare {α β : Type} (x : α) (use : α → β) := use x
+
+private def regionTable (G : Geom) (W : Nat → Nat) (src : SemSrc) (lv : Nat) : Tab :=
+  prepare (⟨lv, wordVars (compile src), G.sel src, []⟩ : HiddenAligned.AHost) fun host =>
+    (src, (List.range (2 ^ lv)).map fun u w => BitVec.ofNat 64 (W (hostWord G.nv host w u)))
+
+private def tables (G : Geom) (b : SemBook) (sh : Shape) (W : Nat → Nat) : SemVmLinks.Trace :=
+  { shapeTrace G b sh W with
+    tabs := (b.srcs.zip sh.lvs).filterMap fun sl => sl.2.map (regionTable G W sl.1) }
+
 /-- The same lookups as HiddenBookSound.readTrace, with an executable
 reader for the link pointers. -/
 def read (G : Geom) (b : SemBook) (sh : Shape) (W : Nat → Nat) : SemVmLinks.Trace :=
-  let T := shapeTrace G b sh W
+  let T := tables G b sh W
   let word (x : Nat) : Word := BitVec.ofNat 64 (W x)
   let ptr (L : PLay) (k p u : Nat) : Word := pointer L (W (ptrWord L k p u))
   { T with
-    entry := fun w => word (hostWord G.nv (entryHost G T) w 0)
+    entry := prepare (entryHost G T) fun entry => fun w => word (hostWord G.nv entry w 0)
     arena := (List.range (2 ^ (G.arena.logK - 1))).map fun j =>
       (word (tgtWord G.nv (G.arena.logK - 1) (arenaPart G) 0 j),
        word (tgtWord G.nv (G.arena.logK - 1) (arenaPart G) 1 j))
@@ -103,8 +116,8 @@ def read (G : Geom) (b : SemBook) (sh : Shape) (W : Nat → Nat) : SemVmLinks.Tr
       let t := (srcTab T.tabs src.regionId).getD (src, [])
       word (tgtWord G.nv (lg t.2.length) (compPort G t p ((compile t.1).alignedPorts.idxOf p)) c u)
     execPtr := fun w => ptr (execLay G.sem (G.execP w) T.tabs w)
-    arenaPtr := ptr (arenaLay G.sem G.arena G.arenaP T)
-    hashPtr := ptr (hashLay G.sem G.hash G.hashP T) }
+    arenaPtr := prepare (arenaLay G.sem G.arena G.arenaP T) ptr
+    hashPtr := prepare (hashLay G.sem G.hash G.hashP T) ptr }
 
 theorem read_eq (G : Geom) (b : SemBook) (sh : Shape) (W : Nat → Nat) :
     read G b sh W = readTrace G b sh W := by
