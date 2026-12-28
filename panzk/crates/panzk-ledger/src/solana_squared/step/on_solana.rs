@@ -8,6 +8,10 @@
 //! A recovered table contains only the roots of the registry and transaction
 //! set. [`Recovered`] can open accounts but cannot be used to start a batch.
 
+#[cfg(unix)]
+#[path = "on_solana_store.rs"]
+pub mod cut_store;
+
 use dsig_solana_wire::kept::{BLOCKS, Blocks, Kept, RECORD, Record, record_bytes};
 use dsig_solana_wire::keccak::host_keccak256;
 use dsig_solana_wire::places::{TREES, digit, place};
