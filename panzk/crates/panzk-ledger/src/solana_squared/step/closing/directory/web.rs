@@ -430,12 +430,36 @@ pub fn execute_arena(pinned: &Pinned, policy: &Policy, bound: Root, heap: Vec<u6
     if exec.statement.settled_root != settled {
         return Err("web child refused: it settled another root".into());
     }
+    check_room(&exec)?;
     Ok(exec)
 }
 
-/// Prove an accepted run as the directory's children are proved; the room is the run's own counts.
+/// One descriptor for the pinned receiver. Regions 1..18 verify up to four
+/// signatures. Budget the response readers and byte comparisons independently:
+/// a longer receipt, even if authentic, may not fit this proof shape.
+pub fn room() -> SemTileCounts {
+    SemTileCounts {
+        activations: vec![
+            1, 1, 2_048, 255, 98_304, 96, 896, 512, 128, 4_096, 224, 1_120, 62_720,
+            384, 4_096, 32, 65_536, 4, 72,
+            1, 8, 32, 128, 32, 256, 32, 128, 1_024, 2_048, 2_560, 33,
+        ],
+        arena_words: 393_216,
+        hash_ops: 1_024,
+    }
+}
+
+fn check_room(exec: &SemExecution) -> Result<(), String> {
+    if !SemTileCounts::of(exec).fits(&room()) {
+        return Err("web child refused: profile exceeds the receiver's proof shape".into());
+    }
+    Ok(())
+}
+
+/// Use the same room on admission and when proving the nested call.
 pub fn prove(exec: SemExecution, seed: [u8; 32]) -> Result<LastWireProof, String> {
-    let room = SemTileCounts::of(&exec);
+    check_room(&exec)?;
+    let room = room();
     LastWireProof::of(program(), exec, FOLD_OPENING, &room, seed).map_err(|e| format!("{e:?}"))
 }
 

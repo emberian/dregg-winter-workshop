@@ -427,9 +427,14 @@ impl GiftLeg {
     /// The room of a shape is one for all its proofs.
     pub fn room(&self) -> SemTileCounts {
         if self.request.is_some() {
-            let mut room = crate::solana_squared::step::fold::root_room();
-            room.activations.truncate(10);
-            return room;
+            // One fixed web receiver proof. Its descriptor needs 47,990 digest
+            // blocks, 319,011 gate pairs, 29,295 lane-7 activations and
+            // 3,703,928 arena words including the gift and the result spine.
+            return SemTileCounts {
+                activations: vec![1, 49_152, 5_120, 4_096, 32, 30_720, 327_680, 30_720, 3, 1],
+                arena_words: 4 << 20,
+                hash_ops: 256,
+            };
         }
         SemTileCounts { activations: vec![1], arena_words: 1024, hash_ops: 256 }
     }
@@ -440,7 +445,8 @@ impl GiftLeg {
         if !SemTileCounts::of(&run).fits(&room) {
             return Err(StepError::Shape("a gift's proof exceeds its room"));
         }
-        Ok(LastWireProof::of(program(self.act.kind()), run, LastOpening::ROOM, &room, seed)?)
+        let opening = if self.request.is_some() { super::receivers::EDIT_OPENING } else { LastOpening::ROOM };
+        Ok(LastWireProof::of(program(self.act.kind()), run, opening, &room, seed)?)
     }
 }
 
