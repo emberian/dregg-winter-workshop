@@ -33,12 +33,17 @@ theorem projection (R : Room Ext) (p : Plan) :
     Cap.capBytes p (rowsOnly R.circuit) R.hashing = cap R p ∧
     ∀ row b u, Cap.fixedCell (rowsOnly R.circuit) R.hashing row b u =
       Cap.fixedCell R.circuit R.hashing row b u := by
-  have word (d i : Nat) : Cap.wordBytes (rowsOnly R.circuit) R.hashing.kinds d i =
-      Cap.wordBytes R.circuit R.hashing.kinds d i := by
-    unfold Cap.wordBytes Circuit.nch Circuit.gate
-    rfl
+  have entries (b l n r : Nat) (a : Array UInt32) :
+      Cap.entriesFrom (rowsOnly R.circuit) R.hashing.kinds b l n r a =
+        Cap.entriesFrom R.circuit R.hashing.kinds b l n r a := by
+    induction n generalizing r a with
+    | zero => rfl
+    | succ n ih =>
+      rw [Cap.entriesFrom, Cap.entriesFrom, ih]
+      rfl
   refine ⟨rfl, ?_, fun _ _ _ => rfl⟩
-  simp only [cap, Cap.capBytes, word]
+  have k : (rowsOnly R.circuit).k = R.circuit.k := rfl
+  simp only [cap, Cap.capBytes, Cap.codeWords, k, entries]
 
 /-- Requiring the raw rows-file projection to be the full custody room
 would make the theorem inapplicable. Its header offset is always zero. -/
