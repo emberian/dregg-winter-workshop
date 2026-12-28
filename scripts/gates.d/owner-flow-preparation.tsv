@@ -1,1 +1,1 @@
-owner-flow-preparation	solana-squared-runtime	lib	-	inputs::owner_flow::tests::prepared_owner_orders	heavy	RUST_MIN_STACK=33554432 DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture
+owner-flow-preparation	solana-squared-runtime	lib	-	inputs::owner_flow::tests::prepared_owner_orders inputs::owner_flow::tests::funded_owner_orders	heavy	GATE_GB=32 RUST_MIN_STACK=67108864 DSIG_THREADS=4 DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture --test-threads=1

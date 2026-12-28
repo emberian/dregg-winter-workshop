@@ -114,14 +114,16 @@ pub fn witness(
 #[cfg(all(test, feature = "litesvm-backend"))]
 mod tests {
     use super::*;
-    use crate::book::{PublicItem, leg};
+    use crate::book::{Draft, Entry, PublicItem, assemble, leg, private_notes::funding::Funding};
+    use crate::config::{decode_hex_exact, load_ed25519_signing_key};
+    use panzk_zkvm::sem_vm::SemVmProgram;
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::config::L1ExecutionKind;
     use crate::wire::ShieldedRecordWire;
     use dreggference_wire::pool5::pool5_pk_prf;
     use dsig_realcrypto::mlkem_diversified::Wallet;
     use panzk_zkvm::solana_squared::{
-        Account, NATIVE, flow_curve::{FlowOrderSpec, FlowSeatSecret, FlowSide, reconstruct_excess_demand, sum_flow_batch},
+        Account, Deposit, NATIVE, flow_curve::{FlowOrderSpec, FlowSeatSecret, FlowSide, reconstruct_excess_demand, sum_flow_batch},
         flow_keeper::{FlowClear, FlowPayee}, shielded_amm::{self as amm, NoteRecord, Opening},
         shielded_note::FlowOrderCrowd, step::{Auth, Batch, account},
     };
@@ -132,11 +134,23 @@ mod tests {
             ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
     }
 
-    // A prepared input, not a settled network. Use keygen's actual installed
-    // genesis public files and three seat secrets, never a synthetic opening.
-    // The funded prestate is a fixture until custody proves shielding.
     #[test]
     fn prepared_owner_orders() {
+        owner_orders(None);
+    }
+
+    /// A separate receiver reconstructs three signed credits and verifies
+    /// each Step and Shield proof before letting its two notes enter the
+    /// local test state. The test does not advance the L1 custody history.
+    #[test]
+    fn funded_owner_orders() {
+        let book = Funding::test_book().unwrap();
+        owner_orders(Some(&book));
+    }
+
+    // Both starting states must survive the identical producer restart,
+    // order proof checks, clearing and owner payout checks.
+    fn owner_orders(credit: Option<&SemVmProgram>) {
         let dir = tempfile::tempdir().unwrap();
         let pin = "bee83a163bc153e9e9c87fb33743453a32bb4f0709e3c4b7fa1c0ba325d97491";
         let made = generate_cluster_configs(&KeygenOptions {
@@ -146,46 +160,93 @@ mod tests {
             ..KeygenOptions::new(dir.path().join("net"))
         }).unwrap();
         let env = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
-        let mut state = DeskState::genesis(&env, &made.manifest).unwrap();
         let pool = env.pool.as_ref().unwrap();
         let terms = flow_terms(pool);
         let key = pool.flow_key.as_ref().unwrap();
         let checks = pool.flow_checks.as_ref().unwrap();
         let installed = checks.epoch_ref(0, key);
         let usd = pool.shielded.asset;
-        let owners: Vec<_> = (1..=3u8).map(|i| {
-            let sk = [i; 32];
-            let wallet = Wallet::from_seed(&[i + 10; 32], &pool5_pk_prf(&sk));
-            let to = wallet.address(&wallet.index(&[1; 8]));
-            let asset = if i == 1 { NATIVE } else { usd };
-            let (_, r) = amm::pay_to(&to, asset, pool.pays[usize::from(i != 1)], &[i + 20; 32]).unwrap();
-            let note = r.open(&wallet, &sk).unwrap();
-            (wallet, sk, note)
-        }).collect();
-        let notes = state.notes.as_ref().unwrap().shield(owners.iter().map(|o| o.2.note).collect(),
-            0, Opening { exits: vec![], keys: vec![pool.notes] }, 0).unwrap().after;
-        let funded = |vk: [u8; 50], commitment, amount: u64| {
-            let mut a = account(&short(&vk), &commitment);
-            let Account::Vk(v) = &mut a else { unreachable!() };
-            v.port = vec![(NATIVE, 0), (usd, i128::from(amount))];
-            a
+        let (state, owners) = if let Some(book) = credit {
+            let mut producer = Env::new(&made.manifest, None, &dir.path().join("producer")).unwrap();
+            producer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+            let mut receiver = Env::new(&made.manifest, None, &dir.path().join("receiver")).unwrap();
+            assert!(receiver.faucet.is_none());
+            let genesis = DeskState::genesis(&producer, &made.manifest).unwrap();
+            let deposits = made.manifest.genesis_pool.as_ref().unwrap().deposits().unwrap().into_iter().map(|(key, amount)| {
+                Entry { of: Deposit::value(amount, key), brings: vec![] }.to_bytes().into()
+            }).collect();
+            let bootstrap = PublicPart { slot: 1, deposits, prices: [1, 1, 1000], ..Default::default() };
+            let mut state = assemble(&mut producer, &genesis, &bootstrap, &[], true).unwrap().after;
+            let mut owners = Vec::new();
+            for i in 1..=3u8 {
+                let sk = [i; 32];
+                let wallet = Wallet::from_seed(&[i + 10; 32], &pool5_pk_prf(&sk));
+                let to = wallet.address(&wallet.index(&[1; 8]));
+                let action = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(to.0) };
+                let item = Draft::new(&mut producer, &state, &[]).unwrap()
+                    .item(&producer, action, Some(hex::encode([20 + i; 32]))).unwrap();
+                let funding = Funding::prepare(&mut producer, &state, &item).unwrap();
+                let proof = funding.prove(&producer, book, [30 + i; 32]).unwrap();
+                let restored = DeskState::from_bytes(&receiver, &state.to_bytes()).unwrap();
+                let signed = serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
+                let read = Funding::prepare(&mut receiver, &restored, &signed).unwrap();
+                let next = read.verified_after(&receiver, &restored, book, &proof).unwrap();
+                let index = usize::from(i != 1);
+                let row = &read.records()[index];
+                let record = NoteRecord {
+                    kem: Box::new(decode_hex_exact("kem", &row.ciphertext_hex).unwrap()),
+                    body: decode_hex_exact("body", &row.body_hex).unwrap(),
+                    cm: decode_hex_exact("cm", &row.commitment_hex).unwrap(),
+                };
+                let input = record.open(&wallet, &sk).unwrap();
+                assert_eq!(input.note.amount, pool.pays[index]);
+                assert_eq!(next.notes.as_ref().unwrap().find(&record.cm).map(u64::from), Some(row.leaf_index));
+                assert!(record.open(&wallet, &[99; 32]).is_none());
+                state = next;
+                owners.push((wallet, sk, input));
+            }
+            assert_eq!(state.seq, 4);
+            assert_eq!(state.notes.as_ref().unwrap().notes(), 6);
+            state.ledger = Draft::new(&mut receiver, &state, &[]).unwrap().ledger().clone();
+            (state, owners)
+        } else {
+            let mut state = DeskState::genesis(&env, &made.manifest).unwrap();
+            let owners: Vec<_> = (1..=3u8).map(|i| {
+                let sk = [i; 32];
+                let wallet = Wallet::from_seed(&[i + 10; 32], &pool5_pk_prf(&sk));
+                let to = wallet.address(&wallet.index(&[1; 8]));
+                let asset = if i == 1 { NATIVE } else { usd };
+                let (_, r) = amm::pay_to(&to, asset, pool.pays[usize::from(i != 1)], &[i + 20; 32]).unwrap();
+                let note = r.open(&wallet, &sk).unwrap();
+                (wallet, sk, note)
+            }).collect();
+            let notes = state.notes.as_ref().unwrap().shield(owners.iter().map(|o| o.2.note).collect(),
+                0, Opening { exits: vec![], keys: vec![pool.notes] }, 0).unwrap().after;
+            let funded = |vk: [u8; 50], commitment, amount: u64| {
+                let mut a = account(&short(&vk), &commitment);
+                let Account::Vk(v) = &mut a else { unreachable!() };
+                v.port = vec![(NATIVE, 0), (usd, i128::from(amount))];
+                a
+            };
+            let venue = state.pool.as_ref().unwrap();
+            let genesis = Ledger::genesis(vec![
+                (pool.notes, funded(pool.shielded.digest(), notes.commitment(), 2 * pool.pays[1])),
+                (pool.pool, funded(pool.amm.digest(), venue.commitment(), venue.tokens)),
+            ], &[]).unwrap();
+            let mut b = Batch::new(env.inst, &genesis);
+            b.deposit(pool.notes, pool.pays[0]).unwrap();
+            b.deposit(pool.pool, venue.lamports).unwrap();
+            state.ledger = b.ledger().clone();
+            state.ledger.slot = 2;
+            state.notes = Some(Arc::new(notes));
+            (state, owners)
         };
         let venue = state.pool.as_ref().unwrap();
-        let genesis = Ledger::genesis(vec![
-            (pool.notes, funded(pool.shielded.digest(), notes.commitment(), 2 * pool.pays[1])),
-            (pool.pool, funded(pool.amm.digest(), venue.commitment(), venue.tokens)),
-        ], &[]).unwrap();
-        let mut b = Batch::new(env.inst, &genesis);
-        b.deposit(pool.notes, pool.pays[0]).unwrap();
-        b.deposit(pool.pool, venue.lamports).unwrap();
-        state.ledger = b.ledger().clone();
-        state.ledger.slot = 2;
-        state.notes = Some(Arc::new(notes));
         let notes = state.notes.as_deref().unwrap();
         let mut public = PublicPart { slot: 31, ..Default::default() };
         let mut cts = vec![];
         let mut escrows = vec![];
-        let mut buyer = None;
+        let mut openings = Vec::new();
         for (i, (wallet, _, owned)) in owners.iter().enumerate() {
             let spec = if i == 0 { FlowOrderSpec { side: FlowSide::Buy, lot_qty: 2, limit_tick: 85 } }
                 else { FlowOrderSpec { side: FlowSide::Sell, lot_qty: 1, limit_tick: 46 } };
@@ -206,17 +267,22 @@ mod tests {
             };
             public.flow_items.push(i as u32);
             public.items.push(PublicItem { action, seed_hex: None, paid_hex: None });
-            if i == 0 { buyer = Some((cap, rec)); }
+            openings.push((i, cap, rec));
             cts.push(ct);
             escrows.push(escrow);
         }
         let sum = sum_flow_batch(&cts);
         let mut shares = vec![];
         let mut proofs = vec![];
+        // The deal commits the full interval. The batch selects one
+        // slot inside it, even after funding has advanced the sequence.
+        assert!(checks.covers(state.seq));
+        if credit.is_some() { assert!(state.seq > checks.first); }
         for i in [0, 1, 3] {
             let bytes = std::fs::read(made.keys_dir.join(format!("committee-{i}.flow.key"))).unwrap();
             let secret = FlowSeatSecret::from_bytes(&bytes).unwrap();
-            let prover = secret.share_prover(state.seq, checks.slots).unwrap();
+            let prover = secret.share_prover(checks.first, checks.slots).unwrap();
+            assert!(prover.is_of(checks));
             let share = secret.partial_decrypt_in_slot(&prover, &sum, state.seq).unwrap();
             proofs.push(secret.prove_share(&prover, &sum, &share).unwrap());
             public.flow_shares_hex.push(share.to_bytes().into());
@@ -287,7 +353,7 @@ mod tests {
 
         // Reconstruct a collection request from the owner's opening alone.
         // Only this wallet can read both records. No live authorization.
-        let (cap, mut rec) = buyer.unwrap();
+        let (_, cap, mut rec) = openings.remove(0);
         let payout = serde_json::json!({ "commitment": hex::encode(escrows[0]), "leafIndex": "0",
             "ciphertext": hex::encode(&rec.kem[..]), "body": hex::encode(rec.body), "sealed": null });
         let body = crate::flow_claim::settlement(pool, &notes.scope(), &cap, &payout, &clear, env.profile()).unwrap();
@@ -375,7 +441,49 @@ mod tests {
         }
         assert_eq!(pair.goods.amount, 512 * clear.size);
         assert_eq!(pair.money.amount, cap.amount - 512 * clear.price);
-        // The heavy gate runs the Lean reader on these two exact executions.
+        // The next owner starts from the buyer's actual successor.
+        // Collect the sellers in reverse order, advancing the ledger each
+        // time. Neither later transition can use the immediate-order API.
+        if credit.is_some() {
+            let mut current = taken;
+            for (i, seller, mut record) in openings.into_iter().rev() {
+                collected.tick();
+                let prior = collected.ledger();
+                let account = vk_account(prior, &pool.notes).unwrap();
+                assert_eq!(account.commitment, wide(&current.commitment()));
+                let payout = serde_json::json!({ "commitment": hex::encode(escrows[i]), "leafIndex": i.to_string(),
+                    "ciphertext": hex::encode(&record.kem[..]), "body": hex::encode(record.body), "sealed": null });
+                let body = crate::flow_claim::settlement(pool, &current.scope(), &seller, &payout, &clear, env.profile()).unwrap();
+                let action = crate::net::flow_self_settle_action(&serde_json::to_vec(&body).unwrap()).unwrap();
+                let payment = crate::book::checked_payment(&env, &current, &action, account.nonce).unwrap();
+                assert_eq!(payment.escrow_cm, escrows[i]);
+                assert!(live.collection(&key, &current, prior, payment.clone(), env.profile()).is_err());
+                let made = current.self_settled(payment.clone(), prior.slot).unwrap();
+                let tx = Transaction {
+                    salt: payment.salt,
+                    legs: vec![leg(pool.notes, made.after.commitment(), 0, (usd, 0), Auth::Claimed)],
+                    ..Default::default()
+                };
+                let statement = current.statement(prior, &tx.digest(), &made.after.commitment(), [0, 0]).unwrap();
+                let next = current.verify_and_follow(&made.leg, &statement, &book, env.profile()).unwrap();
+                assert_eq!(next.notes(), current.notes() + 2);
+                assert_eq!(next.pending().len(), current.pending().len() - 1);
+                assert!(!next.pending().contains_key(&escrows[i]));
+                record.cm = payment.notes[0];
+                let read = |j: usize| record.open_payout(&owners[j].0, &owners[j].1, &payment.amounts[0], [NATIVE, usd]);
+                let money = read(i);
+                assert_eq!(money.len(), 1);
+                assert_eq!(money[0].note.amount, 256 * clear.price);
+                assert!(read(0).is_empty());
+                collected.transaction(&tx).unwrap();
+                assert_eq!(vk_account(collected.ledger(), &pool.notes).unwrap().commitment, wide(&next.commitment()));
+                current = next;
+            }
+            assert!(current.pending().is_empty());
+            assert_eq!(current.notes(), after.notes() + 6);
+        }
+
+        // The parity script runs the Lean reader on the first two executions.
         // Transfer only the synthetic test inputs, public paths and results.
         // Keep the independently supplied header after the variable paths.
         if let Some(reader) = std::env::var_os("OWNER_PAIR_REPLAY") {
