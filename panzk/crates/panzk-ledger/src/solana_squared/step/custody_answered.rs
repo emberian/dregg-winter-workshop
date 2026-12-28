@@ -108,14 +108,14 @@ impl Custody {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::solana_squared::step::account;
     use crate::solana_squared::oblivious_directory_account::FORCE_WINDOW;
 
     const BOOK: &[u8] = include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_custody_answered.semstate");
 
-    fn run(c: &Custody, arena: Vec<u64>) -> Result<SemExecution, StepError> {
+    pub(in crate::solana_squared::step::closed::custody) fn run(c: &Custody, arena: Vec<u64>) -> Result<SemExecution, StepError> {
         static PROGRAM: OnceLock<SemVmProgram> = OnceLock::new();
         let book = PROGRAM.get_or_init(|| SemVmProgram::from_lean_state_book_bytes(BOOK).unwrap());
         Custody::check_statement(book, &c.statement(), arena)

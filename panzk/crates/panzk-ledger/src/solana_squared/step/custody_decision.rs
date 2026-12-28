@@ -101,6 +101,32 @@ impl Answer {
         DirectoryOpening { directory: &self.directory, meta: self.meta, frame: self.frame }
     }
 
+    /// Build the directory leg for a native escrow. Its salt commits to
+    /// the exact inbox prefix. The ledger still needs an authorization for
+    /// this claim. A token return belongs to the token crossing lane.
+    pub fn transaction(&self) -> Result<Transaction, StepError> {
+        let mut tx = Transaction { salt: self.meta.mail_root, ..Transaction::default() };
+        let amount = match &self.exit {
+            None => 0,
+            Some(x) => {
+                if x.mint != [0; 32] || x.amount >= LIMIT {
+                    return Err(StepError::Shape("not a native answer"));
+                }
+                let crossing = Crossing::value(key(&x.recipient), x.amount);
+                if leaf_of(&crossing) != *x {
+                    return Err(StepError::Shape("the exit would pay a different recipient"));
+                }
+                tx.exits.push(crossing);
+                x.amount
+            }
+        };
+        tx.legs.push(StepLeg {
+            key: key(&oblivious_naming::ledger::ACCOUNT), commitment: self.frame.commitment(),
+            moves: Moves::lamports(-(amount as i64)), auth: Auth::Claimed,
+        });
+        Ok(tx)
+    }
+
     /// The price, completion slot and receipt keys come from the verified
     /// frame and directory. The item and certificate are the decoded input,
     /// never an asserted verdict. See Lean `DirectoryAnswer.answer`.
@@ -162,6 +188,41 @@ mod tests {
     use crate::solana_squared::oblivious_directory_account::{LeasePolicy, FORCE_WINDOW, RECEIPT_CERT_MAGIC};
     use dsig_mldsa::fips204::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
+    /// Drive the custody VM with the decoded decision. Only this test
+    /// fixture has a signing key. The deployed directory requires its bound
+    /// child, so an unshown claim must still fail Closed::new.
+    fn settle(before: DirectoryOpening<'_>, r: &InboxRecordV3, answer: &Answer, seed: u8) -> SettleStatementV3 {
+        use crate::solana_squared::step::account;
+        let dir = key(&r.l2_recipient);
+        let signer = Keys::new([seed; 32]);
+        let ledger = Ledger::genesis(vec![(dir, account(&signer.vk(), &before.frame.commitment()))], &[]).unwrap();
+        let vault = [0x77; 32];
+        let instance = opening(&vault, [0x4b; 50]);
+        let mut batch = Batch::new(instance.instance(), &ledger);
+        batch.deposit_back(dir, r.amount, key(&r.refund_to)).unwrap();
+        let mut tx = answer.transaction().unwrap();
+        let mut unshown = batch.clone();
+        unshown.transaction(&tx).unwrap();
+        assert!(Closed::new(unshown, instance, &[]).is_err());
+        let leg = &tx.legs[0];
+        let signed = batch.leg_digest(&tx.digest(), &dir, &leg.commitment, &leg.moves).unwrap();
+        let mut redirected = tx.clone();
+        redirected.exits[0].to = [0x99; 4];
+        assert_ne!(signed, batch.leg_digest(&redirected.digest(), &dir, &leg.commitment, &leg.moves).unwrap());
+        tx.legs[0].auth = Auth::Signed(signer.sign(0, &signed).unwrap());
+        batch.transaction(&tx).unwrap();
+        let closed = Closed::new(batch, instance, &[]).unwrap();
+        let custody = Custody::new(closed, vault, vec![r.clone()], [0; 32], r.posted_slot).unwrap();
+        let arena = custody.answered_arena(&ledger, before, answer.opening()).unwrap();
+        super::super::answered::tests::run(&custody, arena).unwrap();
+        let s = custody.statement();
+        assert_eq!(s.proved_committee_root, [0; 32]);
+        assert_eq!(s.exits_sol_total, r.amount);
+        let leaf = answer.exit.as_ref().unwrap();
+        assert_eq!(s.exits_merkle_root, vault::exit_v3_root(&HostKeccak256, &vault, std::slice::from_ref(leaf)));
+        s
+    }
+
     #[test]
     fn a_paid_name_and_a_bad_named_seat_have_different_exits() {
         let make = |byte| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[byte; 32]);
@@ -191,7 +252,7 @@ mod tests {
         }
         let certificate = NotarylessJudge::encode_global_handle_parts(&pk, &primary, &receipt);
         let r = InboxRecordV3 {
-            seq: 30, posted_slot: 9, mint: [0; 32], amount: lease.price, refund_to: [27; 32],
+            seq: 0, posted_slot: 9, mint: [0; 32], amount: lease.price, refund_to: [27; 32],
             l2_recipient: oblivious_naming::ledger::ACCOUNT, kind: vault::INBOX_KIND_DEPOSIT,
             decimals: 0, payload_hash: [28; 32], chain: [0; 32],
         };
@@ -203,7 +264,8 @@ mod tests {
         assert_eq!(bought.exit.as_ref().unwrap().recipient, bytes(&lease.treasury));
         assert_eq!(bought.exit.as_ref().unwrap().amount, lease.price);
         assert!(bad_certificate(&judge, &d, &reg, &certificate).is_none());
-        let replay = answer(bought.opening(), &InboxRecordV3 { seq: 31, ..r.clone() }, &certificate);
+        let good_settlement = settle(before, &r, &bought, 0x42);
+        let replay = answer(bought.opening(), &InboxRecordV3 { seq: 1, ..r.clone() }, &certificate);
         assert!(matches!(replay.refusal, Some(Reason::Registration(Refusal::KeyTaken))));
         assert_eq!(replay.exit.as_ref().unwrap().recipient, r.refund_to);
         assert_eq!(replay.directory.len(), 1);
@@ -216,6 +278,8 @@ mod tests {
             index: 2, failure: Refusal44::Challenge { .. },
         }))));
         assert_eq!(bad.directory.commitment(), d.commitment());
+        let returned = settle(before, &r, &bad, 0x43);
+        assert_ne!(good_settlement.exits_merkle_root, returned.exits_merkle_root);
         let refund = bad.exit.unwrap();
         assert_eq!((refund.amount, refund.recipient), (r.amount, r.refund_to));
         let short = answer(before, &InboxRecordV3 { amount: r.amount - 1, ..r.clone() }, &certificate);
