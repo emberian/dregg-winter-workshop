@@ -156,6 +156,45 @@ function network1(vault = h(32)) {
 }
 const SEED = "77".repeat(32), ANA = "a1".repeat(32), BEN = "b2".repeat(32);
 
+test("rebalancer funding and observation use the approved account, amount and words", async () => {
+  const { net, wallet, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+  const approved = [], sign = ana.party.approve;
+  ana.party.approve = req => { approved.push(req.update); return sign(req); };
+  net.takes = a => ({ seq: done(net.signed, a.what.lamports ?? a.what.fee) });
+  await assert.rejects(ana.ledger.fundAgent(BEN, 0n), /positive/);
+  await assert.rejects(ana.ledger.fundAgent(BEN, 1n << 62n), /account limit/);
+  assert.equal(approved.length, 0);
+  const fetch = globalThis.fetch;
+  let mode = "committee";
+  globalThis.fetch = (url, init) => new URL(url).pathname === "/status"
+    ? Promise.resolve(new Response(JSON.stringify({ ok: { settled_by: mode } }), { headers: { "content-type": "application/json" } }))
+    : fetch(url, init);
+  const row = { venue: "agent", address: BEN, l1Proved: true, proofMode: "l1_proof" };
+  net.state = { l1Proved: true, venueProofs: [row] };
+  await assert.rejects(ana.ledger.fundAgent(BEN, 2_000_000n), /proof support/);
+  mode = "proof";
+  net.state.venueProofs = [{ ...row, address: ANA }];
+  await assert.rejects(ana.ledger.fundAgent(BEN, 2_000_000n), /proof support/);
+  net.state.venueProofs = [row, row];
+  await assert.rejects(ana.ledger.fundAgent(BEN, 2_000_000n), /proof support/);
+  assert.equal(approved.length, 0);
+  net.state.venueProofs = [row];
+  const funded = await ana.ledger.fundAgent(BEN, 2_000_000n);
+  assert.equal(funded.moved, "-2000000");
+  await ana.ledger.mail(BEN, [1n, 187_420_000n, 100_000n], 5000n);
+  assert.deepEqual(approved.map(u => u.what.agent), [
+    { agent: BEN, deed: "fund" },
+    { agent: BEN, deed: { mail: { words: ["1", "187420000", "100000"] } } },
+  ]);
+  assert.deepEqual(approved.map(u => [u.lamports, u.fee]), [[2_000_000n, 0n], [5000n, 0n]]);
+  assert.deepEqual(net.sent.map(a => a.what), [
+    { move: "fund", lamports: 2_000_000 },
+    { move: "mail", words: [1, 187_420_000, 100_000], fee: 5000 },
+  ]);
+  assert.ok(net.sent.every(a => a.kind === "agent_move" && a.address_hex === BEN && a.with.auth_hex));
+});
+
 test("a token link waits when the recipient holds a different asset", async () => {
   const { net, wallet, LINK } = network1(), ben = wallet("ben", BEN);
   net.accounts.set(BEN, { nonce: 3, lamports: 9000, tokens: "1", asset: "23" });

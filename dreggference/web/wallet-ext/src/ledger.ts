@@ -1806,6 +1806,19 @@ export class Ledger {
     return a;
   }
 
+  /** A signed payment to the agent treasury, using the wallet's Fund deed. */
+  fundAgent(agent: string, lamports: bigint): Promise<Entry> {
+    return this.#do("Funded an agent", async () => {
+      if (lamports <= 0n || lamports >= 1n << 62n) throw new Error("Choose a positive amount below the account limit.");
+      const { n, node } = await this.#pinned(), state = await node.state();
+      if (state.l1Proved !== true || actionReadiness(await this.#actionMethod(n, node, state), "agent", agent, undefined, state) !== "available")
+        throw new Error("No current proof support for this agent.");
+      const seq = await this.#update(await this.#mine(), lamports, 0n, { agent: { agent, deed: "fund" } },
+        undefined, undefined, { address: agent, what: { move: "fund", lamports: new U64(lamports) } });
+      return { seq: String(seq), moved: String(-lamports), detail: "" };
+    });
+  }
+
   /** Write to an agent. The fee is for whoever has the letter read. */
   mail(agent: string, letter: bigint[], fee: bigint): Promise<Entry> {
     return this.#do("Wrote to an agent", async () => {
