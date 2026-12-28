@@ -60,14 +60,14 @@ pub struct Notary {
 }
 
 impl Notary {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let n = self.pins.len();
         let t = usize::from(self.threshold);
         n <= usize::from(MAX_SEATS) && t <= n && 2 * t > n
             && self.pins.iter().enumerate().all(|(i, pin)| !self.pins[..i].contains(pin))
     }
 
-    fn check(&self, statement: &[u8], made: [u8; 32]) -> Result<(), String> {
+    pub(super) fn check(&self, statement: &[u8], made: [u8; 32]) -> Result<(), String> {
         let st = tls::read_shared_statement(statement).map_err(|e| format!("{e:?}"))?;
         if !matches!(st.release, Release::Relayed { .. })
             || st.engine != ENGINE_AUTHENTICATED

@@ -50,6 +50,7 @@ pub mod book;
 pub mod brain;
 pub mod call;
 pub mod digest;
+pub mod fulfil;
 pub use beacon::{Beacon, BeaconTree, Opening, Secret};
 pub use brain::{Brain, Shown};
 

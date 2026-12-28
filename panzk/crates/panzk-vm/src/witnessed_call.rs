@@ -277,6 +277,15 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
     Ok(DirectionRun { execution, stream, stream_base })
 }
 
+/// Lay out a compact response-only `RecordBook` sub-arena (`SATS_0` + server response records,
+/// ZERO `CATS_0` and ZERO request records) for relocation inside `AgentFulfilBook` (`FpPcsLink.relocate`).
+/// Returns `(arena_words, resp_root_advice_local_cell)`.
+pub fn response_only_arena(resp: CallSide<'_>) -> Result<(Vec<u64>, u64), SemVmError> {
+    let mut ar = Arena(vec![0; 4]); // local cells 0..2 reserved (null sentinel); root = 2
+    let (root, _, _) = append_direction(&mut ar, resp.secret, resp.records)?;
+    Ok((ar.0, root))
+}
+
 /// The composed book of one witnessed call (Lean `PanZk.WitnessedCall.RecordBook.callBook`): both
 /// directions' record regions, the request check, the event-stream response check (regions 14 ..
 /// 42), `call_body` (region 43) and the response shapes (`shape_model` 44, `shape_json` 45 and

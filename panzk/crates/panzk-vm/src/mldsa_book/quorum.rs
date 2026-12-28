@@ -128,7 +128,7 @@ fn signature(s: &SeatSignature, text: &[u64; 52], roots: &[u64; 256]) -> Option<
     Some(a.w)
 }
 
-pub(crate) fn arena(pins: &[[u8; 32]], statement: &[u8], signatures: &[SeatSignature]) -> Option<Vec<u64>> {
+pub fn arena(pins: &[[u8; 32]], statement: &[u8], signatures: &[SeatSignature]) -> Option<Vec<u64>> {
     if pins.is_empty() || pins.len() > usize::from(MAX_SEATS) || signatures.len() > pins.len() {
         return None;
     }
