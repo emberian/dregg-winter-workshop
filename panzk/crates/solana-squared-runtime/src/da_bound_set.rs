@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Two different programs on one account. This private fixture starts
-//! with a cleared, unfilled sell backed by the account's token balance.
-//! It proves funding and collection. The preceding clearing is an input.
+//! A signed Shield and one more program on the same account, settled together.
+//! Collection starts with a cleared sell backed by the account's token balance.
+//! Payout starts empty and spends the first of the two notes just credited.
+
+#[path = "da_bound_payout.rs"]
+mod payout;
 
 use super::*;
 use crate::book::{assemble_coded, private_notes::funding::BoundFunding};
@@ -13,12 +16,12 @@ use dsig_solana_wire::kept::{Accounts, Kept};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::solana_squared::{
-    net, batch::Place as At,
+    net, batch::Place as At, evidence::Exit,
     flow_curve::{FlowOrderSpec, FlowSide},
     flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap},
     flow_settle::SelfTerms,
     shielded_amm::{NoteRecord, FlowSelfSettle, ShieldedKey, WayOut, flow_clear::OrderKey, flow_venue, note_asset},
-    shielded_note::{flow_self_settle_binding, scope},
+    shielded_note::{Owned, flow_self_settle_binding, scope},
     step::{
         Auth, Batch, Moves, Root, StepLeg, Transaction, account, tx_of,
         closed::{Opening, custody_span::joint as witness},
@@ -74,6 +77,32 @@ fn pending(pool: &mut Shielded, inst: Root, id: Root) -> (FlowSelfSettle, u64) {
 #[test]
 #[ignore = "two registered programs, two closings, one folded custody proof in LiteSVM"]
 fn credit_and_collection_settle_together() {
+    run_pair(Case::Collect);
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Collect,
+    Payout,
+}
+
+fn open(row: &crate::wire::ShieldedRecordWire, wallet: &Wallet, sk: &[u8; 32]) -> Owned {
+    let record = NoteRecord {
+        kem: Box::new(decode_hex_exact("kem", &row.ciphertext_hex).unwrap()),
+        body: decode_hex_exact("body", &row.body_hex).unwrap(),
+        cm: decode_hex_exact("commitment", &row.commitment_hex).unwrap(),
+    };
+    let opened = record.open(wallet, sk).unwrap();
+    assert_eq!(opened.note.commitment(), record.cm);
+    opened
+}
+
+enum Action {
+    Collect(FlowSelfSettle),
+    Exit(panzk_zkvm::solana_squared::shielded_amm::Spend),
+}
+
+fn run_pair(case: Case) {
     let dir = tempfile::tempdir().unwrap();
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sem = here.join("../panzk-zkvm/artifacts/sem_vm");
@@ -92,9 +121,12 @@ fn credit_and_collection_settle_together() {
     let (payer_address, notes_address) = ([0x31; 32], [0x32; 32]);
     let (payer, recipient) = (dg(&payer_address), dg(&notes_address));
     let signer = Keys::new([0x33; 32]);
-    let key = ShieldedKey {
-        asset: 7, pool: wide(&[0x34; 4]), slack: [2, 3], floor: 1, epoch_slots: 80,
-        out: Some(WayOut::by([0x64; 32], 1)),
+    let (key, mints): (_, &[Root]) = match case {
+        Case::Collect => (ShieldedKey {
+            asset: 7, pool: wide(&[0x34; 4]), slack: [2, 3], floor: 1, epoch_slots: 80,
+            out: Some(WayOut::by([0x64; 32], 1)),
+        }, &[]),
+        Case::Payout => (payout::key(), &[payout::MINT]),
     };
     let sk = [0x36; 32];
     let wallet = Wallet::from_seed(&[0x37; 32], &dreggference_wire::pool5::pool5_pk_prf(&sk));
@@ -102,7 +134,13 @@ fn credit_and_collection_settle_together() {
     let pays = [1_000_000, 5_000];
 
     let mut before = Shielded::new(key, inst, recipient, 0);
-    let (settle, locked) = pending(&mut before, inst, recipient);
+    let (settle, locked) = match case {
+        Case::Collect => {
+            let (settle, locked) = pending(&mut before, inst, recipient);
+            (Some(settle), locked)
+        }
+        Case::Payout => (None, 0),
+    };
     let address = hex::encode(to.0);
     let seed = [0x38; 32];
     let v = sem.join("verifier");
@@ -117,26 +155,37 @@ fn credit_and_collection_settle_together() {
 
     // The recorder needs a real proof to emit the descriptor. Derive
     // the same frontier before installing a key or signing anything.
-    let (preview, _, _, _) = BoundFunding::payment(&before, payer, recipient, 0, 2, pays, &address, seed).unwrap();
-    let place = Place {
-        inst, key: recipient, nonce: 1, slot: 3,
-        tx: tx_of(&settle.salt, &[], std::iter::once(recipient)),
+    let (preview, records, _, _) = BoundFunding::payment(&before, payer, recipient, 0, 2, pays, &address, seed).unwrap();
+    let (place, inner, action, member_pin, outer_pin) = if let Some(settle) = settle {
+        let place = Place {
+            inst, key: recipient, nonce: 1, slot: 3,
+            tx: tx_of(&settle.salt, &[], std::iter::once(recipient)),
+        };
+        let collect = CollectBook::load(&std::fs::read(sem.join("pool5_flow_collect_leg.semstate")).unwrap()).unwrap();
+        let candidate = FlowCollectCandidate::prepare(preview.after.view(), &key, place, &settle, &small, &self_settle, 0).unwrap();
+        let counts = SemTileCounts::of(&candidate.execute(collect).unwrap());
+        let collection = candidate.prove(collect, &counts, [0x82; 32]).unwrap();
+        (place, collection, Action::Collect(settle), COLLECT, OUTER)
+    } else {
+        let owned = open(&records[0], &wallet, &sk);
+        let (place, proof, spend) = payout::prove(&preview.after, &owned, inst, recipient, &v, &small, &self_settle);
+        (place, proof, Action::Exit(spend), payout::SPEND, payout::OUTER)
     };
-    let collect = CollectBook::load(&std::fs::read(sem.join("pool5_flow_collect_leg.semstate")).unwrap()).unwrap();
-    let candidate = FlowCollectCandidate::prepare(preview.after.view(), &key, place, &settle, &small, &self_settle, 0).unwrap();
-    let counts = SemTileCounts::of(&candidate.execute(collect).unwrap());
-    let collection = candidate.prove(collect, &counts, [0x82; 32]).unwrap();
-    let collect_desc = recorded(dir.path(), "collect", &collection, COLLECT);
+    let member = recorded(dir.path(), "member", &inner, member_pin);
     let bytes = std::fs::read(sem.join("bound_set.semstate")).unwrap();
-    let set = BoundSet::pool5(&bytes, &key, (&shield_desc, SHAPE_NAME), &order, &[(&collect_desc, COLLECT)]).unwrap();
+    let set = BoundSet::pool5(&bytes, &key, (&shield_desc, SHAPE_NAME), &order, &[(&member, member_pin)]).unwrap();
+    assert!(set.execute(0, &inner).is_err());
     let mode = RvCfgWrapper::default_opening();
-    let outer = set.prove(1, &collection, mode, [0x83; 32]).unwrap();
-    let desc = recorded(dir.path(), "outer", &outer, OUTER);
-    let reg = set.register(desc, OUTER, mode).unwrap();
+    let outer = set.prove(1, &inner, mode, [0x83; 32]).unwrap();
+    let desc = recorded(dir.path(), "outer", &outer, outer_pin);
+    let reg = set.register(desc, outer_pin, mode).unwrap();
+    if let Case::Payout = case {
+        assert_eq!(reg.vk(), payout::KEY);
+    }
     assert_eq!(shield.set_key(&key, &reg).unwrap().bound_vk(), reg.vk());
     assert_ne!(shield.key(&key).unwrap().bound_vk(), reg.vk());
     assert!(shield.set_key(&ShieldedKey { pool: [0x77; 50], ..key }, &reg).is_err());
-    eprintln!("Registered Shield and collection under the same key");
+    eprintln!("Registered both programs under the same key");
 
     let Account::Vk(mut paying) = account(&signer.vk(), &[0x35; 4]) else { unreachable!() };
     paying.port = vec![(NATIVE, 0), (key.asset, 11_000)];
@@ -146,7 +195,7 @@ fn credit_and_collection_settle_together() {
     let Account::Vk(mut receiving) = account(&reg.vk(), &before.commitment()) else { unreachable!() };
     receiving.port = vec![(NATIVE, 0), (key.asset, i128::from(locked))];
     accounts.push((recipient, Account::Vk(receiving)));
-    let pre = Ledger::genesis(accounts, &[note_box_vk()]).unwrap();
+    let pre = Ledger::genesis_with(accounts, &[note_box_vk()], mints).unwrap();
     m.genesis_ledger_hex = hex::encode(pre.to_snapshot_bytes());
     let prover = CustodySpanProver::read(&sem, &last, m.custody.as_ref().unwrap().decider).unwrap();
     let verifier = vault_program::last_proof_of(Some(&last.join("last_proof_span.so"))).unwrap().unwrap();
@@ -179,7 +228,8 @@ fn credit_and_collection_settle_together() {
     let credit = BoundFunding::prepare_set(&shield, &reg, inst, &a.after.ledger, payer, &signer, recipient, &before,
         pays, &address, seed).unwrap();
     assert_eq!(credit.after.commitment(), preview.after.commitment());
-    assert_eq!(credit.after.commitment(), collection.statement.pre_root);
+    assert_eq!(credit.after.commitment(), inner.statement.pre_root);
+    assert_eq!(credit.records, records);
     let post = credit.batch.ledger();
     for (i, asset) in [NATIVE, key.asset].into_iter().enumerate() {
         let balance = |l: &Ledger, k| net(&l.get(&k).unwrap().holds(), asset);
@@ -187,47 +237,57 @@ fn credit_and_collection_settle_together() {
         assert_eq!(balance(&a.after.ledger, payer) - balance(post, payer), amount);
         assert_eq!(balance(post, recipient) - balance(&a.after.ledger, recipient), amount);
         let row = &credit.records[i];
-        let record = NoteRecord {
-            kem: Box::new(decode_hex_exact("kem", &row.ciphertext_hex).unwrap()),
-            body: decode_hex_exact("body", &row.body_hex).unwrap(),
-            cm: decode_hex_exact("commitment", &row.commitment_hex).unwrap(),
-        };
-        let opened = record.open(&wallet, &sk).unwrap();
+        let opened = open(row, &wallet, &sk);
         assert_eq!((opened.note.asset_id, opened.note.amount), (note_asset(asset), pays[i]));
-        assert_eq!(credit.after.find(&record.cm).map(u64::from), Some(row.leaf_index));
+        assert_eq!(credit.after.find_pos(&opened.note.commitment()), Some(row.leaf_index));
     }
 
-    let taken = credit.after.self_settled(settle.clone(), 3).unwrap().after;
-    assert!(taken.pending().is_empty());
-    assert_eq!(taken.notes(), 4);
-    assert_eq!(taken.commitment(), collection.statement.settled_root);
-    for (i, cm) in settle.notes.iter().enumerate() {
-        assert_eq!(taken.find(cm).map(u64::from), Some(2 + i as u64));
-    }
-    assert!(FlowCollectCandidate::prepare(taken.view(), &key, place, &settle, &small, &self_settle, 0).is_err());
-    let mut collect_batch = Batch::new(inst, post);
-    collect_batch.tick();
-    collect_batch.transaction(&Transaction {
-        salt: settle.salt, legs: vec![StepLeg {
-            key: recipient, commitment: taken.commitment(),
-            moves: Moves { asset: key.asset, ..Moves::lamports(0) }, auth: Auth::Claimed,
-        }], ..Transaction::default()
-    }).unwrap();
-    let end = collect_batch.ledger();
+    // Reconstruct the transition independently on the actual signed credit.
+    let tx = match action {
+        Action::Collect(settle) => {
+            let taken = credit.after.self_settled(settle.clone(), 3).unwrap().after;
+            assert!(taken.pending().is_empty());
+            assert_eq!(taken.notes(), 4);
+            for (i, cm) in settle.notes.iter().enumerate() {
+                assert_eq!(taken.find_pos(cm), Some(2 + i as u64));
+            }
+            assert!(FlowCollectCandidate::prepare(taken.view(), &key, place, &settle, &small, &self_settle, 0).is_err());
+            Transaction {
+                salt: settle.salt, legs: vec![StepLeg {
+                    key: recipient, commitment: taken.commitment(),
+                    moves: Moves { asset: key.asset, ..Moves::lamports(0) }, auth: Auth::Claimed,
+                }], ..Transaction::default()
+            }
+        }
+        Action::Exit(spend) => payout::transaction(&credit.after, recipient, spend),
+    };
+    assert_eq!(tx.legs[0].commitment, inner.statement.settled_root);
+    let mut last_batch = Batch::new(inst, post);
+    last_batch.tick();
+    last_batch.transaction(&tx).unwrap();
+    let end = last_batch.ledger();
     let account = end.get(&recipient).unwrap().as_vk().unwrap();
-    assert_eq!((account.nonce, account.vk, account.commitment), (2, wide(&reg.vk()), wide(&taken.commitment())));
-    assert_eq!(account.port, [(NATIVE, i128::from(pays[0])), (key.asset, i128::from(locked + pays[1]))]);
+    assert_eq!((account.nonce, account.vk, account.commitment), (2, wide(&reg.vk()), wide(&inner.statement.settled_root)));
+    let cash = match case {
+        Case::Collect => i128::from(pays[0]),
+        Case::Payout => 0,
+    };
+    assert_eq!(account.port, [(NATIVE, cash), (key.asset, i128::from(locked + pays[1]))]);
+    assert_eq!(post.get(&payer), end.get(&payer));
     let [paid] = credit.batch.claims() else { panic!("single Shield call") };
-    let [collected] = collect_batch.claims() else { panic!("single collection call") };
-    assert_eq!(Place::of(&inst, collected), Some(place));
+    let [second_claim] = last_batch.claims() else { panic!("single second call") };
+    assert_eq!(Place::of(&inst, second_claim), Some(place));
     let wire_call = |leg: panzk_zkvm::solana_squared::step::closing::ProvenLeg|
         ProgramCall::from_node_bytes(&leg.node_bytes().unwrap()).unwrap();
-    let c2 = wire_call(reg.leg(&inst, collected, outer).unwrap());
+    let c2 = wire_call(reg.leg(&inst, second_claim, outer).unwrap());
     let c1 = wire_call(credit.prove_set(&shield, &reg, [0x84; 32]).unwrap());
     reg.check(&inst, paid, &c1).unwrap();
-    reg.check(&inst, collected, &c2).unwrap();
+    reg.check(&inst, second_claim, &c2).unwrap();
     assert!(reg.check(&inst, paid, &c2).is_err());
-    assert!(reg.check(&inst, collected, &c1).is_err());
+    assert!(reg.check(&inst, second_claim, &c1).is_err());
+    if let Case::Payout = case {
+        payout::check_exit(inst, post, &last_batch, &tx, |other| reg.check(&inst, other, &c2).is_err());
+    }
     eprintln!("Both transmitted calls matched only their own claim");
 
     let tape = credit.batch.proving_tape();
@@ -239,20 +299,25 @@ fn credit_and_collection_settle_together() {
         &[], &[], publish(&body).unwrap().0).unwrap();
     let s1 = settlement_at(&quorum, &context.custody, &inst, &h, second.inbox, &[], &bank, &second).unwrap().unwrap();
     history.push_step(&h, &credit.batch).unwrap();
-    let t2 = collect_batch.proving_tape();
-    assert!(t2.deposits.is_empty() && t2.exits.is_empty());
+    let t2 = last_batch.proving_tape();
+    assert!(t2.deposits.is_empty());
+    assert_eq!(t2.exits, tx.exits);
+    if let Case::Collect = case {
+        assert!(t2.exits.is_empty());
+    }
+    let exits = t2.exits.iter().map(Exit::of).collect::<Vec<_>>();
     let body2 = t2.published();
     let third = PublicPart { slot: 3, inbox: h.inbox, ..Default::default() };
     let at = At {
         instance: l.vault_address, epoch: context.headers.epoch_of(h.seq + 1), seq: h.seq + 1,
         inbox_chain: h.inbox_chain, tip: h.tip.block(3).unwrap(), trail: h.leaves(&HostKeccak256),
     };
-    let h2 = header_of(&at, third.inbox, &post.commitment(), &end.commitment(), &[], &[], publish(&body2).unwrap().0).unwrap();
-    history.push_step(&h2, &collect_batch).unwrap();
-    let s2 = settlement_at(&quorum, &context.custody, &inst, &h2, third.inbox, &[], &bank, &third).unwrap().unwrap();
+    let h2 = header_of(&at, third.inbox, &post.commitment(), &end.commitment(), &[], &exits, publish(&body2).unwrap().0).unwrap();
+    history.push_step(&h2, &last_batch).unwrap();
+    let s2 = settlement_at(&quorum, &context.custody, &inst, &h2, third.inbox, &exits, &bank, &third).unwrap().unwrap();
     let settlement = joined(&context.custody, &inst, &[
         Part::of(s0, &a).unwrap(), Part { seq: h.seq, settlement: s1, exits: vec![] },
-        Part { seq: h2.seq, settlement: s2, exits: vec![] },
+        Part { seq: h2.seq, settlement: s2, exits: clean::leaves(&exits).unwrap() },
     ]).unwrap();
     let opening = history.finish(&prior, &settlement).unwrap();
     assert_eq!(opening.end().next, 3);
@@ -273,7 +338,7 @@ fn credit_and_collection_settle_together() {
         witness::Archived { header: &h, body: &body, tape: &tape },
         witness::Archived { header: &h2, body: &body2, tape: &t2 },
     ];
-    let batches = [a.batch, credit.batch.clone(), collect_batch.clone()];
+    let batches = [a.batch, credit.batch.clone(), last_batch.clone()];
     let schedule = |s: crate::terms::Shares| witness::Schedule { first: s.first, each: s.each };
     let request = witness::Request {
         prior: witness::Predecessor {
@@ -288,7 +353,7 @@ fn credit_and_collection_settle_together() {
     let keys = &prover.keys;
 
     let first_call = [Shown::Transmitted(paid, &c1)];
-    let last_call = [Shown::Transmitted(collected, &c2)];
+    let last_call = [Shown::Transmitted(second_claim, &c2)];
     let groups = [
         witness::Group { batches: 2, room: "open", shown: &first_call, entropy: [[0x85; 32], [0x86; 32]] },
         witness::Group { batches: 1, room: "open", shown: &last_call, entropy: [[0x87; 32], [0x88; 32]] },
@@ -302,7 +367,7 @@ fn credit_and_collection_settle_together() {
     assert_eq!(refusal(&wrong_split).as_deref(), Some("no joint claims to close"));
     let run = joint_book.run_grouped(keys, &request, table, &groups, 0x89).unwrap();
     let [left, right] = run.groups.as_slice() else { panic!("two closed groups") };
-    for (g, start, finish, claim) in [(left, &pre, post, paid), (right, post, end, collected)] {
+    for (g, start, finish, claim) in [(left, &pre, post, paid), (right, post, end, second_claim)] {
         assert_eq!(g.step_key, 5);
         assert_eq!((g.step.pre_root, g.step.settled_root), (start.root(), finish.root()));
         assert_eq!((g.closed.pre_root, g.closed.settled_root), (start.root(), finish.root()));
@@ -320,6 +385,7 @@ fn credit_and_collection_settle_together() {
     assert_eq!(span.child().key, 0);
     assert_eq!(span.child().statement().outs[0], left.step.outs[0] + right.step.outs[0]);
     assert!(span.child().claims.is_empty());
+    assert_eq!(span.child().exits, tx.exits);
     assert_eq!(span.statement(), settlement.statement);
     assert_eq!(settlement.statement.pre_root, prior.state_root);
     assert_eq!(settlement.statement.post_root, ledger_run::bytes(&end.root()));
@@ -339,5 +405,11 @@ fn credit_and_collection_settle_together() {
     let settled = l.vault_data().unwrap();
     assert!(l.settle_custody_span(&frame, &proof).unwrap_err().contains("not current"));
     assert_eq!(l.vault_data().unwrap(), settled);
-    eprintln!("V3 settled once, one inbox deposit, four notes, no pending collection");
+    match case {
+        Case::Collect => eprintln!("V3 settled once, one inbox deposit, four notes, no pending collection"),
+        Case::Payout => {
+            let cold = fee_payer(&m, &l);
+            payout::claim(&cold, [a.header, h, h2], exits, &frame);
+        }
+    }
 }
