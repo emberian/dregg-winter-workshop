@@ -14,6 +14,8 @@ use crate::ledger_run::{Dg, ZERO, bytes, chain_from, compress};
 use crate::places::{EMPTY, LEVELS, place};
 
 #[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
+pub mod joint;
+#[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 pub mod outbox;
 #[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 pub mod stage;
