@@ -1,2 +1,2 @@
 ssq-studio	panzk-ledger	lib	-	solana_squared::step::closing::custom_collection::tests::drawing_registration_and_paths	light	-	--exact --nocapture
-studio-bound	panzk-ledger	lib	-	solana_squared::step::closing::custom_collection::tests::creator_mint_closes	heavy	GATE_GB=32	--ignored --exact --nocapture
+studio-bound	panzk-ledger	lib	-	solana_squared::step::closing::custom_collection::tests::creator_mint_closes	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit GATE_GB=32	--ignored --exact --nocapture
