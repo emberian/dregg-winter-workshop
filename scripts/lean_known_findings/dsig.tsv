@@ -143,6 +143,7 @@ premise never established	Dsig.Sheetpan.FftSound.Placed	run: where the layer's r
 premise never established	Dsig.Sheetpan.FftSound.Recorded	run: the layer transcript recorded at the parameter words
 premise never established	Dsig.Sheetpan.Piece.Holds	run: a piece's regions and links hold on the trace
 premise never established	Dsig.Sheetpan.Piece.Linked	run: a piece's links hold on the trace
+premise never established	Dsig.Sheetpan.Tape.Absorbs	run: what the unified argument's transcript identity says of the rate words; derived from that identity over the key's spec in PanZk.Zkvm.CycleTranscriptCheck.absorbs
 premise never established	Dsig.Sidecar.Bls.Received	run: epoch and certificate received over one table commitment
 premise never established	Dsig.Sidecar.Bls.TableLinked	run: the copies hold the table rows at their slots
 premise never established	Dsig.Sidecar.Compile.AllChecks	run: every check of the compiled circuit vanishes on the input
