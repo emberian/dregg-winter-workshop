@@ -243,11 +243,18 @@ fn measured<T>(name: &str, check: impl FnOnce() -> T) -> T {
     result
 }
 
-// This is an experiment in composition, not a spend authorization. The
-// registered Base checks the Machine transcript and ring-switch relation.
-// The full hiding proof is checked natively by the fixture producer.
+// Both registrations use the same native proof producer and decision policy.
 #[test]
 fn d12_verified_base_and_one_step() {
+    exercise_cycle(false);
+}
+
+#[test]
+fn d12_expanded_base_and_one_step() {
+    exercise_cycle(true);
+}
+
+fn exercise_cycle(expanded: bool) {
     use dsig_sheetpan::machine_leaf::Registration;
 
     let renew = authorized_renew();
@@ -257,8 +264,18 @@ fn d12_verified_base_and_one_step() {
     assert_eq!(expected.digest, EXPECTED_DIGEST);
     let registration = Registration::new(spend_circuit()).unwrap();
     let t = Instant::now();
-    let leaf = registration.record(&renew.public, &renew.context, proof).unwrap();
+    let record = |public: &[u64], context: &[u8; 32]| {
+        if expanded {
+            registration.record_expanded(public, context, proof)
+        } else {
+            registration.record(public, context, proof)
+        }
+    };
+    let leaf = record(&renew.public, &renew.context).unwrap();
     assert_eq!(leaf.state, start);
+    if expanded {
+        assert_eq!((leaf.capacity.leaf_slots, leaf.capacity.carry_coordinates), (131072, 173));
+    }
     eprintln!("D12 Machine to Base inputs {:?} {:?}", t.elapsed(), leaf.capacity);
     // Change the public binding and context together. They still agree
     // with each other, but the original Machine proof cannot be reused.
@@ -266,9 +283,13 @@ fn d12_verified_base_and_one_step() {
     changed[33] ^= 1;
     let mut context = renew.context;
     context[0] ^= 1;
-    assert!(registration.record(&changed, &context, proof).is_err());
+    assert!(record(&changed, &context).is_err());
     let t = Instant::now();
-    let tree = registration.tree(step, join).unwrap();
+    let tree = if expanded {
+        registration.expanded_tree(step, join)
+    } else {
+        registration.tree(step, join)
+    }.expect("D12 Machine Base must fit alongside the Step and both registered join keys");
     eprintln!("Cycle registration {:?} dimensions={:?} links={:?} lift={}",
               t.elapsed(), tree.dimensions(), tree.link_dimensions(), tree.transcript_powers());
     let [base_key, step_key] = tree.key_digests();
@@ -277,6 +298,12 @@ fn d12_verified_base_and_one_step() {
         let [total, paths, transcript, program] = tree.hash_rows(kind as u64).unwrap();
         eprintln!("Cycle kind={kind} key={} hash rows={total} paths={paths} transcript={transcript} program={program} tape={:?}",
                   hex(key), tree.key_weight_work(kind).unwrap());
+        if expanded && kind == 0 {
+            // The ordinary Cycle paths plus 45 pairs of Machine openings
+            // and two shared 64-digest canopies. All occupy this one table.
+            let machine_paths = 45 * (4 + 1 + 8 + 6) + 2 * 63;
+            assert_eq!([total, paths, transcript, program], [16384, 10614 + machine_paths, 158, 3]);
+        }
         assert!(paths + transcript + program <= total);
     }
     // With two tree selectors and three power ladders the deferred map
@@ -324,7 +351,24 @@ fn d12_verified_base_and_one_step() {
         bad[byte] ^= 1;
         assert!(tree.verify_one_step(&bad, &expected).is_err(), "accepted byte {byte}");
     }
-    // Give the paired runtime test the same wire whose statement led to
-    // this decision. No Cycle receipt is passed as a ledger proof.
-    renew.export("SSQ_RENEW_CYCLE_FIXTURE", &got);
+    if expanded {
+        // Bypass the producer after the positive control. The first path's
+        // first sibling is in slot 273 of lane 4 (512 slots per lane).
+        // Leave the statement, transcript and all other siblings unchanged.
+        let mut values = leaf.values;
+        let sibling = values.iter_mut().find(|(slot, _)| *slot == 4 * 512 + 273)
+            .expect("first Machine opening sibling");
+        let (_, value) = sibling;
+        value.0[0].0 ^= 1;
+        let held = tree.leaf_verified_held(&start, &values, [31; 32]).unwrap();
+        let bad = tree.close(held).unwrap();
+        let refused = tree.verify([0; 5], &bad).expect_err("accepted a changed path sibling");
+        assert_eq!(refused, dsig_sheetpan::StepError::Verifier("Coprocessor(OuterFinal)".into()));
+        eprintln!("D12 Machine sibling refusal {refused:?}");
+        renew.export("SSQ_RENEW_EXPANDED_FIXTURE", &got);
+    } else {
+        // Give the paired runtime test the same wire whose statement led to
+        // this decision. No Cycle receipt is passed as a ledger proof.
+        renew.export("SSQ_RENEW_CYCLE_FIXTURE", &got);
+    }
 }
