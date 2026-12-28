@@ -1704,6 +1704,13 @@ def tell(host, *args, **kw):
     return rc
 
 
+def lean_is_old(req, state):
+    """Whether hbox leaves a question to another machine that can answer it: its Lean trees are far behind, and all but a plain cargo command may
+    build in them. On 2026-12-27 ten questions at once compiled panzk/lean there nearly from nothing, ended after 45 minutes without an answer,
+    and by their load kept the follower from ever renewing the tree. What no other machine can answer still comes to hbox."""
+    return req["do"] != "cargo" and time.time() - state.get("stepped", {}).get("panzk/lean", 0) > 12 * 3600
+
+
 def quote(line):
     """What a question would wait and take here, for the caller to choose a machine: base64 of its JSON in, JSON out."""
     req = {"kind": "rust"} | json.loads(base64.b64decode(line))
@@ -1727,6 +1734,8 @@ def quote(line):
         asked = {max((q for q in known["projects"] if I.under(f, [q])), key=len, default=None) for f in req["files"]} if req["kind"] == "lean" \
             else {p for p in known["projects"] if re.search(rf"\b{re.escape(p)}(?![\w/-])", req["cmd"])} or set(known["projects"]) or {None}
         n = n if all(p in known["lean"] for p in asked) else 0
+    if not HERE and not POOL and (W / "state.json").exists() and lean_is_old(req, json.loads((W / "state.json").read_text())):
+        n = 0
     print(json.dumps({"wait": 1e9 if not n or not js else 0 if same < n else ahead / n, "est": req["est"], "behind": age, "mine": any(topic(r) == topic(req) and r["lane"] == req["lane"] for r in rs),
                       "busy": len(rs) + max(0, round(os.getloadavg()[0] - 0.75 * os.cpu_count()))}))      # what its other tenants run counts too
 
