@@ -4429,7 +4429,7 @@ impl Work {
         let op = Op::decode(payload)?;
         let lease_payment: Option<LeasePayment> = match op {
             Op::Configure { ref setup, .. } => {
-                env.directory_pins.check(setup)?;
+                self.state.names.v2.check_setup_pins(&env.directory_pins, setup)?;
                 None
             }
             Op::Register { lease_payment, .. } => lease_payment,

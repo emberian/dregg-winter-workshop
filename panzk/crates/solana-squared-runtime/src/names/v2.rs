@@ -189,6 +189,8 @@ impl Setup {
     pub fn committee(&self) -> Result<Option<ToprfPublicParams>, String> {
         let pin = bytes(&self.toprf_key_commit)?;
         if self.params.is_empty() && pin == [0; 50] { return Ok(None); }
+        #[cfg(test)]
+        COMMITTEE_DECODES.set(COMMITTEE_DECODES.get() + 1);
         ToprfPublicParams::from_pinned_bytes(&hex::decode(&self.params).map_err(err)?, &pin)
             .map(Some).ok_or_else(|| "invalid TOPRF commitment".into())
     }
@@ -625,6 +627,15 @@ pub(crate) struct RecordedEdit {
     pub paid_stmt: Option<Digest>,
 }
 
+/// The two inputs to `Setup::committee` and its validated result. The roster
+/// digest belongs to these same keys. No authorization decision is cached.
+struct Committee {
+    pin: String,
+    params: String,
+    public: ToprfPublicParams,
+    roster: OnceLock<Option<Hash>>,
+}
+
 #[derive(Clone)]
 pub struct State {
     pub setup: Option<Setup>,
@@ -635,7 +646,7 @@ pub struct State {
     pub(crate) bound_v2_chain: Root,
     pub(crate) bound_meta_slot: u64,
     pins: OnceLock<Result<(Hash, DirectoryRoot), String>>,
-    roster: OnceLock<Result<(u64, Option<Hash>), String>>,
+    committee: Arc<OnceLock<Arc<Committee>>>,
     closed: Closed,
 }
 
@@ -651,6 +662,7 @@ impl Clone for Closed {
 
 #[cfg(test)]
 thread_local! {
+    static COMMITTEE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static WATCH_INSERT: std::cell::Cell<Option<Box<dyn FnOnce(&od::Directory, &panzk_zkvm::solana_squared::step::closed::directory::Replay)>>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static CHANGE_DRAIN_WORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -661,27 +673,50 @@ impl State {
     pub(crate) fn genesis(machine: od::Directory) -> Self {
         Self {
             setup: None, machine, records: vec![], next_slot: 0, log: vec![], bound_v2_chain: step::ZERO, bound_meta_slot: 0,
-            pins: OnceLock::new(), roster: OnceLock::new(), closed: Closed::default(),
+            pins: OnceLock::new(), committee: Arc::default(), closed: Closed::default(),
         }
     }
 
-    /// Check manifest pins against `self.setup` without re-decoding `params` or re-hashing
-    /// the receipt-key roster on repeated `DeskState::holds` calls.
+    /// Pin checking and application parse separate copies of the operation.
+    /// Share one entry across trial clones, even when the batch does not fit.
+    /// Only the genesis committee can occupy it. A different input always
+    /// goes through the original decoder, including its errors and empty case.
+    fn committee(&self, setup: &Setup) -> Result<Option<Arc<Committee>>, String> {
+        if let Some(c) = self.committee.get() {
+            if c.pin == setup.toprf_key_commit && c.params == setup.params {
+                return Ok(Some(c.clone()));
+            }
+        }
+        let Some(public) = setup.committee()? else { return Ok(None) };
+        let c = Arc::new(Committee {
+            pin: setup.toprf_key_commit.clone(),
+            params: setup.params.clone(),
+            public,
+            roster: OnceLock::new(),
+        });
+        if self.machine.toprf_key() == c.public.key_commit() && self.machine.epoch == c.public.epoch() {
+            // Another trial may have filled the cell. Return our own checked result.
+            let _ = self.committee.set(c.clone());
+        }
+        Ok(Some(c))
+    }
+
+    pub(crate) fn check_setup_pins(&self, pins: &ManifestPins, setup: &Setup) -> Result<(), String> {
+        let committee = self.committee(setup)?;
+        let epoch = committee.as_ref().map_or(0, |c| c.public.epoch());
+        let roster = committee.as_ref().and_then(|c| {
+            *c.roster.get_or_init(|| crate::cli::directory_receipt_roster(&c.public))
+        });
+        pins.check_resolved(setup, epoch, roster)
+    }
+
+    /// Check the configured directory against the current manifest.
     pub(crate) fn check_manifest_pins(&self, pins: &ManifestPins) -> Result<(), String> {
         let Some(setup) = self.setup.as_ref() else { return Ok(()) };
         if pins.toprf_key_commit.is_none() && pins.epoch == 0 && pins.lease.is_none() && pins.receipt_roster.is_none() {
             return Ok(());
         }
-        let (epoch, roster) = self
-            .roster
-            .get_or_init(|| {
-                let committee = setup.committee()?;
-                let epoch = committee.as_ref().map_or(0, |p| p.epoch());
-                let roster = committee.as_ref().and_then(crate::cli::directory_receipt_roster);
-                Ok((epoch, roster))
-            })
-            .clone()?;
-        pins.check_resolved(setup, epoch, roster)
+        self.check_setup_pins(pins, setup)
     }
 
     /// Canonical bound-account `DirectoryMeta` matching `DirectoryEditChild.lean`.
@@ -699,13 +734,13 @@ impl State {
         let Some(setup) = self.setup.as_ref() else {
             return Ok(od::ReceiptRoster::EMPTY);
         };
-        let Some(params) = setup.committee()? else {
+        let Some(c) = self.committee(setup)? else {
             return Ok(od::ReceiptRoster::EMPTY);
         };
-        if !params.certifies() {
+        if !c.public.certifies() {
             return Ok(od::ReceiptRoster::EMPTY);
         }
-        od::ReceiptRoster::from_params(&params)
+        od::ReceiptRoster::from_params(&c.public)
             .ok_or_else(|| "invalid certifying TOPRF receipt roster".into())
     }
 
@@ -840,8 +875,8 @@ impl State {
                     return Err("global lease requires a paid lease payment and a bounded term".into());
                 }
                 let token = &certificate[1..];
-                let params = setup.committee()?.ok_or("no issuance committee")?;
-                if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &stmt, token) {
+                let c = self.committee(setup)?.ok_or("no issuance committee")?;
+                if !oblivious_naming::toprf::GlobalToken::verify(&c.public, &r.name_key, &stmt, token) {
                     return Err("invalid global lease token".into());
                 }
             }
@@ -927,14 +962,14 @@ impl State {
                 signed(authority, &setup.message(scope), &signature)?;
                 if let Some(web) = &setup.web { web.validate()?; }
                 if !setup.schedules.is_empty() { setup.web_policy()?; }
-                let committee = setup.committee()?;
+                let committee = self.committee(&setup)?;
                 if let Some(lease) = &setup.lease {
                     if lease.treasury == [0; 32] || lease.lamports < MIN_DIRECTORY_LEASE_LAMPORTS || lease.slots == 0
-                        || committee.as_ref().is_none_or(|p| !p.certifies()) {
+                        || committee.as_ref().is_none_or(|c| !c.public.certifies()) {
                         return Err(format!("a global lease requires a treasury, a fee of {MIN_DIRECTORY_LEASE_LAMPORTS} lamports or more, a term and threshold TOPRF receipt keys"));
                     }
                 }
-                let epoch = committee.map_or(0, |p| p.epoch());
+                let epoch = committee.map_or(0, |c| c.public.epoch());
                 if setup.schedules.len() > 128 || setup.threshold > setup.schedules.len()
                     || (setup.threshold == 0) != setup.schedules.is_empty() { return Err("invalid release quorum".into()); }
                 let mut members = std::collections::BTreeSet::new();
@@ -949,7 +984,6 @@ impl State {
                     return Err("the setup names another TOPRF committee or epoch than the network began with".into());
                 }
                 self.setup = Some(setup);
-                self.roster.take();
             }
             Op::Register { record, signature, attestation, lease_payment } => {
                 self.advance(scope, slot, edits)?;
@@ -997,8 +1031,8 @@ impl State {
     fn pins(&self, scope: &Hash) -> Result<(Hash, DirectoryRoot), String> {
         self.pins.get_or_init(|| {
             let setup = self.setup.as_ref().ok_or("no directory setup")?;
-            let params = setup.committee()?;
-            let d = CompactServer::describe(*scope, &self.machine.preimage(), params.as_ref(), &self.records).map_err(err)?;
+            let committee = self.committee(setup)?;
+            let d = CompactServer::describe(*scope, &self.machine.preimage(), committee.as_ref().map(|c| &c.public), &self.records).map_err(err)?;
             if d.state != self.machine.commitment() {
                 return Err("compact records disagree with directory account".into());
             }
@@ -1099,4 +1133,64 @@ impl Book {
     pub(crate) fn expire(&mut self, names: &Names, slot: u64) {
         self.v2_expiry = names.v2.expires(slot);
     }
+}
+
+#[test]
+fn committee_is_shared_only_for_identical_inputs() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use oblivious_naming::toprf::ToprfCommitteeSetup;
+
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let scope = [2; 32];
+    let public = ToprfCommitteeSetup::deal_deterministic(7, 2, 3, &[3; 32]).unwrap().public;
+    let setup = Setup {
+        authority: key.verifying_key().to_bytes(), lease: None, web: None,
+        toprf_key_commit: hex::encode(public.key_commit()), params: hex::encode(public.to_bytes()),
+        threshold: 0, schedules: vec![],
+    };
+    let pins = ManifestPins {
+        toprf_key_commit: Some(*public.key_commit()), epoch: public.epoch(), lease: None,
+        receipt_roster: crate::cli::directory_receipt_roster(&public),
+    };
+    let mut machine = od::Directory::genesis(*public.key_commit(), od::FORCE_WINDOW);
+    machine.epoch = public.epoch();
+    let state = State::genesis(machine);
+    let message = setup.message(&scope);
+    let payload = Op::Configure {
+        setup: setup.clone(), signature: hex::encode(key.sign(&message).to_bytes()),
+    }.encode();
+
+    COMMITTEE_DECODES.set(0);
+    for _ in 0..2 {
+        // A discarded trial and its retry each parse the signed bytes afresh.
+        let mut trial = state.clone();
+        trial.check_setup_pins(&pins, &setup).unwrap();
+        trial.apply(&scope, &setup.authority, 1, &payload, Came::Batch, &mut vec![]).unwrap();
+        let closed = trial.closed(&scope, 1).unwrap();
+        closed.check_manifest_pins(&pins).unwrap();
+        assert_eq!(closed.receipt_roster().unwrap(), od::ReceiptRoster::from_params(&public).unwrap());
+        assert_eq!(closed.setup.as_ref().unwrap().message(&scope), message);
+        assert_eq!(Op::decode(&payload).unwrap().encode(), payload);
+    }
+    assert_eq!(COMMITTEE_DECODES.get(), 1);
+    assert!(state.setup.is_none());
+
+    // A pin alone cannot identify the submitted bytes, nor can the bytes
+    // identify the submitted pin. Change each independently on a warm state.
+    let mut changed = setup.clone();
+    changed.params.replace_range(..2, "ff");
+    assert_eq!(state.check_setup_pins(&pins, &changed).unwrap_err(), "invalid TOPRF commitment");
+    changed = setup.clone();
+    changed.toprf_key_commit = hex::encode([0; 50]);
+    assert_eq!(state.check_setup_pins(&pins, &changed).unwrap_err(), "invalid TOPRF commitment");
+    changed.params.clear();
+    assert!(state.committee(&changed).unwrap().is_none());
+
+    let other = ToprfCommitteeSetup::deal_deterministic(8, 2, 3, &[4; 32]).unwrap().public;
+    changed.toprf_key_commit = hex::encode(other.key_commit());
+    changed.params = hex::encode(other.to_bytes());
+    assert_eq!(state.committee(&changed).unwrap().unwrap().public.key_commit(), other.key_commit());
+    assert_eq!(state.check_setup_pins(&pins, &changed), pins.check(&changed));
+    let wrong_epoch = ManifestPins { epoch: 8, ..pins.clone() };
+    assert_eq!(state.check_setup_pins(&wrong_epoch, &setup).unwrap_err(), "directory setup epoch differs from manifest pin");
 }
