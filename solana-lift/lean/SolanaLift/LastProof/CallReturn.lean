@@ -175,7 +175,7 @@ theorem parts_limit (p : Plan) (cap : ByteArray) (hp : MultiPlan p) : (pieceCode
   rw [eq]
   change q.cuts.length ≤ 2
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> decide
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> decide
 
 end CallReturn
 

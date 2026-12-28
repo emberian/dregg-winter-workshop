@@ -181,7 +181,7 @@ theorem first_row {p : Plan} (hp : OpeningRun.ClosingFrame.Listed p) (name : Lis
     rw [eq]
     change 1 < q.rounds.length ∧ 0 < q.rounds[0]!.t
     simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at h
-    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
+    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
   let d := Sections.publicDigest p name I
   let s := OpeningRun.start W v
   have ok : (OpeningRun.play p I W (Opening.phases p) d s).ok = true := by

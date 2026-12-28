@@ -197,9 +197,30 @@ Within a fixed proof room, one payment pays for the same padding as a full batch
 
 A custody vault can pin up to eight verifier and circuit pairs when it opens. The original pair is first. Set `SOLANA_SQUARED_BATCH_VERIFIERS` at key generation to append comma-separated pairs of a base58 program address and a 32-byte hex circuit name, separated by `:`. Keep that order in every copy of the manifest. Changing the list later changes the pin. Existing single-key vaults keep their original pin and instruction format.
 
-A node with matching prover plans and rows can choose the smallest installed room that covers the run. `micro` allows a tick, one native deposit, one transaction with two legs and one exit. `small` allows two transactions. The full room also handles bridged tokens and committee actions. The prover checks region counts, arena size and hash operations, so counting payments alone can underestimate the room needed. A span has its own verifier and must be registered separately.
+A node with matching prover plans and rows can choose the smallest installed room that covers the run. `micro` allows a tick, one native deposit, one transaction with two legs and one exit. `small` allows two transactions. The full room also handles bridged tokens and committee actions. The prover checks region counts, arena size and hash operations, so counting payments alone can underestimate the room needed. A [custody span](provers.md#settle-a-custody-span) has its own verifier and must be registered separately.
 
 The prover reads the full circuit from `LAST_PROOF_ROOM`, which defaults to the LastProof artifacts directory. Put each optional room’s `last_proof.name` and `last_proof.rows` in its own `micro/` or `small/` subdirectory. Keep the `wired-<k>.plan` files in the parent directory. An absent name skips the tier. If the chosen rows give a different name, the prover stops before it submits the proof. See [the room comparison](../notes/last-proof.md#one-vault-with-several-custody-circuits) for the emission commands.
+
+### What a custody span costs
+
+The [explicit Rust client](provers.md#settle-a-custody-span) paid the following
+amounts on LiteSVM on 27 December 2026. Each row covers one proof upload, three
+verification calls, one settlement and cleanup, including all consumed inbox
+records. Deposits and later claims are separate. Fees exclude refundable rent.
+
+| Batches | Proof and statement (bytes) | Transactions | Compute units | Units per batch | Fees (lamports) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 238,019 | 74 | 2,854,054 | 2,854,054 | 370,000 |
+| 8 | 237,731 | 74 | 2,880,188 | 360,023 | 370,000 |
+| 64 | 237,443 | 74 | 3,060,564 | 47,821 | 370,000 |
+
+The eight batches include a pool swap closed by a separate proof and three
+exits. Each proof took 66 or 67 writes of up to 3,600 bytes. The number of paths
+shared in the proof varies between runs, so its size and the write count can
+change even for the same batch count. The row of 64 is from an earlier build of
+the same day. Verification takes about 2.83 million units at every size. What
+grows is the settlement call, by about 3,300 units for each consumed inbox
+record between 8 and 64 batches.
 
 ## A node went down
 

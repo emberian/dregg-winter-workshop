@@ -6,6 +6,7 @@ import SolanaLift.Whole.RecordedWeightEmitA
 import SolanaLift.Whole.RecordedWeightEmitB
 import SolanaLift.Whole.RecordedWeightEmitC
 import SolanaLift.Whole.RecordedWeightEmitD
+import SolanaLift.Whole.RecordedWeightEmitE
 import Dsig.Tooth
 
 /-!
@@ -47,7 +48,7 @@ private theorem listed_fastPair {p : Plan} (hp : ClosingFrame.Listed p) (name : 
   rw [he]
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · cases cols with | none => exact fastPair6 name | some ab => exact fastPair6c ab.1 ab.2 name
   · cases cols with | none => exact fastPair7 name | some ab => exact fastPair7c ab.1 ab.2 name
   · cases cols with | none => exact fastPair8 name | some ab => exact fastPair8c ab.1 ab.2 name
@@ -55,6 +56,7 @@ private theorem listed_fastPair {p : Plan} (hp : ClosingFrame.Listed p) (name : 
   · cases cols with | none => exact fastPair10 name | some ab => exact fastPair10c ab.1 ab.2 name
   · cases cols with | none => exact fastPair17 name | some ab => exact fastPair17c ab.1 ab.2 name
   · cases cols with | none => exact fastPair18 name | some ab => exact fastPair18c ab.1 ab.2 name
+  · cases cols with | none => exact fastPair19 name | some ab => exact fastPair19c ab.1 ab.2 name
 
 private theorem emittedOf_eq_body_close {p : Plan} (hp : ClosingFrame.Listed p) (name : List UInt64) :
     (fastPair p name).1 = bodySteps p ++ closeBodyL p (bAtOf p) := by
@@ -113,7 +115,7 @@ private theorem listed_layoutOk {p : Plan} (hp : ClosingFrame.Listed p) : listed
   change listedLayoutOk { q with cols := p.cols } = true
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
 
 private def NoPart (b : Build) : Prop :=
   b.steps.toList.all (fun st => !st.isPart) = true

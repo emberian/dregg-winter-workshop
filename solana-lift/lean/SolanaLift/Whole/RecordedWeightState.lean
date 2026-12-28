@@ -45,7 +45,7 @@ structure FrontValues (p : Plan) (name : List UInt64) (I : Bytes) (s : VSt) : Pr
 
 private theorem hash_section_vals (E : Env) (I : Bytes) (p : Plan) (σ : VSt) (d : List UInt8)
     (h1 : σ.elts cellsN = some (natToRing 1)) (h0 : σ.elts (cellsN + 24) = some (natToRing 0))
-    (hd : σ.dig = d) (hk : p.k ≤ 18) (hf : colAddr p + 24 ≤ 2 ^ 64) :
+    (hd : σ.dig = d) (hk : p.k ≤ 19) (hf : colAddr p + 24 ≤ 2 ^ 64) :
     let σ' := runS (Step.val E I) (hashSteps p) σ
     σ'.dig = afterHash p I d ∧
     (∀ i, i < p.n → σ'.elts (hashN p + 24 * i) = some (zhC p I d i)) ∧
@@ -283,7 +283,7 @@ private theorem claim_opening_keepsBelow {p : Plan} (hp : ClosingFrame.Listed p)
   rw [he]
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
 
 /-- All front-end challenges and constants survive into `startState p cap I`. -/
 theorem startState_frontValues {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes) :

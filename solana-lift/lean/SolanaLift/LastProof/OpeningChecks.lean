@@ -444,7 +444,7 @@ theorem bound_transcript (p : Plan) (hp : p ∈ plans) (layout : Front.Layout p)
         ∃ i, ∃ h : i < tr.length, bad i (tr.take i) (tr[i]'h).1 (tr[i]'h).2 = true) := by
   have cols : p.cols = none := by
     simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hp
-    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
   have fits := Front.fits p layout name I (fun D R h => by rw [cols] at h; contradiction)
   obtain ⟨bad, hb, ha⟩ := Opening.opened_of_opening (pub := pubOf (stmtOf I)) p hp H
     (Front.sent p name I) fits (words p L I 0)

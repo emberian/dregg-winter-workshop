@@ -113,7 +113,7 @@ theorem checked_one_call (p : Plan) (hp : p ∈ [plan6, plan7, plan8]) (cap : By
     (check : checkClose p cap s.mem.byte (beforeClose p cap s.mem.byte) = true) :
     Installed cap s.mem.byte ∧ (collisionAt p cap s.mem.byte ∨ decoded p cap s.mem.byte) ∧
     Result p cap s.mem.byte := by
-  have plan : p ∈ plans := List.mem_append_left [plan9, plan10, plan17, plan18] hp
+  have plan : p ∈ plans := List.mem_append_left [plan9, plan10, plan17, plan18, plan19] hp
   obtain ⟨loaded, hf⟩ := verifier_accepts p cap (plans_one cap p hp) ha R hro hpc hfr hfp1 hfp2 hrun ok
   exact ⟨loaded, checked_result plan H loaded ok hf check⟩
 
@@ -149,7 +149,7 @@ theorem decoded_of_recorded {p : Plan} (hp : p ∈ plans) {cap : ByteArray} {a :
 
 private theorem plans_cols_none {p : Plan} (hp : p ∈ plans) : p.cols = none := by
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hp
-  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
 /-- Supply the receipt interface with the words read at the emitted layout.
 Agreement follows directly from the emitted verifier run without any external

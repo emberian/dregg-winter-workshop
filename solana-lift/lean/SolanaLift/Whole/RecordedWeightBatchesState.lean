@@ -307,7 +307,7 @@ private theorem listed_batchSafe {p : Plan} (hp : ClosingFrame.Listed p) : batch
   rw [he]
   generalize p.cols = cols
   simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a, b⟩ <;> kernel_rfl
 
 private theorem openL_split_round (p : Plan) (i : Nat) (hi : i + 1 < p.rounds.length) :
     let L := layoutOf p

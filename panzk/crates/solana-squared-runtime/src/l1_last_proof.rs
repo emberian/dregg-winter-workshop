@@ -82,6 +82,11 @@ impl LastProver {
         self.key.name
     }
 
+    /// The exact program and circuit that a custody vault must have registered.
+    pub(super) fn settle_key(&self) -> vault::SettleKeyV3 {
+        (self.program, self.key.name)
+    }
+
     /// Whether this prover runs on the Vulkan GPU.
     pub fn uses_gpu(&self) -> bool {
         self.gpu

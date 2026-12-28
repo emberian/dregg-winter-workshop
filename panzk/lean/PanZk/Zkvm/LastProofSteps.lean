@@ -1977,6 +1977,25 @@ theorem Shown.custody_words (words : Nat) : Shown.custody.covers words = true �
   have := h.2 38 (by decide)
   omega
 
+/-- **What a custody vault reads of a `custodySpanBook` proof**: the exact same 32-word `SettleStatementV3`
+projection as `Shown.custody`, with entry region `9` (`rSpanSettle`, after `TransparentMachine`'s `0..8`). -/
+def Shown.custodySpan : Shown where
+  order := [15, 16, 17, 18, 4, 5, 6, 7, 11, 12, 13, 14] ++ (List.range 20).map (19 + ·)
+  fixed := [(0, 9), (1, 0), (2, 0), (3, 2 ^ 32), (10, 0)]
+  own := [8, 9]
+
+theorem Shown.custodySpan_covers : Shown.custodySpan.order.length = 32 ∧ Shown.custodySpan.order.Nodup ∧
+    (∀ i, i < 39 → i ∈ Shown.custodySpan.order ∨ i ∈ Shown.custodySpan.fixed.map (·.1) ∨ i = 8 ∨ i = 9) ∧
+    ∀ i ∈ Shown.custodySpan.order, i < 39 ∧ i ∉ Shown.custodySpan.fixed.map (·.1) ∧ i ≠ 8 ∧ i ≠ 9 := by
+  decide
+
+theorem Shown.custodySpan_words (words : Nat) : Shown.custodySpan.covers words = true ↔ words = 39 := by
+  refine ⟨fun h => ?_, fun h => h ▸ by decide⟩
+  have few : ¬ 39 < words := fun hw => absurd (Shown.covers_says h hw) (by decide)
+  simp only [Shown.covers, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  have := h.2 38 (by decide)
+  omega
+
 /-- The rows of the programs, of a statement of `words` words at `header` in stream 0 whose words `shown` are the public ones, and of the words the wiring run has again, for streams
 laid out as `L` says with `after` rows after the programs'; and how many words of each stream are read. The words that are read and that `L`
 does not have get rows after those, 25 words a row. `lanes` is the offset in stream 0 of the first of the opening's 64 lanes: each gets a row
@@ -2202,6 +2221,6 @@ private def exampleCircuit : Circuit :=
     let C := (compile [p] 0 0 [] [] #[] 0).1
     C.inOrder && (C.hints.flatten.countP (fun h => !h.expand.isEmpty) == 2) && C.check [p]
 
-#assert_std_axioms Circuit.agrees_val Circuit.addScaled_val Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
+#assert_std_axioms Circuit.agrees_val Circuit.addScaled_val Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words Shown.custodySpan_covers Shown.custodySpan_words compile
 
 end PanZk.Zkvm.LastProofSteps

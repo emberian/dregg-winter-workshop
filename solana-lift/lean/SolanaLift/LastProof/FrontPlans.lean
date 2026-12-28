@@ -3,7 +3,7 @@ import SolanaLift.LastProof.Front
 import SolanaLift.LastProof.Cuts
 
 /-!
-# The first five sections of the four cut programs
+# The first five sections of the cut programs
 
 Check the address bounds once per plan with room for the optional
 24-byte message. Validate the five sections against the emitter with
@@ -18,13 +18,13 @@ set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
 
 private def tight (p : Plan) : Bool :=
-  decide (5 ≤ p.k) && (decide (p.k ≤ 18) && (decide (p.nch ≤ 12) &&
+  decide (5 ≤ p.k) && (decide (p.k ≤ 19) && (decide (p.nch ≤ 12) &&
     (decide (capBytes p < 2 ^ 32) && (decide (proofAt + p.cellsAt + 144 * p.n + 24 + p.bytes + 24 < 2 ^ 64) &&
     (decide (rowsAddr p + 24 * (4 * p.k + 20) ≤ 2 ^ 64) && (decide (colAddr p + 24 ≤ 2 ^ 64) &&
     (decide (readsAddr p + 24 * (2 * (p.k + 5) + 7) + 24 ≤ 2 ^ 64) &&
     decide (wiresAddr p + 24 * ((p.nch + 1) * p.k + 4 * p.nch) + 24 ≤ 2 ^ 64))))))))
 
-private theorem checks : [plan9, plan10, plan17, plan18].all tight = true := by decide +kernel
+private theorem checks : [plan9, plan10, plan17, plan18, plan19].all tight = true := by decide +kernel
 
 private theorem address {a c b d : Nat} (h : d ≤ b + 24) (hmax : a + b + c + 24 ≤ 2 ^ 64) :
     a + d + c ≤ 2 ^ 64 := by omega
@@ -104,6 +104,13 @@ private theorem pre18Cols (x y : Nat) (name : List UInt64) (size : Nat) :
     (fast (withRows plan18 x y) name size).take (steps (withRows plan18 x y) name).length =
       steps (withRows plan18 x y) name := by kernel_rfl
 
+private theorem pre19 (name : List UInt64) (size : Nat) :
+    (fast plan19 name size).take (steps plan19 name).length = steps plan19 name := by kernel_rfl
+
+private theorem pre19Cols (x y : Nat) (name : List UInt64) (size : Nat) :
+    (fast (withRows plan19 x y) name size).take (steps (withRows plan19 x y) name).length =
+      steps (withRows plan19 x y) name := by kernel_rfl
+
 end
 
 private theorem columns (q : Plan) (empty : q.cols = none) (first : Prefix q)
@@ -118,11 +125,12 @@ private theorem plans_prefix (p : Plan) (hp : MultiPlan p) : Prefix p := by
   obtain ⟨q, hq, he⟩ := hp
   rw [he]
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl
   · exact columns plan9 rfl pre9 pre9Cols p.cols
   · exact columns plan10 rfl pre10 pre10Cols p.cols
   · exact columns plan17 rfl pre17 pre17Cols p.cols
   · exact columns plan18 rfl pre18 pre18Cols p.cols
+  · exact columns plan19 rfl pre19 pre19Cols p.cols
 
 theorem prefix_eq (p : Plan) (hp : MultiPlan p) (cap : ByteArray) :
     (mainSteps p cap false).take (steps p (circuitName p cap)).length = steps p (circuitName p cap) := by
