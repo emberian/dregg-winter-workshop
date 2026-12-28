@@ -2282,7 +2282,7 @@ export class Ledger {
   }
 
   async #postPayment(id: string, node: Node, n: Network, venue: string, cost: bigint, detail: string,
-    send: (before: BeforeOrder) => Promise<void>, movement?: BookMovement, margin?: VenuePayment["margin"]): Promise<Partial<Entry>> {
+    send: (before: BeforeOrder) => Promise<void>, movement?: BookMovement | "hall" | "dealer", margin?: VenuePayment["margin"]): Promise<Partial<Entry>> {
     const prior = this.#checked(n, await node.state());
     if (!prior) throw new Error("Wait for a signed batch before placing an order.");
     let payment: VenuePayment | undefined;
@@ -2293,7 +2293,8 @@ export class Ledger {
         throw new Error("The wallet or network changed during the order.");
       const signed = { vault: n.vault, bridge: n.bridge, anchor: n.anchor, chain: n.chain, instance: n.instance, account, venue, tx,
         nonce, until, cost: String(cost), fee: margin?.fee ?? String(FEE), ...(margin ? { margin } : {}), from: String(BigInt(prior.seq) + 1n), detail };
-      const p: VenuePayment = movement ? { ...signed, ...movement, key } : signed;
+      const p: VenuePayment = typeof movement === "string" ? { ...signed, cash: { kind: movement, key } }
+        : movement ? { ...signed, ...movement, key } : signed;
       await this.#note(id, { venuePayment: p });
       payment = p;
     });
@@ -2391,7 +2392,7 @@ export class Ledger {
           { address: hall, number: new U64(BigInt(rows.length)), action: { do: "bid", mask: new U64(mask), lots: new U64(lots), limit: new U64(limit) } },
           { lamports: deposit, bid: true, beforeOrder });
         if (reply?.address !== hall || reply?.proofMode !== "l1_proof") throw new Unconfirmed("Check your bid before submitting another.");
-      });
+      }, "hall");
     });
   }
 
@@ -2412,7 +2413,7 @@ export class Ledger {
           act: "dealer_fill", market: words(market.of.address), number: new U64(number), kind: new U64(kind), units: new U64(delta), cost: new U64(cost),
         }, { lamports: net, beforeOrder });
         if (reply?.dealer !== issuer || reply.netLamportsIntoDealer !== String(cost)) throw new Unconfirmed("Check the dealer trade in Activity.");
-      });
+      }, "dealer");
     });
   }
 

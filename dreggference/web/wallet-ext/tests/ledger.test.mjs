@@ -2605,7 +2605,9 @@ function venueHistory(t, bid, book) {
         cert_hex: "00".repeat(12), availability_hex: "00".repeat(55), exits: [],
         data_hex: prefix + item(4, "") + (match && book?.open ? item(15, word(0).repeat(8)) + item(14, word(0).repeat(20)) : "") +
           item(6, (match ? tx : h(32)) + word(0).repeat(8)) + leg(net.home ?? venue, net.cash) +
-          leg(HERE, net.mineCash ?? -net.cash - 5000n) + (net.extra ? leg(venue, 0n) : "") +
+          leg(HERE, net.mineCash ?? -net.cash - 5000n) +
+          (!bid && !book && !net.noRights ? leg("a1".repeat(32), 0n) + leg("a2".repeat(32), 0n) + leg("a3".repeat(32), net.rightsCash ?? 0n) : "") +
+          (net.extra ? leg(venue, 0n) : "") +
           item(10, word(net.fee ?? 5000) + word(0).repeat(3)) + item(3, "") });
     }
     return delegated(url, init);
@@ -2666,6 +2668,20 @@ for (const bid of [false, true]) {
     net.amount = 1n;
     assert.equal((await view()).seq, undefined, "cash receipts cannot carry tokens");
     net.amount = 0n;
+    assert.deepEqual(net.beforePost.cash, { kind: bid ? "hall" : "dealer", key: h(32) });
+    const wrong = { key: "e1".repeat(32), extra: true, how: bid ? 0n : 1n };
+    if (!bid) Object.assign(wrong, { noRights: true, rightsCash: 1n, skip: true });
+    for (const [field, value] of Object.entries(wrong)) {
+      const saved = net[field];
+      net[field] = value;
+      assert.equal((await view()).seq, undefined, "reject " + field);
+      net[field] = saved;
+    }
+    if (bid) {
+      net.how = 1n + (18n << 11n);
+      assert.equal((await view()).seq, undefined, "the bid must name the exact expiry");
+      delete net.how;
+    }
     const recovered = await view();
     assert.deepEqual([recovered.status, recovered.seq, recovered.moved, recovered.venuePayment.settled], ["done", "4", "-15000", true]);
     assert.deepEqual([net.posts, net.signs], [1, 1]);

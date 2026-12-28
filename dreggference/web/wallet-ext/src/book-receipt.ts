@@ -10,7 +10,11 @@ export type VenuePayment = {
   vault: string; chain: string; anchor: string; bridge: string; instance?: string; account: string; venue: string;
   tx: string; nonce: string; until: string; from: string; cost: string; fee: string; detail: string;
   header?: string; settled?: boolean;
-} & ((BookMovement & { key: string }) | { asset?: never; amount?: never; key?: never });
+} & ((BookMovement & { key: string }) | {
+  asset?: never; amount?: never; key?: never;
+  // Older cash receipts predate the stored signing key and order kind.
+  cash?: { kind: "hall" | "dealer"; key: string };
+});
 
 /** Read the exact slip handed to wallet-wasm's listing(). Maker returns are
  *  signed words, and a partial fill can return both cash and tokens. */
@@ -49,6 +53,18 @@ export function paymentDelta(batch: Step[], p: VenuePayment, fee: bigint): bigin
   if (p.asset !== undefined && (asset === "0" || items.length !== 3 || book.signed ||
       !mine.signed || mine.key !== p.key || mine.until !== BigInt(p.until)))
     throw new Error("The batch does not show the signed shared order.");
+  if (p.asset === undefined) {
+    // An ordinary bid carries a signature and its absolute expiry on the holder leg.
+    // SignedRights checks the dealer signature outside the tape. The claimed holder
+    // leg gives the execution slot, followed by the two cells and the rights account.
+    const hall = p.cash ? p.cash.kind === "hall" : mine.signed;
+    const last = items.at(-1);
+    if (book.signed || (p.cash && mine.key !== p.cash.key) || last?.is !== "fee" || last.lamports !== fee ||
+        (hall ? items.length !== 3 || !mine.signed || mine.until !== BigInt(p.until)
+          : items.length !== 6 || mine.signed || mine.until > BigInt(p.until) ||
+            items.slice(2, -1).some(x => x.is !== "leg" || x.signed || x.lamports !== 0n || x.asset !== "0" || x.amount !== 0n)))
+      throw new Error("The batch does not show the approved hall or dealer payment.");
+  }
   return paid;
 }
 
