@@ -377,6 +377,38 @@ fn whoever_saw_nothing_says_so() {
 }
 
 #[test]
+fn a_settled_batch_still_needs_a_ready_prover() {
+    let mut w = Watch::new(plan());
+    let sampled = |w: &Watch| w.sampled("prover-0", RoleKind::Prover, 1);
+    w.vault(1, vault(10, 1, 10));
+    w.header(2, "light-client", 0, 0, &digest(0), &after(0));
+    for (name, _) in plan().nodes {
+        if name != "prover-0" {
+            w.node(3, 4, &name, says("watchtower", true, 1, None));
+        }
+    }
+    assert_eq!(w.report(5).blind, ["prover-0 never answered"]);
+    assert!(!sampled(&w));
+    w.node(6, 7, "prover-0", says("prover", false, 1, None));
+    assert!(!sampled(&w));
+    w.node(8, 9, "prover-0", says("committee", true, 1, None));
+    assert!(!sampled(&w));
+    w.node(10, 11, "prover-0", says("prover", true, 1, None));
+    assert!(sampled(&w));
+    assert!(!w.sampled("prover-0", RoleKind::Prover, 2));
+    w.report(12).result().unwrap();
+    w.node(13, 14, "prover-0", Answer::Silence("connection refused".into()));
+    assert!(!sampled(&w));
+    w.node(15, 16, "prover-0", Answer::Says { ready: Some(true), why: String::new(), status: Value::Null });
+    assert!(!sampled(&w));
+    w.node(17, 18, "prover-0", says("prover", true, 1, None));
+    assert!(sampled(&w));
+    w.word(19, &Word::Down("prover-0".into()));
+    w.word(20, &Word::Up("prover-0".into()));
+    assert!(!sampled(&w));
+}
+
+#[test]
 fn enough_is_what_the_network_needs() {
     let works = |p: &Plan, down: &[&str]| p.works(&down.iter().map(|n| n.to_string()).collect());
     let p = plan();

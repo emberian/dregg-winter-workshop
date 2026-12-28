@@ -26,7 +26,7 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
-use crate::config::{L1ExecutionKind, NetworkManifest, decode_hex_exact};
+use crate::config::{L1ExecutionKind, NetworkManifest, RoleKind, decode_hex_exact};
 use crate::health::LACKS;
 use crate::l1::{L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client};
 use crate::ops::LOOK;
@@ -430,6 +430,8 @@ struct Node {
     up_ms: u64,
     up_slot: Option<u64>,
     answers: u64,
+    /// A positive /ready and the role from /status in the same poll.
+    ready_as: Option<RoleKind>,
     headers: u64,
     /// The last that it said of the last batch it has.
     certified: Option<u64>,
@@ -556,6 +558,11 @@ impl Watch {
         self.blind().is_empty() && self.nodes.iter().all(|(name, n)| !self.is_up(name) || (n.silent.is_none() && n.unready.is_none() && n.frozen_mismatch.is_none()))
     }
 
+    fn sampled(&self, name: &str, role: RoleKind, settled: u64) -> bool {
+        self.settled().is_some_and(|n| n >= settled) && self.is_up(name)
+            && self.nodes.get(name).is_some_and(|n| n.ready_as == Some(role)) && self.well()
+    }
+
     /// It has looked for so long that whatever was late when it began has been said to be.
     fn has_looked(&self) -> bool {
         if self.plan.only_nodes {
@@ -593,6 +600,7 @@ impl Watch {
                 self.down.remove(n);
                 let node = self.nodes.entry(n.clone()).or_default();
                 (node.silent, node.up_ms, node.up_slot, node.certified, node.unready) = (None, ms, None, None, None);
+                node.ready_as = None;
                 node.lacks.clear();
             }
             Word::Conviction => drop(self.expected.insert("conviction")),
@@ -890,6 +898,7 @@ impl Watch {
             Answer::Says { ready, why, status } => {
                 n.silent = None;
                 n.answers += 1;
+                n.ready_as = if ready == Some(true) { serde::Deserialize::deserialize(&status["role"]).ok() } else { None };
                 right.push(Until::Answers(name.into()));
                 if ready == Some(true) {
                     right.push(Until::Ready(name.into()));
@@ -1387,6 +1396,12 @@ impl Watcher {
 
     pub fn broken(&self) -> Vec<Broken> {
         self.shared.lock().broken().to_vec()
+    }
+
+    /// Has the watcher seen the settlement, heard from all live nodes and
+    /// received a ready answer from this role? The final report still checks the whole run.
+    pub fn sampled(&self, name: &str, role: RoleKind, settled: u64) -> bool {
+        self.shared.lock().sampled(name, role, settled)
     }
 
     /// Look no more. A question that is under way is waited for.

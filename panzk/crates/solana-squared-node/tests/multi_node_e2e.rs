@@ -147,6 +147,12 @@ fn the_names_directory_settles_batch_zero() {
     let vault = n.see();
     assert!(!vault.frozen && vault.seq > 0, "L1 still expects batch {}, frozen={}", vault.seq, vault.frozen);
     println!("names directory settled on L1, next batch {}", vault.seq);
+    // Net::of starts the watcher after setup has already settled. Keep the
+    // processes alive until the watcher itself has seen them, including the prover.
+    let watcher = n.of.watcher.as_ref().unwrap();
+    until("the watcher to see the settlement and a ready prover-0", || {
+        watcher.sampled("prover-0", solana_squared_node::config::RoleKind::Prover, vault.seq).then_some(())
+    });
 }
 
 /// Many that look for ports at once each get their own, and the ports are free.
