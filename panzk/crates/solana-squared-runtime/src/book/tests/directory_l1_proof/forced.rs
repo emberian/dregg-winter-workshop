@@ -5,7 +5,7 @@
 use super::*;
 use oblivious_naming::forced::upload;
 
-/// What one lease leaves in the payer's account.
+/// The initial balance of the payer, before buying a lease.
 const FUNDS: u64 = 10_000_000;
 
 struct Forced {
@@ -89,13 +89,51 @@ impl Forced {
 
     /// Take these entries in, and have a member and Solana's reader check every claim of the batch.
     fn take(&mut self, entries: Vec<Entry>) -> (Vec<([u8; 32], names::Outcome)>, Assembled) {
+        let count = entries.len();
+        let start = self.t.state.ledger.inbox;
         let a = self.t.take(entries, vec![], &[]);
+        assert_eq!(a.deposits.len(), count, "the draft discarded entries");
+        assert_eq!(self.t.state.ledger.inbox, start + count as u64);
         assert!(OnL1::of(&self.t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
         all_shown(&mut self.t.member, a.batch.claims(), &a.proofs).unwrap();
         let again = DeskState::from_bytes(&self.t.member, &self.t.state.to_bytes()).unwrap();
         assert_eq!(again.to_bytes(), self.t.state.to_bytes());
         (names_of(&a.data).unwrap().ordered, a)
     }
+}
+
+/// A manifest and its parts can exceed the step room. Deliver every part
+/// except the last in fitting prefixes. Finish several uploads together by
+/// passing their returned entries to the same batch.
+pub(in crate::book::tests) fn pending(t: &mut Two, mut parts: Vec<Entry>) -> Entry {
+    let last = parts.pop().unwrap();
+    let mut rest = parts.as_slice();
+    while !rest.is_empty() {
+        let n = fitting(t, rest);
+        let start = t.state.ledger.inbox;
+        let a = t.unproved(rest[..n].to_vec(), vec![]);
+        assert_eq!(t.state.ledger.inbox, start + n as u64);
+        assert!(names_of(&a.data).unwrap().ordered.is_empty());
+        assert!(a.exits.is_empty() && a.batch.claims().is_empty());
+        rest = &rest[n..];
+    }
+    last
+}
+
+/// Find a nonempty prefix as the sequencer does. An error other than a
+/// capacity limit is a test failure, even if a smaller draft would work.
+fn fitting(t: &mut Two, rest: &[Entry]) -> usize {
+    let (mut n, mut over) = (0, rest.len() + 1);
+    while over - n > 1 {
+        let mid = n + (over - n) / 2;
+        match Draft::new(&mut t.sequencer, &t.state, &rest[..mid]) {
+            Ok(_) => n = mid,
+            Err(e) if e.contains(NO_ROOM) => over = mid,
+            Err(e) => panic!("{mid} of {} entries: {e}", rest.len()),
+        }
+    }
+    assert_ne!(n, 0, "no batch takes the next entry");
+    n
 }
 
 type Digest50 = [u8; 50];
@@ -117,16 +155,20 @@ fn a_name_that_solanas_inbox_ordered_is_registered_under_proof() {
     let owner = owner_key(11);
     let (free, op) = f.scoped(&owner, "pay", 0);
     let (id, entries) = posted(&op);
-    let (ordered, a) = f.take(entries);
+    let last = pending(&mut f.t, entries);
+    let (ordered, a) = f.take(vec![last]);
     assert_eq!(ordered, [(id, names::Outcome::Done)]);
+    assert!(!a.batch.claims().is_empty());
     assert_eq!(f.t.state.names.v2.machine.entry(&free).unwrap().owner_pin, owner_pin(&owner));
     assert!(a.exits.is_empty());
 
     // Its owner signed for a later record slot than the next one, not knowing who comes first.
     let (leased, op) = f.global(&owner, "alice", 5, 1);
     let (id, entries) = posted(&op);
-    let (ordered, a) = f.take(entries);
+    let last = pending(&mut f.t, entries);
+    let (ordered, a) = f.take(vec![last]);
     assert_eq!(ordered, [(id, names::Outcome::Done)]);
+    assert!(!a.batch.claims().is_empty());
     assert_eq!(f.t.state.names.v2.machine.entry(&leased).unwrap().owner_pin, owner_pin(&owner));
     assert_eq!(f.lamports(), i128::from(FUNDS - f.lease.lamports));
     assert_eq!(a.exits.iter().map(|x| (x.recipient, x.amount)).collect::<Vec<_>>(), [(f.lease.treasury, f.lease.lamports)]);
@@ -138,8 +180,10 @@ fn an_upload_that_registers_no_name_costs_nothing_and_stops_nothing() {
     let mut f = Forced::new();
     let (first, second) = (owner_key(11), owner_key(12));
     let (key, op) = f.global(&first, "alice", 0, 1);
-    let (_, entries) = posted(&op);
-    f.take(entries);
+    let (id, entries) = posted(&op);
+    let last = pending(&mut f.t, entries);
+    assert_eq!(f.take(vec![last]).0, [(id, names::Outcome::Done)]);
+    assert_eq!(f.lamports(), i128::from(FUNDS - f.lease.lamports));
     let (had, nonce) = (f.lamports(), f.t.state.ledger.get(&f.from).unwrap().as_vk().unwrap().nonce);
 
     // Somebody else's name; a signature with one bit changed; a lease that nobody signed for; and a free name after them.
@@ -155,7 +199,8 @@ fn an_upload_that_registers_no_name_costs_nothing_and_stops_nothing() {
     let (good_key, good) = f.scoped(&second, "good", 1);
     let sent: Vec<_> = [&taken, &bad, &unpaid, &good].map(posted).into();
     let ids: Vec<_> = sent.iter().map(|s| s.0).collect();
-    let (ordered, a) = f.take(sent.into_iter().flat_map(|s| s.1).collect());
+    let last = sent.into_iter().map(|(_, parts)| pending(&mut f.t, parts)).collect();
+    let (ordered, a) = f.take(last);
     use names::Outcome::{Done, Refused, Taken};
     assert_eq!(ordered, ids.into_iter().zip([Taken, Refused, Refused, Done]).collect::<Vec<_>>());
     assert!(a.exits.is_empty());
@@ -169,7 +214,10 @@ fn an_upload_that_registers_no_name_costs_nothing_and_stops_nothing() {
     let (again_key, again) = f.scoped(&second, "good", 2);
     assert_eq!(again_key, good_key);
     let (id, entries) = posted(&again);
-    assert_eq!(f.take(entries).0, [(id, Taken)]);
+    let (ordered, a) = f.take(entries);
+    assert_eq!(ordered, [(id, Taken)]);
+    assert!(!a.batch.claims().is_empty());
+    assert!(a.exits.is_empty());
     assert_eq!(f.t.state.names.v2.machine.receipts().len(), 1);
 }
 
@@ -179,24 +227,18 @@ fn a_crowded_batch_is_no_refusal() {
     let mut f = Forced::new();
     let sent: Vec<_> = (0..12).map(|i| posted(&f.scoped(&owner_key(20 + i), "pay", u64::from(i)).1)).collect();
     let entries: Vec<Entry> = sent.iter().flat_map(|s| s.1.clone()).collect();
+    let mut answered = Vec::new();
     let (mut took, mut batches) = (0, 0);
     while took < entries.len() {
         let rest = &entries[took..];
-        // How many fit a batch, by halves, as the sequencer finds it.
-        let (mut n, mut over) = (0, rest.len() + 1);
-        while over - n > 1 {
-            let mid = n + (over - n) / 2;
-            match Draft::new(&mut f.t.sequencer, &f.t.state, &rest[..mid]) {
-                Ok(_) => n = mid,
-                Err(e) => { println!("{mid} of {} entries: {e}", rest.len()); over = mid; }
-            }
-        }
-        assert_ne!(n, 0, "no batch takes the next entry");
+        let n = fitting(&mut f.t, rest);
         batches += 1;
         let (ordered, _) = f.take(rest[..n].to_vec());
         assert!(ordered.iter().all(|o| o.1 == names::Outcome::Done), "{ordered:?}");
+        answered.extend(ordered);
         took += n;
     }
+    assert_eq!(answered, sent.iter().map(|(id, _)| (*id, names::Outcome::Done)).collect::<Vec<_>>());
     assert_eq!(f.t.state.names.v2.machine.len(), 12);
     assert!(batches > 1, "the batch was not crowded");
 }

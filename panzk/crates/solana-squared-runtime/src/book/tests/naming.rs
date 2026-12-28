@@ -290,7 +290,8 @@ fn a_name_that_l1_ordered_comes_first_and_both_readers_find_it() {
     assert!(local.serve(&meta, &format!("ask/{}", hex::encode([0; 32])), &q).is_err());
 
     // The same upload once more is answered, and changes no record.
-    let result = n.t.unproved(repeated, vec![]);
+    let last = super::directory_l1_proof::forced::pending(&mut n.t, repeated);
+    let result = n.t.unproved(vec![last], vec![]);
     assert_eq!(names_of(&result.data).unwrap().ordered, [(id, names::Outcome::Taken)]);
     let restored = DeskState::from_bytes(&n.t.member, &n.t.state.to_bytes()).unwrap();
     assert_eq!(restored.names.v2.machine.receipts().len(), 1);

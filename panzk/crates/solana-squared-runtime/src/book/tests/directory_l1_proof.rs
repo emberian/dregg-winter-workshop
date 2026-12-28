@@ -24,7 +24,7 @@ use panzk_zkvm::solana_squared::step::closing::directory::{
 use panzk_zkvm::solana_squared::step::{self, Keys, home_of};
 
 /// Names that Solana's inbox ordered.
-mod forced;
+pub(super) mod forced;
 
 type Owner = ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>;
 
