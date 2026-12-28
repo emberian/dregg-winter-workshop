@@ -707,13 +707,15 @@ def rootsM (p : W .u64) : SemM (DW × DW) := do
   pure (x, y)
 
 /-- The key whose place is `at_` has `v` in the map with root `r`: the root with `w` there. What shows it is at `sib`. -/
-def placeM (sib : W .u64) (at_ v w r : DW) : SemM DW := do
-  let t ← constW (BitVec.ofNat 64 rTree)
+def placeMAt (tree : Word) (sib : W .u64) (at_ v w r : DW) : SemM DW := do
+  let t ← constW tree
   let q ← constW 0#64
   let p ← callW t sib q (at_.wires ++ (v.wires ++ w.wires))
   let x ← rootsM p
   sameD x.1 r
   pure x.2
+
+def placeM := placeMAt stepPlaceIds.tree
 
 /-- The same, of the key itself. -/
 def putM (sib : W .u64) (key v w r : DW) : SemM DW := do

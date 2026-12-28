@@ -181,10 +181,15 @@ theorem tagM_bwp {t : W .u64} (ht : t.id < n) :
   rw [e5, e4, e3, e2, e1, maskOf_or_maskOf, maskOf_getLsbD_zero] at e6
   simpa using e6
 
+/-- The six digests read by the account reader, two cells apiece. -/
+def recordAt (mem : Heap) (p : Word) : List Dg :=
+  [recAt mem p, recAt mem (p + 2#64), recAt mem (p + 4#64), recAt mem (p + 6#64), recAt mem (p + 8#64), recAt mem (p + 10#64)]
+
 /-- The six blocks of a record at `p`. -/
 theorem readVk_bwp {p : W .u64} (hp : p.id < n) :
     SemBWP mem sponge CallOk V g true n es (readVk p) (fun o n' _ => n ≤ n' ∧
-      (o.1.Lt n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.1.Lt n' ∧ o.2.2.2.2.1.Lt n' ∧ o.2.2.2.2.2.Lt n') ∧ True) := by
+      (o.1.Lt n' ∧ o.2.1.Lt n' ∧ o.2.2.1.Lt n' ∧ o.2.2.2.1.Lt n' ∧ o.2.2.2.2.1.Lt n' ∧ o.2.2.2.2.2.Lt n') ∧
+      [o.1.v V, o.2.1.v V, o.2.2.1.v V, o.2.2.2.1.v V, o.2.2.2.2.1.v V, o.2.2.2.2.2.v V] = recordAt mem (V p.id)) := by
   unfold readVk
   bfrag readD_bwp (by wlt) with k h1
   bstep p1 e1
@@ -197,7 +202,10 @@ theorem readVk_bwp {p : W .u64} (hp : p.id < n) :
   bfrag readD_bwp (by wlt) with cm h5
   bstep p5 e5
   bfrag readD_bwp (by wlt) with pt h6
-  exact .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩, trivial⟩
+  refine .pure fun _ _ _ => ⟨by omega, ⟨by dlt, by dlt, by dlt, by dlt, by dlt, by dlt⟩, ?_⟩
+  dsimp only
+  rw [h1, h2, h3, h4, h5, h6, e1, e2, e3, e4, e5]
+  rfl
 
 end
 
@@ -466,11 +474,13 @@ theorem carried_lt {x y z : DW} (hx : x.Lt n) (hy : y.Lt n) (hz : z.Lt n) : ∀ 
   simp only [DW.wires, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hw
   rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> assumption
 
-theorem placeM_bwp {gVal : Bool} {sib : W .u64} {at_ key v w r : DW} (hs : sib.id < n) (hk : at_.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n)
+theorem placeMAt_bwp {book : SemBook} {K : BookContracts book} {tree : Word}
+    (treeC : K tree.toNat = stepContracts H Q rTree)
+    {gVal : Bool} {sib : W .u64} {at_ key v w r : DW} (hs : sib.id < n) (hk : at_.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n)
     (is : gVal = true → at_.v V = H Dg.zero (key.v V)) :
-    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (placeM sib at_ v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+    SemBWP mem sponge (ContractCallOk K mem) V g gVal n es (placeMAt tree sib at_ v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
       (gVal = true → Put H Q (slotOf (key.v V)) (v.v V) (w.v V) (r.v V) (o.v V))) := by
-  unfold placeM
+  unfold placeMAt
   bstep t h1
   bstep q h2
   refine SemBWP.step (bwp_callW (by wlt) (by wlt) (by wlt) (carried_lt (by dlt) (by dlt) (by dlt))) ?_
@@ -482,11 +492,17 @@ theorem placeM_bwp {gVal : Bool} {sib : W .u64} {at_ key v w r : DW} (hs : sib.i
   refine .pure fun _ _ _ => ⟨by omega, by dlt, fun t => ?_⟩
   have h3 := h3 t rfl
   dsimp only at h3
-  rw [h1, h2] at h3
+  rw [h1, h2, treeC] at h3
   have h3 : ∀ i, LeftOf H (at_.v V) 0 i → Under32 H Q i (v.v V) (w.v V) 0 (recAt mem (mem (V p.id)).1) (recAt mem (mem (V p.id)).2) := h3
   have := h3 (slotOf (key.v V)) (by rw [is t]; simp [LeftOf, placeOf, dgOf_slotOf])
   rw [← (h4 t).1, ← (h4 t).2, h5 t] at this
   exact this
+
+theorem placeM_bwp {gVal : Bool} {sib : W .u64} {at_ key v w r : DW} (hs : sib.id < n) (hk : at_.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n)
+    (is : gVal = true → at_.v V = H Dg.zero (key.v V)) :
+    SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g gVal n es (placeM sib at_ v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
+      (gVal = true → Put H Q (slotOf (key.v V)) (v.v V) (w.v V) (r.v V) (o.v V))) :=
+  placeMAt_bwp (tree := stepPlaceIds.tree) (K := stepContractsAt H Q budget) (Q := Q) rfl hs hk hv hw hr is
 
 theorem putM_bwp (hs : IsComp H Q sponge) {sib : W .u64} {key v w r : DW} (hi : sib.id < n) (hk : key.Lt n) (hv : v.Lt n) (hw : w.Lt n) (hr : r.Lt n) :
     SemBWP mem sponge (ContractCallOk (stepContractsAt H Q budget) mem) V g true n es (putM sib key v w r) (fun o n' _ => n ≤ n' ∧ o.Lt n' ∧
