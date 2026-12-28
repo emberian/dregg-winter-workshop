@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.PublicHttpsCloseSteps
+import PanZk.Zkvm.PublicHttpsTreeSpec
 
 /-! # From the tag check to the final advice cell
 
@@ -27,11 +28,12 @@ private theorem unpack_five {b : Bytes} (hl : b.length = 5) (hb : ByteRange b) :
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt lt]
   simpa only [hl] using leBytes_leNat b hb
 
-/-- Recover both length bytes from the checked header word. -/
+/-- Recover the tree reader’s five bytes from the checked header word. -/
 private theorem header {mem : Heap} {p hdr ct : BitVec 64} {r : Bytes}
     (hr : RecordAt mem p r) (hm : mem p = (hdr, ct))
     (hh : hdr = BitVec.ofNat 64 (leNat [23, 3, 3, (ct.toNat + 16) / 256, (ct.toNat + 16) % 256])) :
-    r.take 5 = [23, 3, 3, (r.length - 5) / 256, (r.length - 5) % 256] := by
+    Tree.Header r := by
+  unfold Tree.Header
   obtain ⟨hl, hc, hb, he, _⟩ := hr
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj (he.symm.trans hm)
   have hlen : (r.take 5).length = 5 := by rw [List.length_take]; omega
@@ -47,9 +49,17 @@ private theorem header {mem : Heap} {p hdr ct : BitVec 64} {r : Bytes}
   exact (unpack_five hlen hr5).symm.trans
     ((congrArg (fun w : BitVec 64 => leBytes 5 w.toNat) hh).trans (unpack_five rfl hbr))
 
+/-- The tag region authenticated a close and the opening has no suffix.
+The carried type was read from this record's own advice cell. -/
+private theorem terminal {mem : Heap} {adv typ : BitVec 64} {r : Bytes}
+    (hh : Tree.Header r) (ht : (mem adv).2 = typ) (he : typ = 21#64) :
+    Checked mem adv [r] := by
+  refine ⟨⟨0, rfl, ?_⟩, ?_⟩
+  · simpa using ht.trans he
+  · simpa [Tree.Header] using hh
+
 private theorem prepend {mem : Heap} {adv : BitVec 64} {r : Bytes} {rs : List Bytes}
-    (hh : r.take 5 = [23, 3, 3, (r.length - 5) / 256, (r.length - 5) % 256])
-    (h : Checked mem (adv + 6#64) rs) : Checked mem adv (r :: rs) := by
+    (hh : Tree.Header r) (h : Checked mem (adv + 6#64) rs) : Checked mem adv (r :: rs) := by
   obtain ⟨⟨i, hi, he⟩, ht⟩ := h
   refine ⟨⟨i + 1, by rw [List.length_cons, hi], ?_⟩, ?_⟩
   · rw [show 6 * (i + 1) = 6 + 6 * i by omega, BitVec.ofNat_add, ← BitVec.add_assoc]
@@ -227,9 +237,7 @@ private theorem finish_step (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x 
       (recordNonce (trafficKeyIv realPrimitives s).2 (x 6).toNat) = pt at hopen hpt0
     have ho : opened s (x 6).toNat rec = some ((List.range (x 32).toNat).map pt, (x 33).toNat) := hopen
     rcases advance (x := x) hh3 ho (hpt0 0 (by decide)) hkuB ha with ⟨he, rfl⟩ | ⟨hne, out, hout⟩
-    · refine ⟨⟨0, rfl, ?_⟩, ?_⟩
-      · simpa using ht.trans he
-      · simpa using hh
+    · exact terminal hh ht he
     · have go : (~~~isZeroMask64 (x 33 ^^^ 21#64)).getLsbD 0 = true := by
         have nz : x 33 ^^^ 21#64 ≠ 0#64 := fun e => hne ((xor_eq_zero_iff_eq _ _).mp e)
         rw [BitVec.getLsbD_not, isZero_bit, decide_eq_false nz]
@@ -261,5 +269,5 @@ theorem finish_region (H : Hash8) :
   exact finish_step H mem a0 a1 v404 x v55 v56 rfl v275 v276 v277 v278 htrap299 v384
     (fun h => hcallT316 h rfl) (fun h => hcallT336 h rfl)
 
-#assert_std_axioms finish_region
+#assert_std_axioms header terminal prepend finish_region
 end PanZk.Zkvm.SolanaSquared.PublicHttps.Close

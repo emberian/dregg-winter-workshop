@@ -101,6 +101,24 @@ theorem record_close_at (hb : HasPublicHttps big cell) (hs : IsComp H Q sponge)
   exact Close.book_sound (H8Of H) (r := unmoved ridRecord r)
     (bookSem_mono_sponge (isComp_le_spongeOf hs) sub) zero ok
 
+/-- In the record book's own heap, the records that yield the response
+stream also give the chain digest at words 18–21. Instantiate the close
+contract on that same opening, before translating any pointers. -/
+theorem Close.checked_of_run (hb : HasPublicHttps big cell) (hs : IsComp H Q sponge)
+    (hd : BookSem big mem sponge r) (hr : r.region = BitVec.ofNat 64 ridRecord) (ok : r.status = 0#64)
+    (dir : r.arg1.getLsbD 0 = false) (even : (r.carry.getD 0 0#64).getLsbD 0 = false) :
+    let m := shifted mem (r.carry.getD 0 0#64)
+    let w := adviceWord m r.arg0
+    ∃ s opened, Secret32 s ∧ (List.range 4).map w = leWords 4 s ∧
+      RecordsAt m (w 14) opened ∧
+      chainDigest (H8Of H) (List.replicate 4 0#64) opened = (List.range 4).map (fun i => w (18 + i)) ∧
+      appStream realPrimitives true s 0 opened = some (streamBytes m (w 15) 0 (w 16).toNat) ∧
+      Close.Checked m (w 17) opened := by
+  obtain ⟨⟨s, hs32, hw, ⟨_, opened, ho, digest, ha⟩, _⟩, check⟩ :=
+    record_close_at hb hs hd hr ok even
+  rw [dir, Bool.not_false, Nat.sub_zero] at ha
+  exact ⟨s, opened, hs32, hw, ho, digest, ha, check s opened _ hs32 hw ho ha⟩
+
 /-- The two response callers use this list with `same_records`. No tree
 or sentinel hypothesis is needed to identify its last advice cell. -/
 theorem response_run_close (hb : HasPublicHttps big cell) (hs : IsComp H Q sponge)
@@ -113,14 +131,13 @@ theorem response_run_close (hb : HasPublicHttps big cell) (hs : IsComp H Q spong
         some (streamBytes mem (base + w 15) 0 (w 16).toNat) ∧
       (∃ i, opened.length = i + 1 ∧ (mem (base + w 17 + BitVec.ofNat 64 (6 * i))).2 = 21#64) ∧
       (∀ t ∈ opened, t.take 5 = [23, 3, 3, (t.length - 5) / 256, (t.length - 5) % 256]) := by
-  have h := record_close_at hb hs hd hr ok
-  rw [hc, dir] at h
-  obtain ⟨⟨s, hs32, hw, ⟨_, opened, ho, _, ha⟩, _⟩, check⟩ := h even
-  obtain ⟨⟨i, len, last⟩, headers⟩ := check s opened _ hs32 hw ho ha
-  rw [shifted_streamBytes, Nat.sub_zero] at ha
+  have h := Close.checked_of_run hb hs hd hr ok (by rw [dir, BitVec.getLsbD_zero])
+  rw [hc] at h
+  obtain ⟨s, opened, hs32, hw, ho, _, ha, ⟨i, len, last⟩, headers⟩ := h even
+  rw [shifted_streamBytes] at ha
   refine ⟨s, opened, hs32, hw, shifted_recordsAt ho, ha, ⟨i, len, ?_⟩, headers⟩
   rw [BitVec.add_assoc]
   exact last
 
-#assert_std_axioms Close.book_sound record_close_at response_run_close
+#assert_std_axioms Close.book_sound record_close_at Close.checked_of_run response_run_close
 end PanZk.Zkvm.SolanaSquared.PublicHttps
