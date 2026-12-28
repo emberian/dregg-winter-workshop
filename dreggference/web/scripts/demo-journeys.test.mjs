@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { base58 } from "../wallet-ext/src/wire.ts";
+import { address32, base58 } from "../wallet-ext/src/wire.ts";
 import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, proofNetwork, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
@@ -37,11 +37,12 @@ const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE &
 // The same for forced: the queue of a vault beside a verifier takes sealed entries.
 const forced = only?.length === 1 && only[0] === "forced" && !env.DEMO_NODE && !env.DEMO_SITE, custody = !!spl || forced;
 const portfolio = only?.includes("portfolio");
+const restartHolder = only?.length === 1 && only[0] === "credential";
 const batch = { timeout: T };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
 
-let SITE = env.DEMO_SITE?.replace(/\/+$/, ""), NODE = env.DEMO_NODE?.replace(/\/+$/, ""), browser, net, server, down;
+let SITE = env.DEMO_SITE?.replace(/\/+$/, ""), NODE = env.DEMO_NODE?.replace(/\/+$/, ""), browser, net, server, down, localLight;
 /** What the node says. While it takes in the batch that L1 has just settled it says to ask again, and a look that got no answer is made again as the page makes it. */
 const ask = async (path, at = NODE) => { for (let asks = 1; ; asks++) { let v; try { v = await (await fetch(at + path, { cache: "no-store" })).json(); } catch (e) { if (asks === 20) throw e; await sleep(500); continue; } if (!v.error) return v.ok; if (asks === 20 || !/ask again/.test(v.error)) throw new Error(path + ": " + v.error); await sleep(500); } };
 const solAmount = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "");
@@ -88,6 +89,7 @@ before(async () => {
       : join(dir, "net/keys/faucet.key");
     faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", faucetKey,
       "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
+    localLight = NODE;
     proxy = localProxy(NODE, port);
   }
   if (!SITE) {
@@ -104,7 +106,7 @@ before(async () => {
     proofNetwork(net, await ask("/manifest"), await ask("/status"), env.SOLANA_SQUARED_BATCH_CIRCUIT);
     if (spl) assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
   }
-  browser = await chromium.launch();
+  if (!restartHolder) browser = await chromium.launch();
 });
 after(async () => { await browser?.close(); server?.close(); down?.(); });
 
@@ -136,8 +138,9 @@ const airdrop = async (address, lamports) => {
   await until("Solana has the airdrop", async () => await lamportsOnSolana(address) >= had + lamports, 60_000);
 };
 /** One visitor: a browser with nothing in it, or with the Solana wallet of `key`. `end` is what the row ends with: nothing was refused that the wallet does not do again, and the page said nothing on the console. */
-async function visitor(t, who, all, { key } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+async function visitor(t, who, all, { key, profile } = {}) {
+  const options = { viewport: { width: 1280, height: 900 } };
+  const context = profile ? await chromium.launchPersistentContext(profile, options) : await browser.newContext(options);
   // Each visitor has a share of the faucet's limits. A front on this machine that has it in `behind` takes this for the visitor's address.
   const from = `10.${[0, 0, 0].map(() => Math.floor(Math.random() * 250) + 1).join(".")}`;
   if (/^http:\/\/127\./.test(SITE)) await context.route(SITE + "/**", r => r.continue({ headers: { ...r.request().headers(), "x-forwarded-for": from } }));
@@ -370,18 +373,42 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   const credProved = await supports("credentials");
   if (!credProved && !must) return t.skip("no L1 proof for credential changes");
   assert.equal(credProved, true, "no L1 proof for credential changes");
-  const v = await visitor("holder"), { page, panel } = v;
-  await v.account();
+  // The wallet's browser key is non-exportable. Reopen the same profile
+  // in a new Chromium process for the isolated credential walk.
+  const profile = restartHolder && mkdtempSync(join(tmpdir(), "credential-"));
+  if (profile) t.after(() => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }));
+  let claims = 0;
+  const countClaim = r => { if (r.method() === "POST" && r.url() === NODE + "/credentials/claim") claims++; };
+  const v = await visitor("holder", { profile }), { page, panel } = v;
+  v.context.on("request", countClaim);
+  let grant;
+  page.on("response", r => {
+    if (r.ok() && r.request().method() === "POST" && r.url() === NODE + "/faucet") grant = r;
+  });
+  const initial = await v.account();
+  const address = async p => address32(await p.locator('main button[aria-label^="Copy your Solana² address"]').first().getAttribute("title"));
+  const holder = await address(page);
+  assert.ok(grant, "no public opening grant reply");
+  assert.equal(grant.request().postDataJSON().address, holder);
+  const { ok: opened } = await grant.json();
+  assert.equal(BigInt(opened.lamports), initial);
+  const voted = await watchChange(NODE, "credentials", T);
   const mine = await enrolledAndVoted(v);
+  await voted();
+  let receipt;
   const beforeFaucet = (await ask("/credentials")).faucet;
   if (must) assert.ok(beforeFaucet?.lamports != null, "DEMO_ONLY=credential requires a live credential faucet");
   if (beforeFaucet?.lamports != null) {
     await mine.getByRole("button", { name: "The faucet", exact: true }).click();
-    const credited = await observeClaim(page, NODE, beforeFaucet, T);
-    await v.said(panel("The faucet, once a day for each credential"), "Claim for my account", /^The faucet reports sending /);
-    await credited();
-    const afterFaucet = (await ask("/credentials")).faucet;
-    assert.ok(Number(afterFaucet.acted) > Number(beforeFaucet.acted), "the node counted the credential faucet claim");
+    const credited = await observeClaim(page, NODE, beforeFaucet, T, { holder, localLight });
+    const faucet = panel("The faucet, once a day for each credential");
+    const text = await v.said(faucet, "Claim for my account", /^The faucet reports sending /);
+    receipt = await credited();
+    assert.ok(opened.signature && receipt.signature !== opened.signature, "reused the account opening grant");
+    assert.ok(text.startsWith("The faucet reports sending " + sol(BigInt(beforeFaucet.lamports)) + " to " + base58(holder).slice(0, 8) + "…"));
+    assert.equal(await faucet.locator('button[aria-label^="Copy the tag:"]').getAttribute("title"), receipt.tag);
+    assert.equal(BigInt(receipt.balance), initial + BigInt(beforeFaucet.lamports));
+    t.diagnostic("Daily claim window " + receipt.window + ", inbox " + receipt.index + ", settled batch " + receipt.seq + ", holder " + receipt.balance + " lamports");
   }
   // The node may fail to say how the issuer stands, for as long as it takes in a batch. What came of the visitor's act stays on the page.
   const last = page.locator("main .outcome[data-is=done]").last(), told = await last.innerText();
@@ -391,7 +418,27 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   await sleep(1_000);
   assert.equal(await last.innerText({ timeout: 2_000 }).catch(() => "(gone)"), told, "a reading that failed took away what came of the act");
   await page.unroute(NODE + "/credentials");
-  await v.end();
+  if (!receipt) return v.end();
+  const submitted = claims;
+  assert.ok(submitted > 0);
+  let reopened = v;
+  if (profile) {
+    await v.end();
+    await v.context.close();
+    reopened = await visitor("reopened", { profile });
+    reopened.context.on("request", countClaim);
+    await reopened.go("apps/credentials");
+  } else await page.reload();
+  await reopened.panel("Your credential").getByText(/in the issuer's list of day \d+, one of \d+/).waitFor(batch);
+  await reopened.panel("What a venue would get").getByText("proved to be from 18 to 150, and not shown").waitFor(batch);
+  await reopened.go("you");
+  await until("the credited wallet reopens", () => reopened.holds(BigInt(receipt.balance)));
+  assert.equal(await address(reopened.page), holder);
+  const now = (await ask("/credentials")).faucet;
+  assert.deepEqual([now.window, now.acted], [receipt.window, beforeFaucet.acted + 1]);
+  assert.equal(claims, submitted, "reopening the wallet resubmitted a claim");
+  t.diagnostic("Daily claim survived " + (profile ? "Chromium restart" : "reload") + " with " + submitted + " submission(s) and no resubmission");
+  await reopened.end();
 });
 
 row("link: SOL sent by a link, taken by a browser that has nothing, seen on its accounts page, and sent to Solana", async (t, visitor) => {

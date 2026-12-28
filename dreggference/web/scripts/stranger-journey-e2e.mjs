@@ -21,7 +21,7 @@ import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { agentProof } from "../src/lib/agent_proof.ts";
-import { base58 } from "../wallet-ext/src/wire.ts";
+import { address32, base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -102,6 +102,7 @@ try {
   let siteUrl = (arg("--site") ?? process.env.STAGE_URL ?? "").replace(/\/+$/, "");
   let nodeUrl = (arg("--node") ?? process.env.NODE_URL ?? "").replace(/\/+$/, "");
 
+  let localLight;
   if (LOCALNET) {
     if (!BIN) throw new Error("--localnet requires --bin <path/to/solana-squared> or $SOLANA_SQUARED_BIN");
     localnetDir = join(tmp, "net");
@@ -127,6 +128,7 @@ try {
     nodeUrl = lcMatch[1].replace(/\/+$/, "");
     nodeUrl = await readyNode("", nodeUrl, TIMEOUT_MS, true);
     // One prover at base + 74, then the local credential faucet.
+    localLight = nodeUrl;
     const proxy = localProxy(nodeUrl, basePort + 75);
     viteServer = await preview({
       root: webRoot,
@@ -223,6 +225,7 @@ try {
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
   await fundedAccount(page, net, 0.012005, TIMEOUT_MS);
+  const holder = credentials && address32(await page.locator('main button[aria-label^="Copy your Solana² address"]').first().getAttribute("title"));
   const hasVaultInPage = await page.evaluate(() => Boolean(localStorage.getItem("solana2-cipherclerk/2/vault")));
   assert.equal(hasVaultInPage, true, "embedded in-page wallet vault must be created in incognito storage (zero extension)");
   step("created embedded in-page Cipherclerk wallet with zero browser extension");
@@ -293,7 +296,7 @@ try {
     if (credDesk.faucet?.lamports !== null && credDesk.faucet?.lamports !== undefined) {
       await credPanel.getByRole("button", { name: "The faucet", exact: true }).click();
       const faucetPanel = page.getByRole("region", { name: "The faucet, once a day for each credential" });
-      const credited = await observeClaim(page, nodeUrl, credDesk.faucet, TIMEOUT_MS);
+      const credited = await observeClaim(page, nodeUrl, credDesk.faucet, TIMEOUT_MS, { holder, localLight });
       const claimRes = await clickOutcome(faucetPanel, "Claim for my account");
       assert.equal(claimRes.is, "done", `credential faucet claim failed: ${claimRes.text}`);
       assert.match(claimRes.text, /^The faucet reports sending /);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // What is in an admission, byte for byte (`solana_squared::credentials::Admission::to_bytes`, `UniformBlindVcPresentation::to_wire_bytes`): all that a venue
 // gets of whoever comes to it. The page reads the bytes that were handed in, and not what the wallet says of them.
-import { Reader } from "./format";
+import { Reader } from "./format.ts";
 
 export type Part = { name: string; bytes: number; value?: string; what: string };
 const text = (r: Reader, n: number) => new TextDecoder().decode(r.take(n));

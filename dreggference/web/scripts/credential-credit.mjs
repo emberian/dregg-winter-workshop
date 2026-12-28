@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { base58, unbase58 } from "./l1-fault.mjs";
 import { getJson, waitForSettlement } from "./demo-checks.mjs";
-import { settledBatches } from "./settled-action.mjs";
+import { settledBatches, settledKey } from "./settled-action.mjs";
+import { pda } from "./queue-junk.mjs";
+import { partsOf } from "../src/admission.ts";
 import { Solana } from "../wallet-ext/src/node.ts";
 
 // L1::paid_in and bridge_vault::DEPOSIT. Read instruction boundaries and
@@ -17,40 +19,106 @@ export function checkDeposit(tx, net, signature, to, amount) {
   const calls = instructions.filter(i => keys[i.programIdIndex] === base58(Buffer.from(net.bridge, "hex")));
   assert.equal(calls.length, 1);
   const [ix] = calls, data = unbase58(ix.data);
-  assert.equal(keys[ix.accounts[1]], base58(Buffer.from(net.vault, "hex")));
+  assert.equal(ix.accounts.length, 4);
+  const [payer, vault, record, system] = ix.accounts;
+  assert.equal(payer, 0);
+  assert.equal(keys[vault], base58(Buffer.from(net.vault, "hex")));
+  assert.equal(keys[system], "1".repeat(32));
   assert.equal(data.length, 1 + 8 + 50 + 32);
   assert.equal(data[0], 33);
   assert.equal(data.readBigUInt64LE(1), amount);
   assert.equal(data.subarray(9, 59).toString("hex"), to + "00".repeat(18));
+  // The credential faucet names itself as the refund recipient.
+  assert.equal(base58(data.subarray(59)), keys[payer]);
+  const before = tx.meta.preBalances[vault], after = tx.meta.postBalances[vault];
+  assert.ok([before, after].every(n => typeof n === "bigint" || Number.isSafeInteger(n)), "inexact RPC vault balance");
+  assert.equal(BigInt(after) - BigInt(before), amount);
+  assert.ok(keys[record]);
+  return keys[record];
 }
 
 export function creditIn(tape, to, amount) {
   return tape.flatMap(tx => tx.items).filter(i => i.is === "deposit" && i.to === to && i.lamports === amount).length;
 }
 
-/** Start before the click. One new account in an isolated run has one
- *  matching deposit. A second such deposit makes the result ambiguous. */
-export async function observeClaim(page, url, shown, timeout = 300_000) {
+// Every crossing consumes one inbox position in tape order. Require the
+// deposit's exact record from the signed transaction, even for equal payments.
+export function checkCredit(net, record, previous, head, tape, to, amount) {
+  const entries = tape.flatMap(tx => tx.items).filter(i => ["deposit", "arrival", "returned", "call", "tokens", "brought"].includes(i.is));
+  assert.equal(BigInt(head.inbox) - BigInt(previous.inbox), BigInt(entries.length), "unaccounted inbox entry");
+  assert.equal(creditIn(tape, to, amount), 1, "expected one matching deposit");
+  const offset = entries.findIndex(i => i.is === "deposit" && i.to === to && i.lamports === amount);
+  const index = BigInt(previous.inbox) + BigInt(offset), seq = Buffer.alloc(8);
+  seq.writeBigUInt64LE(index);
+  const at = pda(Buffer.from(net.bridge, "hex"), Buffer.from("SSQDEPST"), Buffer.from(net.vault, "hex"), seq);
+  assert.equal(base58(at), record, "another Solana deposit supplied this credit");
+  return index;
+}
+
+// The front deliberately does not serve the faucet's private GET. Only
+// use a direct loopback node or the local harness's matched light client.
+export async function claimDesk(url, net, local, base = process.env.DEMO_BASE) {
+  if (base) {
+    assert.match(base, /^[1-9][0-9]{3,4}$/);
+    assert.equal(url, "http://localhost:" + (Number(base) + 90) + "/node");
+    local = "http://127.0.0.1:" + (Number(base) + 2);
+  }
+  const loopback = /^http:\/\/(?:127\.0\.0\.1|localhost):[1-9][0-9]{0,4}$/;
+  if (!local) return loopback.test(url) ? url : undefined;
+  assert.match(local, loopback);
+  assert.ok(loopback.test(new URL(url).origin));
+  const other = await getJson(local + "/network", { redirect: "error" });
+  for (const key of ["anchor", "vault", "bridge"]) {
+    assert.ok(net[key]);
+    assert.equal(other[key], net[key], "different credential network");
+  }
+  return local;
+}
+
+/** Start before the click. Check the door, the signed Solana transaction
+ *  and the settled deposit independently. */
+export async function observeClaim(page, url, shown, timeout = 300_000, { holder, localLight } = {}) {
   const ask = path => getJson(url + path);
-  const [net, state] = await Promise.all([ask("/network"), ask("/state")]);
+  const [net, state, desk] = await Promise.all([ask("/network"), ask("/state"), ask("/credentials")]);
   const from = BigInt(state.batches), amount = BigInt(shown.lamports);
-  assert.ok(amount > 0n);
-  let response;
+  assert.ok(from > 0n && amount > 0n);
+  assert.deepEqual(desk.faucet, shown);
+  const privateNode = await claimDesk(url, net, localLight);
+  const opening = async address => {
+    const account = await ask("/light/account/" + address);
+    await waitForSettlement(url, BigInt(account.seq) + 1n, timeout);
+    return settledKey(net, address, account);
+  };
+  const door = await opening(desk.account);
+  const before = holder && await opening(holder);
+  const responses = [];
   const onReply = r => {
-    if (r.ok() && r.request().method() === "POST" && r.url().endsWith("/credentials/claim")) response = r;
+    if (r.ok() && r.request().method() === "POST" && r.url() === url + "/credentials/claim") responses.push(r);
   };
   page.on("response", onReply);
   return async () => {
     page.off("response", onReply);
-    assert.ok(response, "missing daily claim reply");
-    const { to, window, kind } = response.request().postDataJSON();
+    assert.equal(responses.length, 1, "expected one successful daily claim reply");
+    const [response] = responses;
+    const { to, window, kind, admission } = response.request().postDataJSON();
     assert.match(to, /^[0-9a-f]{64}$/);
+    if (holder) assert.equal(to, holder);
     assert.deepEqual([kind, window], ["faucet", shown.window]);
     const { ok: { tag, paid } } = await response.json();
-    assert.match(tag, /^[0-9a-f]{64}$/);
+    assert.match(tag, /^(?!0{64}$)[0-9a-f]{64}$/);
+    assert.equal(partsOf(admission).shown.tag, tag, "reply for another admission");
     assert.equal(paid.lamports, shown.lamports);
-    const owed = await ask("/credentials/claim/" + tag);
-    assert.deepEqual([owed.window, owed.to], [window, to]);
+    assert.equal(paid.above, "0");
+    assert.equal(unbase58(paid.signature).length, 64);
+    if (privateNode) {
+      const owed = await getJson(privateNode + "/credentials/claim/" + tag, { redirect: "error" });
+      assert.deepEqual([owed.window, owed.to], [window, to]);
+    }
+    const after = await ask("/credentials");
+    assert.deepEqual([after.account, after.faucet.window, after.faucet.acted], [desk.account, window, shown.acted + 1]);
+    const changed = await opening(desk.account);
+    assert.notEqual(changed.commitment, door.commitment);
+    assert.ok(BigInt(changed.nonce) > BigInt(door.nonce));
     const rpc = new Solana(net.rpc), end = Date.now() + timeout;
     let tx;
     while (Date.now() < end) {
@@ -59,19 +127,32 @@ export async function observeClaim(page, url, shown, timeout = 300_000) {
       await wait(500);
     }
     assert.ok(tx, "Solana did not finalize the claim payment");
-    checkDeposit(tx, net, paid.signature, to, amount);
+    const record = checkDeposit(tx, net, paid.signature, to, amount);
     let cursor = from;
     while (Date.now() < end) {
       const target = BigInt((await ask("/state")).batches);
       if (target > cursor) {
         await waitForSettlement(url, target, timeout);
-        let matches = 0;
-        for await (const { tape, end: next } of settledBatches(ask, net, cursor)) {
-          matches += creditIn(tape, to, amount);
-          cursor = next;
+        let credit, newer;
+        // Include the preceding header for the starting inbox position.
+        for await (const batch of settledBatches(ask, net, cursor - 1n)) {
+          if (newer && creditIn(newer.tape, to, amount)) {
+            assert.ok(!credit, "more than one matching daily credit");
+            const index = checkCredit(net, record, batch.head, newer.head, newer.tape, to, amount);
+            credit = { seq: newer.head.seq, index: String(index) };
+          }
+          newer = batch;
         }
-        assert.ok(matches <= 1, "more than one matching daily credit");
-        if (matches === 1) return;
+        cursor = newer.end;
+        if (credit) {
+          const balance = await opening(to);
+          assert.ok(BigInt(balance.seq) >= BigInt(credit.seq), "stale holder opening");
+          if (before) {
+            assert.equal(balance.under, before.under);
+            assert.equal(BigInt(balance.lamports), BigInt(before.lamports) + amount);
+          }
+          return { ...credit, window, tag, signature: paid.signature, balance: balance.lamports };
+        }
       }
       await wait(500);
     }

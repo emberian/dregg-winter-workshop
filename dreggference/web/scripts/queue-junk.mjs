@@ -10,7 +10,7 @@ import { getJson } from "./demo-checks.mjs";
 const INBOX_SEQ = 312;
 const rpc = async (net, method, ...params) => getJson(net.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
 
-function pda(program, ...seeds) {
+export function pda(program, ...seeds) {
   for (let bump = 255; bump >= 0; bump--) {
     const at = createHash("sha256").update(Buffer.concat([...seeds, Buffer.from([bump]), program, Buffer.from("ProgramDerivedAddress")])).digest();
     try { ed25519.Point.fromBytes(at, true); } catch { return at; }

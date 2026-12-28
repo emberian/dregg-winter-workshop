@@ -56,6 +56,21 @@ export function checkDirectDigest(checker, raw, head) {
   assert.equal(digest, head.digest, "Solana settled another header at batch " + head.seq);
 }
 
+// An account under a key. Check its actual opening and the digest at its
+// own sequence in the finalized vault, even if the chain has moved on.
+export async function settledKey(net, address, account) {
+  const checker = await core(), pkg = Buffer.from(account.package_hex, "hex");
+  const head = checker.call({ verifyLight: { anchor: net.anchor } }, pkg);
+  assert.equal(head.instance, net.vault);
+  const shown = checker.call({ verifyAccount: { anchor: net.anchor,
+    account: { address, opening: account.escape.self, held: null } } }, pkg);
+  assert.ok(shown.under && shown.nonce !== null, "expected an account under a key");
+  assert.deepEqual([account.key_hex, account.seq, account.lamports, account.nonce, account.commitment_hex],
+    [address, head.seq, shown.lamports, shown.nonce, shown.commitment.slice(0, 64)]);
+  checkDirectDigest(checker, await vault(net), head);
+  return shown;
+}
+
 // Walk back from the latest settled header over verified state transitions.
 export async function* settledBatches(ask, net, from) {
   const checker = await core(), raw = await vault(net);
