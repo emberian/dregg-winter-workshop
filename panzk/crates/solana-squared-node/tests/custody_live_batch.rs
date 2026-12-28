@@ -37,7 +37,7 @@ use solana_squared_node::config::{
     L1ExecutionKind, NetworkManifest, RoleConfig, load_solana_keypair,
 };
 use solana_squared_node::l1::way_out::escape_pins;
-use solana_squared_node::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client, decode_transaction};
+use solana_squared_node::l1::{L1Action, L1Adapter as _, L1VaultSnapshot, SolanaRpcL1Client, decode_transaction};
 use solana_squared_node::vault_program::circuits_named;
 use solana_squared_node::wire::{
     BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert,
@@ -45,6 +45,8 @@ use solana_squared_node::wire::{
 
 #[path = "custody_live_batch/programs.rs"]
 mod programs;
+#[path = "custody_live_batch/settled.rs"]
+mod settled;
 
 const PATIENCE: Duration = Duration::from_secs(900);
 const COMMITMENT: Root = [1, 0, 0, 0];
@@ -191,7 +193,7 @@ fn served_batch(
     (Header::from_bytes(&header), cert, availability, data_hex.as_slice().to_vec())
 }
 
-fn shown_account(m: &NetworkManifest, bearer: &str, gateway: &str, key: &Root) -> (Account, u64, u64) {
+fn shown_account(m: &NetworkManifest, bearer: &str, gateway: &str, key: &Root, vault: &L1VaultSnapshot) -> (Account, u64, u64) {
     let v = ask("GET", &format!("{gateway}/light/account/{}", hex_of(key)), None)
         .unwrap_or_else(|e| panic!("account {}: {e}", hex_of(key)));
     let bytes = unhex(&v["account_hex"]);
@@ -199,6 +201,9 @@ fn shown_account(m: &NetworkManifest, bearer: &str, gateway: &str, key: &Root) -
     let account = Account::read(&mut rest).filter(|_| rest.is_empty()).expect("valid account");
     let seq = num(&v["seq"]);
     let (header, cert, availability, _) = served_batch(m, bearer, seq);
+    assert_eq!(header.seq, seq);
+    assert_eq!(seq.checked_add(1), Some(vault.seq), "the account must be from the last settled batch");
+    assert_eq!(header.post_state.as_slice(), vault.state.as_slice(), "the certified root must be the one Solana accepted");
     let opening = AccountOpening::from_bytes(&unhex(&v["opening_hex"])).expect("opening");
     let walk = solana_squared_node::terms::read_steps(&unhex(&v["walk_hex"])).expect("walk");
     let handoff = m.handoff().unwrap();
@@ -963,8 +968,8 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     assert_ne!(vault_after_settle.state, vault_before.state);
 
     // Verify Alice & Bob post-batch states via light client proofs.
-    let (_, alice_nonce, alice_bal) = shown_account(m, &bearer, &gateway, &alice_acct);
-    let (_, bob_nonce, bob_bal) = shown_account(m, &bearer, &gateway, &bob_acct);
+    let (_, alice_nonce, alice_bal) = shown_account(m, &bearer, &gateway, &alice_acct, &vault_after_settle);
+    let (_, bob_nonce, bob_bal) = shown_account(m, &bearer, &gateway, &bob_acct, &vault_after_settle);
     assert_eq!((alice_nonce, alice_bal), (1, DEPOSIT_LAMPORTS - PAYMENT_LAMPORTS));
     assert_eq!((bob_nonce, bob_bal), (2, PAYMENT_LAMPORTS - EXIT_LAMPORTS));
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A stranger deploys a Solana program on a network that runs, by the command that anybody has, and another person calls it. Nobody of the network is asked, nothing of it is set for this, and Solana
+//! A stranger deploys a Solana program on a network that runs, by the command that anybody has, and another person tries to call it. Nobody of the network is asked, nothing of it is set for this, and Solana
 //! takes the batch of the deployment by its proof.
 
 use std::process::Command;
@@ -104,13 +104,43 @@ impl Live {
         })
     }
 
-    fn shown(&self, k: &Root) -> (Account, u64, u64) {
-        shown_account(&self.handle().manifest, &self.bearer, &self.gateway, k)
+    fn shown(&self, k: &Root, vault: &L1VaultSnapshot) -> (Account, u64, u64) {
+        shown_account(&self.handle().manifest, &self.bearer, &self.gateway, k, vault)
     }
 
     fn deposit(&self, to: &Root, lamports: u64) {
         self.l1.deposit(lamports, &wide(to), None).unwrap();
         self.still();
+    }
+}
+
+#[test]
+fn a_program_account_opens_only_at_its_settled_root() {
+    use solana_squared_node::book::Held;
+
+    let key = key_of(&[7; 32]);
+    let image = |mark, count: u64| {
+        let held = Held { owner: [9; 32], data: count.to_le_bytes().to_vec(), mark };
+        let account = Account::Svm { lamports: 0, token: None, data: wide(&held.digest()) };
+        let ledger = Ledger::genesis(vec![(key, account.clone())], &[]).unwrap();
+        let v = json!({
+            "account_hex": hex::encode(account.to_bytes()), "opening_hex": hex::encode(ledger.open(&key).to_bytes()),
+            "number": mark.to_string(), "owner_hex": hex::encode(held.owner), "data_hex": hex::encode(&held.data),
+        });
+        (v, ledger.commitment(), held)
+    };
+    for mark in [Held::BORN, 1] {
+        let (v, root, held) = image(mark, 7);
+        let (old, old_root, _) = image(mark, 6);
+        assert_eq!(settled::program_account(&v, &key, &root), Some((0, held)));
+        assert!(settled::program_account(&old, &key, &old_root).is_some());
+        assert!(settled::program_account(&old, &key, &root).is_none());
+        assert!(settled::program_account(&v, &key_of(&[8; 32]), &root).is_none());
+        for (field, value) in [("data_hex", old["data_hex"].clone()), ("owner_hex", json!(hex::encode([8; 32]))), ("number", json!("2"))] {
+            let mut changed = v.clone();
+            changed[field] = value;
+            assert!(settled::program_account(&changed, &key, &root).is_none(), "{field}");
+        }
     }
 }
 
@@ -142,10 +172,11 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     n.deposit(&alice.account, 2 * SOL);
 
     // The command says the price and stops, and the account is as it was.
-    let (_, nonce, had) = n.shown(&alice.account);
+    let funded = n.l1.observe_vault().unwrap();
+    let (_, nonce, had) = n.shown(&alice.account, &funded);
     let e = command(&["deploy", "--network", network, "--key-file", &key, so]).unwrap_err();
     assert!(e.contains(&format!("--pay {price}")), "{e}");
-    assert_eq!(n.shown(&alice.account).1, nonce);
+    assert_eq!(n.shown(&alice.account, &funded).1, nonce);
 
     let before = n.still();
     let said = command(&["deploy", "--network", network, "--key-file", &key, "--pay", &price.to_string(), so]).unwrap();
@@ -155,11 +186,13 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     let home = deployed::home(&checked.name, 0);
     let program = above(&home);
     assert_eq!(said.lines().last(), Some(Pubkey::new_from_array(program).to_string().as_str()));
-    // Held against the committee's header: the program's account, and its price.
-    let (there, ..) = n.shown(&home);
+    // The program and the price paid for it must open under the same settled root.
+    let deployed = n.l1.observe_vault().unwrap();
+    assert_eq!(deployed.seq, after);
+    let (there, ..) = n.shown(&home, &deployed);
     let v = there.as_vk().unwrap();
     assert_eq!((v.vk, v.commitment), (wide(&deployed::vk()), wide(&checked.name)));
-    assert_eq!(n.shown(&alice.account).2, had - price);
+    assert_eq!(n.shown(&alice.account, &deployed).2, had - price);
     assert_eq!(unhex(&n.get(&format!("/solana/programs/{}", hex::encode(program)))["elf_hex"]), elf);
 
     // The file is in the published data of its batch, which a member serves, and in no other's.
@@ -188,15 +221,18 @@ fn a_stranger_deploys_a_program_on_a_running_network() {
     if programs()["calls"] == true {
         called.unwrap();
         n.still();
-        let a = n.get(&format!("/light/account/{}", hex::encode(counter)));
-        assert_eq!((unhex(&a["owner_hex"]), unhex(&a["data_hex"])), (program.to_vec(), [&hers[..], &5u64.to_le_bytes()].concat()));
-        n.shown(&key_of(&counter));
+        let vault = n.l1.observe_vault().unwrap();
+        let key = key_of(&counter);
+        let a = n.get(&format!("/light/account/{}", hex_of(&key)));
+        let (_, held) = settled::program_account(&a, &key, &vault.state).expect("counter under the settled root");
+        assert_eq!((held.owner, held.data), (program, [&hers[..], &5u64.to_le_bytes()].concat()));
+        n.shown(&key, &vault);
     } else {
         let e = called.unwrap_err();
         println!("a call is refused: {e}");
         assert!(e.contains("no closed witness"), "{e}");
         n.still();
-        assert_eq!(n.shown(&key_of(&hers)).2, SOL);
+        assert_eq!(n.shown(&key_of(&hers), &n.l1.observe_vault().unwrap()).2, SOL);
     }
     // The ledger is the one that it was: a program is in its state and not in its name.
     assert_eq!(NetworkManifest::load(network).unwrap().step_chain().unwrap().solana, Some(digest));
