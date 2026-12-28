@@ -195,6 +195,33 @@ try {
   await page.getByRole("link", { name: "Follow a relay and a split" }).click();
   await page.getByRole("heading", { name: "Send one letter and pay two wallets", exact: true }).waitFor();
   await page.locator("article").getByRole("heading", { name: "Deliver letters from a terminal" }).waitFor();
+  // The sequencer tells status before the wallet gets the new state.
+  // Keep the same agent and draft during that gap without enabling sends.
+  const brain = "df".repeat(32);
+  state.agents.push({ ...empty, address: brain, least_fee: "5000", memory: [],
+    mind: { is: "brain", name: "rebalancer", key: net.agentBrainPin + "00".repeat(18), digest: "ac".repeat(50),
+      determinism: "checked_unique", obs_scope: "summary_and_first_letter" } });
+  state.venueProofs.push({ venue: "agent", address: brain, l1Proved: true, proofMode: "l1_proof" });
+  state.batches = String(Number(state.batches) + 1);
+  status.certified_seq = Number(state.batches) - 1;
+  status.batches = Number(state.batches);
+  await page.goto(origin + "/#/apps/agent/" + base58(brain));
+  const funding = page.getByRole("region", { name: "Fund this agent" });
+  const input = funding.getByLabel(/Deposit/);
+  await input.fill("0.003");
+  const send = page.getByRole("button", { name: /^Send for / });
+  await send.waitFor();
+  assert.ok(await send.isEnabled());
+  ++status.batches;
+  const checking = page.getByText("Waiting for a current proof snapshot for this agent.", { exact: true });
+  await checking.waitFor({ timeout: 15_000 });
+  assert.ok(await send.isDisabled());
+  assert.equal(await input.inputValue(), "0.003");
+  assert.equal(await checking.getAttribute("data-is"), "working");
+  --status.batches;
+  await checking.waitFor({ state: "hidden", timeout: 15_000 });
+  assert.ok(await send.isEnabled());
+  assert.equal(await input.inputValue(), "0.003");
   assert.equal(calls.length, 1, "drafting and copying public commands did not submit anything");
   assert.deepEqual(errors, []);
   console.log("PASS mobile + desktop rules, exact request, policy handoff, independent copy, scheduled relay and operator handoff");

@@ -299,16 +299,18 @@ function Rules(p: { a: Agent; beacon: AgentBeacon | undefined; chosen: bigint | 
   </Panel>;
 }
 
-function FundAgent(p: { chain: Chain; session: Session; a: Agent }) {
+function FundAgent(p: { chain: Chain; session: Session; a: Agent; available: () => boolean }) {
   const [deposit, setDeposit] = createSignal("0.002"), [review, setReview] = createSignal<Deposit>();
-  const ready = () => !!p.session.me() && !p.session.elsewhere() && agentReady(p.chain, p.a.address);
+  const ready = () => !!p.session.me() && !p.session.elsewhere() && p.available();
   const prepare = doing(async () => {
+    if (!ready()) throw new Error("Wait for a current proof snapshot before reviewing the deposit.");
     fund.clear();
     setReview(reviewDeposit(p.chain, p.session, p.a, deposit()));
   });
   const fund = doing(async () => {
     const consent = review();
     if (!consent) throw new Error("Review the deposit first.");
+    if (!ready()) throw new Error("Wait for a current proof snapshot before funding.");
     setReview(undefined);
     await confirmDeposit(p.chain, p.session, consent);
     return `Sent ${sol(consent.lamports)} to the agent. Check the treasury and batch settlement above.`;
@@ -350,6 +352,18 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     return m.is === "reflex" || m.name === "letters" || (rebalancer() && !!pin && m.key === pin + "00".repeat(18));
   };
   const available = () => agentReady(chain, address) && pinMatches();
+  // The installation belongs to the network. Its usable pin disappears
+  // while a new status and the corresponding state are arriving separately.
+  const checkingPin = () => rebalancer() && !!chain.agentBrainShape?.() && !chain.agentBrainPin();
+  // Keep a draft or a submission outcome while the next snapshot loads.
+  // A changed deployment or a different program gets a new form.
+  const funding = createMemo<{ network: ReturnType<Chain["network"]>; mind: string } | undefined>(previous => {
+    const network = chain.network(), mind = a().mind.digest;
+    if (!network || !proved()) return;
+    const same = previous?.network === network && previous.mind === mind;
+    if (!pinMatches() && !(same && checkingPin())) return;
+    return same ? previous : { network, mind };
+  });
   const [price, setPrice] = createSignal("187420000");
   const requireProof = () => {
     if (!available()) throw new Error("Wait for a current proof network snapshot for this agent.");
@@ -371,6 +385,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   const bytes = () => new TextEncoder().encode(text()).length;
   const ask = () => units(asks(), 9);
   const invalid = () => {
+    if (checkingPin()) return "Waiting for a current proof snapshot for this agent.";
     if (!pinMatches()) return "This network has no verified program for this agent.";
     if (rebalancer()) {
       if (a().words < 3) return "This agent has no room for an observation.";
@@ -506,7 +521,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
                   {hasRule() ? "Check the active rules for who receives any payment." : "No active rule has this tag. Sending still costs the fee."}</p>
               </Show>
             </div>
-          }>{why => <p class="outcome" data-is="failed" role="status">{why()}</p>}</Show>
+          }>{why => <p class="outcome" data-is={checkingPin() ? "working" : "failed"} role="status">{why()}</p>}</Show>
           <Show when={full()}><p class="empty">The inbox is full. Wait for the next episode.</p></Show>
           <p class="fine">Sending opens your wallet and account if needed and may request test funds.</p>
           <Go of={send} name={`Send for ${sol(a().least_fee)}`} busy="Sending…" disabled={!available() || !!invalid() || full() || !!session.elsewhere()} />
@@ -529,7 +544,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
         <CheckPrompt a={a()} />
       </Panel>
       <div class="stack">
-        <Show when={proved() && pinMatches()}><FundAgent a={a()} chain={chain} session={session} /></Show>
+        <Show when={funding()} keyed>{_entry => <FundAgent a={a()} chain={chain} session={session} available={available} />}</Show>
         <Bindings a={a()} />
       </div>
     </div>

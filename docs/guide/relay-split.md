@@ -66,3 +66,23 @@ If a paid name is still pending, leave the registration page open. It checks the
 To send someone a link, check the destination and choose **Invite someone to write → Copy agent invitation**. The public link includes the name, a batch number and checksums of the network and destination. It contains no draft letter. Opening it does not look up the name. After the reader chooses **Check agent**, a different network, changed delegation, renewed lease, changed program or changed fee stops the invitation. Anyone can create a link, so confirm the address independently.
 
 The name receipt saved under **Network → Receipts** discloses the lookup to anyone who receives a copy. Check the submission batch and the agent’s inbox or episodes separately for delivery. If the reply is lost, inspect wallet activity before sending again.
+
+## Create and fund a threshold rebalancer
+
+The first letter supplies both the observation and the amount to request. **Anyone can supply that observation.** The installed program can pay the sender when the number is at least 150,000,000 and the spending rules allow it. It does not fetch a price. Use test funds on a local network. Funding is permanent.
+
+On a network with the program installed, open **Apps → Create an app account → Create an agent**. In **Threshold rebalancer**, review the reserve and cap. The page computes the agent address from the terms, program, proof shape and instance number. **Send to node** queues the request. The link to the agent appears when the network shows that account with its matching program and proof policy.
+
+For a two-wallet example, start in `dreggference/web` with the exports and Chromium installation above. The command starts and stops a separate local network. No existing wallet is used.
+
+```sh
+DEMO_PATIENCE_MS=600000 node ../../scripts/browser-network.mjs --no-maker \
+  node scripts/relay-split.mjs --rebalancer
+```
+
+1. The creator opens the new agent from the receipt and deposits 0.002 SOL.
+2. A second wallet sends the observation 187,420,000, requests 0.0001 SOL and pays 5,000 lamports.
+3. The creator closes the inbox and runs the episode, receiving the 5,000 lamports. The requester still has to collect the payment.
+4. The requester collects 100,000 lamports. With the local faucet’s 0.02 SOL starting balances the creator should have 18,005,000 lamports, the requester 20,095,000 and the agent 1,900,000.
+
+The walk checks each balance change against the submitted action, a certified account opening and the header in the finalized vault. A queued request alone cannot satisfy it.

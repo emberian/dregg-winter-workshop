@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // From the built web directory: node ../../scripts/browser-network.mjs node scripts/relay-split.mjs
+// Use --rebalancer instead to open an installed program, request payment and collect.
 // Every write is a click in one of two empty browser contexts. The observer has no keys.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -27,7 +28,7 @@ assert.match(net.agentShape, /^(?!0{64}$)[0-9a-f]{64}$/);
 assert.equal((await ask("/state")).l1Proved, true);
 const { chromium } = await import(PLAYWRIGHT ?? "playwright");
 const core = await Core.load(await readFile(WALLET_WASM ?? new URL("../src/wasm/wallet.wasm", import.meta.url)));
-const T = 300_000, fee = 5_000n, share = 1_000_000n, grant = 20_000_000n;
+const T = Number(process.env.DEMO_PATIENCE_MS ?? 300_000), fee = 5_000n, share = 1_000_000n, grant = 20_000_000n;
 const log = (event, data) => console.log(new Date().toISOString(), event, JSON.stringify(data, (_, v) => typeof v === "bigint" ? String(v) : v));
 const visitors = [], agents = [];
 const browser = await chromium.launch();
@@ -36,8 +37,9 @@ log("network", { build: status.build, vault: net.vault, room: execution.room, sh
 async function until(label, read) {
   for (const end = Date.now() + T; Date.now() < end; await delay(400)) {
     for (const { page, who } of visitors) {
-      const error = page.locator('main [data-is="failed"], [data-reflex-builder] [role=alert]').first();
-      if (await error.isVisible()) throw new Error(who + " " + label + ": " + await error.innerText());
+      const error = await page.locator('main [data-is="failed"]:visible, [data-reflex-builder] [role=alert]:visible')
+        .evaluateAll(list => list[0]?.innerText);
+      if (error !== undefined) throw new Error(who + " " + label + ": " + error);
     }
     const value = await read();
     if (value) return value;
@@ -82,7 +84,7 @@ async function opening(subject, prior) {
     assert.equal(agent.terms_hex, draft.terms_hex);
     assert.ok(agent.agent_hex.startsWith(draft.mind_hex), "different rules");
     assert.equal(agent.held, shown.lamports);
-    assert.equal(commitment(agent) + "00".repeat(18), shown.commitment, "agent fields do not open under the certified header");
+    assert.equal(commitment(agent, subject.pin) + "00".repeat(18), shown.commitment, "agent fields do not open under the certified header");
     if (prior) assert.notEqual(shown.commitment, prior.commitment);
     else checkHome(address, shown, BigInt(draft.number));
   }
@@ -269,7 +271,7 @@ async function fund(v, a, amount, text) {
   await panel.locator('button[title="' + a.public + '"]').waitFor();
   await move(v, a, panel.getByRole("button", { name: "Confirm deposit of " + text + " SOL", exact: true }),
     { move: "fund", lamports: amount }, v, amount);
-  state(a, amount);
+  if (!a.pin) state(a, amount);
 }
 
 async function run(v, a, from, amount, done) {
@@ -299,7 +301,7 @@ async function collect(v, split, place) {
   await move(v, split, collect, { move: "collect", place }, v, -share);
 }
 
-try {
+async function relaySplit() {
   const alice = await visitor("Alice"), bob = await visitor("Bob");
   assert.notEqual(alice.address, bob.address);
   const split = await create(alice, "Split payment", [alice, bob]);
@@ -342,6 +344,16 @@ try {
   log("PASS two wallets, two proved agents, both payments collected", {
     alice: alice.at.lamports, bob: bob.at.lamports, split: split.at.lamports, relay: relay.at.lamports,
   });
+}
+
+try {
+  if (process.argv[2] === "--rebalancer") {
+    const { rebalancerWalk } = await import("./rebalancer-walk.mjs");
+    await rebalancerWalk({ site, net, ask, visitor, submit, agents, policies, opening, prove, onAgent, move, fund, until, log, T });
+  } else {
+    assert.equal(process.argv.length, 2, "unknown relay walk");
+    await relaySplit();
+  }
 } catch (e) {
   for (const v of visitors) {
     log(v.who + " diagnostics", { refused: v.refused, errors: v.errors, route: new URL(v.page.url()).hash,

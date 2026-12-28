@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Only the two lamport reflexes in relay-split.mjs. See agent/digest.rs,
+// Only the SOL-only agents in relay-split.mjs. See agent/digest.rs,
 // Move::asks and wallet-wasm/src/update.rs. All addresses here are hex.
 import assert from "node:assert/strict";
 import { compressStep, digest50Framed, stepHomeOf } from "../wallet-ext/src/polytope.ts";
@@ -20,8 +20,14 @@ const letters = ls => chain(...ls.map(letter));
 
 // Reconstruct the commitment from the displayed fields. Both agents cut
 // exactly once with full room, no earlier dues, no other assets or timer.
-export function commitment(a) {
-  assert.equal(a.mind.is, "reflex");
+export function commitment(a, pin) {
+  if (pin === undefined) assert.equal(a.mind.is, "reflex");
+  else {
+    assert.match(pin, /^(?!0{64}$)[a-f0-9]{64}$/);
+    assert.equal(a.mind.is, "brain");
+    assert.equal(a.mind.key, pin + "00".repeat(18));
+    assert.equal(a.mind.digest, hex(chain(block(tag, 2), unhex(pin), zero)) + "00".repeat(18));
+  }
   assert.match(a.mind.digest, /^[0-9a-f]{64}0{36}$/);
   assert.deepEqual([a.wake_at, a.next_mind, a.asset_treasury, a.asset_dues], [null, null, [], []]);
   const fees = a.inbox.reduce((n, l) => n + BigInt(l.fee), 0n);
