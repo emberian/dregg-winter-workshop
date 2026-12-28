@@ -1,1 +1,1 @@
-agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::	light	-	--nocapture
+agile-account	panzk-ledger	lib	-	solana_squared::step::agile_book::tests::	heavy	GATE_GB=32	--nocapture

@@ -1,5 +1,8 @@
 ssq12-solanasquared	dsig-solana-wire	lib	std	bridge_vault:: semvm::settle::	light	-	-
-ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::	light	-	-
+ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::	heavy	GATE_GB=32	--skip solana_squared::step::
+ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::step::	heavy	GATE_GB=32	--skip solana_squared::step::closing:: --skip solana_squared::step::agile_book::tests::
+ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::step::closing::	heavy	GATE_GB=32	--skip solana_squared::step::closing::directory::
+ssq12-solanasquared	panzk-ledger	lib	-	solana_squared::step::closing::directory::	heavy	GATE_GB=32	-
 ssq12-solanasquared	panzk-programs	lib	-	solana_squared::	light	-	-
 ssq12-solanasquared	panzk-contracts	lib	-	solana_squared::	light	-	-
 ssq12-solanasquared	panzk-samasika	lib	-	solana_squared::	light	-	-
