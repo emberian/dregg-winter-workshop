@@ -174,7 +174,13 @@ impl TibeMemberSecret {
             return Err(format!("{}: TIBE secret does not match this member or network manifest", path.display()));
         }
         let want_seats = keys.seating.of(member);
-        if s.seat_shares.len() != want_seats.len()
+        // A dealer addresses every seat. Each recipient needs one root per
+        // local seat from each dealer, even when members have different weights.
+        if member as usize >= keys.seating.seats.len()
+            || s.pairwise_out.len() != keys.setup.n
+            || s.pairwise_in.len() != keys.seating.seats.len()
+            || s.pairwise_in.iter().any(|row| row.len() != want_seats.len())
+            || s.seat_shares.len() != want_seats.len()
             || !s.seat_shares.iter().zip(want_seats).all(|(sh, idx)| sh.seat == idx as usize)
         {
             return Err(format!("{}: TIBE secret seats do not match manifest seating", path.display()));
@@ -886,5 +892,51 @@ impl TibeSender {
         };
         o.signature = sign(&o.digest(&lane));
         Ok(o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+
+    #[test]
+    fn weighted_member_reload_checks_every_pairwise_dimension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            producers: vec![1; 4], seats: 8, tickets: 4, max_seqs: 4, pool: false,
+            drawn: Some([41; 32]), ..KeygenOptions::new(tmp.path().join("net"))
+        }).unwrap();
+        let keys = load(&made.manifest).unwrap().unwrap();
+        let member = 2;
+        let path = TibeMemberSecret::file(&made.keys_dir, member);
+        let good = TibeMemberSecret::load_for(&keys, member, &path).unwrap();
+        // Distinguish global seats, dealer members and seats of this member.
+        assert_eq!((good.pairwise_out.len(), good.pairwise_in.len(), good.seat_shares.len()), (8, 4, 2));
+        assert!(good.pairwise_in.iter().all(|row| row.len() == 2));
+        let check = |s: &TibeMemberSecret| {
+            let bytes = s.to_bytes();
+            assert!(TibeMemberSecret::from_bytes(&bytes).is_some());
+            write_private(&path, &bytes).unwrap();
+            TibeMemberSecret::load_for(&keys, s.member, &path)
+        };
+        for extra in [false, true] {
+            let mut s = good.clone();
+            s.pairwise_out.resize(if extra { 9 } else { 7 }, [0; 32]);
+            assert!(check(&s).is_err(), "outgoing roots, extra={extra}");
+            let mut s = good.clone();
+            s.pairwise_in.resize(if extra { 5 } else { 3 }, vec![[0; 32]; 2]);
+            assert!(check(&s).is_err(), "dealer count, extra={extra}");
+            let mut s = good.clone();
+            s.pairwise_in[3].resize(if extra { 3 } else { 1 }, [0; 32]);
+            assert!(check(&s).is_err(), "last dealer row, extra={extra}");
+        }
+        // Seating::of also returns an empty range for an index past the roster.
+        let mut absent = good.clone();
+        absent.member = 4;
+        absent.seat_shares.clear();
+        absent.pairwise_in.iter_mut().for_each(Vec::clear);
+        assert!(check(&absent).is_err());
+        assert!(check(&good).is_ok());
     }
 }
