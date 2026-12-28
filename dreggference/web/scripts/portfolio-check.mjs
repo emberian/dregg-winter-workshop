@@ -32,7 +32,7 @@ try {
   const setup = async handoff => {
     const { MarketInstruments, render, createSignal } = await import("/src/views/market_instruments.tsx");
     const { Ledger } = await import("/wallet-ext/src/ledger.ts");
-    const { Node, Unanswered, actionJson } = await import("/wallet-ext/src/node.ts");
+    const { Node, Unanswered, Unconfirmed, actionJson, words } = await import("/wallet-ext/src/node.ts");
     const { base58, hex } = await import("/wallet-ext/src/wire.ts");
     const { Core } = await import("/wallet-ext/src/core.ts");
     const { portfolioOrder, termsOf } = await import("/wallet-ext/src/portfolio-order.ts");
@@ -73,7 +73,7 @@ try {
     const owner = () => ({ seq: seq(), nonce: markets().slot === "4" ? "5" : "6", lamports: balance(), under: signingKey, mine: true, plain: false,
       commitment: "01" + "00".repeat(49) });
     const journal = new Map(), calls = { quotes: 0, approvals: 0, posts: 0 };
-    let last, signature, corrupt = false;
+    let last, signature, change, corrupt = false;
     const wallet = {
       account: signer.call("account"),
       oneTimeKey: async () => signingKey, network: async () => net, lists: () => journal,
@@ -100,14 +100,25 @@ try {
               update.fee !== 0n || update.salt !== q.salt || q.keys.length !== 2) throw Error("Wrong pickup");
         } else if (f.escrow !== q.home || f.claimant !== claimant || f.payer !== pay || update.lamports !== 152n ||
             update.fee !== 5000n || update.until !== 19n || update.salt !== q.salt) throw Error("Wrong approval");
-        const request = { update: { ...update, signed: Array.from({ length: Number(q.nonce) }, (_, n) => String(n)) } };
+        // A recovered wallet has no record of signed nonces. The other
+        // recording represents a browser with the complete local history.
+        const history = handoff?.recovered ? undefined : Array.from({ length: Number(q.nonce) }, (_, n) => String(n));
+        const request = { update: { ...update, signed: history } };
         const review = signer.call({ review: { request, pins } });
-        const expected = f ? "Fund a two-market portfolio" : "Receive a portfolio payment";
-        if (review.refused || review.title !== expected ||
-            !review.effects.some(e => e.label === "Last valid slot" && e.text === q.until))
+        const expected = handoff?.recovered ? "Rotate this account’s signing key" :
+          f ? "Fund a two-market portfolio" : "Receive a portfolio payment";
+        const limit = handoff?.recovered ? review.effects.some(e => e.label === "Key change only")
+          : review.effects.some(e => e.label === "Last valid slot" && e.text === q.until);
+        if (review.refused || review.title !== expected || !limit)
           throw Error(review.refused ?? "Wrong wallet review");
         const signed = signer.call({ authorize: { request, pins, shown: review.shown,
           random: hex(crypto.getRandomValues(new Uint8Array(32))) } });
+        if (handoff?.recovered) {
+          if (signed.auth.length || signed.tx !== key(0) || signed.change?.account !== here)
+            throw Error("A recovered wallet must approve a key change alone");
+          change = signed.change;
+          return signed;
+        }
         if (signed.uses[0]?.digest !== q.message_hex || signed.tx !== q.tx || signed.change ||
             !/^[a-f0-9]{8880}$/.test(signed.auth[0])) throw Error("Wrong one-time authorization");
         signature = signed.auth[0];
@@ -145,6 +156,13 @@ try {
         });
         if (actionJson(order) !== actionJson(last.order)) throw Error("Wrong order");
         return corrupt ? { ...last.expected, posted: "151" } : last.expected;
+      },
+      async submit(v) {
+        if (!change || v.kind !== "change_key" || v.then !== null || v.auth_hex !== change.auth ||
+            actionJson(v.account) !== actionJson(words(here)) || actionJson(v.next) !== actionJson(words(change.next)))
+          throw Error("Expected only the approved key change");
+        calls.rotations = (calls.rotations ?? 0) + 1;
+        throw new Unconfirmed("Lost key change reply.");
       },
       async market(v) {
         calls.posts++;
@@ -256,7 +274,9 @@ try {
   assert.equal(await panel.getByRole("link", { name: "Check this position" }).getAttribute("href"), link);
   // Independent browsers read an explicitly synthetic listing. Nothing in
   // this recording asserts that a node accepted or settled either payment.
-  for (const [owner, path] of [["ff".repeat(32), link], [row.claimant, link + "x"], [row.claimant, link]]) {
+  for (const [owner, path, recovered] of [
+    ["ff".repeat(32), link], [row.claimant, link + "x"], [row.claimant, link, true], [row.claimant, link],
+  ]) {
     const guest = await browser.newPage({ viewport: { width: 390, height: 850 } });
     guest.on("pageerror", e => errors.push(e.message));
     await guest.route(origin + "/test", r => r.fulfill({
@@ -264,7 +284,7 @@ try {
     }));
     await guest.route(u => u.origin !== origin, r => r.abort());
     await guest.goto(origin + "/test" + path);
-    await guest.evaluate(setup, { owner, row });
+    await guest.evaluate(setup, { owner, row, recovered });
     const position = guest.getByRole("region", { name: "Public position" });
     const check = position.getByRole("button", { name: "Check payment" });
     if (path !== link) {
@@ -289,6 +309,19 @@ try {
       await guest.evaluate(() => window.portfolio.current(true));
       await check.click();
       await position.getByRole("button", { name: "Approve receipt of 0.000000101 SOL" }).click();
+      if (recovered) {
+        await position.getByText(/Lost key change reply/).waitFor();
+        assert.equal(await check.count(), 0);
+        const rotated = await guest.evaluate(async () => ({ ...window.portfolio.calls, entries: await window.portfolio.activity() }));
+        assert.equal(rotated.approvals, 1);
+        assert.equal(rotated.rotations, 1);
+        assert.equal(rotated.posts, 0);
+        assert.equal(rotated.entries.length, 1);
+        assert.equal(rotated.entries[0].status, "unconfirmed");
+        assert.ok(!rotated.entries[0].venuePayment);
+        await guest.close();
+        continue;
+      }
       await position.getByText(/payment may still enter a batch/).waitFor();
       const receipt = await guest.evaluate(async () => ({ ...window.portfolio.calls, entries: await window.portfolio.activity() }));
       assert.equal(receipt.approvals, 1);
@@ -319,7 +352,7 @@ try {
   assert.equal(pickup.entry.venuePayment.cost, "-51");
   assert.equal(pickup.entry.venuePayment.fee, "0");
   assert.deepEqual(errors, []);
-  console.log("PASS synthetic node recording, real wallet.wasm signatures, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
+  console.log("PASS synthetic node recording, real wallet.wasm signatures, lost key-only reply, fresh claimant, two deadlines, missing/duplicate escrow, unrelated wallet, proof gate, portfolio market tab, exact payouts, 1280/390 layout, admission, changed review, lost POST journal and fee-free refund");
 } catch (e) {
   const page = browser?.contexts()[0]?.pages()[0];
   if (page) console.error(await page.evaluate(() => ({

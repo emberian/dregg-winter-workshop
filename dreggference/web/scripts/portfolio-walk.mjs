@@ -139,6 +139,9 @@ export async function walkPortfolio({ t, visitor, ask, until, net, sol, site, no
     assert.fail(profile.marginUnavailable ?? "No margin proof key");
   }
   assert.match(profile.marginShape, valid);
+  assert.equal(profile.marginShape, initial.marginShape, "margin profile changed during market creation");
+  assert.ok(!profile.marginUnavailable);
+  t.diagnostic("Advertised marginShape " + profile.marginShape);
   await planner.getByLabel(/Claimant’s Solana² account/).fill(base58(beneficiary.owner));
 
   let home;
@@ -184,6 +187,7 @@ export async function walkPortfolio({ t, visitor, ask, until, net, sol, site, no
         assert.equal(quotes.length, 1);
         const { ok: q } = await quotes[0].json();
         assert.ok(q && q.proofMode === "l1_proof");
+        assert.equal(q.shapeHex, profile.marginShape, "quote is for a different margin profile");
         if (fund) home = q.home;
         assert.match(home, valid);
         const keys = stage === 1n ? [home, ...ids, v.owner] : [home, v.owner];
@@ -232,7 +236,7 @@ export async function walkPortfolio({ t, visitor, ask, until, net, sol, site, no
         await settle();
         const seq = await receipt(ask, net, from, signed, q, delta, cost, stage);
         v.balance += delta;
-        t.diagnostic(kind + " · " + home + " · settled batch " + seq + " · " + delta + " lamports");
+        t.diagnostic(kind + " · " + home + " · settled batch " + seq + " · " + delta + " lamports · tx " + q.tx);
         await activity(v, seq, fund ? "Fund a portfolio" : "Receive a portfolio payment", delta);
         assert.equal(v.posts.length, before + 1, "no replay on reload");
         return;
