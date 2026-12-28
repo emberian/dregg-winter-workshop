@@ -10,6 +10,7 @@ import { ORDER_FEE, captureFloor, priceWithFloor, publicQuotes, type PublicQuote
 import { canOpenBook, publicHallReady } from "../../wallet-ext/src/readiness";
 import { actionMethod, marketReady } from "../lib/settlement";
 import type { Session } from "../session";
+import { collection, offerReturns } from "../../wallet-ext/src/book-receipt";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
 import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
@@ -629,26 +630,42 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
     return slot;
   };
   const url = () => "#/markets/book/" + base58(book().address);
+  const receipt = () => book().shared && p.at.startsWith("collect/") ? p.at.slice(8) : undefined;
+  const shared = () => p.of.books.find(b => b.shared && b.address !== book().address);
   return <div class="columns">
-    <Show when={!p.closed}>
+    <Show when={receipt() !== undefined}>
+      <Panel title="Collect an offer" note="Collecting also cancels any unfilled part.">
+        <Show when={p.ready && p.here} fallback={<p>Open the wallet that posted the offer.</p>}>{here =>
+          <Show when={!p.closed && book().slots.find(s => s.maker && s.orderId === receipt() && book().makers[s.maker - 1] === here())}
+            fallback={<p>This wallet has no available collection for that offer.</p>}>{s =>
+            <ul class="log"><OfferReturn session={p.session} slot={s()} book={book().address} here={here()} asset={p.of.asset} /></ul>
+          }</Show>}
+        </Show>
+        <a href={url()}>View the book</a>
+      </Panel>
+    </Show>
+    <Show when={!p.closed && receipt() === undefined}>
       <Show when={!p.at || offer()} fallback={<p class="empty">This offer is unavailable. <a href={url()}>View all offers</a></p>}>
         <Order chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={book().address} offer={offer()} mid={mid()} />
       </Show>
     </Show>
+    <Show when={book().house && shared()}>{b =>
+      <Panel title="Shared order book"><a href={"#/markets/book/" + base58(b().address)}>View offers and collect proceeds</a></Panel>
+    }</Show>
     <Show when={!p.closed && book().house && p.ready && p.of.openSharedBook &&
       canOpenBook(actionMethod(p.chain), p.chain.state(), p.of, p.of.openSharedBook.address, true) && p.of.openSharedBook}>{at =>
       <Panel title="Start the shared book" note="Your offer opens one book for everyone trading this pair.">
         <Rest session={p.session} ready={p.ready} own={undefined} mid={mid()} shared={at().address} here={p.here} minimum={p.of.sharedMinimum} />
       </Panel>}
     </Show>
-    <Show when={!p.closed}><Switch>
+    <Show when={!p.closed && receipt() === undefined}><Switch>
       <Match when={!posts()}><Panel title="Taker-only book"><p class="empty">This proof-settled order book settles taker orders only and does not accept resting maker offers.</p></Panel></Match>
       <Match when={!p.session.me()}><Panel title="Post offers"><p class="empty"><a href="#/you">Open your wallet</a> to post offers in your own book.</p></Panel></Match>
       <Match when={!p.here}><p class="empty">Your order book address is unavailable.</p></Match>
       <Match when={book().shared}>
         <Panel title="Shared offers" note="One trade can fill up to three makers. If the payout changes, request a new quote before signing.">
           <p class="fine">{book().slots.filter(s => s.maker !== 0).length} of {book().slots.length} places in use. A filled order keeps its place until its maker collects. When full, the book still accepts trades and withdrawals.</p>
-          <Rest session={p.session} ready={p.ready} own={book()} mid={mid()} shared={book().address} here={p.here} minimum={p.of.sharedMinimum} />
+          <Rest asset={p.of.asset} session={p.session} ready={p.ready} own={book()} mid={mid()} shared={book().address} here={p.here} minimum={p.of.sharedMinimum} />
         </Panel>
       </Match>
       <Match when={own() && own()!.address !== book().address}>
@@ -664,7 +681,32 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
   </div>;
 }
 
-function Rest(p: { shared?: string; minimum?: All["sharedMinimum"]; here?: string | undefined; session: Session; ready: boolean; own: All["books"][number] | undefined; mid: bigint }) {
+type Offer = All["books"][number]["slots"][number];
+function OfferReturn(p: { session: Session; slot: Offer; index?: number; book: string; here: string; asset: string }) {
+  const amounts = () => offerReturns(p.slot);
+  const collect = doing(() => {
+    // Copy every displayed term now, before waiting for the wallet. Rows
+    // update in place while the click is being handled.
+    const shared = { address: p.book, orderId: p.slot.orderId!,
+      collect: collection(p.slot, p.here, p.asset, ORDER_FEE) };
+    return p.session.act(x => x.rest(true, 0n, 0n, undefined, shared));
+  });
+  return <li>
+    <strong>{p.slot.ask ? "Sells" : "Buys"} {token(p.slot.qty)} at {sol(p.slot.price)}</strong>
+    <p>Offer #{p.slot.orderId} · {p.slot.owed === "0" ? "Unfilled" : p.slot.qty === "0" ? "Filled" : "Partly filled"}</p>
+    <Show when={p.index !== undefined && p.slot.qty !== "0"}>
+      <a href={"#/markets/book/" + base58(p.book) + "/offer/" + p.index + "/" + p.slot.seq}>View offer</a>
+    </Show>
+    <Lines of={[
+      ["Returned before fees", sol(amounts().cash) + " + " + token(amounts().tokens)],
+      ["Network fee", sol(ORDER_FEE)],
+      ["Balance change", sol(amounts().cash - ORDER_FEE) + " + " + token(amounts().tokens)],
+    ]} />
+    <Go of={collect} name={p.slot.qty === "0" ? "Collect proceeds" : "Cancel and collect"} quiet disabled={!p.slot.orderId || p.slot.orderId === "0"} />
+  </li>;
+}
+
+function Rest(p: { asset?: string; shared?: string; minimum?: All["sharedMinimum"]; here?: string | undefined; session: Session; ready: boolean; own: All["books"][number] | undefined; mid: bigint }) {
   const [ask, setAsk] = createSignal(true), [qty, setQty] = createSignal("50"), [price, setPrice] = createSignal(decimal(p.mid * 101n / 100n, 9));
   const parts = () => ({ q: units(qty(), 6) || undefined, at: units(price(), 9) || undefined });
   const full = () => !!p.shared && p.own?.slots.every(s => s.maker !== 0);
@@ -678,8 +720,7 @@ function Rest(p: { shared?: string; minimum?: All["sharedMinimum"]; here?: strin
   const holds = () => { const { q, at } = parts(); return q && at ? ask() ? token(q) : sol((q * at + 999_999n) / 1_000_000n) : undefined; };
   const go = doing(async () => { const { q, at } = parts(); if (!q || !at) throw new Error("Enter an amount and a price above zero."); return p.session.act(x => x.rest(ask(), at, q, undefined, p.shared ? { address: p.shared } : undefined)); });
   const mine = () => p.own?.slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && (!p.shared || p.own?.makers[s.maker - 1] === p.here)) ?? [];
-  const back = (i: number, id?: string) => doing(() => p.session.act(x => x.rest(true, 0n, 0n, i,
-    p.shared ? { address: p.shared, orderId: id ?? "0" } : undefined)));
+  const back = (i: number) => doing(() => p.session.act(x => x.rest(true, 0n, 0n, i)));
   return <div class="form">
     <Choice name="Side" of={[["ask", "Sell " + TOKEN], ["bid", "Buy " + TOKEN]]} value={ask() ? "ask" : "bid"} set={v => setAsk(v === "ask")} />
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL/${TOKEN}`} value={price()} set={setPrice} numeric /></div>
@@ -687,12 +728,14 @@ function Rest(p: { shared?: string; minimum?: All["sharedMinimum"]; here?: strin
       <Show when={minimum() > 0n}><p class="fine">At this price the minimum order is {token(minimum())}. A lower price requires a larger quantity.</p></Show></Show>
     <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it. If this network stops for good before then, nothing takes it out yet.</p>}</Show>
     <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} name={full() ? "Book full" : "Leave the offer"} disabled={!holds() || !!full() || (parts().q ?? 0n) < minimum()} busy="Waiting for the batch…" /></Show>
-    <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i, s.orderId); return <li>
+    <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => {
+      if (p.shared) return <OfferReturn session={p.session} slot={s} index={s.i} book={p.shared} here={p.here!} asset={p.asset!} />;
+      const b = back(s.i); return <li>
       <strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {sol(s.price)}</strong>
       <Show when={s.qty !== "0"}>
         <a href={"#/markets/book/" + base58(p.own!.address) + "/offer/" + s.i + "/" + s.seq}>Offer {s.i + 1}</a>
       </Show>
-      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name={p.shared ? (s.qty === "0" ? "Collect proceeds" : "Cancel and collect") : "Take it out"} quiet /></li>; }}</Rows></ul></Show>
+      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</Rows></ul></Show>
   </div>;
 }
 

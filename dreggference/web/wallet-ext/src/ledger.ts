@@ -22,7 +22,7 @@ import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, 
 import { flowPin } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { type CallAccount, callMessage, programPrice } from "./programs.ts";
-import { bookOrder, paymentDelta, type BookMovement, type BookSlip } from "./book-receipt.ts";
+import { bookOrder, offerReturns, requireCollection, type Collection, paymentDelta, type BookMovement, type BookSlip } from "./book-receipt.ts";
 import { checkFields, portfolioOrder, type PortfolioIntent } from "./portfolio-order.ts";
 import { marginDelta, marginPayment, signedMargin, type Payment as VenuePayment, type PortfolioReview } from "./portfolio-payment.ts";
 import { evidence, steps, transactions } from "./tape.ts";
@@ -2720,7 +2720,7 @@ export class Ledger {
   }
 
   /** Personal offers use their own slot. Shared receipts keep a stable order number until collection. */
-  rest(ask: boolean, price: bigint, qty: bigint, slot?: number, shared?: { address: string; orderId?: string }): Promise<Entry> {
+  rest(ask: boolean, price: bigint, qty: bigint, slot?: number, shared?: { address: string; orderId?: string; collect?: Collection }): Promise<Entry> {
     return this.#do(qty ? "Offer in an order book" : "Offer taken out", async entry => {
       const { node, n, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => !b.shared && b.makers[0] === here), before = await node.state();
       const m = await this.#markets(node);
@@ -2745,12 +2745,18 @@ export class Ledger {
       }
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");
       const was = book?.slots[at];
+      if (shared && !qty) {
+        if (!was || !was.maker || !shared.orderId || price !== 0n ||
+            m.books.filter(b => b.address === shared.address).length !== 1 || m.clmm?.address === shared.address ||
+            book!.slots.filter(s => s.maker && s.orderId === shared.orderId).length !== 1)
+          throw new Error("No unique receipt for this offer. Refresh your offers.");
+        requireCollection(was, here, m.asset, FEE, shared.collect);
+      }
       const cost = (p: bigint, q: bigint) => (p * q + 999_999n) / 1_000_000n;
       if (shared && qty && ((ask && qty < BigInt(m.sharedMinimum?.base ?? "100000")) || price * qty < BigInt(m.sharedMinimum?.quote ?? "100000000") * 1_000_000n)) {
         throw new Error("The deposit is below this shared book’s minimum.");
       }
-      const oldCash = was ? (was.ask ? BigInt(was.owed) : cost(BigInt(was.price), BigInt(was.qty))) : 0n;
-      const oldTokens = was ? BigInt(was.ask ? was.qty : was.owed) : 0n;
+      const { cash: oldCash, tokens: oldTokens } = was ? offerReturns(was) : { cash: 0n, tokens: 0n };
       const cash = oldCash - (ask ? 0n : cost(price, qty));
       const tokens = oldTokens - (ask ? qty : 0n);
       if ([cash, tokens].some(v => v <= -(1n << 62n) || v >= 1n << 62n)) throw new Error("Offer outside the ledger range.");

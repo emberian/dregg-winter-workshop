@@ -200,6 +200,45 @@ try {
       check("explicit pool review keeps the draft local", !btn("Place the order").disabled && requests.length === 5 &&
         trades.length === 2 && give().value === "0.000000501" && bound().value === "0.009");
       dispose();
+
+      // The wallet links by order number. Slot zero is reused by another
+      // maker while this page is open. Never collect that replacement.
+      const owner = "cd".repeat(32), other = "cc".repeat(32), redeemed = [];
+      const receipt = () => {
+        const m = snapshot();
+        const s = { maker: 1, seq: "2", orderId: "3", ask: false, price: "5000000", qty: "12499999", owed: "12500001" };
+        const mine = { ...s, ...slot() === "11" ? { qty: "0", owed: "25000000" } : {},
+          ...slot() === "12" ? { maker: 2, seq: "6", orderId: "7" } : {} };
+        return { ...m, books: [{ ...m.books[0], makers: [owner, other], slots: [mine] }] };
+      };
+      nextSlot("10");
+      const orderChain = { ...publicChain, node: () => ({ markets: async () => receipt() }) };
+      ledger = { ...ledger, rest: async (...args) => { redeemed.push(args); return "Collected."; } };
+      const maker = { ...publicSession, accountKey: async () => owner };
+      const renderCollection = (id, visitor) => render(() => Markets({ chain: orderChain, session: visitor, kind: "book",
+        address: book, at: "collect/" + id, tools: () => null }), root);
+      dispose = renderCollection("3", maker); await tick();
+      const take = label => [...root.querySelectorAll("button")].find(b => b.textContent === label);
+      check("positions open the maker's partly filled order alone", !!take("Cancel and collect") && !take("Place the order") &&
+        !take("Leave the offer") && root.innerText.includes("0.062494995 SOL + 12.500001 tUSD"));
+      take("Cancel and collect").click(); await tick();
+      const order = redeemed[0][4];
+      check("collection review pins the address, asset, owner and both amounts before signing",
+        order.address === book && order.orderId === "3" && order.collect.owner === owner && order.collect.asset === "1" &&
+        order.collect.qty === "12499999" && order.collect.owed === "12500001" && order.collect.fee === 5000n);
+      nextSlot("11"); await tick();
+      check("a complete fill changes the review and leaves the earlier click intact",
+        !take("Cancel and collect") && !!take("Collect proceeds") && root.innerText.includes("−0.000005 SOL + 25 tUSD") &&
+        order.collect.qty === "12499999");
+      nextSlot("12"); await tick();
+      check("a reused slot cannot be collected under the old order number",
+        !take("Cancel and collect") && !take("Collect proceeds") && !take("Leave the offer") && redeemed.length === 1);
+      dispose();
+      nextSlot("10");
+      dispose = renderCollection("3", { ...maker, accountKey: async () => other }); await tick();
+      check("a different wallet cannot act on the maker's link", !take("Cancel and collect") &&
+        !take("Collect proceeds") && root.innerText.includes("no available collection"));
+      dispose();
     }
 
     const hall = { address: "ab".repeat(32), proofMode: "l1_proof", stores: ["a1", "a2"], batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],

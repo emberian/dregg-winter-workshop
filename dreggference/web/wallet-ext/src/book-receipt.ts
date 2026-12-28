@@ -51,3 +51,27 @@ export function paymentDelta(batch: Step[], p: VenuePayment, fee: bigint): bigin
     throw new Error("The batch does not show the signed shared order.");
   return paid;
 }
+
+/** A collection spends one outstanding offer. A partly filled bid pays
+ *  both the unspent SOL (rounded up) and the tokens bought so far. */
+type Offer = import("./node.ts").Markets["books"][number]["slots"][number];
+export function offerReturns(s: Pick<Offer, "qty" | "owed" | "price" | "ask">) {
+  const qty = BigInt(s.qty), owed = BigInt(s.owed);
+  return s.ask ? { cash: owed, tokens: qty }
+    : { cash: (BigInt(s.price) * qty + 999_999n) / 1_000_000n, tokens: owed };
+}
+
+export type Collection = {
+  owner: string; asset: string; fee: bigint; ask: boolean; price: string; qty: string; owed: string;
+};
+
+export function collection(s: Offer, owner: string, asset: string, fee: bigint): Collection {
+  const { ask, price, qty, owed } = s;
+  return { owner, asset, fee, ask, price, qty, owed };
+}
+
+export function requireCollection(s: Offer, owner: string, asset: string, fee: bigint, seen?: Collection) {
+  if (!seen || owner !== seen.owner || asset !== seen.asset || fee !== seen.fee ||
+      s.ask !== seen.ask || s.price !== seen.price || s.qty !== seen.qty || s.owed !== seen.owed)
+    throw new Error("The offer changed. Review what you will collect before signing.");
+}

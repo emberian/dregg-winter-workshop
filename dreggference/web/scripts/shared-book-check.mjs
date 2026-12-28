@@ -237,11 +237,17 @@ export async function walkSharedBook({ t, visitor, ask, until, net, sol, airdrop
   ]) {
     const [maker, price] = bids[id - 1], w = wallets[maker];
     await reopen(w);
-    await w.go(route(book));
-    const rows = w.panel("Shared offers").locator("ul.log li");
-    const row = rows.filter({ hasText: "Buys " + remaining + " tUSD at " + sol(price * 1_000_000n) });
-    await row.waitFor();
-    assert.equal(await rows.count(), 2 - collected.filter(n => bids[n - 1][0] === maker).length);
+    const positions = w.panel("Positions and holdings");
+    const open = positions.locator('a[href^="#/' + route(book) + '/collect/"]');
+    const link = positions.locator('a[href="#/' + route(book) + '/collect/' + id + '"]');
+    await link.waitFor();
+    assert.equal(await open.count(), 2 - collected.filter(n => bids[n - 1][0] === maker).length);
+    await link.click();
+    const row = w.panel("Collect an offer").locator("ul.log li");
+    await row.getByText("Buys " + remaining + " tUSD at " + sol(price * 1_000_000n), { exact: true }).waitFor();
+    const cash = proceeds[0] - FEE;
+    const change = (cash < 0n ? "−" + sol(-cash) : sol(cash)) + " + " + decimal(proceeds[1] * 1000n) + " tUSD";
+    await row.getByText(change, { exact: true }).waitFor();
     await submit(w, button(row, remaining === "0" ? "Collect proceeds" : "Cancel and collect"),
       { act: "quote", slot: BigInt(id), price: 0n, qty: 0n }, proceeds);
     collected.push(id);

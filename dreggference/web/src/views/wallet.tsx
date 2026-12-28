@@ -6,6 +6,7 @@ import { Solana } from "../../wallet-ext/src/node";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
 import { type Home, live } from "../explorer";
+import { offerReturns } from "../../wallet-ext/src/book-receipt";
 import { TOKEN, about, ago, base58, count, decimal, lasts, money, plainly, said, short, sol, some, token, units } from "../format";
 import type { Me, Session } from "../session";
 import { Code2D, Copy, CopyButton, type Fact, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
@@ -207,6 +208,13 @@ function openPositions(things: readonly Thing[], key: string, here: string | und
     switch (t.kind) {
       case "book":
         for (const s of t.of.slots) if (here && s.maker && t.of.makers[s.maker - 1] === here) {
+          if (t.of.shared && s.orderId && /^[1-9][0-9]*$/.test(s.orderId)) {
+            const { cash, tokens } = offerReturns(s);
+            rows.push({ href: href + "/collect/" + s.orderId, name: "Shared offer #" + s.orderId,
+              holding: [cash && sol(cash), tokens && token(tokens)].filter(Boolean).join(" + ") || "Empty",
+              status: s.qty === "0" ? "Collect proceeds" : s.owed === "0" ? "Open · review cancellation" : "Partly filled · review collection" });
+            continue;
+          }
           if (s.qty !== "0") add((s.ask ? "Sell " : "Buy ") + token(s.qty), sol(s.price) + " per " + TOKEN);
           if (s.owed !== "0") add(s.ask ? sol(s.owed) : token(s.owed), "To collect");
         }

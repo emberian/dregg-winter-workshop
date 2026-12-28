@@ -2497,6 +2497,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
 
 
 // These test doubles exercise only the journal. The Chromium tests use the real signer, verifier and Solana vault.
+const collection3 = { owner: HERE, fee: 5000n, ask: false, price: "5000000", qty: "12499999", owed: "12500001", asset: "9007199254740993" };
 function venueHistory(t, bid, book) {
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
@@ -2594,7 +2595,7 @@ function venueHistory(t, bid, book) {
     ? ledger.trade(venue, book.sell, book.give, 1n, 5000000n, { anchor: network.anchor, commitment: "s", slot: "9",
         asset, feeParts: "10", address: venue, pays: book.paid })
     : ledger.rest(book.ask, book.collect ? 0n : 4000001n, book.collect ? 0n : 25000001n, undefined,
-        { address: venue, ...(book.collect && { orderId: "3" }) }) };
+        { address: venue, ...(book.collect && { orderId: "3", collect: collection3 }) }) };
   return { net, store, reopen, run: () => bid ? ledger.hallBid(venue, 2n, 1n, 10_000n) : ledger.dealerFill("Buy", venue, 1n, 4n, 10_000n) };
 }
 
@@ -2785,7 +2786,7 @@ test("shared book survives a wallet lock and fresh unlock with only the sealed j
   await first.create(await backupOf(new Uint8Array(32).fill(7)), password);
   wallet.lists = () => first.lists();
   net.lost = true;
-  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, orderId: "3" }), /unconfirmed/);
+  await assert.rejects(new Ledger(first, {}).rest(true, 0n, 0n, undefined, { address: venue, orderId: "3", collect: collection3 }), /unconfirmed/);
   await first.lock();
   assert.deepEqual(Object.keys(store.get("activity")).sort(), ["ciphertext", "iv"]);
   net.final = true;
@@ -2862,4 +2863,13 @@ test("shared book protects the alternative price, then records the excess only o
   assert.match(receipt.detail, /quoted 4895100 lamports at slot 9/);
   assert.match(receipt.detail, /Received 99900 lamports more than that quote/);
   assert.deepEqual([net.signs, net.posts], [1, 1]);
+});
+
+test("shared book collection cannot sign a partial fill that arrived after the review", async t => {
+  const { reopen, net, venue } = venueHistory(t, false, partial);
+  for (const collect of [undefined, { ...collection3, owner: PAID }, { ...collection3, fee: 0n },
+    { ...collection3, qty: "12500000", owed: "12500000" }, { ...collection3, asset: "2" }]) {
+    await assert.rejects(reopen().rest(true, 0n, 0n, undefined, { address: venue, orderId: "3", collect }), /offer changed/);
+  }
+  assert.deepEqual([net.signs, net.posts], [0, 0]);
 });

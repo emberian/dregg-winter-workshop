@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
+import { collection, offerReturns, requireCollection } from "../wallet-ext/src/book-receipt.ts";
 import { bookTransfer, checkBook } from "./shared-book-check.mjs";
 
 const book = "fe".repeat(32), owner = "12".repeat(32), other = "34".repeat(32), asset = "97";
@@ -44,4 +45,17 @@ test("a sweep pays the older tied maker first, then preserves every outstanding 
   assert.throws(() => read(three, [2]));
   const reverse = slots.map((s, i) => ({ ...s, ...([1, 2].includes(i) ? { qty: slots[3 - i].qty, owed: slots[3 - i].owed } : {}) }));
   assert.throws(() => read({ ...b, slots: reverse }));
+});
+
+test("maker receives both unspent reserves and what was sold, with the exact reviewed terms", () => {
+  const slot = { maker: 2, orderId: "3", ask: false, qty: "12499999", price: "5000000", owed: "12500001", seq: "2" };
+  assert.deepEqual(offerReturns(slot), { cash: 62_499_995n, tokens: 12_500_001n });
+  assert.deepEqual(offerReturns({ ...slot, ask: true }), { cash: 12_500_001n, tokens: 12_499_999n });
+  assert.deepEqual(offerReturns({ ...slot, qty: "3", price: "1000001", owed: "0" }), { cash: 4n, tokens: 0n });
+  const seen = collection(slot, owner, asset, 5000n);
+  requireCollection(slot, owner, asset, 5000n, seen);
+  for (const change of [{ qty: "12499998" }, { owed: "12500002" }, { price: "5000001" },
+    { ask: true }, { asset: "98" }, { owner: other }, { fee: 0n }])
+    assert.throws(() => requireCollection(slot, owner, asset, 5000n, { ...seen, ...change }), /offer changed/);
+  assert.throws(() => requireCollection(slot, owner, asset, 5000n), /offer changed/);
 });
