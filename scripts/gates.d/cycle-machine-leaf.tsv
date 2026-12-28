@@ -1,0 +1,1 @@
+cycle-machine-leaf	panzk-notes	test:cycle_machine_leaf	-	machine_statement_and_ring_switch_at_base	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--exact --nocapture
