@@ -140,6 +140,7 @@ fn three_fills_through_child_and_root() {
 
     let ProverOutput::Folded { child, .. } = work(ProverJob::Child {
         job_id: 2, seq: SEQ, room_name: SPAN_ROOM.into(), tape_wire_hex, inside: vec![(0, program)],
+        closing_key: None,
     }) else { unreachable!() };
     let mut told = tape.told().unwrap();
     told.claims.clear();

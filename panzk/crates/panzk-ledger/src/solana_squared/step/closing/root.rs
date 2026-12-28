@@ -13,7 +13,7 @@ use crate::sem_vm::{SemExecution, SemTileCounts, SemVmProgram, StateAbi};
 
 /// The room of L1 whose proofs these are ([`ClosingBook::prove_l1`]).
 pub const ROOT: &str = "closing";
-const ROOT_BOOK: &str = "solana_squared_closing_root.semstate";
+pub const ROOT_BOOK: &str = "solana_squared_closing_root.semstate";
 
 /// The counts of these proofs: a batch of the room `open` with the proofs of its orders and of their market, or with one of anything smaller. The table has `2^31` bits,
 /// a root's, where an ordinary closing ([`super::room`]) has twice that for three batches or two folds. What does not fit is closed there and has a root.
@@ -38,8 +38,13 @@ impl ClosingBook {
 
     /// Prove for L1 what the proof of a batch says of the instance `inst`, with those of its claims that `shown` shows: a proof in the room [`ROOT`].
     pub fn prove_l1(&'static self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>], opening: Opening1, entropy: [u8; 32]) -> Result<L1Proof, StepError> {
-        let exec = self.fitting(inst, keys, batch, shown)?.ok_or(StepError::Shape("more than one proof for L1 takes in"))?;
-        Ok(L1Proof::of(&self.program, exec, opening, &room(), entropy)?)
+        self.prove_l1_if_it_fits(inst, keys, batch, shown, opening, entropy)?.ok_or(StepError::Shape("more than one proof for L1 takes in"))
+    }
+
+    /// [`Self::prove_l1`], or nothing where the proofs need more than one has room for. That is known from the run, before anything is proved.
+    pub fn prove_l1_if_it_fits(&'static self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>], opening: Opening1, entropy: [u8; 32]) -> Result<Option<L1Proof>, StepError> {
+        let Some(exec) = self.fitting(inst, keys, batch, shown)? else { return Ok(None) };
+        Ok(Some(L1Proof::of(&self.program, exec, opening, &room(), entropy)?))
     }
 
     /// The run of [`Self::prove_l1`], or nothing when it needs more than [`room`] has. This proves nothing and takes a fraction of a second.

@@ -261,7 +261,8 @@ fn a_batch_has_room_in_its_proof() {
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);
     let root = crate::bill::words(&dir.path().join("net").join(ROOT_FILES[0])).unwrap();
-    assert_eq!(m.execution.keys().unwrap(), [sealed_key_digest(&words), sealed_key_digest(&root)]);
+    let closing = crate::bill::words(&dir.path().join("net").join(crate::cli::CLOSING_FILES[0])).unwrap();
+    assert_eq!(m.execution.keys().unwrap(), [&words, &root, &closing].map(|k| sealed_key_digest(k)));
     assert_eq!(m.execution.tree().unwrap(), Some(crate::core::tree_keys().unwrap().digest()));
     assert!(m.execution.takes_roots() && m.genesis_pool.as_ref().unwrap().proved.is_some());
     assert_eq!(NetworkManifest::load(&dir.path().join("net/network.toml")).unwrap().execution, m.execution);
@@ -1941,6 +1942,7 @@ fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
             room: format!("{room}:{digest}"),
             root: root.then(|| digest.clone()),
             tree: tree.then(|| digest.clone()),
+            closing: None,
         };
         let why = execution.validate_pins().unwrap_err();
         let bad = NetworkManifest { execution: execution.clone(), ..made.manifest.clone() };

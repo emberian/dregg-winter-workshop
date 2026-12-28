@@ -932,6 +932,8 @@ struct Sequenced {
     sent_ms: u64,
     /// The proof by which L1 settles it alone, where the vault takes proofs.
     l1_proof: Option<Vec<u64>>,
+    /// Whether that is the batch's closing, under the vault's key of those.
+    closed: bool,
 }
 
 impl Sequenced {
@@ -4550,6 +4552,7 @@ impl Sequencer {
             cert: None,
             sent_ms: c.now_ms,
             l1_proof: None,
+            closed: false,
         });
         // L1 may have it already, when this is a batch from before a restart.
         out.extend(self.settled(c, wal)?);
@@ -4712,7 +4715,9 @@ impl Sequencer {
             },
             Task::Child(_) => {
                 let inside = q.inside().map(|(at, p)| Some((at as u32, hex::encode(wire::encode_claim_proof(p).ok()?)))).collect::<Option<_>>()?;
-                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside }
+                let L1ExecutionKind::L1ZkProof { closing, .. } = &c.manifest.execution;
+                let closing_key = closing.clone().filter(|_| self.roots.as_ref().is_some_and(|r| r.by_itself(seq)));
+                ProverJob::Child { job_id: id(1), seq, room_name: super::SPAN_ROOM.into(), tape_wire_hex: tape_wire_hex.clone(), inside, closing_key }
             }
             Task::Fold { first, mid, last } => {
                 let Halves(of) = self.roots.as_ref()?.halves(t)?;
@@ -4915,9 +4920,17 @@ impl Sequencer {
             ProverOutput::L1TransparentSpan { first_seq: first, last_seq: last, key_hex, proof_words, .. } => {
                 // A batch may settle by a root of its own, and which of the two a proof is its key says.
                 let of_roots = super::root_key().is_ok_and(|k| key_hex == hex::encode(crate::l1::sealed_key_digest(&k[0])));
+                let L1ExecutionKind::L1ZkProof { closing, .. } = &c.manifest.execution;
+                let closed = closing.as_ref() == Some(&key_hex);
                 let root = self.roots.as_ref().filter(|_| of_roots).and_then(|r| r.wants_root(first, last));
                 let t = if let Some(t) = root {
                     t
+                } else if closed {
+                    // What it was asked for as a child is here for L1 at once, unless something is folded with it by now.
+                    if first != last || !self.roots.as_ref().is_some_and(|r| r.by_itself(first)) {
+                        return Ok(vec![]);
+                    }
+                    Task::Child(first)
                 } else if first == last && !of_roots {
                     Task::Alone(first)
                 } else if !of_roots && self.idle.get(first, last).is_some_and(|s| s.words.is_none()) {
@@ -4928,7 +4941,7 @@ impl Sequencer {
                 if matches!(t, Task::Alone(_)) && self.behind.get(&first).is_none_or(|q| q.l1_proof.is_some()) {
                     return Ok(vec![]);
                 }
-                let keys = if matches!(t, Task::Root { .. }) { super::root_key()? } else { super::vault_key(&c.manifest)? };
+                let keys = if closed { super::closing_key()? } else if matches!(t, Task::Root { .. }) { super::root_key()? } else { super::vault_key(&c.manifest)? };
                 let ours = hex::encode(crate::l1::sealed_key_digest(&keys[0]));
                 let told = self.roots.as_ref().and_then(|r| r.says(&t));
                 let good = if key_hex != ours {
@@ -4948,7 +4961,13 @@ impl Sequencer {
                 match (&t, &mut self.roots) {
                     (Task::Root { .. }, Some(r)) => r.take_root(&t, proof_words),
                     (Task::Span { .. }, _) => self.idle.take(first, last, proof_words),
-                    _ => self.behind.get_mut(&first).ok_or("a batch")?.l1_proof = Some(proof_words),
+                    _ => {
+                        let q = self.behind.get_mut(&first).ok_or("a batch")?;
+                        (q.l1_proof, q.closed) = (Some(proof_words), closed);
+                    }
+                }
+                if closed && let Some(r) = &mut self.roots {
+                    r.closed(first);
                 }
                 after_proofs(out, self.push(c))
             }
@@ -5312,7 +5331,7 @@ impl Sequencer {
             return Ok(Some((L1Action::SimulatedCheck { header, cert }, first, None)));
         }
         let Some(proof_words) = q.l1_proof.clone() else { return Ok(None) };
-        let [vk_words, book_words] = super::vault_key(&c.manifest)?;
+        let [vk_words, book_words] = if q.closed { super::closing_key()? } else { super::vault_key(&c.manifest)? };
         let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
         let action = L1Action::SettleTrustlessProof { header, cert, between: vec![], vk_words, book_words, proof_words, deposits, exits, shown: self.shown(c, first, first)?, keep: true };
         Ok(Some((action, first, Some(Task::Alone(first)))))

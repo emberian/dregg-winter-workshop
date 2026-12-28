@@ -863,7 +863,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let (mut n, ledger, keys) = step_net();
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
-    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), root: None, tree: None };
+    n.manifest.execution = L1ExecutionKind::L1ZkProof { room: "small".into(), root: None, tree: None, closing: None };
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
     n.manifest.execution = L1ExecutionKind::single("small", sealed_key_digest(&vk_words));
 

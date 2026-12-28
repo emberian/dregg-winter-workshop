@@ -224,6 +224,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
             room_name: crate::core::SPAN_ROOM.into(),
             tape_wire_hex: hex::encode(encode_proving_tape(&batch.tape)),
             inside,
+            closing_key: None,
         };
         let ProverOutput::Folded { child, .. } =
             execute_prover_job(&child_job, m.bin_profile(), 0, false).unwrap()

@@ -18,7 +18,7 @@ use solana_signer::Signer as _;
 use solana_system_interface::instruction::transfer;
 
 use crate::bill::words;
-use crate::cli::{KEY_FILES, ROOT_FILES};
+use crate::cli::ALL_KEY_FILES;
 use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::keys::Kind;
 use crate::l1::{HttpRpc, L1Adapter as _, L1Rpc, Rent, Unlanded, VaultClient, rpc_url, signed_tx};
@@ -118,7 +118,7 @@ fn purses<R: L1Rpc>(rpc: &R, keys: Vec<(Vec<String>, Keypair)>) -> Result<Vec<Pu
 fn rents<R: L1Rpc>(l1: &VaultClient<R>, dir: &Path, purses: &[Purse]) -> Result<Vec<(usize, Rent)>, String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     // A network from before there were roots has no files of them.
-    let words = KEY_FILES.iter().chain(&ROOT_FILES).map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| words(&f)).collect::<Result<Vec<_>, _>>()?;
+    let words = ALL_KEY_FILES.as_flattened().iter().map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| words(&f)).collect::<Result<Vec<_>, _>>()?;
     let mut all = vec![];
     for (i, p) in purses.iter().enumerate() {
         let of = VaultClient::new(l1.rpc.clone(), &m, Some(Arc::new(p.key.insecure_clone())), None)?;

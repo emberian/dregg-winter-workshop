@@ -10,7 +10,7 @@ use solana_address::Address as Pubkey;
 use solana_keypair::Keypair;
 use solana_signer::Signer as _;
 
-use crate::cli::{KEY_FILES, ROOT_FILES};
+use crate::cli::ALL_KEY_FILES;
 use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1::{L1Adapter as _, L1Rpc, VaultClient};
 
@@ -221,7 +221,7 @@ impl Bill {
         let (mut of_sealer, mut of_authority) = (vec![], vec![fees()]);
         if m.custody.is_none() {
             let (mut rent, mut bytes) = (0, 0);
-            for (_, files) in m.execution.keys()?.into_iter().zip([KEY_FILES, ROOT_FILES]) {
+            for (_, files) in m.execution.keys()?.into_iter().zip(ALL_KEY_FILES) {
                 for f in files {
                     let w = words(&dir.join(f))?;
                     let cost = l1.key_cost(&w)?;

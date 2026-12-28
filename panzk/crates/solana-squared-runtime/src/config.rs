@@ -69,13 +69,17 @@ pub enum L1ExecutionKind {
         /// Present with `root`, or on its own for a custody span.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tree: Option<String>,
+        /// The digest of the sealed key of closings that L1 checks themselves ([`crate::core::closing_key`]): a batch whose claims fit one has no root over it. Only with `root`, by which
+        /// the others settle, and `tree`. The vault's name has it, so a network that began without one has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closing: Option<String>,
     },
 }
 
 impl KeygenRoom {
     /// Program runs require a custody span. Only the plain custody request changes room.
     pub(crate) fn with_programs(self, any: bool) -> Result<Self, String> {
-        if any && let Self::Pinned(L1ExecutionKind::L1ZkProof { room, root: None, tree: None }) = &self
+        if any && let Self::Pinned(L1ExecutionKind::L1ZkProof { room, root: None, tree: None, closing: None }) = &self
             && let Some(pin) = room.strip_prefix("custody:")
         {
             return L1ExecutionKind::custody_span_of(pin).map(Self::Pinned);
@@ -87,20 +91,20 @@ impl KeygenRoom {
 impl L1ExecutionKind {
     /// A new custody network names its last-proof circuit before the seats make their keys.
     pub(crate) fn custody_room(&self) -> bool {
-        matches!(self, Self::L1ZkProof { room, root: None, tree: None } if room.starts_with("custody:")) || self.custody_span()
+        matches!(self, Self::L1ZkProof { room, root: None, tree: None, closing: None } if room.starts_with("custody:")) || self.custody_span()
     }
 
     /// Of a custody network whose last proof takes in one closed proof of its batches, under the keys that `tree` names.
     /// Only there the runs of Solana programs are proved to the vault.
     pub(crate) fn custody_span(&self) -> bool {
-        matches!(self, Self::L1ZkProof { room, root: None, tree: Some(_) } if room.starts_with("custody-span:"))
+        matches!(self, Self::L1ZkProof { room, root: None, tree: Some(_), closing: None } if room.starts_with("custody-span:"))
     }
 
     /// Of a custody vault that takes the span proof of the circuit `pin`, in hex, over the proofs that this program makes.
     pub fn custody_span_of(pin: &str) -> Result<Self, String> {
         let pin = decode_hex_exact::<32>("the span proof's circuit", pin)?;
         let tree = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
-        Ok(Self::L1ZkProof { room: format!("custody-span:{}", hex::encode(pin)), root: None, tree: Some(tree) })
+        Ok(Self::L1ZkProof { room: format!("custody-span:{}", hex::encode(pin)), root: None, tree: Some(tree), closing: None })
     }
 
     /// Request a room for keygen. A caller that supplies the key digest already pins that room alone.
@@ -108,7 +112,7 @@ impl L1ExecutionKind {
     pub fn in_room(room: impl Into<String>) -> KeygenRoom {
         let room = room.into();
         if room.contains(':') {
-            KeygenRoom::Pinned(Self::L1ZkProof { room, root: None, tree: None })
+            KeygenRoom::Pinned(Self::L1ZkProof { room, root: None, tree: None, closing: None })
         } else {
             KeygenRoom::Derive(room)
         }
@@ -116,7 +120,7 @@ impl L1ExecutionKind {
 
     /// A vault that accepts just this sealed key.
     pub fn single(room: &str, key: [u8; 32]) -> Self {
-        Self::L1ZkProof { room: format!("{room}:{}", hex::encode(key)), root: None, tree: None }
+        Self::L1ZkProof { room: format!("{room}:{}", hex::encode(key)), root: None, tree: None, closing: None }
     }
 
     /// The same check for supplied keygen pins and every decoded network manifest.
@@ -124,7 +128,10 @@ impl L1ExecutionKind {
     pub(crate) fn validate_pins(&self) -> Result<(), String> {
         self.keys()?;
         self.tree()?;
-        let Self::L1ZkProof { room, root, tree } = self;
+        let Self::L1ZkProof { room, root, tree, closing } = self;
+        if closing.is_some() && (root.is_none() || tree.is_none()) {
+            return Err("execution.closing requires execution.root and execution.tree".into());
+        }
         match (crate::l1::room_name(room), root, tree) {
             ("", _, _) => Err("execution.room needs a room name".into()),
             (_, Some(_), None) => Err("a root proof requires both execution.root and execution.tree".into()),
@@ -145,12 +152,14 @@ impl L1ExecutionKind {
 
     /// The digests of the sealed keys that the vault takes proofs under, in the order of its name.
     pub fn keys(&self) -> Result<Vec<[u8; 32]>, String> {
-        let Self::L1ZkProof { room, root, .. } = self;
+        let Self::L1ZkProof { room, root, closing, .. } = self;
         let (_, digest) = room.split_once(':').ok_or_else(|| {
             format!("execution.room {room:?} does not name its sealed key: write `<room>:<64 hex digits of the key's Keccak-256 digest>`")
         })?;
         let room = decode_hex_exact::<32>("execution.room key digest", digest)?;
-        Ok([room].into_iter().chain(root.as_ref().map(|r| decode_hex_exact("execution.root", r)).transpose()?).collect())
+        let root = root.as_ref().map(|r| decode_hex_exact("execution.root", r)).transpose()?;
+        let closing = closing.as_ref().map(|k| decode_hex_exact("execution.closing", k)).transpose()?;
+        Ok([room].into_iter().chain(root).chain(closing).collect())
     }
 
     /// The digest of the keys of folds and closings, where there are roots.
@@ -162,6 +171,11 @@ impl L1ExecutionKind {
     /// A program proof needs the recursive root and its registered tree.
     pub fn program_calls(&self) -> bool {
         matches!(self, Self::L1ZkProof { root: Some(_), tree: Some(_), .. })
+    }
+
+    /// Whether a batch may settle here by its closing, with no root over it.
+    pub fn takes_closings(&self) -> bool {
+        matches!(self, Self::L1ZkProof { closing: Some(_), .. })
     }
 
     /// Whether batches settle here by roots too.

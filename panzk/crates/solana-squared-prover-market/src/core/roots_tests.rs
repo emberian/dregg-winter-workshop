@@ -492,3 +492,26 @@ fn what_is_folded_is_kept() {
     r.free(|_| false);
     assert_eq!((0..6).filter(|n| r.has(*n)).collect::<Vec<_>>(), [0, 1]);
 }
+
+/// A batch that needs a child's proof may settle by its closing only while nothing is joined with it, and once it has that proof it is under no root and nothing is asked for it.
+#[test]
+fn a_batch_by_itself_settles_by_its_closing() {
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    r.direct = 4;
+    let plan = |r: &mut Roots, closed: bool| r.plan(0, L1 { next: 0, busy_ms: 0 }, 1, 0, &[], |n| closed && n == 0, |_| 0);
+    r.add(0, 0, told(0, 0), true);
+    assert!(!r.by_itself(0), "nothing is decided");
+    assert_eq!(plan(&mut r, false), [Task::Child(0)]);
+    assert!(r.by_itself(0) && !r.by_itself(1));
+    // One that is joined after it takes the way back to a root.
+    r.add(1, 0, told(1, 0), true);
+    plan(&mut r, false);
+    assert!(!r.by_itself(0) && !r.by_itself(1));
+    let mut r = Roots::new(MOST_AT_ONCE, LEASE);
+    r.direct = 4;
+    r.add(0, 0, told(0, 0), true);
+    plan(&mut r, false);
+    r.closed(0);
+    assert!(r.is_alone(0) && !r.by_itself(0) && r.ready(0).is_none());
+    assert_eq!(plan(&mut r, true), []);
+}

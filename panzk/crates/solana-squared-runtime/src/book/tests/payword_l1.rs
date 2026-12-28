@@ -134,6 +134,7 @@ fn a_payment_channel_out_of_a_note_settles_on_the_proof_vault() {
                 room_name: crate::core::SPAN_ROOM.into(),
                 tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
                 inside,
+                closing_key: None,
             };
             let ProverOutput::Folded { child, .. } =
                 crate::core::execute_prover_job(&child_job, m.bin_profile(), 0, false).unwrap()

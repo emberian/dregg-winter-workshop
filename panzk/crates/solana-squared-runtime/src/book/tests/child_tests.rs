@@ -37,7 +37,7 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     // The generated tree can run this guest. Without a tree, or without the
     // registered root of it, the ledger is refused. Both ledgers run locally here.
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let unpinned = crate::config::L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), root: None, tree: None };
+    let unpinned = crate::config::L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), root: None, tree: None, closing: None };
     assert_eq!(crate::config::chain_of([0; 50], &unpinned, m.bin_profile(), &programs).err().unwrap(),
         "deployed programs require a pinned execution tree");
     let chain = |execution: &crate::config::L1ExecutionKind| crate::config::chain_of([0; 50], execution, m.bin_profile(), &programs);

@@ -51,6 +51,7 @@ fn chain() -> Chain {
         room: "open".into(),
         root: Some(hex::encode([9; 32])),
         tree: Some(hex::encode([1; 32])),
+            closing: None,
     };
     assert_eq!(
         create(&pinned_wrong_tree, &programs).unwrap_err(),
@@ -64,6 +65,7 @@ fn chain() -> Chain {
         room: "open".into(),
         root: None,
         tree: Some(hex::encode(tree_bytes)),
+            closing: None,
     };
     assert_eq!(
         create(&pinned_without_root, &programs).unwrap_err(),
@@ -73,6 +75,7 @@ fn chain() -> Chain {
         room: "open".into(),
         root: Some(hex::encode([9; 32])),
         tree: Some(hex::encode(tree_bytes)),
+            closing: None,
     };
     assert!(create(&pinned_with_slot6, &programs).unwrap().is_some());
     let load_chain = |programs: &[ProgramEntry]| {

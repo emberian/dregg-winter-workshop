@@ -1240,11 +1240,16 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, String> {
 pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 /// The same of the key of roots.
 pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits.words"];
+/// The same of the key of closings that L1 checks themselves.
+pub(crate) const CLOSING_FILES: [&str; 2] = ["l1-closing-key.words", "l1-closing-circuits.words"];
+/// Those of a vault's keys, in the order of [`L1ExecutionKind::keys`].
+pub(crate) const ALL_KEY_FILES: [[&str; 2]; 3] = [KEY_FILES, ROOT_FILES, CLOSING_FILES];
 
 /// Only locally derived keys need writing beside network.toml for bootstrap.
 struct DerivedKeys {
     batch: [Vec<u64>; 2],
     root: Option<[Vec<u64>; 2]>,
+    closing: Option<[Vec<u64>; 2]>,
 }
 
 impl DerivedKeys {
@@ -1258,6 +1263,9 @@ impl DerivedKeys {
         write(KEY_FILES, &self.batch)?;
         if let Some(root) = &self.root {
             write(ROOT_FILES, root)?;
+        }
+        if let Some(closing) = &self.closing {
+            write(CLOSING_FILES, closing)?;
         }
         Ok(())
     }
@@ -1289,13 +1297,16 @@ fn derive_execution(room: &str) -> Result<(L1ExecutionKind, DerivedKeys), String
         let words = crate::core::root_key()?;
         let root = hex::encode(sealed_key_digest(&words[0]));
         let tree = hex::encode(crate::book::address_of(&crate::core::tree_keys()?.digest()));
-        Some((words, (root, tree)))
+        let closed = crate::core::closing_key()?;
+        let closing = hex::encode(sealed_key_digest(&closed[0]));
+        Some(([words, closed], [root, tree, closing]))
     } else {
         None
     };
     let (words, pins) = roots.unzip();
-    let (root, tree) = pins.unzip();
-    Ok((L1ExecutionKind::L1ZkProof { room, root, tree }, DerivedKeys { batch, root: words }))
+    let [root, tree, closing] = pins.map_or([None, None, None], |p| p.map(Some));
+    let [root_words, closing_words] = words.map_or([None, None], |w| w.map(Some));
+    Ok((L1ExecutionKind::L1ZkProof { room, root, tree, closing }, DerivedKeys { batch, root: root_words, closing: closing_words }))
 }
 
 /// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.

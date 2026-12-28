@@ -1115,7 +1115,7 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
     // this program. Keep the local message transition exercise below.
     let code = crate::config::ledger_code(&m.execution, &m.profile, &programs).unwrap();
     assert_ne!(code, crate::config::ledger_code(&m.execution, &m.profile, &[]).unwrap());
-    let bare = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), root: None, tree: None };
+    let bare = L1ExecutionKind::L1ZkProof { room: crate::cli::ROOM.into(), root: None, tree: None, closing: None };
     assert_eq!(crate::config::ledger_code(&bare, &m.profile, &programs).unwrap_err(),
         "deployed programs require a pinned execution tree");
     let env = |n: u8| {

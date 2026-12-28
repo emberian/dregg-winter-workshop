@@ -164,6 +164,34 @@ fn a_note_box_closes_on_paired_lane_and_settles_on_l1() {
     assert!(settle(None).is_err(), "missing shield");
     assert!(settle(Some(&foreign_shown)).is_err(), "shield for another recipient");
     settle(Some(&shown)).expect("the vault accepts the proof with its own shield");
+
+    // The same batch by one proof, as the prover of its child's job makes it when the vault has a key of closings: no root, and the vault asks for the same shield.
+    let L1ExecutionKind::L1ZkProof { closing: Some(closing), .. } = &m.execution else { panic!("a new network names the key of closings") };
+    let job = |closing_key: String| crate::wire::ProverJob::Child {
+        job_id: 9,
+        seq: a.header.seq,
+        room_name: crate::core::SPAN_ROOM.into(),
+        tape_wire_hex: hex::encode(crate::wire::encode_proving_tape(&a.tape)),
+        inside: within.iter().map(|(at, p)| (*at as u32, hex::encode(encode_claim_proof(p).unwrap()))).collect(),
+        closing_key: Some(closing_key),
+    };
+    assert!(crate::core::execute_prover_job(&job(hex::encode([7; 32])), m.bin_profile(), 0, false).is_err(), "another vault's key of closings");
+    let made = crate::core::execute_prover_job(&job(closing.clone()), m.bin_profile(), 0, false).unwrap();
+    let crate::wire::ProverOutput::L1TransparentSpan { first_seq, last_seq, key_hex, proof_words, post_root, .. } = made else { panic!("a batch and a note box fit one closing for L1") };
+    assert_eq!((first_seq, last_seq, &key_hex, post_root), (a.header.seq, a.header.seq, closing, a.tape.post));
+    let [closing_key, closing_book] = crate::core::closing_key().unwrap();
+    let of = |key, book, proof, script| check(&takes, Words { key, book, proof }, &Claimed {
+        header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox,
+        deposits: &a.tape.deposits, exits: &a.tape.exits, shown: script,
+    });
+    assert!(of(&closing_key, &closing_book, &proof_words, None).is_err(), "missing shield");
+    assert!(of(&closing_key, &closing_book, &proof_words, Some(&foreign_shown)).is_err(), "shield for another recipient");
+    assert!(of(&key, &book, &proof_words, Some(&shown)).is_err(), "a closing under the key of roots");
+    assert!(of(&closing_key, &closing_book, &proof, Some(&shown)).is_err(), "a root under the key of closings");
+    let mut damaged = proof_words.clone();
+    damaged[proof_words.len() / 2] ^= 1;
+    assert!(of(&closing_key, &closing_book, &damaged, Some(&shown)).is_err());
+    of(&closing_key, &closing_book, &proof_words, Some(&shown)).expect("the vault accepts the closing with its own shield");
     let mine = recipient.notes(&t, NATIVE);
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].note, note);

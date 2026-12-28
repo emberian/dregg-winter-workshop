@@ -30,7 +30,10 @@ pub(crate) fn proof_keys(m: &NetworkManifest) -> Result<([u8; 32], Root), String
     }
     let execution = l1::execution_name(m)?;
     let tree = crate::core::tree_keys()?.digest();
-    let expected = [l1::sealed_key_digest(&crate::core::vault_key(m)?[0]), l1::sealed_key_digest(&crate::core::root_key()?[0])];
+    let mut expected = vec![l1::sealed_key_digest(&crate::core::vault_key(m)?[0]), l1::sealed_key_digest(&crate::core::root_key()?[0])];
+    if m.execution.takes_closings() {
+        expected.push(l1::sealed_key_digest(&crate::core::closing_key()?[0]));
+    }
     if m.execution.tree()? != Some(tree) || m.execution.keys()? != expected {
         return Err("the network uses different proof keys".into());
     }

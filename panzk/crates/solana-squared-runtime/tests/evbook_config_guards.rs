@@ -61,6 +61,7 @@ fn e24a_e24b_chain_of_requires_root_and_matching_tree_digest() {
         room: format!("open:{}", hex::encode([7; 32])),
         root: None,
         tree: Some(tree_hex.clone()),
+        closing: None,
     };
     assert_eq!(
         m.solana_chain().unwrap_err(),
@@ -73,6 +74,7 @@ fn e24a_e24b_chain_of_requires_root_and_matching_tree_digest() {
         room: format!("open:{}", hex::encode([7; 32])),
         root: Some(hex::encode([9; 32])),
         tree: Some(hex::encode([1; 32])),
+        closing: None,
     };
     assert_eq!(
         m.solana_chain().unwrap_err(),
@@ -85,6 +87,7 @@ fn e24a_e24b_chain_of_requires_root_and_matching_tree_digest() {
         room: format!("open:{}", hex::encode([7; 32])),
         root: Some(hex::encode([9; 32])),
         tree: Some(tree_hex),
+        closing: None,
     };
     assert!(
         m.solana_chain().expect("valid root+tree+sparse must succeed").is_some(),
@@ -119,6 +122,7 @@ fn e24c_chain_of_requires_sparse_evidence_key() {
             room: format!("open:{}", hex::encode([7; 32])),
             root: Some(hex::encode([9; 32])),
             tree: Some(digest_hex(keys.digest())),
+            closing: None,
         };
         assert_eq!(
             m.solana_chain().unwrap_err(),

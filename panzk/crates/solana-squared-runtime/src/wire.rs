@@ -2951,6 +2951,10 @@ pub enum ProverJob {
         /// The claims that the proof takes in and does not leave, by their places, and what shows each ([`encode_claim_proof`]): the legs of ledgers inside, and those of a pool and its orders.
         #[serde(default)]
         inside: Vec<(u32, String)>,
+        /// The digest of the vault's key of closings, when the batch may settle by its last closing alone. Then the answer is an [`ProverOutput::L1TransparentSpan`] under it where all fits
+        /// one, and otherwise what it is without.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closing_key: Option<String>,
     },
     /// One proof of two: of the batches from `first_seq` on, and of those from `mid_seq` to `last_seq`. It is folded further, or a root is made of it.
     Fold {

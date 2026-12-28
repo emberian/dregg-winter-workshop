@@ -3365,6 +3365,26 @@ pub fn root_key() -> Result<[Vec<u64>; 2], String> {
     Ok(read.insert(recorded_key(fold::ROOT)?).clone())
 }
 
+/// The key of closings that L1 checks themselves, and the rows of its circuits ([`closing::root`]). It is of no network, as the key of roots is.
+pub(crate) fn closing_key() -> Result<[Vec<u64>; 2], String> {
+    static READ: Mutex<Option<[Vec<u64>; 2]>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(k) = &*read {
+        return Ok(k.clone());
+    }
+    Ok(read.insert(recorded_key(closing::root::ROOT)?).clone())
+}
+
+/// The program of those.
+fn closing_root() -> Result<&'static closing::ClosingBook, String> {
+    static READ: Mutex<Option<&'static closing::ClosingBook>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(b) = *read {
+        return Ok(b);
+    }
+    Ok(*read.insert(closing::ClosingBook::read_root(&sem_vm_dir()?, &*tree_keys()?)?))
+}
+
 /// A room's own programs supply the circuit rows. Check them before caching
 /// the key, even if this node never receives a proof to check against them.
 fn recorded_key(name: &str) -> Result<[Vec<u64>; 2], String> {
@@ -3716,11 +3736,26 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
 /// (e.g. a credential action) closes first against the raw batch proof so the combined execution fits `closing::room()`; then a pool's leg goes in with those of its orders, then remaining
 /// programs in their order, then the legs of ledgers inside as many per closing as fit together. The other claims keep their places relative to each other.
 pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool) -> Result<fold::Child, String> {
+    match prove_spanned(tape, room, shown, gpu, false)? {
+        Spanned::Child(c) => Ok(c),
+        Spanned::Closed(_) => Err("a proof for L1 where one for a fold was asked for".into()),
+    }
+}
+
+/// What [`prove_spanned`] made.
+pub(crate) enum Spanned {
+    Child(fold::Child),
+    /// The last closing, as L1 checks it: with nothing after it to be closed, and in a table of half the size.
+    Closed(panzk_zkvm::solana_squared::step::l1::L1Proof),
+}
+
+/// [`prove_span`], and with `for_l1` its last closing as the proof that L1 settles by, where that fits ([`closing::root::room`]).
+pub(crate) fn prove_spanned(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof)], gpu: bool, for_l1: bool) -> Result<Spanned, String> {
     let claim = |at: usize| tape.claims.get(at).ok_or("no such claim");
     let inside = inside(shown)?;
     let seed = child_seeds(wire::encode_proving_tape(tape));
     if inside.is_empty() {
-        return on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why);
+        return on_device(gpu, || tape.prove_child(room, seed(0)))?.map_err(why).map(Spanned::Child);
     }
     let keys = tree_keys()?;
     let plan = plan::preflight(inside, &tape.inst, &tape.claims, room, &keys).map_err(|e| e.to_string())?;
@@ -3765,6 +3800,19 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     // Every companion and prefix is the result of the preceding planned
     // closing. Keep the seed ranges for programs, trades and children disjoint.
     let mut ahead: Option<(usize, Result<closing::ProgramCall, String>)> = None;
+    // Close the span's next claims. The last closing of all is for L1 where that is asked for and fits.
+    macro_rules! close {
+        ($index:expr, $closes:expr, $seed:expr) => {{
+            if for_l1 && below.is_empty() && $index + 1 == inside.len() {
+                let book = closing_root()?;
+                let made = on_device(gpu, || book.prove_l1_if_it_fits(&tape.inst, &keys, &span, &$closes, Opening1::EVERYDAY, $seed))?.map_err(why)?;
+                if let Some(p) = made {
+                    return Ok(Spanned::Closed(p));
+                }
+            }
+            span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &$closes, $seed))?.map_err(why)?;
+        }};
+    }
     let mut calls: Vec<(usize, &Claim, closing::ProgramCall)> = Vec::new();
     for (index, item) in inside.iter().enumerate() {
         match *item {
@@ -3781,7 +3829,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                 let by = OrdersLegs { shape: keys.orders().clone(), proof };
                 let closes: Vec<Closes<'_>> =
                     left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
-                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
+                close!(index, closes, seed(below.len() + 1 + 2 * n));
                 left.retain(|i| !places.contains(i));
             }
             Inside::Issue(at, issue) => {
@@ -3797,7 +3845,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                 let mut closes = vec![Closes::Left; left.len() - issue.count() + 2];
                 closes[place] = Closes::Transmitted(&claims[0], &issue.program);
                 closes[place+1] = Closes::Rights(&by);
-                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed + 1)))?.map_err(why)?;
+                close!(index, closes, seed(program_seed + 1));
                 program_seed += 2;
                 left.drain(place..place + issue.count());
             }
@@ -3859,7 +3907,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                     }
                     _ => unreachable!(),
                 };
-                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+                close!(index, closes, seed(program_seed));
                 program_seed += 1;
                 left.remove(place);
             }
@@ -3874,7 +3922,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                 // The closing reads both claims and takes away the first.
                 let mut closes = vec![Closes::Left; left.len() - 1];
                 closes[place] = Closes::Paired(of, &leg, peer);
-                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+                close!(index, closes, seed(program_seed));
                 program_seed += 1;
                 left.remove(place);
             }
@@ -3902,7 +3950,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
         pending.drain(..used);
         done += used;
     }
-    Ok(span)
+    Ok(Spanned::Child(span))
 }
 
 /// The key to check or submit a batch proof. For the default room and
@@ -3969,6 +4017,12 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
     is_key_of(room, &key[0])?;
     if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
         is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
+        if let L1ExecutionKind::L1ZkProof { closing: Some(k), .. } = &manifest.execution {
+            is_key_of(&format!("{}:{k}", closing::root::ROOT), &closing_key()?[0])?;
+            if role == RoleKind::Prover {
+                closing_root()?;
+            }
+        }
         folding().map_err(|e| format!("this machine cannot fold the proofs of batches that wait, for which it needs {} beside {}: {e}", fold::files().iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", "), rooms_dir().display()))?;
         if manifest.execution.tree()? != Some(tree_keys()?.digest()) {
             return Err("this program folds under other keys than the network's: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
@@ -4195,10 +4249,26 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 exits: tape.exits,
             })
         }
-        ProverJob::Child { job_id, seq, room_name, tape_wire_hex, inside } => {
+        ProverJob::Child { job_id, seq, room_name, tape_wire_hex, inside, closing_key: closes } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let inside = inside.iter().map(|(at, p)| Ok((*at as usize, wire::decode_claim_proof(&unhex("a claim's proof", p)?).ok_or("not a claim's proof")?))).collect::<Result<Vec<_>, String>>()?;
-            let c = prove_span(&tape, room_name, &inside.iter().map(|(at, p)| (*at, p)).collect::<Vec<_>>(), gpu)?;
+            if let Some(k) = closes {
+                is_key_of(&format!("{}:{k}", closing::root::ROOT), &closing_key()?[0])?;
+            }
+            let c = match prove_spanned(&tape, room_name, &inside.iter().map(|(at, p)| (*at, p)).collect::<Vec<_>>(), gpu, closes.is_some())? {
+                Spanned::Child(c) => c,
+                Spanned::Closed(p) => return Ok(ProverOutput::L1TransparentSpan {
+                    job_id: *job_id,
+                    prover_id,
+                    first_seq: *seq,
+                    last_seq: *seq,
+                    key_hex: hex::encode(crate::l1::sealed_key_digest(&closing_key()?[0])),
+                    proof_words: p.words().map_err(why)?,
+                    post_root: tape.post,
+                    deposits: tape.deposits,
+                    exits: tape.exits,
+                }),
+            };
             c.holds()?;
             Ok(ProverOutput::Folded { job_id: *job_id, prover_id, first_seq: *seq, mid_seq: *seq, last_seq: *seq, child: c.to_bytes() })
         }

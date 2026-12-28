@@ -142,6 +142,10 @@ fn settle_trades(bounded: bool) {
         room_name: crate::core::SPAN_ROOM.into(),
         tape_wire_hex: hex::encode(encode_proving_tape(&a1.tape)),
         inside,
+        // The second closing is over the first, which is more than one for L1 has room for: so this is folded, and a root settles it.
+        closing_key: match &m.execution {
+            L1ExecutionKind::L1ZkProof { closing, .. } => Some(closing.clone().expect("a new network names the key of closings")),
+        },
     };
     let ProverOutput::Folded { child, .. } =
         crate::core::execute_prover_job(&child_job, m.bin_profile(), 0, false).unwrap()

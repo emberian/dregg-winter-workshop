@@ -633,6 +633,19 @@ impl Roots {
         (first..=last).for_each(|n| self.leave(n));
     }
 
+    /// Whether nothing is joined with the batch `seq`, whose proof is still to be made, so that it may settle by its closing with no root.
+    pub fn by_itself(&self, seq: u64) -> bool {
+        let joined = |n: u64| self.batches.get(&n).is_some_and(|b| b.how == How::Joined);
+        joined(seq) && self.goal.is_none() && self.says(&Task::Child(seq)).is_some() && !seq.checked_sub(1).is_some_and(joined) && !joined(seq + 1)
+    }
+
+    /// The batch `seq` has a proof for L1 of its own: nothing is folded with it, and there is no root over it.
+    pub fn closed(&mut self, seq: u64) {
+        if let Some(b) = self.batches.get_mut(&seq) {
+            b.how = How::Alone;
+        }
+    }
+
     /// Let go of the batches that need no root any more: those that `keeps` does not name, in which no ledger inside settled, and of which nothing is folded with another.
     pub fn free(&mut self, keeps: impl Fn(u64) -> bool) {
         let folded = |n: u64| self.is_under(n) || self.part_with(n).is_some_and(|p| p.batches() > 1);

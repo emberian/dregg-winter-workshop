@@ -16,7 +16,7 @@ use solana_signer::Signer as _;
 use solana_system_interface::instruction::{create_account, transfer};
 
 use crate::bill::{Bill, Purse, begins, words};
-use crate::cli::{KEY_FILES, ROOT_FILES};
+use crate::cli::{ALL_KEY_FILES, CLOSING_FILES, ROOT_FILES};
 use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1::{associated_token_address, HttpRpc, L1Adapter as _, L1Rpc, SolanaRpcL1Client, VaultClient, execution_name, rpc_url, sealed_key_digest};
 
@@ -225,13 +225,13 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
     // Who seals, on this L1: a sealer that several networks go by, or this network's payer and authority.
     let of = |k: Arc<Keypair>| VaultClient::new(l1.rpc.clone(), m, Some(k), None);
     let sealing = of(sealer.clone().map_or_else(|| key("payer.key"), Ok)?)?;
-    for (digest, files) in m.execution.keys()?.into_iter().filter(|_| m.custody.is_none()).zip([KEY_FILES, ROOT_FILES]) {
+    for (digest, files) in m.execution.keys()?.into_iter().filter(|_| m.custody.is_none()).zip(ALL_KEY_FILES) {
         let [k, book] = files.map(|f| words(&dir.join(f)));
         let (k, book) = (k?, book?);
         if digest != sealed_key_digest(&k) {
             return Err(format!("{} is not the key that the manifest names", files[0]));
         }
-        let [key, circuits] = if files == ROOT_FILES { ["roots", "of roots"] } else { ["key", "circuits"] };
+        let [key, circuits] = match files { ROOT_FILES => ["roots", "of roots"], CLOSING_FILES => ["closings", "of theirs"], _ => ["key", "circuits"] };
         for (what, w) in [(key, &k), (circuits, &book)] {
             let at = sealing.seal_key(w).map_err(|e| format!("sealing the {what}: {e}"))?;
             if keep {

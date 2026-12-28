@@ -964,6 +964,7 @@ mod tests {
                 room: format!("open:{}", hex::encode([7; 32])),
                 root: Some(hex::encode([8; 32])),
                 tree: Some(hex::encode(bytes(&[55, 5, 5, 5]))),
+                closing: None,
             }),
             max_rounds: 1,
             max_seqs: 4,

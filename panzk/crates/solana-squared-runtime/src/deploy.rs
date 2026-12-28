@@ -14,7 +14,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use panzk_zkvm::solana_squared::step::{closed::custody_span::SPAN_BOOK, fold, l1::Programs};
+use panzk_zkvm::solana_squared::step::{closed::custody_span::SPAN_BOOK, closing, fold, l1::Programs};
 use serde_json::json;
 
 use crate::config::{ClusterManifest, ClusterNodeSpec, L1ExecutionKind, NetworkManifest, RelayHost, RelayHosts, RoleConfig, RoleKind, for_the_owner};
@@ -484,6 +484,10 @@ pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(P
     if roots {
         files.extend(of(fold::ROOT));
         files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
+        files.extend(of(closing::root::ROOT));
+        files.push((rooms.join(closing::root::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(closing::root::ROOT).join(fold::KEY_FILE)));
+        let book = Path::new(closing::root::ROOT_BOOK);
+        files.push((rooms.parent().ok_or("no directory of the programs")?.join(book), book.into()));
     }
     if roots || custody.is_some() {
         let beside = rooms.parent().ok_or("no directory of the programs")?;

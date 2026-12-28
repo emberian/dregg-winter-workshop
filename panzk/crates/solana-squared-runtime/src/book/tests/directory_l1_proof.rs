@@ -275,6 +275,7 @@ fn prove_recursive_root(
         room_name: crate::core::SPAN_ROOM.into(),
         tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
         inside,
+        closing_key: None,
     };
     let ProverOutput::Folded { child, .. } =
         crate::core::execute_prover_job(&child_job, m.bin_profile(), 0, false).unwrap()
