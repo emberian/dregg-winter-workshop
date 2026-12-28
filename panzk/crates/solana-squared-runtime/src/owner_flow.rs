@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Prepare the inputs of the deferred clearing child. Nothing here admits
+//! a batch, installs a key, or substitutes a native check for a closing proof.
+//! The live path in book::Env::trades_here stays closed until that proof is registered.
+
+use super::{MOST_ORDERS, decode_order, flow_terms, selected};
+use crate::book::{DeskState, Env, PublicPart, recorded, vk_account};
+use crate::wire::MempoolAction;
+use panzk_zkvm::solana_squared::{
+    flow_curve::FlowBatchShare, flow_share_proof::FlowShareProof,
+    shielded_amm::{FlowBatch, FlowPaid, Hash, flow_clear::{self, OpeningInputs, Prepared}},
+    shielded_note::scope, step::{short, wide},
+};
+use std::collections::BTreeSet;
+
+/// The proof rows are supplied privately, in the order of the published
+/// shares. Take the deal from the installed predecessor, never from an
+/// order, the next roster, or a certificate for the outcome.
+pub fn prepare(env: &Env, state: &DeskState, public: &PublicPart, proofs: &[FlowShareProof]) -> Result<Prepared, String> {
+    if !env.proved || !env.claimless || !env.custody_room {
+        return Err("deferred clearing requires a custody proof".into());
+    }
+    let active = env.custody_epoch().ok_or("no installed custody epoch")?;
+    env.custody_flow_at(state.seq)?;
+    let keys = active.keys();
+    let installed = keys.checks.epoch_ref(active.number(), &keys.flow);
+    prepare_at(env, state, public, proofs, active.number(), installed)
+}
+
+// Also used with the manifest's initial deal by the isolated input test.
+// Keep the actual admission, proof and state checks common to both.
+fn prepare_at(
+    env: &Env, state: &DeskState, public: &PublicPart, proofs: &[FlowShareProof], epoch: u64, installed: Hash,
+) -> Result<Prepared, String> {
+    let pool = env.pool.as_ref().ok_or("no Flow pool")?;
+    let notes = state.notes.as_deref().ok_or("no shielded account")?;
+    let key = pool.flow_key.as_ref().ok_or("no Flow key")?;
+    let checks = pool.flow_checks.as_ref().ok_or("no Flow proof keys")?;
+    // Consensus slots may skip. Expiry and the spend child use the step
+    // clock of the actual ledger immediately before the clearing leg.
+    let slot = state.ledger.slot;
+    if env.shares.epoch_of(state.seq) != epoch || state.place(env, public.slot).is_none()
+        || pool.zero_leak_clearing || public.flow_clearing_hex.is_some()
+        || public.flow_shares_hex.len() != proofs.len() || proofs.is_empty() || proofs.len() > key.num_seats()
+        || public.flow_items.len() > MOST_ORDERS
+    {
+        return Err("wrong epoch, slot or shape of the deferred clearing".into());
+    }
+    let account = vk_account(&state.ledger, &pool.notes)?;
+    if notes.key != pool.shielded || notes.scope() != scope(&env.inst, &pool.notes)
+        || account.vk != wide(&short(&pool.shielded.digest())) || account.commitment != wide(&notes.commitment())
+    {
+        return Err("different notes account or predecessor".into());
+    }
+    let terms = flow_terms(pool);
+    let actions = selected(public)?;
+    let mut seen = BTreeSet::new();
+    let mut waiting = Vec::with_capacity(actions.len());
+    let mut orders = Vec::with_capacity(actions.len());
+    for action in actions {
+        let MempoolAction::FlowCurveOrder { keeper_cap_hex: None, venue_id_hex, payout, change, .. } = action else {
+            return Err("a deferred order cannot publish an opening".into());
+        };
+        let (order, admission) = decode_order(action, terms.venue)?;
+        let [escrow, back, _] = order.spend.made;
+        if !venue_id_hex.eq_ignore_ascii_case(&hex::encode(terms.venue))
+            || !payout.sized() || payout.sealed_hex.is_some() || !change.as_ref().is_some_and(|r| r.sized() && r.sealed_hex.is_none())
+        {
+            return Err("different venue or malformed order records".into());
+        }
+        recorded(Some(payout), &escrow)?;
+        recorded(change.as_ref(), &back)?;
+        if notes.pending().contains_key(&escrow) || order.until < slot
+            || order.spend.nullifiers.iter().any(|n| !seen.insert(*n))
+        {
+            return Err("expired order, pending escrow or repeated input".into());
+        }
+        waiting.push(order);
+        orders.push(admission);
+    }
+    if state.opened_notes.iter().flatten().any(|n| seen.contains(n)) {
+        return Err(super::IN_A_SUM.into());
+    }
+    let raw = public.flow_paid_hex.as_ref().and_then(|v| v.strict()).ok_or("missing deferred clearing")?;
+    let paid = FlowPaid::from_bytes(raw).ok_or("invalid deferred clearing")?;
+    if paid.to_bytes() != raw { return Err("noncanonical deferred clearing".into()); }
+    let shares = public.flow_shares_hex.iter().map(|r| {
+        FlowBatchShare::from_bytes(r.strict().ok_or("missing share")?).map_err(|e| format!("invalid Flow share: {e:?}"))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let input = OpeningInputs {
+        seq: state.seq, epoch, installed, key, checks, terms, profile: env.profile(), orders: &orders, shares: &shares, proofs,
+    };
+    // Reconstruct the sum under the installed key and check every crowd-bound
+    // recursive spend, admission, fee, signed share and associated slot proof.
+    flow_clear::prepare(notes, FlowBatch { orders: Vec::new(), waiting, paid }, slot, input)
+}
+
+use panzk_zkvm::solana_squared::step::{Ledger, Transaction};
+use panzk_zkvm::verifier_machine::Descriptor;
+
+/// Match the exact transaction and both account openings at the place
+/// of clearing. Only the ordered spend child is currently executable.
+/// Its output is not by itself a proof of the aggregate or of settlement.
+pub fn witness(
+    env: &Env, state: &DeskState, public: &PublicPart, proofs: &[FlowShareProof],
+    tx: &Transaction, spend: &Descriptor, collection: &Descriptor,
+) -> Result<flow_clear::Witness, String> {
+    let prepared = prepare(env, state, public, proofs)?;
+    let amm = &env.pool.as_ref().ok_or("missing Flow pool")?.amm;
+    let pool = state.pool.as_ref().ok_or("missing Flow pool state")?;
+    prepared.witness(&state.ledger, tx, amm, pool, spend, collection)
+}
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+mod tests {
+    use super::*;
+    use crate::book::{PublicItem, leg};
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use crate::config::L1ExecutionKind;
+    use crate::wire::ShieldedRecordWire;
+    use dreggference_wire::pool5::pool5_pk_prf;
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+    use panzk_zkvm::solana_squared::{
+        Account, NATIVE, flow_curve::{FlowOrderSpec, FlowSeatSecret, FlowSide, reconstruct_excess_demand, sum_flow_batch},
+        flow_keeper::{FlowClear, FlowPayee}, shielded_amm::{self as amm, NoteRecord, Opening},
+        shielded_note::FlowOrderCrowd, step::{Auth, Batch, account},
+    };
+    use std::sync::Arc;
+
+    fn record(cm: Hash, r: &NoteRecord) -> ShieldedRecordWire {
+        ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: 0,
+            ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
+    }
+
+    // A prepared input, not a settled network. Use keygen's actual installed
+    // genesis public files and three seat secrets, never a synthetic opening.
+    // The funded prestate is a fixture until custody proves shielding.
+    #[test]
+    fn prepared_owner_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = "bee83a163bc153e9e9c87fb33743453a32bb4f0709e3c4b7fa1c0ba325d97491";
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: true, custody: true, max_seqs: 8, first_epoch: Some(8), max_rounds: 1, ticket_bits: 0, tickets: 8, relays: Some(0),
+            batch_circuit: Some(crate::config::decode_hex_exact("batch", pin).unwrap()),
+            execution: L1ExecutionKind::in_room(format!("custody:{pin}")),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let env = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
+        let mut state = DeskState::genesis(&env, &made.manifest).unwrap();
+        let pool = env.pool.as_ref().unwrap();
+        let terms = flow_terms(pool);
+        let key = pool.flow_key.as_ref().unwrap();
+        let checks = pool.flow_checks.as_ref().unwrap();
+        let installed = checks.epoch_ref(0, key);
+        let usd = pool.shielded.asset;
+        let owners: Vec<_> = (1..=3u8).map(|i| {
+            let sk = [i; 32];
+            let wallet = Wallet::from_seed(&[i + 10; 32], &pool5_pk_prf(&sk));
+            let to = wallet.address(&wallet.index(&[1; 8]));
+            let asset = if i == 1 { NATIVE } else { usd };
+            let (_, r) = amm::pay_to(&to, asset, pool.pays[usize::from(i != 1)], &[i + 20; 32]).unwrap();
+            let note = r.open(&wallet, &sk).unwrap();
+            (wallet, sk, note)
+        }).collect();
+        let notes = state.notes.as_ref().unwrap().shield(owners.iter().map(|o| o.2.note).collect(),
+            0, Opening { exits: vec![], keys: vec![pool.notes] }, 0).unwrap().after;
+        let funded = |vk: [u8; 50], commitment, amount: u64| {
+            let mut a = account(&short(&vk), &commitment);
+            let Account::Vk(v) = &mut a else { unreachable!() };
+            v.port = vec![(NATIVE, 0), (usd, i128::from(amount))];
+            a
+        };
+        let venue = state.pool.as_ref().unwrap();
+        let genesis = Ledger::genesis(vec![
+            (pool.notes, funded(pool.shielded.digest(), notes.commitment(), 2 * pool.pays[1])),
+            (pool.pool, funded(pool.amm.digest(), venue.commitment(), venue.tokens)),
+        ], &[]).unwrap();
+        let mut b = Batch::new(env.inst, &genesis);
+        b.deposit(pool.notes, pool.pays[0]).unwrap();
+        b.deposit(pool.pool, venue.lamports).unwrap();
+        state.ledger = b.ledger().clone();
+        state.ledger.slot = 2;
+        state.notes = Some(Arc::new(notes));
+        let notes = state.notes.as_deref().unwrap();
+        let mut public = PublicPart { slot: 31, ..Default::default() };
+        let mut cts = vec![];
+        let mut escrows = vec![];
+        let mut buyer = None;
+        for (i, (wallet, _, owned)) in owners.iter().enumerate() {
+            let spec = if i == 0 { FlowOrderSpec { side: FlowSide::Buy, lot_qty: 2, limit_tick: 85 } }
+                else { FlowOrderSpec { side: FlowSide::Sell, lot_qty: 1, limit_tick: 46 } };
+            let amount = terms.ladder.collateral(spec.side, spec.limit_tick).unwrap() * spec.lot_qty;
+            let to = wallet.address(&wallet.index(&[2; 8]));
+            let (paid, rec) = amm::pay_to(&to, if i == 0 { NATIVE } else { usd }, amount, &[40 + i as u8; 32]).unwrap();
+            let receiver = FlowPayee { money_owner: paid.owner_root, goods_owner: paid.owner_root, salt: paid.salt };
+            let fee = if i == 0 { 10_000 } else { 0 };
+            let (change, change_record) = amm::pay_to(&wallet.address(&wallet.index(&[3; 8])),
+                if i == 0 { NATIVE } else { usd }, owned.note.amount - amount - fee, &[70 + i as u8; 32]).unwrap();
+            let (order, (ct, crowd, admission), cap) = flow_clear::fixture::order_with_records(
+                notes, owned, key, terms, spec, FlowOrderCrowd::Private, 10, 50 + i as u8, receiver, change);
+            let [escrow, back, _] = order.spend.made;
+            let action = MempoolAction::FlowCurveOrder {
+                venue_id_hex: hex::encode(terms.venue), until: order.until, spend_wire_hex: hex::encode(order.spend.to_bytes()),
+                flow_ciphertext_wire_hex: hex::encode(ct.to_bytes()), flow_admit_hex: Some(hex::encode(admission.to_bytes())),
+                payout: record(escrow, &rec), change: Some(record(back, &change_record)), keeper_cap_hex: None, crowd,
+            };
+            public.flow_items.push(i as u32);
+            public.items.push(PublicItem { action, seed_hex: None, paid_hex: None });
+            if i == 0 { buyer = Some((cap, rec)); }
+            cts.push(ct);
+            escrows.push(escrow);
+        }
+        let sum = sum_flow_batch(&cts);
+        let mut shares = vec![];
+        let mut proofs = vec![];
+        for i in [0, 1, 3] {
+            let bytes = std::fs::read(made.keys_dir.join(format!("committee-{i}.flow.key"))).unwrap();
+            let secret = FlowSeatSecret::from_bytes(&bytes).unwrap();
+            let prover = secret.share_prover(state.seq, checks.slots).unwrap();
+            let share = secret.partial_decrypt_in_slot(&prover, &sum, state.seq).unwrap();
+            proofs.push(secret.prove_share(&prover, &sum, &share).unwrap());
+            public.flow_shares_hex.push(share.to_bytes().into());
+            shares.push(share);
+        }
+        let demand = reconstruct_excess_demand(key, &sum, state.seq, &shares).unwrap();
+        let clear = FlowClear::clearings(&terms.ladder, &demand).into_iter()
+            .find(|c| c.bought(&demand) == c.sold(&demand) && c.bought(&demand) == 512).unwrap();
+        public.flow_paid_hex = Some(FlowPaid::waiting(clear, &demand, None, escrows.clone()).unwrap().to_bytes().into());
+        let public = PublicPart::from_bytes(&public.to_bytes()).unwrap();
+        let (active, proofs) = crate::core::NodeCore::reopen_owner(&made, &state, &public, &sum, &proofs).unwrap();
+        let check = |part: &PublicPart| prepare_at(&env, &state, part, &proofs, 0, installed);
+        // The actual entry point also needs an installed active epoch.
+        assert!(prepare(&env, &state, &public, &proofs).is_err());
+        assert!(super::super::admitted_flow(&env, &public).is_err(), "ordinary spend path took a recursive proof");
+        let staged = check(&public).unwrap();
+        assert_eq!(staged.made().moved, [-10000, 0]);
+        assert_eq!(staged.made().after.pending().len(), 3);
+        assert_eq!(staged.made().after.notes(), notes.notes() + 3);
+        for cm in &escrows { assert_eq!(staged.made().after.pending().get(cm), Some(&clear)); }
+        let mut wrong = installed;
+        wrong[0] ^= 1;
+        assert!(prepare_at(&env, &state, &public, &proofs, 0, wrong).is_err());
+        assert!(prepare_at(&env, &state, &public, &proofs[..2], 0, installed).is_err());
+        let mut changed = public.clone();
+        changed.flow_items.pop();
+        assert!(check(&changed).is_err());
+        let mut changed = public.clone();
+        changed.flow_items.swap(0, 1);
+        assert!(check(&changed).is_err());
+        let mut changed = public.clone();
+        changed.flow_shares_hex.swap(0, 1);
+        assert!(check(&changed).is_err());
+        let mut changed = public.clone();
+        let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut changed.items[0].action else { unreachable!() };
+        *keeper_cap_hex = Some("00".into());
+        assert!(check(&changed).is_err());
+        let mut older = state.clone();
+        older.notes = DeskState::genesis(&env, &made.manifest).unwrap().notes;
+        assert!(prepare_at(&env, &older, &public, &proofs, 0, installed).is_err());
+
+        // The three private orders balance without a pool payment. The only
+        // movement is the sum of the buy fees. Bind it to the real step.
+        let after = &staged.made().after;
+        let tx = Transaction {
+            salt: [state.seq, u64::from_le_bytes(*b"ssq-flow"), 0, 0],
+            legs: vec![leg(pool.notes, after.commitment(), -10_000, (usd, 0), Auth::Claimed)],
+            fee: 10_000, ..Default::default()
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/verifier");
+        let desc = |name| panzk_zkvm::solana_squared::step::closing::descriptor(&dir, name).unwrap();
+        let (small, settlement) = (desc("pool5"), desc("flow_self_settle"));
+        let pack = |tx: &Transaction| staged.witness(&state.ledger, tx, &pool.amm, venue, &small, &settlement);
+        let w = pack(&tx).unwrap();
+        let live = super::witness(&active, &state, &public, &proofs, &tx, &small, &settlement).unwrap();
+        assert_eq!(live.digest, w.digest);
+        assert_eq!(live.arena, w.arena);
+        assert_eq!(live.outs[8], state.ledger.slot);
+        assert_ne!(live.outs[8], public.slot);
+        assert!(super::witness(&active, &older, &public, &proofs, &tx, &small, &settlement).is_err());
+        assert_eq!(w.digest, staged.digest());
+        assert_eq!(w.before, notes.commitment());
+        assert_eq!(w.after, after.commitment());
+        assert_eq!(&w.outs[17..], &amm::words(&installed));
+        let mut wrong_tx = tx.clone();
+        wrong_tx.fee -= 1;
+        assert!(pack(&wrong_tx).is_err());
+
+        // Reconstruct a collection request from the owner's opening alone.
+        // Only this wallet can read both records. No live authorization.
+        let (cap, mut rec) = buyer.unwrap();
+        let payout = serde_json::json!({ "commitment": hex::encode(escrows[0]), "leafIndex": "0",
+            "ciphertext": hex::encode(&rec.kem[..]), "body": hex::encode(rec.body), "sealed": null });
+        let body = crate::flow_claim::settlement(pool, &notes.scope(), &cap, &payout, &clear, env.profile()).unwrap();
+        assert_eq!(body["escrowCm"], hex::encode(escrows[0]));
+        let action = crate::net::flow_self_settle_action(&serde_json::to_vec(&body).unwrap()).unwrap();
+        let nonce = vk_account(&state.ledger, &pool.notes).unwrap().nonce.checked_add(1).unwrap();
+        let payment = crate::book::checked_payment(&env, after, &action, nonce).unwrap();
+        let key = flow_clear::OrderKey::new(&pool.shielded, &small, &settlement).unwrap();
+        assert!(live.collection(&key, after, &state.ledger, payment.clone(), env.profile()).is_err());
+        let mut batch = panzk_zkvm::solana_squared::step::Batch::new(env.inst, &state.ledger);
+        batch.transaction(&tx).unwrap();
+        batch.tick();
+        let ledger = batch.ledger();
+        let slot = ledger.slot;
+        let (collection, paid) = live.collection(&key, after, ledger, payment.clone(), env.profile()).unwrap();
+        let st = after.statement(ledger, &collection.digest(), &paid.after.commitment(), [0, 0]).unwrap();
+        let book = panzk_zkvm::solana_squared::fission::Book::default();
+        let taken = after.verify_and_follow(&paid.leg, &st, &book, env.profile()).unwrap();
+        assert_eq!(taken.notes(), after.notes() + 2);
+        assert_eq!(taken.pending().len(), 2);
+        assert!(!taken.pending().contains_key(&payment.escrow_cm));
+        for cm in payment.notes { assert!(taken.find(&cm).is_some()); }
+        assert!(crate::book::checked_payment(&env, &taken, &action, nonce + 1).is_err());
+        assert!(taken.self_settled(payment, slot + 1).is_err());
+        let pair = cap.mint(&clear, &terms.money, &terms.goods).unwrap();
+        for (field, note) in [("moneyRecord", pair.money), ("goodsRecord", pair.goods)] {
+            let row = &body[field];
+            assert_eq!(row["commitment"], hex::encode(note.commitment()));
+            let memo = hex::decode(row["sealed"].as_str().unwrap()).unwrap();
+            rec.cm = note.commitment();
+            let read = |i: usize| rec.open_payout(&owners[i].0, &owners[i].1, &memo, [NATIVE, usd]);
+            let mine = read(0);
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].note, note);
+            assert!(read(1).is_empty());
+        }
+        assert_eq!(pair.goods.amount, 512 * clear.size);
+        assert_eq!(pair.money.amount, cap.amount - 512 * clear.price);
+    }
+}

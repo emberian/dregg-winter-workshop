@@ -27,7 +27,7 @@ use dsig_solana_wire::finality::AnchorSeal;
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, FlowAdmissionProof, verify_flow_admission};
 use panzk_zkvm::solana_squared::flow_curve::{FlowBatchAggregate, FlowOrderCiphertext};
-use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, Hash, Spend, flow_venue, note_asset};
+use panzk_zkvm::solana_squared::shielded_amm::{AdmittedFlow, FlowSpend, Hash, Spend, flow_venue, note_asset};
 use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, flow_order_binding_of, flow_order_digest, scope as notes_scope};
 use panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope;
 use serde::{Deserialize, Serialize};
@@ -166,25 +166,22 @@ fn flow_crowd_enforces_three_non_public_and_excludes_public_maker() {
     assert!(!flow_crowd_allows_any(&[PublicMaker, Private, Private]));
 }
 
-/// Verify every summed order's mandatory `FlowOrderAdmission` proof, owner-bound `FlowOrderCrowd`
-/// spend binding, and the `K = 3` non-public crowd rule, then accumulate the admitted sum.
-pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<AdmittedFlow<'a>>, String> {
-    if p.flow_items.is_empty() {
-        return Ok(None);
-    }
+#[path = "owner_flow.rs"]
+pub mod owner_flow;
+
+/// Select exactly the orders of the locked sum before any expensive checks.
+fn selected(p: &PublicPart) -> Result<Vec<&MempoolAction>, String> {
     if p.flow_items.len() < LEAST_ORDERS || !p.flow_items.is_sorted_by(|a, b| a < b) {
         return Err("a sum of one order, or of one twice".into());
     }
-    let pool = env.pool.as_ref().ok_or("no shielded account")?;
-    let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
-    let venue = flow_venue(&pool.shielded);
-    let scope = notes_scope(&env.inst, &pool.notes);
     let mut crowds = Vec::with_capacity(p.flow_items.len());
+    let mut orders = Vec::with_capacity(p.flow_items.len());
     for i in &p.flow_items {
         let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
         let MempoolAction::FlowCurveOrder { crowd, .. } = a else {
             return Err("something else than an order in the sum".to_string());
         };
+        orders.push(a);
         crowds.push(*crowd);
     }
     if !flow_crowd_allows(crowds) {
@@ -192,36 +189,63 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
             "a sum needs at least {LEAST_PRIVATE_ORDERS} non-public orders (the standing maker is not counted) unless every non-public order in it chose trade_now"
         ));
     }
-    let terms = AdmitStatement {
-        venue,
+    Ok(orders)
+}
+
+type Admission = (FlowOrderCiphertext, FlowOrderCrowd, FlowAdmissionProof);
+
+/// Decode the two sibling proofs once. Both receivers must still verify
+/// their own spend format and check the admission against the installed key.
+fn decode_order(a: &MempoolAction, venue: Hash) -> Result<(FlowSpend, Admission), String> {
+    let MempoolAction::FlowCurveOrder { until, flow_ciphertext_wire_hex: x, flow_admit_hex, spend_wire_hex, crowd, .. } = a else {
+        return Err("something else than an order in the sum".to_string());
+    };
+    let proof = admission_proof(flow_admit_hex.as_deref())?;
+    // Spend::to_bytes starts with the anchor, two nullifiers and three outputs.
+    if spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
+        return Err("flow fee commitment differs from the third spend output".into());
+    }
+    let wire = hex::decode(x).map_err(|e| e.to_string())?;
+    let c = FlowOrderCiphertext::from_bytes(&wire)
+        .map_err(|e| format!("an order's ciphertext: {e:?}"))?;
+    let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
+    let spend_bytes = hex::decode(spend_wire_hex).map_err(|e| format!("an order's spend: {e}"))?;
+    let spend = Spend::from_bytes(&spend_bytes).ok_or("malformed flow spend")?;
+    if spend.made[0] != note {
+        return Err("a ciphertext of another order".into());
+    }
+    let ciphertext = flow_order_digest(&wire, *crowd);
+    Ok((FlowSpend { spend, until: *until, ciphertext }, (c, *crowd, proof)))
+}
+
+fn flow_terms(pool: &crate::book::PoolEnv) -> AdmitStatement {
+    AdmitStatement {
+        venue: flow_venue(&pool.shielded),
         money: note_asset(NATIVE),
         goods: note_asset(pool.shielded.asset),
         ladder: pool.ladder,
         most: FLOW_ADMIT_MAX_LOTS,
-    };
+    }
+}
+
+/// Verify every summed order's mandatory `FlowOrderAdmission` proof, owner-bound `FlowOrderCrowd`
+/// spend binding, and the `K = 3` non-public crowd rule, then accumulate the admitted sum.
+pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<AdmittedFlow<'a>>, String> {
+    if p.flow_items.is_empty() {
+        return Ok(None);
+    }
+    let orders = selected(p)?;
+    let pool = env.pool.as_ref().ok_or("no shielded account")?;
+    let key = pool.flow_key.as_ref().ok_or("no Flow epoch key")?;
+    let terms = flow_terms(pool);
+    let venue = terms.venue;
+    let scope = notes_scope(&env.inst, &pool.notes);
     let mut admitted = AdmittedFlow::new(terms, key);
-    for i in &p.flow_items {
-        let a = &p.items.get(*i as usize).ok_or("an order that is not in the batch")?.action;
-        let MempoolAction::FlowCurveOrder { until, flow_ciphertext_wire_hex: x, flow_admit_hex, spend_wire_hex, crowd, .. } = a else {
-            return Err("something else than an order in the sum".to_string());
-        };
-        let proof = admission_proof(flow_admit_hex.as_deref())?;
-        // Spend::to_bytes starts with the anchor, two nullifiers and three outputs.
-        if spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
-            return Err("flow fee commitment differs from the third spend output".into());
-        }
-        let wire = hex::decode(x).map_err(|e| e.to_string())?;
-        let c = FlowOrderCiphertext::from_bytes(&wire)
-            .map_err(|e| format!("an order's ciphertext: {e:?}"))?;
-        let note = intent_of(a).filter(|n| *n == c.escrow_note_cm && c.venue_id == venue).ok_or("a ciphertext of another order")?;
-        let spend_bytes = hex::decode(spend_wire_hex).map_err(|e| format!("an order's spend: {e}"))?;
-        let spend = Spend::from_bytes(&spend_bytes).ok_or("malformed flow spend")?;
-        if spend.made[0] != note {
-            return Err("a ciphertext of another order".into());
-        }
-        let expected_binding = flow_order_binding_of(&scope, &venue, *until, &flow_order_digest(&wire, *crowd));
-        spend.check_for(&scope, 0, &expected_binding, env.profile(), pool.shielded.on_l1())?;
-        admitted.push(note, &c, *crowd, &proof, env.profile())?;
+    for a in orders {
+        let (o, (c, crowd, proof)) = decode_order(a, venue)?;
+        let binding = flow_order_binding_of(&scope, &venue, o.until, &o.ciphertext);
+        o.spend.check_for(&scope, 0, &binding, env.profile(), pool.shielded.on_l1())?;
+        admitted.push(o.spend.made[0], &c, crowd, &proof, env.profile())?;
     }
     Ok(Some(admitted))
 }
