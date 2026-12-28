@@ -43,6 +43,21 @@ pub(super) fn validate(n: usize, stakes: &[u64], pool: bool) -> Result<(), Strin
     allocation(n, stakes, pool).map(|_| ())
 }
 
+/// Local and deferred keygen must both be able to complete the first
+/// deal before either writes the network. A later committee can differ,
+/// so its limits are checked again with its own roster at reshare.
+pub(super) fn preflight(n: usize, stakes: &[u64], pool: bool, first: Option<u64>, each: u64) -> Result<(), String> {
+    let seating = allocation(n, stakes, pool)?;
+    let slots = deal_window(&seating, first.unwrap_or(each), false)?;
+    if seating.seats.iter().any(|&n| n != 1) {
+        eprintln!("Weighted Flow requires a genesis deal for logical headers 0..{slots} (end exclusive). Every header counts. There is no automatic renewal.");
+        if let Err(e) = deal_window(&seating, each, true) {
+            eprintln!("A reshare with the same seating and --max-seqs {each} would fail. {e}");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn window(batches: u64) -> Result<u32, String> {
     u32::try_from(batches).ok().filter(|s| (1..=panzk_zkvm::solana_squared::flow_share_proof::MOST_SLOTS).contains(s))
         .ok_or_else(|| "invalid Flow proof window".to_string())
@@ -725,6 +740,10 @@ impl Action {
                         write_result(stage, &public, &mut manifest)
                     })?;
                     report_seats(&session.seating);
+                    if public.epoch() != 0 {
+                        let end = first + u64::from(slots);
+                        eprintln!("Staged Flow deal for logical headers {first}..{end} (end exclusive). These files do not activate it on a running network.");
+                    }
                     if session.seating.seats.iter().any(|&k| k != 1) {
                         eprintln!("Flow member {owner} holds seats {:?} (end exclusive)", session.seating.of(owner as u32));
                     }
@@ -1109,6 +1128,31 @@ mod tests {
     fn flow_recovery_window_fits_operator_frames() {
         let weighted = seating_for(5, &[30, 25, 20, 15, 10]).unwrap();
         assert_eq!(weighted.seats.iter().sum::<u32>(), 11);
+        assert_eq!(weighted.threshold, 8);
+        // A standalone network can have a shorter first deal. A future
+        // same-roster reshare with the larger size cannot fit its frame.
+        let stakes = [30, 25, 20, 15, 10];
+        preflight(5, &stakes, true, Some(512), 16_384).unwrap();
+        assert!(deal_window(&weighted, 16_384, true).is_err());
+        assert_eq!(deal_window(&weighted, 7_924, false), Ok(7_924));
+        assert!(deal_window(&weighted, 7_925, false).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("oversize");
+        for defer in [false, true] {
+            let o = KeygenOptions {
+                producers: stakes.to_vec(), seats: 16, first_epoch: Some(7_925), max_seqs: 512,
+                ..KeygenOptions::new(&out)
+            };
+            let err = generate_with_flow(&o, false, defer).err().expect("reject oversized genesis");
+            assert!(err.contains("frame limit"), "{err}");
+            assert!(!out.exists());
+            let custody = KeygenOptions {
+                first_epoch: Some(512), max_seqs: crate::quorum_seat::MOST_BATCHES + 1, custody: true, ..o
+            };
+            let err = generate_with_flow(&custody, false, defer).err().expect("reject oversized signing schedule");
+            assert!(err.contains("epoch of a custody network"), "{err}");
+            assert!(!out.exists());
+        }
         for reshare in [false, true] {
             assert_eq!(deal_window(&weighted, 256, reshare), Ok(256));
             assert!(deal_window(&weighted, 8192, reshare).unwrap_err().contains("frame limit"));

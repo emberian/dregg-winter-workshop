@@ -172,10 +172,12 @@ pub enum Commands {
         /// Solana slots per ledger slot. A fallback block and its proof must reach peers within four ledger slots.
         #[arg(long)]
         slot_len: Option<u64>,
-        /// Batches of an epoch: the committee makes keys for so many, and then hands over to itself with new ones. With many producers it bounds nothing.
+        /// Logical batches per epoch. Also sizes the first Flow deal unless --first-epoch is set.
+        /// A later staged deal cannot extend a running standalone network's coverage.
         #[arg(long, default_value_t = MAX_SEQS)]
         max_seqs: u64,
-        /// Batches of the first epoch, if it is to have another number of them.
+        /// Logical batches in the first epoch. Budget for every header, including setup and
+        /// batches without orders. A weighted Flow deal stops accepting orders at this number.
         #[arg(long)]
         first_epoch: Option<u64>,
         #[arg(long)]
@@ -1765,9 +1767,18 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     let has_pool = o.pool;
     // An entry names what each member's vote weighs, so a wallet that pins it counts stake as consensus and L1 do.
     let stakes = o.producers.iter().map(|s| s.checked_mul(MIN_BOND)).collect::<Option<Vec<_>>>().ok_or("a stake that is too large")?;
+    // Check the settlement signing budget before provisioning any private files.
+    if o.custody {
+        let most = crate::quorum_seat::MOST_BATCHES;
+        if o.max_seqs.max(o.first_epoch.unwrap_or(0)) > most {
+            return Err(format!("an epoch of a custody network has at most {most} batches: its members sign each settlement with a one-time key of the epoch"));
+        }
+        if o.max_seqs < 2 || o.first_epoch.is_some_and(|n| n < 2) {
+            return Err("an epoch of a custody network has at least two batches: one brings the members' next keys, and the last hands the vault to them".into());
+        }
+    }
     if has_pool || defer_flow {
-        flow_ceremony::validate(n as usize, &stakes, has_pool)?;
-        flow_ceremony::window(o.first_epoch.unwrap_or(o.max_seqs))?;
+        flow_ceremony::preflight(n as usize, &stakes, has_pool, o.first_epoch, o.max_seqs)?;
         if o.zero_leak_clearing && flow_ceremony::threshold(n as usize, &stakes).is_none() {
             return Err("price-only clearing requires exactly one Flow seat per member".into());
         }
@@ -2274,13 +2285,6 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         manifest.bond_account_hex = hex::encode(programs.bonds(&vault, &mint).to_bytes());
         manifest.custody = Some(programs);
         // The vault holds the committee as the key of several that the batch's program reads its word by.
-        let most = crate::quorum_seat::MOST_BATCHES;
-        if o.max_seqs.max(o.first_epoch.unwrap_or(0)) > most {
-            return Err(format!("an epoch of a custody network has at most {most} batches: its members sign each settlement with a one-time key of the epoch"));
-        }
-        if o.max_seqs < 2 || o.first_epoch.is_some_and(|n| n < 2) {
-            return Err("an epoch of a custody network has at least two batches: one brings the members' next keys, and the last hands the vault to them".into());
-        }
         for i in 0..n {
             let name = format!("committee-{i}.step.key");
             let mut keys = crate::quorum_seat::SeatKeys::create(&keys_dir.join(&name), &fresh(&name)?, &chain.instance())?;
