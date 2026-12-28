@@ -322,6 +322,42 @@ class Settlement(unittest.TestCase):
             self.assertFalse(I.every_batch(other))
             self.assertFalse(I.every_batch(smoke | {"request": "once"}))
 
+    def test_names_network_refuses_an_old_vault_even_if_the_file_survived(self):
+        var = "SOLANA_SQUARED_SBF_SO"
+        g = self.gate("directory-settlement")
+        with tempfile.TemporaryDirectory() as d, patch.object(I, "SBF", Path(d)), patch.dict(I.S, sbf={}):
+            path = Path(I.sbf_env(Path(d) / "current")[var])
+            path.parent.mkdir()
+            I.S["sbf"][var] = dict(status="green")
+            self.assertEqual(I.network_build_error(g)["status"], "build-red")
+            path.touch()
+            self.assertIsNone(I.network_build_error(g))  # no note verifier needed
+            I.S["sbf"][var] = dict(status="red", log="failure")
+            self.assertEqual(I.network_build_error(g)["log"], "failure")
+            self.assertIsNone(I.network_build_error(self.gate("ordinary")))
+
+    def test_failed_vault_is_retried_and_an_exception_cannot_reuse_green(self):
+        var = "SOLANA_SQUARED_SBF_SO"
+        with tempfile.TemporaryDirectory() as d, patch.multiple(I, SBF=Path(d), SBF_IMAGES=[(var, ".", "vault.so", "", "")]), \
+                patch.dict(I.S, sbf={var: dict(status="green")}), patch.object(I, "log"), patch.object(I, "doing"), \
+                patch.object(I.Workspace, "of", side_effect=RuntimeError), patch.object(I, "oid", return_value="same"), \
+                patch.object(I, "step", side_effect=[OSError("fixture"), (1, 1, 0, False), (1, 1, 0, False)]) as step:
+            (Path(d) / "Cargo.toml").touch()
+            (Path(d) / "current").mkdir()
+            (Path(d) / "current/vault.so").touch()
+            for commit in ["a", "b", "c"]:
+                I.sbf_build(Path(d), commit, Path(d))
+                self.assertEqual(I.S["sbf"][var]["status"], "red")
+            self.assertEqual(step.call_count, 3)
+
+    def test_small_jobs_cannot_keep_a_network_out_of_the_memory_queue(self):
+        big, small = (False, 1, "big"), (True, 0, "small")
+        size = {"big": 80, "small": 4}.__getitem__
+        self.assertEqual(I.slow_fits([small, big], size, 82 - 12, 2), [small])
+        self.assertEqual(I.slow_fits([small, big], size, 82 - 12, 301), [])
+        self.assertEqual(I.slow_fits([small, big], size, 94 - 12, 302), [big])
+        self.assertEqual(I.slow_fits([small, big], size, 82 - 12, 901), [small])
+
     def test_settlement_features_follow_their_batch_once_and_survive_restart(self):
         gpu = self.gate("custody", "test:custody_live_batch") | dict(features="vulkan")
         loader = self.gate("deployed-programs", kind="light") | dict(features="sbpf-loader")

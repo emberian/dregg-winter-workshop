@@ -1622,7 +1622,7 @@ def sbf_build(src, commit, d):
             except (RuntimeError, KeyError):
                 dirs = [md]
             key = sha("".join(oid(commit, x) for x in dirs) + oid(commit, "Cargo.lock") + extra)
-            if old.get("key") == key and (out.exists() or old.get("status") == "red"):
+            if old.get("key") == key and old.get("status") == "green" and out.is_file():
                 continue
             doing("batch", f"building the program {as_ or so} at {commit[:9]}")
             nxt = SBF / "next"
@@ -1642,6 +1642,9 @@ def sbf_build(src, commit, d):
                 S["sbf"][var] = {"key": key, "status": "green" if ok else "red", "commit": commit, "log": str(lg), "secs": s,
                                  "since": old.get("since", commit) if old.get("status") == "red" else commit}
         except Exception as e:
+            with LOCK:
+                S["sbf"][var] = dict(status="red", commit=commit, log=str(LOOP / "runner.log"), secs=0,
+                                      since=old.get("since", commit) if old.get("status") == "red" else commit)
             log(f"sbf {md}: {e}")
 
 
@@ -2176,6 +2179,19 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
             S["gates"].pop(g["id"], None)
 
 
+def network_build_error(g):
+    """The names test opens a per-leg vault with no private pool. A previous
+    program can still be on disk if this batch failed to build the vault."""
+    if g["lane"] != FIRST_NETWORK:
+        return None
+    var = "SOLANA_SQUARED_SBF_SO"
+    result = S["sbf"].get(var, {})
+    if result.get("status") != "green" or not Path(sbf_env(SBF / "current")[var]).is_file():
+        return dict(status="build-red", secs=0, peak=0, log=result.get("log", ""),
+                    note=f"The batch did not build {var} for the names network")
+    return None
+
+
 def browser_programs(g):
     """A failed build may have left an older image at the same path."""
     if g["filters"].endswith(("demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs", "frozen-network.mjs")):
@@ -2567,6 +2583,9 @@ def batch_of(c, wide, asked, alone):
                     if not old.get("queued") and old["status"] == "never-run":
                         old["note"] = reason
                 continue
+        if error := network_build_error(g):
+            record(g, error, c, bid, None, 0)
+            continue
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
         miss = [k for k in ks if k not in exe]
         if miss:
@@ -3099,6 +3118,17 @@ def crowded(beside, heavy, load=None, cpus=None, begun=None):
     return load > 0.85 * cpus or heavy and time.time() - last < 20
 
 
+def slow_fits(q, own, room, now):
+    """Give a waiting settlement room to start before smaller jobs refill it.
+    After five minutes, reserve ten minutes in each quarter hour. Leave a
+    window for other tests if this host never regains the requested space."""
+    ordered = sorted(q)
+    ordinary, queued_at, *_ = ordered[0]
+    if not ordinary and queued_at and (now - queued_at) % 900 >= 300 and now >= queued_at:
+        ordered = ordered[:1]
+    return [x for x in ordered if own(x[-1]) <= room]
+
+
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
@@ -3135,10 +3165,12 @@ def slow_loop(who, heavy):
 
             def own(k):
                 return (max(S["gates"].get(k, {}).get("peak", 0), S["need"].get(k, 0)) or says(S["gates"].get(k, {}).get("line", ""), HEAVY_GUESS)) // 1024 + 1
-            fits = [x for x in sorted(q) if own(x[-1]) + spare <= avail]
-            if time.time() < WANT["until"]:          # what gathers now is for one gate
-                fits = [x for x in fits if x[-1] == WANT["gid"]]
-            elif not fits and not FORGE and "the build" not in BUSY:
+            now = time.time()
+            if now < WANT["until"]:                  # what gathers now is for one gate
+                fits = [x for x in q if x[-1] == WANT["gid"] and own(x[-1]) + spare <= avail]
+            else:
+                fits = slow_fits(q, own, avail - spare, now)
+            if not fits and not FORGE and "the build" not in BUSY and now >= WANT["until"]:
                 claim(min(q)[-1], own(min(q)[-1]) + spare)
             if "the build" in BUSY or not fits:
                 doing(who, f"waiting for {'the build' if 'the build' in BUSY else 'memory'} ({avail} GB available, {own(min(q)[-1]) + spare} wanted by the first of {len(q)} in the queue)")
