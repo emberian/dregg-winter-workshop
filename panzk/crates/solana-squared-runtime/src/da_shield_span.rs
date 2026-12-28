@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A Step signer pays a registered two-note receiver. Replay both
 //! publications with entry 24 and use the same closed child for V3.
-//! V3 authenticates the settlement, not the additional history digest.
+//! V3 authenticates the settlement. The joint history digest is checked
+//! separately. With SSQ_SHIELD_PUBLIC=1 and --nocapture the test emits
+//! one SHIELD_PUBLIC JSON line for the Lean replay. It appears before
+//! settlement, so also check that the Rust test ran to completion.
 
 use super::*;
 
@@ -10,7 +13,6 @@ use crate::config::decode_hex_exact;
 use crate::l1::CustodySpanProver;
 use crate::quorum_seat::{Part, SeatKeys, joined, joint, settlement, settlement_at};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::keccak::Keccak256Oracle as _;
 use dsig_solana_wire::kept::{self, Accounts, Kept};
 use panzk_zkvm::solana_squared::{
     net,
