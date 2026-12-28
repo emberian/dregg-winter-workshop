@@ -157,6 +157,9 @@ mod shared_book;
 #[path = "multi_node/partition_open.rs"]
 mod partition_open;
 
+#[path = "multi_node/margin.rs"]
+mod margin;
+
 use solana_squared_node::{claims::Act, markets::MarketAct};
 
 fn root(v: &Value) -> Root {

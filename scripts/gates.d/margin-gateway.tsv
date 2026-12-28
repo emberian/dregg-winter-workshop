@@ -1,0 +1,1 @@
+margin-gateway	solana-squared-node	test:all_protocol_journeys	-	margin::both_wallets_collect_joint_collateral_through_the_gateway	heavy	GATE_GB=36	--exact --nocapture --test-threads=1
