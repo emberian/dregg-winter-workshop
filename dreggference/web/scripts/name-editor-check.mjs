@@ -16,7 +16,7 @@ test("name management reads only on demand, checks again before signing and refr
         if (importer?.endsWith("/views/names.tsx") && source === "../objects") return "\0available-directory";
       },
       load(id) {
-        if (id === "\0available-directory") return 'export const directoryWrite = () => true, directoryReadiness = () => "available", directory = () => ({}), objectHref = () => "";';
+        if (id === "\0available-directory") return 'export const directoryWrite = () => window.canWrite(), directoryReadiness = () => "available", directory = () => ({}), objectHref = () => "";';
       },
       transform(code, id) {
         if (id.endsWith("/views/names.tsx")) return code +
@@ -77,6 +77,8 @@ test("name management reads only on demand, checks again before signing and refr
         return { kind: "Lookup", of: { name: text.slice(1), owner, changes: sequence, place, receipt: { batch: head } } };
       },
     };
+    const [ready, setReady] = createSignal(true);
+    window.canWrite = ready;
     const dispose = render(() => Search({ session, chain, initial: "", routes: false }), root);
     await tick();
     const input = root.querySelector('fieldset input[placeholder="@alice"]');
@@ -149,6 +151,10 @@ test("name management reads only on demand, checks again before signing and refr
     const original = ledger.takeName;
     ledger.takeName = async (name, options) => {
       saved = options;
+      setReady(false);
+      await tick();
+      check("an incoming batch leaves the publishing editor mounted", !!button("Close @alice"));
+      setReady(true);
       await original(name, options);
       published = { ...options.slots.find(x => x.slot === "agent"), allowed: String((1n << 58n) - 1n) };
     };
@@ -199,6 +205,9 @@ test("name management reads only on demand, checks again before signing and refr
     setTip({ seq: "8" }); await tick();
     setTip({ error: "unchecked" }); await tick();
     check("same and unverified batches cannot start a read", !checked.length && button("Stop waiting"));
+    setReady(false); await tick();
+    check("the pending registration survives a transient readiness gap", button("Stop waiting") && !checked.length);
+    setReady(true);
     setTip({ seq: "9" }); await tick();
     setTip({ seq: "10" }); await tick();
     check("first eligible checked batch triggers just one read", checked.length === 1 && checked[0].join() === "p,9" && !button("Stop waiting"));

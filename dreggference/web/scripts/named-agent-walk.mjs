@@ -2,6 +2,7 @@
 // From a built site: node ../../scripts/browser-network.mjs --no-maker node scripts/named-agent-walk.mjs
 // Uses only the fresh loopback proof network. All writes originate in two Chromium profiles.
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import { Core } from "../wallet-ext/src/core.ts";
 import { address32, base58, unhex } from "../wallet-ext/src/wire.ts";
@@ -48,6 +49,18 @@ async function visitor() {
   return { account, page };
 }
 
+async function inspect(page, who) {
+  const start = performance.now(), target = panel(page, "Checked destination");
+  const problem = page.locator('main fieldset [data-is="failed"],main fieldset [data-is="unconfirmed"]');
+  await button(page, "Check agent").click();
+  await target.or(problem).first().waitFor({ timeout: T });
+  if (await problem.count()) throw new Error(who + ": " + await problem.first().innerText());
+  await target.getByText(route, { exact: true }).waitFor();
+  await target.getByText(base58(address), { exact: true }).waitFor();
+  clock(who + " checked the name and agent", start);
+  return target;
+}
+
 async function before(key) {
   const proof = await ask((key === address ? "/light/agent/" : "/light/account/") + key);
   const account = proof.account ?? proof;
@@ -63,6 +76,11 @@ try {
   const take = panel(a, "Take a name");
   await take.locator("input:not([type=checkbox])").first().fill(name);
   const leased = await watchChange(node, "directoryV2", T);
+  const changes = [];
+  a.on("request", r => {
+    if (r.method() === "POST" && [node + "/submit", node + "/names/v2/submit"].includes(r.url()))
+      changes.push(new URL(r.url()).pathname);
+  });
   const leaseStart = performance.now();
   await button(take, "Register @" + name).click();
   const own = panel(a, "Your name");
@@ -75,26 +93,33 @@ try {
   if (!await mine.isVisible()) {
     // A lost reply leaves the signed payment in the local journal. Check
     // the original against the new directory, never resubmit the lease.
-    const posts = [];
-    a.on("request", r => { if ([node + "/submit", node + "/names/v2/submit"].includes(r.url())) posts.push(r); });
-    await recheck.click({ timeout: T });
+    // An automatic check that started on certification may still be running.
+    await mine.or(recheck).first().waitFor({ timeout: T });
+    if (!await mine.isVisible()) await recheck.click({ timeout: T });
     await mine.waitFor({ timeout: T });
-    assert.equal(posts.length, 0, "lease check submitted another request");
     clock("Found original registration without signing", leaseStart);
   }
   await own.getByText(/Lease payment of 0.001 SOL in batch/).first().waitFor();
+  assert.deepEqual(changes, ["/node/names/v2/submit"], "the original lease must have exactly one submission");
   console.log("Lease settled", name);
   if (!await button(own, "Close @" + name).count()) await button(own, "Manage @" + name).click();
   const namesUnder = panel(a, "Names under @" + name);
-  await namesUnder.getByText("Agent and custody", { exact: true }).click();
+  await namesUnder.getByText("Agent and custody", { exact: true }).click({ timeout: T });
+  const editor = await namesUnder.elementHandle();
   await namesUnder.getByLabel(/An agent’s address/).fill(base58(address));
   const prior = await ask("/names");
   const editStart = performance.now();
   await button(namesUnder, "Name the agent").click();
   const published = namesUnder.getByText(route + " leads to it.", { exact: true });
   const problem = namesUnder.locator('[data-is="failed"], [data-is="unconfirmed"]');
-  await published.or(problem).first().waitFor({ timeout: T });
-  if (await problem.count()) throw new Error(await problem.first().innerText());
+  for (;;) {
+    if (!await editor.evaluate(e => e.isConnected)) throw new Error("The name editor closed before the update finished.");
+    if (await problem.count()) throw new Error(await problem.first().innerText());
+    if (await published.isVisible()) break;
+    if (performance.now() - editStart > T) throw new Error("No response to agent publication.");
+    await delay(300);
+  }
+  assert.deepEqual(changes, ["/node/names/v2/submit", "/node/names/v2/submit"]);
   clock("Name update shown by wallet", editStart);
   // Updating a record changes the directory commitment while preserving its size.
   const updated = await ask("/names");
@@ -113,9 +138,7 @@ try {
   await a.goto(site + "/#/apps");
   await a.getByRole("link", { name: "Write to an agent by name", exact: true }).click();
   await a.getByLabel("Public name").fill("@" + name);
-  await button(a, "Check agent").click();
-  const checked = panel(a, "Checked destination");
-  await checked.getByText(base58(address), { exact: true }).waitFor();
+  const checked = await inspect(a, "Publisher");
   await a.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: site });
   await checked.getByText("Invite someone to write", { exact: true }).click();
   await button(checked, "Copy agent invitation").click();
@@ -131,18 +154,14 @@ try {
   await b.getByText(/Invitation to/).waitFor();
   await b.getByText("Check agent", { exact: true }).waitFor();
   await b.waitForFunction(() => document.querySelector('a.account-link') !== null);
-  const lookupStart = performance.now();
-  await button(b, "Check agent").click();
-  const target = panel(b, "Checked destination");
-  await target.getByText(route, { exact: true }).waitFor();
-  await target.getByText(base58(address), { exact: true }).waitFor();
-  clock("Recipient checked invitation", lookupStart);
+  await inspect(b, "Recipient");
   const form = panel(b, "Public letter");
   await form.getByLabel("Request").fill("0.001");
   await button(form, "Review letter").click();
   const [sender, receiver] = await Promise.all([before(owner), before(address)]);
   assert.equal(posts.length, 0);
   const mailStart = performance.now();
+  console.log(new Date().toISOString(), "Rechecking one letter before signing");
   await button(form, "Recheck and send for 0.000005 SOL").click();
   const saved = form.getByText(/receipt is saved in this browser/);
   const failed = form.locator('[data-is="failed"], [data-is="unconfirmed"]');
