@@ -122,6 +122,7 @@ The node limits each proof to 8,323,080 bytes. Use `ProvenLeg::node_bytes` to se
 * `SSQPRG01` carries the literal block.
 * When the literal block is too large, `SSQPRG02` omits the zero fourth word of each three-word register.
 * When that still exceeds the limit, `SSQPRG03` keeps the same register encoding and the first 32 literal words. It groups the intervening words in sets of up to eight. Each group starts with the bitwise OR of its words as a little-endian 64-bit mask. Each set bit, from low to high, has one nonzero byte giving that bit in the group’s words. The first word uses bit zero. Bits for absent words in the last group must be zero. The encoded proof can still be too large, in which case admission fails.
+* The programs of a bounty contract and of an agile verifier’s account use `SSQSTR01`. It holds the place of the shape in the account’s key as a little-endian 64-bit number, then the four proof streams. The reader takes every length and offset from the verifier it has installed for that shape and computes the rest of the block. A shape it has not installed is refused.
 
 The library can submit a batch directly for recursive closing. The HTTP `AcrossInstances` handler separately requires the payment salt for an individual program transition. A routed pair uses a different salt. Its two hex-encoded proofs together can also exceed the 16 MiB HTTP limit. This example uses the batch API.
 
