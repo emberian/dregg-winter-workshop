@@ -10,7 +10,7 @@ import { type CredentialProver, type Keeper, extension, prepareEmbedded } from "
 import { type Crossing, type Entry, Ledger, type LinkCheck, type Overview, type Party, stillIn } from "../wallet-ext/src/ledger";
 import { addressGate } from "./lib/own_account";
 import { NamingClient } from "./lib/naming_client";
-import type { Person } from "./lib/naming_book";
+import type { LookupTarget, Person } from "./lib/naming_book";
 import { forgetContacts } from "./lib/naming_storage";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
 import { type Kept, Ports } from "../wallet-ext/src/port";
@@ -519,7 +519,7 @@ export function createSession(chain: Chain) {
   return {
     pieces, mint, handOn,
     find: (text: string) => directory().person(text),
-    resolve: (text: string) => directory().resolve(text),
+    resolve: (text: LookupTarget) => directory().resolve(text),
     checkReceipt: (header: string, receipt: Uint8Array) => directory().check(header, receipt),
     nameExchange: (input: Parameters<NamingClient["exchange"]>[0]) => directory().exchange(input),
     people: async () => directory().contacts({ kind: "contacts" }),

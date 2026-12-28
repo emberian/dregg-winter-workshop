@@ -51,7 +51,7 @@ export function Record(p: { chain: Chain; session: Session; name: string }) {
   };
   const read = async () => {
     current();
-    const r = await session.resolve("@" + name);
+    const r = await session.resolve(scoped ? { registered: name } : "@" + name);
     if (r.kind === "Ended") throw new Error(why(r.names, r.ended));
     if (r.kind !== "Lookup" || !r.of?.place || !r.of.receipt || r.of.name !== name || r.of.warning)
       throw new Error("This name has no record that can be changed here.");

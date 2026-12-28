@@ -418,6 +418,22 @@ test("Preview never queries the owner for unknown slots or sends the rendezvous 
   assert.deepEqual([r.reads, r.walks], [[], []]);
 });
 
+test("Editing a scoped registration reads its entire path, including a final slot label", async () => {
+  const c = await custody(), r = reader(c);
+  const registered = bob + "/team/hq/agent";
+  const { result } = await r.lookup({ registered });
+  assert.equal(result.of.name, registered);
+  assert.deepEqual(r.walks, [{ root: { owner: bob, path: "team/hq/agent" }, path: [], slot: "" }]);
+  // The same spelling in a payment or search still goes through the mount.
+  await r.lookup("@" + registered);
+  assert.deepEqual(r.walks[1], { root: { owner: bob, path: "team" }, path: ["hq"], slot: "agent" });
+  await assert.rejects(r.lookup({ registered: "alice/team" }), /owner path/);
+  assert.equal(r.walks.length, 2);
+  const sealed = await encryptBook(c, { book, edges: [] });
+  const pinned = reader(c, {}, roots(), { ...pin, name: registered });
+  assert.equal((await pinned.lookup({ registered }, sealed)).result.kind, "PhishingShadowRefusal");
+});
+
 test("A path is walked from its front, and a saved contact holds for the front and for the end", async () => {
   const c = await custody(), sealed = await encryptBook(c, { book, edges: [] });
   const r = reader(c);

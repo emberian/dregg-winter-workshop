@@ -4,7 +4,7 @@ import type { Keeper } from "../../wallet-ext/src/embedded.ts";
 import type { Network } from "../../wallet-ext/src/wallet.ts";
 import type { Ran } from "../../webgpu-prover/plan.ts";
 import { changed, storedTurn } from "./naming_storage.ts";
-import type { Custody, Lookup, Operation, Person, Request, Response } from "./naming_book.ts";
+import type { Custody, Lookup, LookupTarget, Operation, Person, Request, Response } from "./naming_book.ts";
 import type { PhishingShadowRefusal } from "./zooko_resolver.ts";
 
 import type { Exchange } from "./naming_v2.ts";
@@ -107,7 +107,7 @@ export class NamingClient {
     return answer;
   }
 
-  async resolve(text: string): Promise<Lookup> {
+  async resolve(text: LookupTarget): Promise<Lookup> {
     const answer = await this.call({ kind: "lookup", text });
     if (answer.kind === "contacts" || answer.kind === "v2" || answer.kind === "receipt") throw new Error("Unexpected lookup response.");
     return answer;

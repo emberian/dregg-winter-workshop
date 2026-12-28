@@ -2,7 +2,7 @@
 // Worker side only. A Book is the opaque WASM snapshot and its digest. Never put
 // decrypted records, pin labels, or exception text from the desk on the page port.
 import type { Book, Found, Look, Names, Nobody, Pin } from "../../wallet-ext/src/names.ts";
-import { type Asked, type CheckedReceipt, type Ended, type Shown, asked, frontAndPath, nameOf } from "../../wallet-ext/src/name-tree.ts";
+import { type Asked, type CheckedReceipt, type Ended, type Shown, asked, childOf, frontAndPath, nameOf } from "../../wallet-ext/src/name-tree.ts";
 import { openText, sealText } from "../../wallet-ext/src/vault.ts";
 import { checkPetname, resolveZooko, shadow, type EdgeName, type PhishingShadowRefusal, type Route } from "./zooko_resolver.ts";
 
@@ -23,12 +23,23 @@ export type Lookup =
   | Extract<Route, { kind: "WebAttested" | "ScopedPublic" | "Direct" }>
   | { kind: "ScopedSecret"; depth: number };
 
+/** A registered owner path can contain slashes and end in a slot label.
+ * The editor knows its full key. A typed address still follows mounts. */
+export type LookupTarget = string | { registered: string };
+
+function lookupRoute(target: LookupTarget, pins: Pin[], edges: EdgeName[]) {
+  if (typeof target === "string") return resolveZooko(target, pins, edges);
+  const { child: owner, path } = childOf(target.registered);
+  const what: Asked = { root: { owner, path }, path: [], slot: "" };
+  return { kind: "walk" as const, what };
+}
+
 export type Operation =
   | { kind: "v2"; input: Exchange }
   | { kind: "contacts" }
   | { kind: "save"; label: string; reviewed: Reviewed }
   | { kind: "remove"; owner: string }
-  | { kind: "lookup"; text: string }
+  | { kind: "lookup"; text: LookupTarget }
   | { kind: "check"; header: string; receipt: Uint8Array };
 /** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
 export type Request = { op: Operation; storage?: StorageInput; seen?: string };
@@ -208,14 +219,14 @@ export class NamingBook {
     }
     if (op.kind === "lookup") {
       this.last = undefined;
-      const route = resolveZooko(op.text, pins, edges);
+      const route = lookupRoute(op.text, pins, edges);
       switch (route.kind) {
         case "ScopedSecret": return finish({ kind: route.kind, depth: route.path.length });
         case "Direct": case "WebAttested": case "PhishingShadowRefusal": return finish(route);
-        case "ScopedPublic":
+        case "walk": case "ScopedPublic":
           if (!this.walk) throw new Error("No reader of the directory is available.");
           {
-            const what = asked(route.owner, route.path), names = frontAndPath(what);
+            const what = route.kind === "walk" ? route.what : asked(route.owner, route.path), names = frontAndPath(what);
             if (!custody) await desk.open(undefined);
             // The sentence that a path ends with is the answer. An error is of the node or its directory.
             const got = await this.walk(what).catch(() => { throw new Error("The directory lookup failed. Check the network and try again."); });

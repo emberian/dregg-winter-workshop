@@ -68,8 +68,9 @@ test("name management reads only on demand, checks again before signing and refr
     const session = {
       me: () => me, view, ledger: () => ledger, wallets: () => [],
       actEntry: run => run(ledger), act: run => run(ledger),
-      async resolve(text) {
-        reads.push(text);
+      async resolve(target) {
+        const text = typeof target === "string" ? target : "@" + target.registered;
+        reads.push(target);
         const place = { owner, key, sequence, mode: text.includes("/") ? 1 : 2, expiry: "90", authority: "a",
           solana: me.publicKey, slots: [{ slot: "mount", segment: "child", child: pin, path: "hq", operations: "1" }] };
         return { kind: "Lookup", of: { name: text.slice(1), owner, changes: sequence, place, receipt: { batch: head } } };
@@ -98,9 +99,13 @@ test("name management reads only on demand, checks again before signing and refr
       root.innerText.includes("no longer matches") && !button("Remove"));
     owner = pin;
     await click("Manage @" + path);
-    check("a scoped name has its own editor", reads.at(-1) === "@" + path && button("Remove"));
+    check("a scoped name has its own editor", reads.at(-1).registered === path && button("Remove"));
     await click("Remove");
     check("scoped updates keep the owner path", writes.length === 3 && writes[2][0] === "team" && writes[2][1].mode === "scoped_public");
+    const scoped = path + "/hq";
+    update({ ...view(), names: [...view().names, scoped] }); await tick();
+    await click("Manage @" + scoped);
+    check("review the entire registered path as a single record", reads.at(-1).registered === scoped && button("Remove"));
     await click("Manage @alice");
     for (const [why, change] of [
       ["checked head", () => { head = "8"; }],
