@@ -7,6 +7,7 @@ import { Desk } from "./module.ts";
 import { Core } from "./core.ts";
 import { type DcApiPresentRequest, DcApiSessions } from "./dcapi-core.ts";
 import type { Attempt } from "./gate.ts";
+import { isPageRecord } from "./page-records.ts";
 import { fetched, prover, type Prove } from "./prover.ts";
 import { sealedIn, seedOf } from "./vault.ts";
 import { LOCK_MINUTES, type BlindEvaluation, type Network, type PageRequest, Wallet } from "./wallet.ts";
@@ -138,7 +139,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         if (!account) throw new Error("The wallet is locked.");
         if (!/^solana2\/[0-9a-f]{16}\/[1-9A-HJ-NP-Za-km-z]+\/$/.test(prefix)
             || !prefix.endsWith("/" + account.address + "/")
-            || !["activity", "link", "names", "name-registrations", "note-box-receipts-v1", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
+            || !isPageRecord(name)) throw new Error("Unknown wallet history record.");
         const history = sealedIn({
           get: k => rpc.call("historyGet", [prefix + k]),
           set: (k, v) => rpc.call("historySet", [prefix + k, v]),

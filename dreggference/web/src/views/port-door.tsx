@@ -16,7 +16,9 @@ export function PortDoor(p: {
 }) {
   const [text, setText] = createSignal(""), [shown, show] = createSignal<Withdrawal>();
   const [source, choose] = createSignal(""), [progress, setProgress] = createSignal("");
-  const [saved, { refetch }] = createResource(() => p.ports, ports => savedExits(ports.by.lists()));
+  const [read, { refetch }] = createResource(() => p.ports, ports => savedExits(ports.by.lists()));
+  // A record that cannot be read may not take the rest of Frozen exit with it: what failed is said below, and the other ways out stay open.
+  const saved = () => read.error ? undefined : read();
   const count = () => shown()?.exit.signatures.filter(Boolean).length ?? 0;
   const open = doing(async () => {
     show(undefined);
@@ -68,6 +70,7 @@ export function PortDoor(p: {
             }</For>
           </select>
         </label>
+        <Show when={read.error}><p role="alert">Could not read the withdrawals saved in this browser. Open this wallet again before you sign, or paste the withdrawal text.</p></Show>
         <Field name="Wallet text or withdrawal from another device" value={text()} set={v => { clear(); choose(""); setText(v); }} area
           help="To start, use the wallet with its last state and the exit.ssq or light client above. The next device needs only the withdrawal text." />
         <Go of={open} name="Inspect three-device withdrawal" disabled={!text().trim() && !source()} />

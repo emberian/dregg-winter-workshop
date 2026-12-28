@@ -4,7 +4,8 @@
 import { type Check, type Exit, portLeft, portVault, receiptNetwork, requirePortHandler } from "../wallet-ext/src/frozen-port";
 import { Node, Solana } from "../wallet-ext/src/node";
 import { type Kept, type Ports, readWalletText } from "../wallet-ext/src/port";
-import type { Network, Store } from "../wallet-ext/src/wallet";
+import type { PageStore } from "../wallet-ext/src/page-records";
+import type { Network } from "../wallet-ext/src/wallet";
 import { base58 } from "../wallet-ext/src/wire";
 import {
   type PlanAccountOutput, type PlannedTx, type TrackedBuffer, type TxSigner, type VaultV3Info,
@@ -19,8 +20,8 @@ type Rent = {
 export type Withdrawal = { exit: Exit; payer: string; check: Check; /** What the vault pays now, or paid. */ left: string; frozen: boolean; paid: boolean; rent?: Rent };
 type Saved = Record<string, { exit: Exit; payer: string; rent?: Rent }>;
 const journal = "frozen-ports";
-export const savedExits = async (store: Store) => (await store.get(journal) ?? {}) as Saved;
-export async function remember(store: Store, x: Withdrawal) {
+export const savedExits = async (store: PageStore) => (await store.get(journal) ?? {}) as Saved;
+export async function remember(store: PageStore, x: Withdrawal) {
   await navigator.locks.request("solana2-frozen-ports", async () => {
     const all = await savedExits(store), { exit, check: { account } } = x;
     const old = all[account];

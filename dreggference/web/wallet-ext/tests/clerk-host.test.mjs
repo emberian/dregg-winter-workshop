@@ -6,6 +6,7 @@ import { remember, tracked } from "../../src/lib/note_box_receipt.ts";
 import { ClerkRpc } from "../src/clerk-rpc.ts";
 import { serveClerk } from "../src/clerk-host.ts";
 import { Core } from "../src/core.ts";
+import { PAGE_RECORDS } from "../src/page-records.ts";
 
 const ADDR = "3amxK1k7F7X6J7v8w9y1z2A3B4C5D6E7F8G9H1J2thUp";
 const VAULT = "4e101a5e7481e1ea38fae3c51040827ceedc36eb01e411dd356b8ed6f42c59b4";
@@ -134,6 +135,17 @@ test("historyRead/Write reopens a browser-kept wallet after worker restart inste
   const failed = [{ id: "swap-1", at: 1, title: "Private swap", status: "failed", detail: "The wallet worker has closed." }];
   await second.rpc.call("historyWrite", [PREFIX, { name: "activity", value: failed }]);
   assert.deepEqual(await second.rpc.call("historyRead", [PREFIX, { name: "activity" }]), failed);
+
+  // Whatever the page keeps, the worker seals and opens: three-device wallets and tabs were refused here, and Frozen exit hung on it.
+  for (const name of PAGE_RECORDS) {
+    const value = [{ name, kept: "for " + name }];
+    await page(second).set(name, value);
+    assert.deepEqual(await page(second).get(name), value, name);
+    const kept = history.get(PREFIX + name);
+    assert.ok(kept.ciphertext && !JSON.stringify(kept).includes("for " + name), name + " is sealed");
+  }
+  // The book of contacts is the naming worker's, which holds it against its witness.
+  await assert.rejects(page(second).get("people"), /Unknown wallet history record/);
 
   // Security boundary: invalid record name or wrong address still refuses with Unknown wallet history record.
   await assert.rejects(second.rpc.call("historyRead", [PREFIX, { name: "bogus" }]), /Unknown wallet history record/);

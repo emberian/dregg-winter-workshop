@@ -19,6 +19,7 @@ import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
 import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
 import { browserKey, sealedIn } from "../wallet-ext/src/vault";
+import type { PageRecord, PageStore } from "../wallet-ext/src/page-records";
 import type { Network, Store } from "../wallet-ext/src/wallet";
 import { hex, unhex } from "../wallet-ext/src/wire";
 import { heard } from "./lens";
@@ -78,7 +79,7 @@ function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
   return sealedIn({ get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } }, Promise.resolve(key));
 }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, keeper: Keeper | undefined, handed: (admission: string) => void, lists: Store, still: () => boolean): Party {
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, keeper: Keeper | undefined, handed: (admission: string) => void, lists: PageStore, still: () => boolean): Party {
   let key: Promise<string> | undefined;
   const ours = keeper !== undefined;
   return {
@@ -132,7 +133,7 @@ export function createSession(chain: Chain) {
   void support(true).then(setPasskeys);
   const solana = solanaWallets();
   /** The lists of whoever is here, on the network of a vault. */
-  let listsOf: ((vault: string) => Store) | undefined;
+  let listsOf: ((vault: string) => PageStore) | undefined;
   let names: NamingClient | undefined;
   let credentialProver: CredentialProver | undefined;
   let keeper: Keeper | undefined, paying = false, looks: ReturnType<typeof setTimeout> | undefined;
@@ -228,12 +229,13 @@ export function createSession(chain: Chain) {
     // Whoever is here on a network with private notes may soon wait for a proof about one.
     if (keeper && network.notes) ahead(keeper.warmSpend);
     // Reading them seals what an older page left in the clear, on every network of this site.
+    const clear: readonly PageRecord[] = ["activity", "link", "names", "way-out"];
     if (local) for (const k of Object.keys(localStorage)) {
       if (!still()) return false;
       const m = LISTS.exec(k);
       if (m?.[2] !== of.address) continue;
-      const name = k.slice(m[0].length);
-      if (["activity", "link", "names", "way-out"].includes(name)) await local.pageLists(m[0], still).get(name);
+      const name = clear.find(r => k === m[0] + r);
+      if (name) await local.pageLists(m[0], still).get(name);
     }
     // Every lookup opens the current sealed book. Migrate old storage even if nobody searches.
     if (!still()) return false;

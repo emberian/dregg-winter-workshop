@@ -3,7 +3,8 @@
 // historical. A lookup says who holds this record at the snapshot it opened.
 import type { Found } from "./names.ts";
 import type { CheckedReceipt } from "./name-tree.ts";
-import type { Network, Store } from "./wallet.ts";
+import type { PageStore } from "./page-records.ts";
+import type { Network } from "./wallet.ts";
 import { steps } from "./tape.ts";
 import { hex } from "./wire.ts";
 
@@ -50,11 +51,11 @@ export function leaseOwner(p: Lease, name: string, here: string, me: string, fou
 // Keep the exact signed bytes only in the wallet's encrypted upload store.
 // They are never an Activity field. Do not re-encode u64 values via JSON.parse.
 type Packet = { leaseId?: string; operation?: string };
-const packets = async (store: Store) => (await store.get("name-registrations") ?? []) as Packet[];
-export async function leasePacket(store: Store, id: string) {
+const packets = async (store: PageStore) => (await store.get("name-registrations") ?? []) as Packet[];
+export async function leasePacket(store: PageStore, id: string) {
   return (await packets(store)).find(x => x.leaseId === id)?.operation;
 }
-export async function saveLeasePacket(store: Store, id: string, operation?: string) {
+export async function saveLeasePacket(store: PageStore, id: string, operation?: string) {
   const write = async () => {
     const prior = await packets(store), keep = prior.filter(x => x.leaseId !== id);
     if (operation) keep.push({ leaseId: id, operation });

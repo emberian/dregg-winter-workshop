@@ -6,7 +6,8 @@ import type { Session } from "../session.ts";
 import type { Person } from "./naming_book.ts";
 import type { CheckedReceipt } from "../../wallet-ext/src/name-tree.ts";
 import type { Step } from "../../wallet-ext/src/tape.ts";
-import type { Network, Store } from "../../wallet-ext/src/wallet.ts";
+import type { PageStore } from "../../wallet-ext/src/page-records.ts";
+import type { Network } from "../../wallet-ext/src/wallet.ts";
 import { snapshotMethod } from "../../wallet-ext/src/readiness.ts";
 import { behindRelays, Solana } from "../../wallet-ext/src/node.ts";
 import { base58, encode, hex, unhex } from "../../wallet-ext/src/wire.ts";
@@ -90,10 +91,10 @@ export async function owned(session: Pick<Session, "scanNotes">, payment: string
     throw new Error("This wallet cannot open the requested native note for that payment address.");
 }
 
-export async function tracked(store: Store): Promise<Tracked[]> {
+export async function tracked(store: PageStore): Promise<Tracked[]> {
   return (await store.get(list) ?? []) as Tracked[];
 }
-export async function remember(store: Store, t: Tracked) {
+export async function remember(store: PageStore, t: Tracked) {
   const previous = await tracked(store);
   if (previous.some(p => p.record.commitment === t.record.commitment || p.request.nullifier === t.request.nullifier))
     throw new Error("Already saved. Check the original request.");

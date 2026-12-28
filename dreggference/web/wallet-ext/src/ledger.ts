@@ -20,6 +20,7 @@ import { type Lease, leaseOwner, leasePacket, leaseScope, paidLease, saveLeasePa
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Written } from "./name-tree.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
+import type { PageStore } from "./page-records.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { describeFlow, type FlowOutcome, type Terms as FlowTerms } from "./flow-receipt.ts";
 import { flowPin } from "./wallet.ts";
@@ -334,7 +335,7 @@ export interface Party {
   /** Of a page, the module without keys. */
   readonly core: Core;
   /** Where what was done is noted. It is sealed, and a locked wallet has none. */
-  lists(): Store;
+  lists(): PageStore;
   readonly account: { address: string; publicKey: string } | undefined;
   network(): Promise<Network | undefined>;
   pins(): Promise<Record<string, unknown>>;
@@ -401,11 +402,11 @@ export class Ledger {
   readonly #names: Names | (Pick<Names, "find"> & Partial<Pick<Names, "check">>);
   readonly #options: LedgerOptions;
   /** The lists while something is under way: what became of it is noted also when the wallet is locked meanwhile. */
-  #held: Store | undefined;
+  #held: PageStore | undefined;
   constructor(wallet: Party, names: Names | (Pick<Names, "find"> & Partial<Pick<Names, "check">>), options: LedgerOptions = {}) {
     this.wallet = wallet; this.#names = names; this.#options = options;
   }
-  get #lists(): Store { return this.#held ?? this.wallet.lists(); }
+  get #lists(): PageStore { return this.#held ?? this.wallet.lists(); }
 
   #requireProofVenue(venue: string, mode: ProofMode | undefined): void {
     assertVenueProofMode(venue, mode, this.#options);
@@ -3396,13 +3397,15 @@ export class Ledger {
     if (!("open" in this.#names)) throw new Error("Use the wallet’s contact list.");
     return this.#names;
   }
+  /** Where that wallet keeps the book: its own store, which has records of any name. */
+  get #contacts(): Store { return this.#lists as Store; }
   async #keep(b: Promise<{ pins: Pin[]; book: Book }>): Promise<Pin[]> {
     const { pins, book } = await b;
-    await this.#lists.set("people", book);
+    await this.#contacts.set("people", book);
     return pins;
   }
   /** The people the user saved. This reads the book, and is called before any other look into it. */
-  async people(): Promise<Pin[]> { return (await this.#book.open(await this.#lists.get("people") as Book | undefined)).pins; }
+  async people(): Promise<Pin[]> { return (await this.#book.open(await this.#contacts.get("people") as Book | undefined)).pins; }
   /** Save whoever was found last under what the user calls them. */
   save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#book.pin(petname, again)); }
   forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }

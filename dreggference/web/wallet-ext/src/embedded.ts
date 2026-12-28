@@ -13,7 +13,8 @@ import type { Delegation } from "./passkey-proofs.ts";
 import type { Review } from "./core.ts";
 import { button, draw, el } from "./ui.ts";
 
-import { type BlindEvaluation, type Network, type PageRequest, type Store } from "./wallet.ts";
+import type { PageStore } from "./page-records.ts";
+import { type BlindEvaluation, type Network, type PageRequest } from "./wallet.ts";
 import { encode } from "./wire.ts";
 import { dropOrders, isOrder, keepOrder, readOrder } from "./order-store.ts";
 
@@ -60,7 +61,7 @@ export type Keeper = {
   approveEvaluatedName(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   closeNaming(scope: string): void;
   /** Encrypted history of this account, held under a worker-owned key. */
-  pageLists(prefix: string, still: () => boolean): Store;
+  pageLists(prefix: string, still: () => boolean): PageStore;
   /** Take the wallet and all it stored out of this browser. What the page noted is the page's to remove. */
   remove(): Promise<void>;
 };

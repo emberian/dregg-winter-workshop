@@ -12,7 +12,8 @@
 import type { Check, Exit } from "./frozen-port.ts";
 import type { Core } from "./core.ts";
 import { Node, U64, words } from "./node.ts";
-import type { Network, Store } from "./wallet.ts";
+import type { PageStore } from "./page-records.ts";
+import type { Network } from "./wallet.ts";
 import { address32, base58, hex, unhex } from "./wire.ts";
 
 export type Terms = {
@@ -58,7 +59,7 @@ export type Kept = Wallet & { address: string; key: string; name: string; openin
 export interface Device {
   /** Of a page, the module without keys. */
   readonly core: Core;
-  lists(): Store;
+  lists(): PageStore;
   network(): Promise<Network | undefined>;
   pins(): Promise<Record<string, unknown>>;
   approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
