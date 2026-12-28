@@ -52,7 +52,8 @@ export async function visitDeposit({ page, site, net, address, lamports, until, 
     const value = await balance(here);
     return value.endsWith(" SOL") && units(value.slice(0, -4).replaceAll(",", ""), 9);
   });
-  if (await lamports(address) === 0 && (await fundVisit(site, net, address) || await fundByKey(net, address))) {
+  // A faucet may have given the address the little that an account on Solana needs.
+  if (BigInt(await lamports(address)) <= deposit && (await fundVisit(site, net, address) || await fundByKey(net, address))) {
     await until("the visitor's own SOL is there", async () => await lamports(address) >= 200_000_000);
   }
   const had = await lamports(address);
