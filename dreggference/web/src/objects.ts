@@ -11,7 +11,6 @@ import { type Chain, type ProofTask, type ProofWork, type Status, type WindowOrd
 import type { NodeDesk } from "../wallet-ext/src/credentials";
 import { Reader, base58, said, count, decimal, short, sol, some, token } from "./format";
 import type { RootBook } from "./lib/clearing";
-import type { EvmAccount, EvmView } from "./lib/kernel_evm";
 
 import type { Treasury } from "./lib/ledger_objects";
 import type { Kept } from "../wallet-ext/src/port";
@@ -47,7 +46,6 @@ export type Thing =
   | { kind: "autopoietic-venue"; address: string; of: VenueSummary }
   | { kind: "scoring-dealer"; address: string; of: ScoringDealer; market: string; legs: string[] }
   | { kind: "polytope-margin"; address: string; of: PolytopeCover }
-  | { kind: "evm"; address: string; of: EvmAccount }
   | { kind: "kernel"; address: string; of: KernelContract }
   | { kind: "treasury"; address: string; of: Treasury }
   | { kind: "devices"; address: string; of: Kept }
@@ -72,7 +70,6 @@ export const KINDS: Record<Kind, { one: string; many: string; is: string; place:
   "autopoietic-venue": { one: "Autopoietic venue", many: "Autopoietic venues", is: "This self-funding venue issues epoch LP shares and funds thin depth, finality relayers, circuit supercompilation, and batch keepers.", place: "markets", guide: "http-api/clearing-venues" },
   "scoring-dealer": { one: "Scoring dealer", many: "Scoring dealers", is: "The dealer prices a basket against its current inventory.", place: "markets", guide: "http-api/clearing-venues" },
   "polytope-margin": { one: "Polytope margin", many: "Polytope margin escrows", is: "One escrow covers a position across several claim markets.", place: "markets", guide: "http-api/clearing-venues" },
-  evm: { one: "EVM account", many: "EVM accounts", is: "Each step changes a token state committed by an Ethereum state root.", place: "apps", guide: "http-api/evm-accounts" },
   kernel: { one: "Kernel bounty", many: "Kernel bounties", is: "The sponsor rewards a lower measured cost for the same computation.", place: "apps", guide: "replaceable-verifiers" },
   devices: { one: "Wallet of three devices", many: "Wallets of three devices", is: "One device pays a little, two pay more and all three pay anything, to one address on Solana. Its terms never change.", place: "network", guide: "http-api/a-wallet-of-three-devices" },
   treasury: { one: "Treasury", many: "Treasuries", is: "The owner authorizes payments under a circuit admitted for the account’s permanent floor.", place: "apps", guide: "replaceable-verifiers" },
@@ -129,7 +126,7 @@ export function label(t: Thing): string {
 }
 /** What a thing is called where nothing else says which one it is: with its address, where there may be several of its name. */
 export function nameOf(t: Thing): string {
-  const several = t.kind === "devices" || t.kind === "treasury" || t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "autopoietic-venue" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
+  const several = t.kind === "devices" || t.kind === "treasury" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "autopoietic-venue" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
   return several ? (t.kind === "book" ? "Order book" : label(t)) + " " + short(base58(t.address), 5, 4) : label(t);
 }
 
@@ -151,7 +148,6 @@ export function standing(t: Thing): string {
     case "autopoietic-venue": return `${count(BigInt(t.of.totalShares))} LP shares, ${decimal(BigInt(t.of.lockedDregg), 6)} $DREGG locked`;
     case "scoring-dealer": return t.of.trades + " trades, " + sol(t.of.cash) + " cash";
     case "polytope-margin": return t.of.settled ? "Settled" : t.of.lockedLamports ? sol(t.of.lockedLamports) + " locked" : sol(t.of.posted) + " posted";
-    case "evm": return "Chain " + t.of.chain + ", asset " + t.of.asset + ", step " + t.of.seq;
     case "kernel": return sol(t.of.bounty) + " remaining, " + (t.of.weight === null ? "weight unavailable" : "weight " + count(BigInt(t.of.weight)));
     case "devices": return "Pays " + short(base58(t.of.terms.payee), 5, 4) + " on Solana, by one, two or three devices";
     case "treasury": return "One signer, floor " + short(t.of.floor);
@@ -237,12 +233,6 @@ function make(chain: Chain) {
     if (layers?.child) things.push({ kind: "child", address: layers.child.address, of: layers.child, holder: layers.holder });
     return { network, things, markets, house: markets?.house ?? null, silent };
   });
-  // Earlier fronts do not serve /evm. Never delay unrelated account pages on it.
-  const [evmData, { refetch: refreshEvm }] = createResource(
-    () => chain.network() && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
-    async () => ({ network: chain.network(), view: await asked<EvmView>(chain.node(), "/evm").catch(() => null) }),
-  );
-  const evm = () => evmData.latest?.network === chain.network() ? evmData.latest?.view : undefined;
   // The issuer can be unavailable while the account index is complete.
   const [desk, { refetch: refreshIssuer }] = createResource(
     () => chain.network() && chain.runs().credentials && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
@@ -274,7 +264,6 @@ function make(chain: Chain) {
     ...wallets().map(of => ({ kind: "devices" as const, address: of.address, of })),
     ...treasuries().map(of => ({ kind: "treasury" as const, address: of.address, of })),
     ...current()?.things ?? [],
-    ...(evm()?.accounts ?? []).map(of => ({ kind: "evm" as const, address: of.address, of })),
   ]);
   const by = createMemo(() => new Map(all().map(t => [t.address, t])));
   const named = createMemo(() => {
@@ -288,7 +277,7 @@ function make(chain: Chain) {
   });
   return {
     /** Every thing, in the order of `KINDS`. */
-    all, rememberTreasury, rememberWallets, markets: () => current()?.markets, evm, refreshEvm, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
+    all, rememberTreasury, rememberWallets, markets: () => current()?.markets, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,

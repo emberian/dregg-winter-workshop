@@ -760,7 +760,7 @@ impl Storm {
             *self.told.entry("orders that ran").or_default() += scenario::orders(user, nonce, spent, &all);
         }
         for user in TRADERS {
-            let nonce = self.s.account(&super::user(user)).nonce;
+            let nonce = self.s.account_at(&super::trader(&super::user(user)).1).nonce;
             let of = |c: Came| self.trades.iter().filter(|t| t.0 == user && self.came(&[t.1]) == c).count() as u64;
             let (ran, open) = (of(Came::Ran), of(Came::Open));
             assert!((ran..=ran + open).contains(&nonce), "user {user} has receipts of {ran} trades and {open} are open, and its account moved {nonce} times");

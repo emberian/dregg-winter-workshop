@@ -36,7 +36,6 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `POST /sync/vpir/<number>`, `/sync/buckets/vpir/<number>` | yes | Active four-probe `StreamReinsPire` `vPIR` reads over certified payment records and fixed-width nullifier-bucket rows |
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
 | `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
-| `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>`, `/agents/beacon/<number>` | yes | The agents without keys, one with the proof of its account, and the opened beacon secrets of a settled slot (`opening_hex`, `missing`; when one machine deals every seed at setup, e.g. in a demo, that operator knows every draw) |
 | `GET /names` | yes | The directory of names: `v2` has its state and terms, `null` until the network's directory is set up; `boundFrame` opens the ledger's account that commits to them, which `account` shows under a certified header |
@@ -171,7 +170,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `transfer_or_exit` | yes | `salt`, `from`, `from_new_commitment`, `to`, `to_new_commitment`, `to_new_vk`, `exit_recipient_hex`, `lamports`, `asset`, `token_amount`, `fee`, `auth_hex`, `signer_pubkey_hex` |
 | `change_key` | if `then` is | `account`, `next` (roots), `auth_hex`: the account's next one-time key, which its present key signed for. `then` is another action, or null: both are in one batch or neither, and the account's part of it is signed by the next key |
 | `message` | yes | `message_hex`, `signatures_hex`: a legacy Solana message made for this ledger |
-| `fission_order` | yes | `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `fee`, `until`, `signature_hex`: an order to the public pool. On a network that settles by proofs, [another pool](trading.md#where-l1-checks-proofs) takes it, by a one-time signature |
+| `fission_order` | yes | `owner_key`, `signer_pubkey_hex`, `sell`, `amount`, `least`, `fee`, `until`, `signature_hex`: an order to [the pool of one-time keys](trading.md#what-an-order-is). Leave `signer_pubkey_hex` empty: the account's one-time key signs |
 | `shield` | yes | `from`, `from_new_commitment`, `notes`, `records`, `fee`, `auth_hex`, `signer_pubkey_hex`: from a public account into notes. The payment in is public |
 | `bounty_fund` | yes | `address_hex`, `salt`, `principal`, `bounty`, `fee`, `from`, `from_new_commitment`, `auth_hex`, `signer_pubkey_hex` |
 | `agent_create`, `agent_move` | yes | An [agent that nobody has the key of](#agents) |
@@ -371,7 +370,7 @@ The CLI emits a payment book with `--mosaic-payment-leg`. Inside the proof it re
 
 Use the same commands with `--evm-terms terms.bin --state-words 9 --asset ID`. The canonical terms must name a supported token law and pin the SLBC circuit digest. The state contains the four words of `vk_of(VkDesc::EvmAccount(terms))`, the sequence starting at zero, and the four little-endian words of the Ethereum trie root. A call preserves the terms and increments the sequence. The signed files go to `/evm/create` and `/evm/step`. Read the resulting program commitment through `/programs/<address>`.
 
-The registered circuit defines the transitions the proof authorizes. Check that its rules establish the intended token execution, signer and credential conditions before funding it. The old trie witness or a standalone 17-word block proof cannot authorize a call. `GET /evm` still describes accounts made by the earlier native verifier.
+The registered circuit defines the transitions the proof authorizes. Check that its rules establish the intended token execution, signer and credential conditions before funding it.
 
 For an accepted WETH9 plan with a satisfying witness and matching starting state without empty accounts, the batch gives the final state root subject to the hash assumption (`batch_state` in `dreggference/lean/Dreggference/Evm/Weth9BlockCircuit.lean`). This statement covers the token transfers. It leaves transaction signatures and fees to the caller. `batch_state` in `dreggference/lean/Dreggference/Evm/TokenBlockSound.lean` says the same for the other two tokens. The node checks a proof against the circuit whose digest the terms pin. It does not check how that circuit was made, so whoever relies on an account compares the digest with what `emit-evm-token-batch` gives for the batch.
 

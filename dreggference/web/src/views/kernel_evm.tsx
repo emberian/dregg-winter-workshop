@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { For, Match, Show, Switch, createSignal } from "solid-js";
-import { hex, unhex } from "../../wallet-ext/src/wire";
+import { hex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
-import { base58, said, size, sol } from "../format";
-import { accountKey, decodeAccount, mptLookup, type Executed, type Trust, type State } from "../interchain_atomic";
-import { type EvmAccount, type KernelAct, LAWS, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
+import { base58, size, sol } from "../format";
+import type { Executed, State, Trust } from "../interchain_atomic";
+import { type KernelAct, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
 import { type KernelContract, directory } from "../objects";
 import { Choice, Copy, Facts, Panel, type Fact } from "../ui";
 import { KernelDesk, KernelPreview } from "./optimize";
@@ -101,31 +101,7 @@ function Create(p: { chain: Chain }) {
   </div>;
 }
 
-function TokenProof(p: { account: EvmAccount }) {
-  const [result, setResult] = createSignal<{ root: string; storage: string; code: string }>(), [error, setError] = createSignal("");
-  return <details class="chapter"><summary>Inspect storage root and code hash</summary>
-    <p class="fine">Paste the token’s account proof for this state root. The browser checks the path locally against the root reported by this node.</p>
-    <form class="form" onInput={() => { setResult(); setError(""); }} onSubmit={e => {
-      e.preventDefault(); setResult(); setError("");
-      try {
-        const a = p.account, raw = String(new FormData(e.currentTarget).get("path")).trim();
-        const proof = raw.split(/\s+/).map(n => unhex(n.toLowerCase().replace(/^0x/, "")));
-        const leaf = mptLookup(unhex(a.root), accountKey(unhex(a.token)), proof, "Token");
-        if (!leaf) throw new Error("The proof shows no token at this address.");
-        const token = decodeAccount(leaf, "Token");
-        setResult({ root: a.root, storage: hex(token.storageRoot), code: hex(token.codeHash) });
-      } catch (e) { setError(said(e)); }
-    }}>
-      <Input name="path" label="Account proof" area help="One RLP node in hex per line, from the root to the token." />
-      <button type="submit">Check account path</button>
-      <Show when={error()}><p role="alert">{error()}</p></Show>
-      <Show when={result()?.root === p.account.root && result()}>{v =>
-        <Facts of={[["Storage root", key(v().storage)], ["Code hash", key(v().code)]]} />}</Show>
-    </form>
-  </details>;
-}
-
-/** The same account fields as the connected desk, with a local shape key.
+/** The account fields of a lifted token state, with a local shape key.
  * The browser replay computes public words, never a node-ready circuit proof. */
 export function LiftedTransition(p: { before: State; result: Executed; trust: Trust }) {
   const from = () => p.before.evm, to = () => p.result.state.evm;
@@ -139,52 +115,20 @@ export function LiftedTransition(p: { before: State; result: Executed; trust: Tr
       ["Transfer digest", key(hex(p.result.publicWords.slice(96, 128)))],
       ["Public words", String(p.result.publicWords.length / 8)],
     ]} />
-    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A registered EVM program needs a proof for its pinned circuit and custody ports.</p>
+    <p class="fine">This local model uses the captured token code hash and transfer layout. A registered EVM program needs a proof for its pinned circuit and custody ports.</p>
     <a href="#/apps/programs">Deploy or call an EVM circuit</a>
   </details>;
 }
 
-function Step(p: { chain: Chain; account: EvmAccount }) {
-  const a = () => p.account;
-  return <div class="columns">
-    <Panel title="Lifted EVM account" class="ia-account" side={<small>Connected node</small>}>
-      <Facts of={[["State root", key(a().root)], ["Step sequence", a().seq], ["Chain ID", a().chain],
-        ["Token", key(a().token)], ["Reserve", key(a().reserve)], ["Units per asset", a().unit],
-        ["SSQMOSVK1 key", key(a().vk)], ["Token code", LAWS[a().law]], ["Witness", "Trie or the pinned circuit"],
-        ["Gas used", "Not published by this node"]]} />
-      <For each={a().port}>{v => <p>{v.amount} units of asset {v.asset}</p>}</For>
-      <TokenProof account={a()} />
-      <details class="chapter"><summary>Circuits admitted by this node</summary>
-        <For each={directory(p.chain).evm()?.admittedCircuits} fallback={<p>None listed.</p>}>{d => <p>{key(d)}</p>}</For>
-      </details>
-    </Panel>
-    <Panel title="Registered EVM circuits">
-      <p>This earlier account is read-only. A proof-settled program has its own registered verifier and address.</p>
-      <Show when={p.chain.runs().programCalls}><a href="#/apps/programs">Deploy or call an EVM circuit</a></Show>
-    </Panel>
-  </div>;
-}
-
-export function KernelEvm(p: { chain: Chain; kind: string; address?: string; floor?: string | null | undefined }) {
-  const dir = directory(p.chain), evm = () => p.kind === "evm";
-  const item = () => p.address ? dir.at(p.address) : undefined;
-  const contract = () => { const t = item(); return t?.kind === "kernel" ? t.of : undefined; };
-  const account = () => { const t = item(); return t?.kind === "evm" ? t.of : undefined; };
+export function Kernels(p: { chain: Chain; address?: string; floor?: string | null | undefined }) {
+  const dir = directory(p.chain);
+  const contract = () => { const t = p.address ? dir.at(p.address) : undefined; return t?.kind === "kernel" ? t.of : undefined; };
   return <>
-    <Show when={!p.address}><nav class="crumbs"><a href="#/apps">Apps</a></nav>
-      <h1>{evm() ? "Create EVM account" : "Create kernel bounty"}</h1></Show>
-    <Show when={evm()}>
-      <p class="note">Model a four-leg transaction with captured block proofs in the atomic composer. <a href="#/markets/interchain/base">Base swap</a> or <a href="#/markets/interchain/robinhood">Robinhood collar</a></p>
-    </Show>
-    <Show when={!evm() && !p.address}><KernelPreview /></Show>
-    <Show when={!evm()}><p class="note">Kernel actions require a direct node. The public front refuses them. Use external signatures in hex and keep private keys out of these fields. <a href="#/network/node">Check node</a></p></Show>
+    <Show when={!p.address}><nav class="crumbs"><a href="#/apps">Apps</a></nav><h1>Create kernel bounty</h1><KernelPreview /></Show>
+    <p class="note">Kernel actions require a direct node. The public front refuses them. Use external signatures in hex and keep private keys out of these fields. <a href="#/network/node">Check node</a></p>
     <Switch>
-      <Match when={evm() && dir.evm() === undefined}><p role="status">Reading EVM accounts…</p></Match>
-      <Match when={evm() && dir.evm() === null}><p role="alert">EVM account data unavailable. <button type="button" onClick={() => void dir.refreshEvm()}>Retry</button></p></Match>
-      <Match when={account()}>{a => <Step chain={p.chain} account={a()} />}</Match>
       <Match when={contract()}>{c => <Kernel chain={p.chain} contract={c()} floor={p.floor} />}</Match>
-      <Match when={!p.address && !evm() && !p.chain.runs().contracts}><p role="status">Kernel bounties are inactive on this network.</p></Match>
-      <Match when={!p.address && evm()}><a href="#/apps/programs">Open registered EVM circuits</a></Match>
+      <Match when={!p.address && !p.chain.runs().contracts}><p role="status">Kernel bounties are inactive on this network.</p></Match>
       <Match when={!p.address}><Create chain={p.chain} /></Match>
     </Switch>
   </>;

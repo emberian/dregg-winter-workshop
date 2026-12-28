@@ -311,7 +311,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     );
     assert!(a0.results.iter().all(Result::is_ok), "{:?}", a0.results);
     assert!(OnL1::of(&t.member, a0.batch.claims(), &a0.proofs).unwrap().is_none());
-    all_shown(&mut t.member, a0.batch.claims(), &a0.proofs, None).unwrap();
+    all_shown(&mut t.member, a0.batch.claims(), &a0.proofs).unwrap();
 
     // venue_modes must report directoryV2 == "l1_proof" strictly when bound-keyed,
     let modes = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
@@ -555,7 +555,7 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
     assert_eq!(a1.exits[0].recipient, lease_cfg.treasury);
     assert_eq!(a1.exits[0].amount, lease_cfg.lamports);
     assert!(OnL1::of(&t.member, a1.batch.claims(), &a1.proofs).unwrap().is_none());
-    all_shown(&mut t.member, a1.batch.claims(), &a1.proofs, None).unwrap();
+    all_shown(&mut t.member, a1.batch.claims(), &a1.proofs).unwrap();
 
     // Snapshot round-trip preserves bound_v2_chain and Frame::commitment()!
     let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
@@ -918,7 +918,6 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
         let exit_cap = dsig_solana_wire::bridge_vault::MAX_EXITS
             .min(dsig_solana_wire::bridge_vault::MAX_EXITS_V3);
         let mut w = Work {
-            batches: Default::default(),
             history: DraftHistory::default(),
             batch: Batch::new(t.member.inst, &t.state.ledger),
             proofs: vec![],
@@ -1109,7 +1108,7 @@ fn an_upload_that_begins_before_the_setup_registers_a_name_when_it_is_whole() {
     assert_eq!(names_of(&r1_m0.data).unwrap().ordered, [(id_m0, names::Outcome::Done)]);
     assert_eq!(t.state.names.v2.machine.entry(&ssec_key).unwrap().seq, 1);
     assert!(OnL1::of(&t.member, r1_m0.batch.claims(), &r1_m0.proofs).unwrap().is_none());
-    all_shown(&mut t.member, r1_m0.batch.claims(), &r1_m0.proofs, None).unwrap();
+    all_shown(&mut t.member, r1_m0.batch.claims(), &r1_m0.proofs).unwrap();
 
     // Subsequent batch with a normal payment succeeds cleanly and is provable!
     let alice_keys = Keys::new([0x51; 32]);

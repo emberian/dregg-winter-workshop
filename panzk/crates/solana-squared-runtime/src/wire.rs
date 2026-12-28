@@ -1478,32 +1478,6 @@ impl SignedMessage {
     }
 }
 
-/// Optional zkSVM signed account leg composing atomically in `MempoolAction::EvmAccountStep`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvmPayerWire {
-    pub account: Root,
-    pub new_commitment: Root,
-    /// Signed delta of `terms.asset` (e.g. `-pays` when funding the EVM account).
-    pub amount_delta: i64,
-    /// Optional additional lamport delta besides `fee` when `terms.asset != NATIVE`.
-    #[serde(default)]
-    pub lamports_delta: i64,
-    pub signer_pubkey_hex: String,
-    pub signature_hex: String,
-}
-
-/// Optional `DRGPOOL5` shielded pool `Op::Pay` leg composing atomically in `MempoolAction::EvmAccountStep`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvmPoolSpendWire {
-    /// Hex-encoded `global_spend_to_bytes` spend proof bound to the transaction's `tx_of`.
-    pub spend_wire_hex: String,
-    /// Asset units paid out by the shielded pool into the transaction (`> 0`).
-    pub out: u64,
-    /// Optional change note record posted alongside the spend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<ShieldedRecordWire>,
-}
-
 /// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1918,36 +1892,6 @@ pub enum MempoolAction {
         auth_hex: Option<String>,
         #[serde(default)]
         signer_pubkey_hex: Option<String>,
-    },
-    /// Create an Ethereum-state account (`VkDesc::EvmAccount`) initialized from canonical
-    /// [`evm_vk_account::Terms`] of a token whose code something is proved of ([`evm_vk_account::Law`]),
-    /// with an optional local supply of the reserve's and the optional circuit (`SLCL`/`SLBC`) that the terms pin.
-    EvmAccountCreate {
-        terms_hex: String,
-        #[serde(default)]
-        initial_supply_hex: Option<String>,
-        #[serde(default)]
-        initial_root_hex: Option<String>,
-        #[serde(default)]
-        circuit_slcl_hex: Option<String>,
-        #[serde(default)]
-        number: u64,
-    },
-    /// A batch of a token's transfers on an Ethereum-state account (`Proof::EvmAccount`: the proof of
-    /// its circuit, or the nodes of its tries), in one transaction with an optional signed payer and
-    /// an optional payment of lamports out of shielded notes. The ledger balances each asset over the
-    /// legs, and none of them is done without the others.
-    EvmAccountStep {
-        account: Root,
-        salt: Root,
-        fee: u64,
-        moved: i64,
-        after_root_hex: String,
-        evm_proof_hex: String,
-        #[serde(default)]
-        payer: Option<EvmPayerWire>,
-        #[serde(default)]
-        pool_spend: Option<EvmPoolSpendWire>,
     },
     /// Make an agent that nobody has the key of ([`agent`]), at the address of its terms and its first mind.
     AgentCreate {
@@ -3156,8 +3100,6 @@ pub enum RpcRequest {
     GetAgentBeacon { slot: u64 },
     /// `GET /claims`: live claims markets, keyless `ScoringDealer` Q62 hull quotes & NURBS density, and polytope margin covers.
     GetClaims,
-    /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and the digests of the circuits admitted for them.
-    GetEvmAccounts,
     /// `GET /solana/programs`: the Solana programs that were deployed on the ledger, and what one costs.
     GetDeployments,
     /// `GET /solana/programs/<address>`: one of them, with its file.

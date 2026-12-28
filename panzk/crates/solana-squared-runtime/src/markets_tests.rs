@@ -167,29 +167,6 @@ impl Net {
         self.state.ledger.get(k).unwrap().as_vk().unwrap().nonce
     }
 
-    pub(crate) fn order(&self, u: &User, venue: Root, sell: bool, amount: u64, least: u64, limit: Option<u128>) -> MarketAct {
-        let (k, until) = (u.at(0), self.slot());
-        let o = Order { pool: wide(&venue), asset: self.e().asset, ask: Ask { sell, amount, least }, fee: 500, until };
-        let d = match limit {
-            Some(p) => o.signed_limited_digest(&self.member.inst, &k, self.nonce(&k), p),
-            None => o.signed_digest(&self.member.inst, &k, self.nonce(&k)),
-        };
-        MarketAct::Order { venue, owner_key: k, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee: 500, until, once: None, signature_hex: u.sign(&d) }
-    }
-
-    fn own_book(&self, u: &User) -> Root {
-        let maker = hex::encode(address_of(&u.at(0)));
-        let q = quote(&self.member, &self.state, &MarketQuote::OwnBook { maker }).unwrap();
-        key_of(&decode_hex_exact("", q["address"].as_str().unwrap()).unwrap())
-    }
-
-    fn quote(&self, u: &User, book: Root, ask: bool, price: u64, qty: u64) -> MarketAct {
-        let (k, until) = (u.at(0), self.slot());
-        let q = MakerOrder { book: wide(&book), asset: self.e().asset, maker: 1, quote: Quote { slot: 0, ask, price, qty }, fee: 500, until };
-        let d = q.signed_digest(&self.member.inst, &k, self.nonce(&k));
-        MarketAct::Quote { book, owner_key: k, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee: 500, until, once: None, signature_hex: u.sign(&d) }
-    }
-
     fn basket(&self, u: &User, sell: bool, basket: [u8; 2], limit: u64, lots: u64) -> MarketAct {
         self.basket_on(&self.next(), u, sell, basket, limit, lots)
     }
@@ -301,34 +278,6 @@ fn a_locked_gift_that_nobody_can_show_does_nothing() {
     assert_eq!(made.provable(&mut n.sequencer, &public).unwrap_err(), "claim 1: the key's signature");
 }
 
-/// An account keeps one asset beside lamports. One that has another cannot be paid in the pool's, and its order stops nobody else's: the trades of a batch with the pool are one transaction.
-#[test]
-fn an_order_that_cannot_be_paid_stops_no_other() {
-    let (mut n, a, b) = two();
-    let (e, pool) = (n.e().clone(), n.member.pool.clone().unwrap());
-    let buys = n.basket(&a, false, [0, 2], 75, 2);
-    let mine = name(&n.act(vec![buys])[0]);
-    while n.m().waits(&e, n.slot()) {
-        n.batch(&[], vec![]);
-    }
-    let takes = n.collect(&a, &[mine]);
-    n.act(vec![takes]);
-    let (good, has) = (e.goods[0].asset, a.at(e.goods[0].asset));
-    n.batch(&[(address_of(&has), 3 * SOL), (address_of(&pool.pool), n.state.pool.unwrap().lamports)], vec![]);
-    assert_eq!(n.has(&has, good), [i128::from(3 * SOL), 2]);
-    let until = n.slot();
-    let order = |u: &User, owner_key: Root| {
-        let o = Order { pool: wide(&pool.pool), asset: pool.amm.asset, ask: Ask { sell: false, amount: SOL, least: 1 }, fee: 500, until };
-        let signature_hex = u.sign(&o.signed_digest(&n.member.inst, &owner_key, n.nonce(&owner_key)));
-        PublicItem::from(MempoolAction::FissionOrder { owner_key, signer_pubkey_hex: u.hex(), sell: false, amount: SOL, least: 1, fee: 500, until, signature_hex })
-    };
-    let public = PublicPart { slot: n.state.tip.slot + 1, inbox: n.state.ledger.inbox, items: vec![order(&a, has), order(&b, b.at(0))], prices: [1, 1, 1_000], ..PublicPart::default() };
-    let made = assemble(&mut n.sequencer, &n.state, &public, &[], true).unwrap();
-    assert_eq!(made.results.iter().map(Result::is_ok).collect::<Vec<_>>(), [false, true], "{:?}", made.results);
-    assert_eq!(assemble(&mut n.member, &n.state, &public, &[], false).unwrap().header, made.header);
-    made.provable(&mut n.member, &public).unwrap();
-}
-
 /// A shielded note pays for an order: the ledger shows the order, the owner and the amount, and not the note. The spend is good for that order alone.
 #[test]
 fn a_shielded_note_pays_for_an_order_of_the_hall() {
@@ -423,98 +372,6 @@ fn the_venues_begin_with_what_their_founder_names() {
         assert_eq!(Markets::genesis(&e, &c).unwrap().clmm, Markets::genesis(&MarketsEnv::of(&read).unwrap(), &read).unwrap().clmm);
     }
     assert!(standard.with_venues_of(LEAST_VENUES - 1).is_err());
-}
-
-#[test]
-fn a_pool_and_books_take_everybodys_orders_in_one_proof_each() {
-    let (mut n, a, b) = two();
-    let (clmm, book, usd) = (n.e().clmm, n.e().book, n.e().asset);
-    // Both on the pool: one buys, one sells more than the price allows it.
-    let out = {
-        let orders = vec![n.order(&a, clmm, false, SOL, 220_000_000, None), n.order(&b, clmm, true, 100_000_000, 1 << 40, None)];
-        n.act(orders)
-    };
-    assert!(num(&out[0]["paid"]) >= 220_000_000 && num(&out[1]["paid"]) == 0);
-    assert_eq!((out[0]["proof"]["orders"].as_u64(), out[1]["filled"].as_bool()), (Some(2), Some(false)));
-    assert_eq!(n.has(&a.at(0), usd)[1], i128::from(GIVES[1] + num(&out[0]["paid"])));
-    assert_eq!(n.has(&b.at(0), usd), [i128::from(GIVES[0] - 500), i128::from(GIVES[1])], "one that is not filled pays its fee alone");
-
-    // The book: a taker within its limit, and one whose limit is under every ask.
-    let ask = n.m().books[&book].book.slots.iter().filter(|s| s.ask).map(|s| s.price).min().unwrap();
-    let out = {
-        let orders = vec![n.order(&a, book, false, SOL / 10, 1, Some(ask.into())), n.order(&b, book, false, SOL / 10, 1, Some(u128::from(ask) - 1))];
-        n.act(orders)
-    };
-    assert!(num(&out[0]["paid"]) > 22_000_000 && num(&out[1]["paid"]) == 0);
-
-    // A book of one's own: an offer rests in it, somebody takes a part, and its maker takes the rest and the money out.
-    let at = n.own_book(&a);
-    let price = ask - 10_000;
-    let stranger = n.quote(&b, at, true, price, 1_000_000);
-    assert!(n.refused(stranger).contains("no such book"), "nobody opens a book for somebody else");
-    let nothing = n.quote(&a, at, true, price, 0);
-    assert!(n.refused(nothing).contains("no such book"), "it is opened by an offer");
-    let before = n.has(&a.at(0), usd);
-    let q = n.quote(&a, at, true, price, 100_000_000);
-    n.act(vec![q]);
-    assert_eq!(n.has(&a.at(0), usd)[1], before[1] - 100_000_000);
-    assert_eq!(view(&n.member, &n.state)["books"].as_array().unwrap().len(), 2);
-    let stranger = n.quote(&b, at, true, price, 1_000_000);
-    assert!(n.refused(stranger).contains("another maker"));
-    let second = n.own_book(&a);
-    assert_ne!(second, at);
-    let q = n.quote(&a, second, true, price, 1_000_000);
-    assert!(n.refused(q).contains("a book already"), "one account takes one place");
-    let t = n.order(&b, at, false, SOL / 10, 1, None);
-    let paid = num(&n.act(vec![t])[0]["paid"]);
-    assert_eq!(u128::from(paid), u128::from(SOL / 10 - SOL / 10_000) * 1_000_000 / u128::from(price));
-    let q = n.quote(&a, at, true, price, 0);
-    n.act(vec![q]);
-    assert_eq!(n.has(&a.at(0), usd), [before[0] - 1_000 + i128::from(SOL / 10 - SOL / 10_000), before[1] - i128::from(paid)]);
-    // Its last offer is out, so its place is free, and its maker's next offer opens another.
-    assert_eq!(view(&n.member, &n.state)["books"].as_array().unwrap().len(), 1);
-    let at = n.own_book(&a);
-    let q = n.quote(&a, at, true, price, 1_000_000);
-    n.act(vec![q]);
-    assert!(n.m().books.contains_key(&at));
-}
-
-/// Places in the list are for books that have an offer. With all of them taken the next maker is told so, takers still trade, and a place that an empty
-/// book leaves is the next maker's.
-#[test]
-fn a_book_that_is_emptied_leaves_its_place() {
-    let (mut n, a, b) = two();
-    let price = n.m().books[&n.e().book].book.slots.iter().filter(|s| s.ask).map(|s| s.price).min().unwrap() - 10_000;
-    let at = n.own_book(&a);
-    let q = n.quote(&a, at, true, price, 1_000_000);
-    n.act(vec![q]);
-    let (theirs, free) = (n.m().books[&at].clone(), n.state.markets.clone());
-    let full = n.state.markets.as_mut().unwrap();
-    (full.books.len() as u64..MOST_BOOKS as u64).for_each(|i| drop(full.books.insert([i, 0, 0, 0], theirs.clone())));
-    let next = n.own_book(&b);
-    let q = n.quote(&b, next, true, price, 1_000_000);
-    assert!(n.refused(q.clone()).contains("all the books"));
-    n.state.markets = free;
-    let out = n.quote(&a, at, true, price, 0);
-    n.act(vec![out, q]);
-    assert!(n.m().books.contains_key(&next) && !n.m().books.contains_key(&at));
-}
-
-/// The numbers in the guide's page for whoever writes a client.
-#[test]
-fn the_guide_s_client_signs_what_the_node_checks() {
-    let page = include_str!("../../../../docs/guide/trading.md");
-    let (me, house) = (User(SigningKey::from_bytes(&[0x61; 32])), SigningKey::from_bytes(&[0x62; 32]).verifying_key().to_bytes());
-    let (inst, to, purse) = ([1, 2, 3, 4], me.at(0), holding(&house, GIFTS));
-    let account = Account::Vk(VkAccount { vk: wide(&vk_of(&VkDesc::Signer(me.pk()))), floor: None, commitment: wide(&PLAIN), port: vec![(NATIVE, 0)], nonce: 0 });
-    let mut l = Ledger::genesis(vec![(to, account)], &[]).unwrap();
-    l.slot = 9;
-    let gift = leg_message(&inst, &l, tx_of(&fund_salt(&to), &[], [purse, to].into_iter()), to, &me.pk(), Moves { lamports: 3_000_000_000, asset: 7777, amount: 500_000_000 }).unwrap();
-    let ask = Ask { sell: false, amount: 100_000_000, least: 22_000_000 };
-    let order = Order { pool: solana_key(&[0xd1; 32]), asset: 7777, ask, fee: 5_000, until: 29 }.signed_digest(&inst, &to, 1);
-    for n in [&address_of(&to)[..], &address_of(&purse), &gift, &order] {
-        assert!(page.contains(&format!("`{}`", hex::encode(n))), "{}", hex::encode(n));
-    }
 }
 
 /// The guide's table of acts: a request with the fields of its row, and no other, is one that the node reads, and there is a row for every act.

@@ -258,7 +258,7 @@ impl Street {
             }
             // An account that is there, or a new one, or one that two make.
             4 => MempoolAction::CreateAccount { vk: from.keys(l).map_or_else(|| from.signer().map(|u| vk_of(&VkDesc::Signer(u.pk()))), |k| Some(k.vk()))?, commitment: PLAIN, number: r.below(4), signer_pubkey_hex: None },
-            // The pool, by an Ed25519 key or a one-time one.
+            // The pool, by a one-time key.
             5 | 6 => {
                 let sell = r.below(2) == 0;
                 if let Some(p) = pool.proved {
@@ -269,13 +269,7 @@ impl Street {
                     let s = from.keys(l)?.sign(v.nonce, &o.said(&inst, &at, v.nonce))?;
                     MempoolAction::FissionOrder { owner_key: at, signer_pubkey_hex: String::new(), sell, amount, least, fee, until, signature_hex: hex::encode(s.to_bytes()) }
                 } else {
-                    let u = user?;
-                    let at = u.at(0);
-                    let amount = Self::amount(r, has(l, &at, if sell { token } else { NATIVE }).saturating_sub(if sell { 0 } else { fee }));
-                    let least = [0, 1, amount, LIMIT - 1][r.below(4) as usize];
-                    let o = Order { pool: wide(&pool.pool), asset: token, ask: Ask { sell, amount, least }, fee, until };
-                    let signature_hex = u.sign(&o.signed_digest(&inst, &at, vk_account(l, &at).ok()?.nonce));
-                    MempoolAction::FissionOrder { owner_key: at, signer_pubkey_hex: u.hex(), sell, amount, least, fee, until, signature_hex }
+                    return None;
                 }
             }
             // Lamports or tokens into notes.
@@ -295,31 +289,6 @@ impl Street {
             }
             // An order of the hall, whose accounts pay one after another.
             8 => MempoolAction::Market { act: self.basket(user?, r, l)? },
-            // The other pool and the book, with a limit or without.
-            9 | 10 => {
-                let (e, u) = (self.member.markets.as_ref()?, user?);
-                let (at, sell) = (u.at(0), r.below(2) == 0);
-                let venue = if kind == 9 { e.clmm } else { e.book };
-                let amount = Self::amount(r, has(l, &at, if sell { token } else { NATIVE }).saturating_sub(if sell { 0 } else { fee }));
-                let least = [0, 1, amount, LIMIT - 1][r.below(4) as usize];
-                let limit = [None, Some(1), Some(400_000_000), Some(u128::from(LIMIT) - 1), Some(u128::MAX)][r.below(5) as usize];
-                let o = Order { pool: wide(&venue), asset: e.asset, ask: Ask { sell, amount, least }, fee, until };
-                let nonce = vk_account(l, &at).ok()?.nonce;
-                let d = limit.map_or_else(|| o.signed_digest(&inst, &at, nonce), |p| o.signed_limited_digest(&inst, &at, nonce, p));
-                MempoolAction::Market { act: MarketAct::Order { venue, owner_key: at, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee, until, once: None, signature_hex: u.sign(&d) } }
-            }
-            // A quote in a book of one's own, which the first opens.
-            11 => {
-                let (e, u) = (self.member.markets.as_ref()?, user?);
-                let at = u.at(0);
-                let said = quote(&self.member, &self.state, &MarketQuote::OwnBook { maker: hex::encode(address_of(&at)) }).ok()?;
-                let book = key_of(&decode_hex_exact("", said["address"].as_str()?).ok()?);
-                let (ask, price) = (r.below(2) == 0, [1, 400_000_000, LIMIT - 1][r.below(3) as usize]);
-                let qty = Self::amount(r, has(l, &at, if ask { token } else { NATIVE }));
-                let q = MakerOrder { book: wide(&book), asset: e.asset, maker: 1, quote: Quote { slot: 0, ask, price, qty }, fee, until };
-                let d = q.signed_digest(&inst, &at, vk_account(l, &at).ok()?.nonce);
-                MempoolAction::Market { act: MarketAct::Quote { book, owner_key: at, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee, until, once: None, signature_hex: u.sign(&d) } }
-            }
             // The note that a box has paid for.
             14 => MempoolAction::LandNote {
                 salt: amm::shield_salt(&[self.boxed], 0), memo: [0; 32], fee: BOX_FEE, record: None,

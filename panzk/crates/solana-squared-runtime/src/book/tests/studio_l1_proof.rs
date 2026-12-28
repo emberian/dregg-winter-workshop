@@ -119,7 +119,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     assert_eq!(minted_batch.proofs.len(), 1);
     assert!(matches!(minted_batch.proofs[0], Proof::Proven(_)) && is_taken_in(&minted_batch.proofs[0]));
     assert!(OnL1::of(&t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap().is_none());
-    all_shown(&mut t.member, minted_batch.batch.claims(), &minted_batch.proofs, None).unwrap();
+    all_shown(&mut t.member, minted_batch.batch.claims(), &minted_batch.proofs).unwrap();
 
     // 5. Build a real handover from `ben` to `ana` (`gen_art_move` -> `studio_move_bound`).
     let moved = Handover::make(
@@ -159,7 +159,7 @@ fn studio_handover_closes_in_lane18_and_settles_on_l1_vault() {
     assert_eq!(a.proofs.len(), 1);
     assert!(matches!(a.proofs[0], Proof::Proven(_)) && is_taken_in(&a.proofs[0]));
     assert!(OnL1::of(&t.member, a.batch.claims(), &a.proofs).unwrap().is_none(), "leaked external claim");
-    all_shown(&mut t.member, a.batch.claims(), &a.proofs, None).unwrap();
+    all_shown(&mut t.member, a.batch.claims(), &a.proofs).unwrap();
 
     // Restoring a snapshot checks the Studio together with the directory account.
     let encoded = t.state.to_bytes();

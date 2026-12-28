@@ -2974,7 +2974,7 @@ impl NodeCore {
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
-            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. }
+            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
@@ -2996,7 +2996,6 @@ impl NodeCore {
                 .markets
                 .as_ref()
                 .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, &c.state().ledger, m, c.state().ledger.slot + 1))),
-            RpcRequest::GetEvmAccounts => Ok(c.state().evm_view()),
             RpcRequest::GetDeployments => Ok(c.state().programs_view(&c.env)),
             RpcRequest::GetDeployment { address } => Ok(c.state().program_view(&crate::book::address_of(&address))),
             RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
@@ -3023,11 +3022,6 @@ impl NodeCore {
                 c.judge_verifier(address_hex.as_deref(), &verifier_hex, &zolean_cert_hex, over.as_ref().map(|o| o.each_ref().map(String::as_str)))
             }
             RpcRequest::JudgeImprovement { address_hex, next_circuit_code_hex, zolean_cert_hex } => c.judge(&address_hex, &next_circuit_code_hex, &zolean_cert_hex),
-            // Historical blocks still decode native EVM actions. New requests
-            // must enter as a pinned program leg, even on a direct RPC node.
-            RpcRequest::SubmitAction { action } | RpcRequest::ListAction { action }
-                if matches!(action, wire::MempoolAction::EvmAccountCreate { .. } | wire::MempoolAction::EvmAccountStep { .. }) =>
-                Err("submit a registered EVM circuit through /evm/create or /evm/step".into()),
             RpcRequest::SubmitAction { action } => match &mut self.of {
                 Role::Sequencer(s) => {
                     let mut out = s.submit(c, req_id, action)?;

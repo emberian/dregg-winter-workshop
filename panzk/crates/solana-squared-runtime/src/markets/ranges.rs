@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The liquidity that the concentrated pool begins with, and the bytes of its state and of a leg of its orders. The rule is [`fission_clmm::ranges`](panzk_zkvm::solana_squared::fission_clmm::ranges)'s.
+//! The liquidity that the concentrated pool begins with, and the bytes of its state. The rule is [`fission_clmm::ranges`](panzk_zkvm::solana_squared::fission_clmm::ranges)'s.
 
 use panzk_unimodular_clearing::aside::Aside;
 use panzk_zkvm::solana_squared::fission_clmm::ranges::{
-    Act, MOST_RANGES, OrdersLeg, Range, Ranged, Wanted, amounts,
+    Act, MOST_RANGES, Range, Ranged, Wanted, amounts,
 };
 
 use super::*;
@@ -83,24 +83,4 @@ pub fn read(r: &mut BinReader<'_>) -> Option<Ranged> {
     let mut b = r.slice(MOST)?;
     let over = Aside::read(&mut b).filter(|_| b.is_empty())?;
     Some(Ranged { pool, grown, ranges, over, next: r.u64()? })
-}
-
-/// What a leg of orders has beside its proof.
-pub fn write_orders(w: &mut BinWriter, l: &OrdersLeg) {
-    write_clmm(w, &l.pool, &l.grown);
-    w.root(&l.ranges);
-    w.u32(l.orders.len() as u32);
-    for o in &l.orders {
-        w.bool(o.ask.sell);
-        w.u64(o.ask.amount);
-        w.u64(o.ask.least);
-        w.opt(o.limit.as_ref(), |w, p| write_root(w, *p));
-    }
-}
-
-pub fn read_orders(r: &mut BinReader<'_>, proof: ClmmLeg) -> Option<OrdersLeg> {
-    let ((pool, grown), ranges) = (read_clmm(r)?, r.root()?);
-    let one = |r: &mut BinReader<'_>| Some(ClmmOrder { ask: Ask { sell: r.bool()?, amount: r.u64()?, least: r.u64()? }, limit: r.opt(read_root)? });
-    let orders = (0..r.u32()?).map(|_| one(r)).collect::<Option<_>>()?;
-    Some(OrdersLeg { proof, pool, grown, ranges, orders })
 }

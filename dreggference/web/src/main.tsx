@@ -52,7 +52,7 @@ const TradeCash = part(() => import("./views/trade_cash").then(m => ({ default: 
 const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.Clearing })));
 const Programs = part(() => import("./views/programs"));
 const SolanaPrograms = part(() => import("./views/solana_programs").then(m => ({ default: m.SolanaPrograms })));
-const KernelEvm = part(() => import("./views/kernel_evm").then(m => ({ default: m.KernelEvm })));
+const Kernels = part(() => import("./views/kernel_evm").then(m => ({ default: m.Kernels })));
 const NewApp = part(() => import("./views/protocol_actions").then(m => ({ default: m.NewApp })));
 const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
 const LedgerState = part(() => import("./views/ledger_state").then(m => ({ default: m.LedgerState })));
@@ -277,9 +277,9 @@ function AppDeck(p: { chain: Chain }) {
         value={listing()?.studio ? some(listing()!.studio!.pieces, "piece") : availability(chain.runs().studio)}
         note={directoryWrite(chain, "studio") ? "Browse or mint a piece" : "Browse pieces"} />
       </Show>
-      <Show when={followed()?.length || dir.evm()?.accounts.length}><Destination mark="chains" title="Interchain" href="#/network/chains"
+      <Show when={followed()?.length}><Destination mark="chains" title="Interchain" href="#/network/chains"
         value={followed() ? some(followed()!.length, "followed chain") : heads.loading ? "Loading…" : "Chains unavailable"}
-        note={dir.evm()?.accounts.length ? some(dir.evm()!.accounts.length, "EVM account") : "Inspect chain heads and finality"} /></Show>
+        note="Inspect chain heads and finality" /></Show>
     </div>
   </section>;
 }
@@ -348,7 +348,7 @@ function AppLinks(p: { chain: Chain }) {
 function Actions(p: Context & { item: Thing; at: string; floor?: string | null | undefined; available?: (() => string | undefined) | undefined }) {
   const { chain, session, item } = p;
   switch (item.kind) {
-    case "kernel": case "evm": return <KernelEvm chain={chain} floor={p.floor} kind={item.kind} address={item.address} />;
+    case "kernel": return <Kernels chain={chain} floor={p.floor} address={item.address} />;
     case "dark-ladder": case "autopoietic-venue": case "scoring-dealer": case "polytope-margin":
       return <Clearing chain={chain} session={session} kind={item.kind} address={item.address} />;
     case "devices": return <DeviceWallet chain={chain} session={session} address={item.address} />;
@@ -505,7 +505,7 @@ function App() {
         <Match when={place() === "you"}><You chain={chain} session={session} at={at()} /></Match>
         <Match when={place() === "take" && at()}>{path => <Tagged chain={chain} tag={path().split("/")[1]}><Take chain={chain} session={session} seed={path().split("/")[0]!} /></Tagged>}</Match>
         <Match when={place() === "ask" && at()}>{path => <Tagged chain={chain} tag={path().split("/")[2]}><Ask chain={chain} session={session} at={path()} /></Tagged>}</Match>
-        <Match when={place() === "apps" && (kind() === "programs" || kind() === "evm" && address() === "new")}>
+        <Match when={place() === "apps" && kind() === "programs"}>
           <Programs chain={chain} />
         </Match>
         <Match when={place() === "apps" && kind() === "solana"}><SolanaPrograms chain={chain} session={session} at={address()} /></Match>
@@ -526,10 +526,10 @@ function App() {
           ["dark-ladder", "autopoietic-venue", "scoring-dealer", "polytope-margin"].includes(kind()) && dir.read() && !dir.all().some(t => t.kind === kind()))}>
           <Clearing chain={chain} session={session} kind={kind()} />
         </Match>
-        <Match when={place() === "apps" && ["evm", "kernel"].includes(kind()) && (address() === "new" ||
+        <Match when={place() === "apps" && kind() === "kernel" && (address() === "new" ||
           !address() && dir.read() && !dir.all().some(t => t.kind === kind()))}>
           <Show when={appEnabled(chain, "contracts")} fallback={<h1>Contracts are unavailable on this network</h1>}>
-            <KernelEvm chain={chain} kind={kind()} />
+            <Kernels chain={chain} />
           </Show>
         </Match>
         <Match when={place() === "apps" && (at() === "ledgers" || at() === "child" && dir.read() && !dir.all().some(t => t.kind === "child"))}>

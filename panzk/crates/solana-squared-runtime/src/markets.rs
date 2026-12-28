@@ -3,7 +3,7 @@
 //! of goods meet at one price a good. All of them are accounts of the ledger that the engine's proofs move
 //! ([`fission_clmm`], [`fission_lob`], [`basket_market`]); this has what a node keeps of them, the actions on them, and what it tells of them.
 //!
-//! **A pool or a book** moves once a batch, by one proof of everybody's orders ([`Trades::run`]). An order is filled whole at its owner's least or
+//! **A pool or a book** moves once a batch, by one proof of everybody's orders, which the proof of the batch takes in ([`proved`]). An order is filled whole at its owner's least or
 //! better, or not at all. Whoever wants a limit order to rest has a book of its own, for a book
 //! takes quotes of its ring alone. The first offer opens it ([`own_book`]), and it is gone from here when its last offer is.
 //!
@@ -37,7 +37,6 @@ mod gauge_tests;
 mod venue_conformance;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use dreggference_wire::pool5::DrgPool5Note;
 use dsig_field::keccak::digest50_framed;
@@ -54,10 +53,10 @@ use panzk_zkvm::solana_squared::dark_ladder::{
     PrefixOptimalCert, owner_id_of, read_ladder_vault, vault_commitment, write_ladder_vault,
 };
 use panzk_zkvm::solana_squared::evidence::{Proof, VkDesc};
-use panzk_zkvm::solana_squared::fission::{Ask, Filled, Limited, Order, Pool, Rate, Terms};
+use panzk_zkvm::solana_squared::fission::{Ask, Pool, Rate, Terms};
 use panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged;
-use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmLeg, ClmmOrder, ClmmPool, Tick};
-use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobLeg, LobOp, MakerFilled, MakerOrder, Orderbook, Quote, SCALE, SLOTS, Slot};
+use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmOrder, ClmmPool, Tick};
+use panzk_zkvm::solana_squared::fission_lob::{self, Answer, LobKey, LobOp, Orderbook, Quote, SCALE, SLOTS, Slot};
 use panzk_zkvm::solana_squared::flow_curve::{FLOW_MAX_AGGREGATE_LOTS, FlowKeyDeal};
 use panzk_zkvm::solana_squared::market_evidence::Slots;
 use panzk_zkvm::solana_squared::operator::signed_by;
@@ -68,7 +67,6 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, FlowFill};
 use panzk_zkvm::solana_squared::step::{Auth, LIMIT, Ledger, Moves, Root, StepLeg, Transaction, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
-use panzk_zkvm::sem_vm::SemVmZkProof;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -79,8 +77,6 @@ use crate::book::{Env, PLAIN, Work, address_of, dec, leg, signed, transfer_bits,
 use crate::config::decode_hex_exact;
 use crate::wire::{BinReader, BinWriter, ShieldedRecordWire, read_op_cert, write_op_cert};
 
-/// Orders and quotes of one venue in a batch.
-const MOST_ORDERS: usize = 64;
 /// Books that have an offer, at once.
 const MOST_BOOKS: usize = 64;
 /// Batches of the hall that are told of.
@@ -89,7 +85,6 @@ const TOLD: usize = 8;
 pub(crate) const GIVES: [u64; 2] = [3_000_000_000, 500_000_000];
 /// The number of the house's account that gives it.
 pub(crate) const GIFTS: u64 = 1;
-const VENUE_SALT: u64 = u64::from_le_bytes(*b"ssq-venu");
 const HALL_SALT: u64 = u64::from_le_bytes(*b"ssq-hall");
 /// A certificate, a state of the hall, and a proof, in bytes.
 const MOST: usize = 32 << 20;
@@ -990,60 +985,10 @@ fn read_deposit(r: &mut BinReader<'_>) -> Option<Deposit> {
     Some(Deposit { batch: r.u64()?, asset: r.u64()?, span: r.u8()?, amount: r.u64()?, owner: r.fixed()?, tag: r.fixed()?, salt: r.fixed()? })
 }
 
-fn write_order(w: &mut BinWriter, f: &Filled) {
-    let o = &f.order;
-    w.fixed(&f.signer);
-    w.fixed(&o.pool);
-    w.bool(o.ask.sell);
-    [o.asset, o.ask.amount, o.ask.least, o.fee, o.until].into_iter().for_each(|n| w.u64(n));
-    w.fixed(&f.signature);
-    w.u64(f.paid);
-}
-
-fn read_order(r: &mut BinReader<'_>) -> Option<Filled> {
-    let (signer, pool, sell, asset) = (r.fixed()?, r.fixed()?, r.bool()?, r.u64()?);
-    let order = Order { pool, asset, ask: Ask { sell, amount: r.u64()?, least: r.u64()? }, fee: r.u64()?, until: r.u64()? };
-    Some(Filled { signer, order, signature: r.fixed()?, paid: r.u64()? })
-}
-
 /// Write the proof of a claim on one of these accounts. `false`: it is of another account.
 pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
     let mut b = BinWriter::new();
-    let venue = |b: &mut BinWriter, orders: u64, fills: &Root, ret0: u64, fuel_out: u64, proof: &SemVmZkProof| {
-        b.u64(orders);
-        b.root(fills);
-        b.u64(ret0);
-        b.u64(fuel_out);
-        b.bytes(&proof.to_bytes());
-    };
     match p {
-        Proof::FissionedClmm(l) => {
-            b.u8(0);
-            let p = &l.proof;
-            write_clmm_key(&mut b, &p.key);
-            venue(&mut b, p.orders, &p.fills, p.ret0, p.fuel_out, &p.proof);
-            ranges::write_orders(&mut b, l);
-        }
-        Proof::FissionedOrderbook(l) => {
-            b.u8(1);
-            write_lob_key(&mut b, &l.key);
-            venue(&mut b, l.orders, &l.fills, l.ret0, l.fuel_out, &l.proof);
-        }
-        Proof::Limited(l) => {
-            b.u8(2);
-            write_order(&mut b, &l.filled);
-            b.fixed(&l.limit.to_le_bytes());
-        }
-        Proof::LobMaker(m) => {
-            let (o, q) = (&m.order, &m.order.quote);
-            b.u8(3);
-            b.fixed(&m.signer);
-            b.fixed(&o.book);
-            [o.asset, o.maker, q.slot, q.price, q.qty, o.fee, o.until].into_iter().for_each(|n| b.u64(n));
-            b.bool(q.ask);
-            b.fixed(&m.signature);
-            m.gained.into_iter().for_each(|n| b.i64(n));
-        }
         Proof::BasketStore(s) => {
             b.u8(4);
             b.fixed(&s.market);
@@ -1139,7 +1084,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::ProvedAgent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
         | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::Door(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_)
-        | Proof::ClmmRange(_) | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
+        | Proof::FissionedClmm(_) | Proof::FissionedOrderbook(_) | Proof::Limited(_) | Proof::LobMaker(_) | Proof::ClmmRange(_) | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
     true
@@ -1154,24 +1099,7 @@ pub fn read_proof(r: &mut BinReader<'_>) -> Option<Proof> {
 
 #[deny(unreachable_patterns)]
 fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
-    let proof = |r: &mut BinReader<'_>| SemVmZkProof::from_bytes(r.slice(MOST)?);
     Some(match r.u8()? {
-        0 => {
-            let key = read_clmm_key(r)?;
-            let l = ClmmLeg { key, orders: r.u64()?, fills: r.root()?, ret0: r.u64()?, fuel_out: r.u64()?, proof: proof(r)? };
-            Proof::FissionedClmm(Box::new(ranges::read_orders(r, l)?))
-        }
-        1 => {
-            let key = read_lob_key(r)?;
-            Proof::FissionedOrderbook(Box::new(LobLeg { key, orders: r.u64()?, fills: r.root()?, ret0: r.u64()?, fuel_out: r.u64()?, proof: proof(r)? }))
-        }
-        2 => Proof::Limited(Box::new(Limited { filled: read_order(r)?, limit: u128::from_le_bytes(r.fixed()?) })),
-        3 => {
-            let (signer, book, asset, maker, slot) = (r.fixed()?, r.fixed()?, r.u64()?, r.u64()?, r.u64()?);
-            let (price, qty, fee, until, ask) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.bool()?);
-            let order = MakerOrder { book, asset, maker, quote: Quote { slot, ask, price, qty }, fee, until };
-            Proof::LobMaker(Box::new(MakerFilled { signer, order, signature: r.fixed()?, gained: [r.i64()?, r.i64()?] }))
-        }
         6 => Proof::Partition(Box::new(panzk_zkvm::solana_squared::partition_market::MarketLeg::from_bytes(r.slice(MOST)?)?)),
         4 => Proof::BasketStore(Store { market: r.fixed()?, asset: r.u64()? }),
         5 => {
@@ -1572,191 +1500,6 @@ impl Work {
         self.state.markets = Some(m);
         Ok(due.len() + of_claims)
     }
-}
-
-// --- Trades with the pool and the books ---
-
-#[derive(Clone, Copy, Debug)]
-enum What {
-    Take(Order, Option<u128>),
-    Quote(MakerOrder),
-}
-
-/// An order or a quote that waits for the others of its venue.
-#[derive(Clone, Debug)]
-pub(crate) struct Trade {
-    pub(crate) item: usize,
-    venue: Root,
-    owner: Root,
-    signer: [u8; 32],
-    what: What,
-    signature: [u8; 64],
-}
-
-impl Trade {
-    /// The largest amounts that the owner's account has to have: lamports and tokens.
-    fn needs(&self) -> Option<[u64; 2]> {
-        Some(match &self.what {
-            What::Take(o, _) if o.ask.sell => [o.fee, o.ask.amount],
-            What::Take(o, _) => [o.ask.amount.checked_add(o.fee)?, 0],
-            What::Quote(q) => {
-                let s = Slot { price: q.quote.price, qty: q.quote.qty, ask: q.quote.ask, ..Slot::default() };
-                let [lamports, tokens] = s.holds().map(|n| u64::try_from(n).ok());
-                [lamports?.checked_add(q.fee)?, tokens?]
-            }
-        })
-    }
-
-    pub(crate) fn read(env: &Env, w: &Work, item: usize, mine: usize, a: &MarketAct) -> Result<Self, String> {
-        let (e, m) = w.venues_ref(env)?;
-        let mut quoted = None;
-        let l = w.batch.ledger();
-        let known = |venue: &Root| if *venue == e.clmm || m.books.contains_key(venue) { Ok(()) } else { Err("no such venue") };
-        let (venue, owner, signer, what, signature, until) = match a {
-            MarketAct::Order { venue, owner_key, signer_pubkey_hex, sell, amount, least, limit, fee, until, once, signature_hex } => {
-                if once.is_some() {
-                    return Err("once is for personal books alone".into());
-                }
-                known(venue)?;
-                let limit = limit.as_deref().map(|p| p.parse::<u128>().map_err(|_| "a price")).transpose()?;
-                if *venue != e.clmm && limit.is_some_and(|p| p >= u128::from(LIMIT)) {
-                    return Err("a price".into());
-                }
-                let o = Order { pool: wide(venue), asset: e.asset, ask: Ask { sell: *sell, amount: *amount, least: *least }, fee: *fee, until: *until };
-                (venue, owner_key, signer_pubkey_hex, What::Take(o, limit), signature_hex, *until)
-            }
-            MarketAct::Quote { book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until, once, signature_hex } => {
-                if once.is_some() {
-                    return Err("once is for personal books alone".into());
-                }
-                let b = m.quoted(e, l, book, owner_key, *qty != 0)?.1;
-                let maker = b.key.maker(&wide(owner_key)).ok_or("the book has another maker")?;
-                quoted = Some(b);
-                let quote = Quote { slot: *slot, ask: *ask, price: *price, qty: *qty };
-                (book, owner_key, signer_pubkey_hex, What::Quote(MakerOrder { book: wide(book), asset: e.asset, maker, quote, fee: *fee, until: *until }), signature_hex, *until)
-            }
-            _ => return Err("not a trade".into()),
-        };
-        let t = Trade { item, venue: *venue, owner: *owner, signer: decode_hex_exact("signer_pubkey_hex", signer)?, what, signature: decode_hex_exact("signature_hex", signature)? };
-        let v = vk_account(l, owner)?;
-        let digest = match &t.what {
-            What::Take(o, None) => o.signed_digest(&env.inst, owner, v.nonce),
-            What::Take(o, Some(p)) => o.signed_limited_digest(&env.inst, owner, v.nonce, *p),
-            What::Quote(q) => q.signed_digest(&env.inst, owner, v.nonce),
-        };
-        if v.vk != wide(&vk_of(&VkDesc::Signer(t.signer))) || !signed_by(&t.signer, &digest, &t.signature) {
-            return Err("the owner's signature of an order".into());
-        }
-        if l.slot > until {
-            return Err("an order past its last slot".into());
-        }
-        if mine >= MOST_ORDERS {
-            return Err("this batch has all the orders it can: send it for the next".into());
-        }
-        let [lamports, tokens] = t.needs().ok_or("an amount")?;
-        if net(&v.port, NATIVE) < i128::from(lamports) || net(&v.port, e.asset) < i128::from(tokens) {
-            return Err("more than the account has".into());
-        }
-        crate::book::has_room_for(v, e.asset)?;
-        // Whether a lane takes it. What it is paid is known when the others are there.
-        let alone = match (&t.what, quoted.as_ref().or_else(|| m.books.get(venue))) {
-            (What::Take(o, p), None) => m.clmm.replay(&e.clmm_key, &[ClmmOrder { ask: o.ask, limit: *p }]).is_some(),
-            (what, Some(b)) => fission_lob::replay(&b.key, &b.book, &[op(what)?]).is_some(),
-            _ => false,
-        };
-        if alone { Ok(t) } else { Err("an order the venue has no lane for".into()) }
-    }
-
-    pub(crate) fn venue(&self) -> Root {
-        self.venue
-    }
-}
-
-fn op(w: &What) -> Result<LobOp, String> {
-    Ok(match w {
-        What::Take(o, p) => LobOp::Take { ask: o.ask, limit: p.map(|p| u64::try_from(p).map_err(|_| "a price")).transpose()? },
-        What::Quote(q) => LobOp::Quote { maker: q.maker, quote: q.quote },
-    })
-}
-
-/// How long one venue's proof took, and of how much.
-fn measured(orders: usize, lanes: usize, since: Instant, proof: &SemVmZkProof) -> Value {
-    json!({ "orders": orders, "lanes": lanes, "micros": since.elapsed().as_micros() as u64, "bytes": proof.to_bytes().len() })
-}
-
-/// The trades with one venue as one transaction, in which its account moves once: what to tell each of them, by its item.
-pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prove: bool) -> Result<Vec<(usize, Value)>, String> {
-    let (e, mut m) = w.venues(env)?;
-    let seed = env.seed(b"venue", &[&w.state.ledger.commitment(), &w.state.seq.to_le_bytes(), &wide(&venue)]);
-    let (since, n) = (Instant::now(), trades.len());
-    let (commitment, gained, answers, proof, took) = if venue == e.clmm {
-        let orders = trades.iter().map(|t| match &t.what {
-            What::Take(o, p) => Ok(ClmmOrder { ask: o.ask, limit: *p }),
-            What::Quote(_) => Err("a pool has no makers".to_string()),
-        });
-        let orders = orders.collect::<Result<Vec<_>, _>>()?;
-        let (after, o, l) = if prove {
-            let (after, o, l) = m.clmm.prove(&e.clmm_key, &orders, env.profile(), seed).map_err(why)?;
-            (after, o, Some(l))
-        } else {
-            let (after, o) = m.clmm.run(&e.clmm_key, &orders).map_err(why)?;
-            (after, o, None)
-        };
-        let took = l.as_ref().map(|l| measured(n, o.steps, since, &l.proof.proof));
-        m.clmm = after;
-        (m.clmm.commitment(), o.gained, o.paid.into_iter().map(Answer::Paid).collect(), l.map(|l| Proof::FissionedClmm(Box::new(l))), took)
-    } else {
-        if let (false, Some(t)) = (m.books.contains_key(&venue), trades.first()) {
-            let (number, b) = m.quoted(e, w.batch.ledger(), &venue, &t.owner, true)?;
-            let vk = vk_of(&VkDesc::FissionedOrderbook(b.key.clone()));
-            if w.batch.ledger().get(&venue).and_then(Account::as_vk).is_none() {
-                w.register(vk);
-                w.batch.create(vk, None, Orderbook::EMPTY.commitment(), number.unwrap_or(0)).map_err(why)?;
-            }
-            m.books.insert(venue, b);
-        }
-        let b = m.books.get_mut(&venue).ok_or("no such venue")?;
-        let ops = trades.iter().map(|t| op(&t.what)).collect::<Result<Vec<_>, _>>()?;
-        let (o, l) = if prove {
-            let (o, l) = fission_lob::prove(&b.key, &b.book, &ops, env.profile(), seed).map_err(why)?;
-            (o, Some(l))
-        } else {
-            (fission_lob::run(&b.key, &b.book, &ops).map_err(why)?.0, None)
-        };
-        let took = l.as_ref().map(|l| measured(n, o.steps, since, &l.proof));
-        b.book = o.after;
-        (b.book.commitment(), o.gained, o.answers, l.map(|l| Proof::FissionedOrderbook(Box::new(l))), took)
-    };
-    let mut legs = vec![leg(venue, commitment, gained[0], (e.asset, gained[1]), Auth::Claimed)];
-    let (mut proofs, mut fee, mut told) = (vec![proof], 0u64, vec![]);
-    for (t, a) in trades.iter().zip(answers) {
-        let com = narrow(&vk_account(w.batch.ledger(), &t.owner)?.commitment).ok_or("a commitment")?;
-        let (moved, pays, proof, say) = match (&t.what, a) {
-            (What::Take(o, p), Answer::Paid(paid)) => {
-                let f = Filled { signer: t.signer, order: *o, signature: t.signature, paid };
-                let proof = match p {
-                    Some(limit) => Proof::Limited(Box::new(Limited { filled: f, limit: *limit })),
-                    None => Proof::Filled(Box::new(f)),
-                };
-                (o.moves(paid), o.fee, proof, json!({ "paid": dec(paid), "filled": paid != 0, "proof": took }))
-            }
-            (What::Quote(q), Answer::Moved(gained)) => {
-                let m = MakerFilled { signer: t.signer, order: *q, signature: t.signature, gained };
-                (q.moves(gained), q.fee, Proof::LobMaker(Box::new(m)), json!({ "gained": gained.map(|n| n.to_string()), "filled": gained != [0; 2], "proof": took }))
-            }
-            _ => return Err("an answer of another kind of operation".into()),
-        };
-        let moved = moved.ok_or("an amount")?;
-        legs.push(leg(t.owner, com, moved[0], (e.asset, moved[1]), Auth::Claimed));
-        proofs.push(Some(proof));
-        fee = fee.checked_add(pays).ok_or("an amount")?;
-        told.push((t.item, say));
-    }
-    let salt = [w.state.seq, VENUE_SALT, venue[0], venue[1]];
-    m.books.retain(|k, b| *k == e.book || b.book.slots != Orderbook::EMPTY.slots);
-    w.state.markets = Some(m);
-    w.run_shown(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
-    Ok(told)
 }
 
 // --- The house ---

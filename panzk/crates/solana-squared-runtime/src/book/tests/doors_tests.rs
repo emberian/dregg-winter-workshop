@@ -3,6 +3,7 @@
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
 use panzk_zkvm::solana_squared::credentials::{Credential, claim_subject, vote_subject};
+use panzk_zkvm::solana_squared::evm_vk_account::Vault as EvmVault;
 use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending};
 use panzk_zkvm::uniform_blind_vc::vc_hold;
 

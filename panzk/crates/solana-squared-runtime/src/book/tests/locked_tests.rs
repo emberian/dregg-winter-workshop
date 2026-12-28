@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a stranger seals into a batch is read when the batch is locked. Whatever it holds, the batch is made, the members make the same one, and it can be proved and settled.
 use super::*;
+use panzk_zkvm::solana_squared::fission::Order;
 
 /// A network with a pool, an account of one key that has lamports, and the number that a second account of that key has.
 struct Sealed {
@@ -168,7 +169,7 @@ fn a_sealed_payment_that_a_node_cannot_judge_makes_no_other_batch() {
     assert!(assemble(&mut s.t.sequencer, &s.t.state, &other, &[], true).unwrap().results[0].is_ok());
 }
 
-/// A node remembers a brain that the ledger let go of, and a circuit of a draft that came to nothing. Another that began later knows neither, and both make the same batch.
+/// A node remembers a brain that the ledger let go of. Another that began later does not know it, and both make the same batch.
 #[test]
 fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
     let mut s = Sealed::new(None, 1);
@@ -194,23 +195,6 @@ fn a_batch_is_of_the_state_and_not_of_what_a_node_remembers() {
     }]);
     let b_reflex = s.locked(&reflex_create, &[]);
     assert!(b_reflex.results[0].is_ok(), "{:?}", b_reflex.results);
-
-    let slcl = include_bytes!("../../../../../../dreggference/crates/dreggference-sdk/artifacts/evm/weth9_node.slcl");
-    let circuit = Arc::new(load_evm_circuit(slcl).unwrap());
-    let pin = *circuit.digest50();
-    let terms = evm_vk_account::Terms { circuit: Some(pin), ..evm_vk_account::Terms::weth9(1, [7; 20], [0x10; 20], NATIVE, 1) };
-    let create = MempoolAction::EvmAccountCreate { terms_hex: hex::encode(terms.to_bytes()), initial_supply_hex: None, initial_root_hex: None, circuit_slcl_hex: Some(hex::encode(slcl)), number: 0 };
-    let mut d = Draft::new(&mut s.t.sequencer, &s.t.state, &[]).unwrap();
-    assert!(
-        d.offer(&mut s.t.sequencer, create.into())
-            .unwrap_err()
-            .contains("a registered EVM account requires a circuit and a recursive program proof")
-    );
-    drop(d);
-    s.t.sequencer.world.evm_circuits.insert(pin, circuit);
-    let nothing = s.public(vec![]);
-    s.locked(&nothing, &[]);
-    assert!(s.t.sequencer.world.evm_circuits.is_empty() && s.t.member.world.evm_circuits.is_empty());
 }
 
 /// A blind order pays for the trace bits of what it holds, a payload of its own kind as an action.

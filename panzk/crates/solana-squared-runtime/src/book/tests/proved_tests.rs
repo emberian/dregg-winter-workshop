@@ -152,15 +152,15 @@ fn a_spend_of_notes_and_public_orders_settle_in_one_batch_of_proofs() {
     assert!(!rest.0.is_empty() && rest.0.len() + 3 == claims.len());
     let shown = OnL1::of(env, claims, &a.proofs).unwrap();
     assert!(shown.is_some() && shown == OnL1::of(env, &rest.0, &rest.1).unwrap());
-    all_shown(env, claims, &a.proofs, None).unwrap();
+    all_shown(env, claims, &a.proofs).unwrap();
 
     // Each of these is refused by whoever asks, and to each for the same reason.
     let (first, last) = (within[0].0, within[2].0);
     let mut refused = |what: &str, at: usize, bend: &dyn Fn(&mut Proof)| {
         let mut proofs = a.proofs.clone();
         bend(&mut proofs[at]);
-        let why = all_shown(env, claims, &proofs, None).expect_err(what);
-        assert_eq!(all_shown(env, claims, &proofs, None).unwrap_err(), why, "{what}");
+        let why = all_shown(env, claims, &proofs).expect_err(what);
+        assert_eq!(all_shown(env, claims, &proofs).unwrap_err(), why, "{what}");
         println!("{what}: {why}");
     };
     let pool = |f: fn(&mut ProvedPool)| move |p: &mut Proof| if let Proof::ProvedPool(l) = p { f(l) } else { panic!("the pool's leg") };
@@ -316,7 +316,7 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
     let claims = a.batch.claims();
     assert_eq!(claims.len(), 4);
     assert!(OnL1::of(&s.t.member, claims, &a.proofs).unwrap().is_none());
-    all_shown(&mut s.t.member, claims, &a.proofs, None).unwrap();
+    all_shown(&mut s.t.member, claims, &a.proofs).unwrap();
     let saved = DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).unwrap();
     assert_eq!(saved.markets, s.t.state.markets);
     for (i, at) in [clmm, book].into_iter().enumerate() {
@@ -334,24 +334,24 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
         let mut changed = a.proofs.clone();
         let Proof::Ordered(f) = &mut changed[j - 1] else { unreachable!() };
         f.limit = None;
-        assert!(all_shown(&mut s.t.member, claims, &changed, None).is_err());
+        assert!(all_shown(&mut s.t.member, claims, &changed).is_err());
         let Proof::ProvedPool(p) = &a.proofs[j] else { panic!("absent proof") };
         assert_eq!(p.shape, shapes[i]);
         let omitted = taken_in(&a.proofs).filter(|(i, _)| *i != j).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &omitted, false).is_err());
         let mut missing = a.proofs.clone();
         missing.remove(j);
-        assert!(all_shown(&mut s.t.member, claims, &missing, None).is_err());
+        assert!(all_shown(&mut s.t.member, claims, &missing).is_err());
         assert!(OnL1::of(&s.t.member, claims, &missing).is_err());
         let mut wrong = a.proofs.clone();
         let Proof::ProvedPool(p) = &mut wrong[j] else { unreachable!() };
         p.shape = shapes[1-i];
-        assert!(all_shown(&mut s.t.member, claims, &wrong, None).is_err());
+        assert!(all_shown(&mut s.t.member, claims, &wrong).is_err());
         let mut changed = a.proofs.clone();
         let Proof::ProvedPool(p) = &mut changed[j] else { unreachable!() };
         let mid = p.proof.len()/2;
         std::sync::Arc::make_mut(&mut p.proof)[mid] ^= 1;
-        assert!(all_shown(&mut s.t.member, claims, &changed, None).is_err());
+        assert!(all_shown(&mut s.t.member, claims, &changed).is_err());
         let mutated = taken_in(&changed).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &mutated, false).is_err());
     }
@@ -577,22 +577,22 @@ fn funded_root_payments_and_certificate_close_as_one_group() {
     if let Some(forged) = decode_claim_proof(&encoded) {
         let mut bad = proofs.clone();
         *bad.last_mut().unwrap() = forged;
-        assert!(all_shown(&mut t.member, claims, &bad, None).is_err());
+        assert!(all_shown(&mut t.member, claims, &bad).is_err());
         let shown = taken_in(&bad).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
     }
-    all_shown(&mut t.member, claims, &proofs, None).unwrap();
+    all_shown(&mut t.member, claims, &proofs).unwrap();
     assert!(OnL1::of(&t.member, claims, &proofs).unwrap().is_none());
     for i in 0..proofs.len() {
         let mut short = proofs.clone();
         short.remove(i);
-        assert!(all_shown(&mut t.member, claims, &short, None).is_err());
+        assert!(all_shown(&mut t.member, claims, &short).is_err());
         let omitted = taken_in(&proofs).filter(|(j, _)| *j != i).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &omitted, false).is_err());
     }
     let mut swapped = proofs.clone();
     swapped.swap(0, 1);
-    assert!(all_shown(&mut t.member, claims, &swapped, None).is_err());
+    assert!(all_shown(&mut t.member, claims, &swapped).is_err());
     let mut changed = a.tape.clone();
     let Claim::Leg { commitment, .. } = &mut changed.claims[6] else { unreachable!() };
     commitment[0] ^= 1;
@@ -621,7 +621,7 @@ fn signed_buy_limits_stop_both_walks_and_charge_only_the_fee() {
     let old = openings.as_ref().unwrap();
     assert_eq!(m.books, old.books);
     assert_eq!(m.clmm, old.clmm);
-    all_shown(&mut s.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+    all_shown(&mut s.t.member, a.batch.claims(), &a.proofs).unwrap();
 }
 
 #[test]
@@ -805,11 +805,11 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     assert!(matches!(a.proofs[0], Proof::Proven(_)));
     let encoded = encode_claim_proof(&a.proofs[0]).unwrap();
     let decoded = vec![decode_claim_proof(&encoded).unwrap()];
-    all_shown(&mut s.t.member, claims, &decoded, None).unwrap();
+    all_shown(&mut s.t.member, claims, &decoded).unwrap();
     assert!(OnL1::of(&s.t.member, claims, &decoded).unwrap().is_none());
 
     // Negative fail-closed checks: omitted, truncated, bit-flipped, or mismatched claim.
-    assert!(all_shown(&mut s.t.member, claims, &[], None).is_err());
+    assert!(all_shown(&mut s.t.member, claims, &[]).is_err());
     assert!(OnL1::of(&s.t.member, claims, &[]).is_err());
     let unclosed = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
     assert_eq!(unclosed.claims.len(), 1);
@@ -819,7 +819,7 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     flipped[mid] ^= 1;
     if let Some(forged) = decode_claim_proof(&flipped) {
         let bad = vec![forged];
-        assert!(all_shown(&mut s.t.member, claims, &bad, None).is_err());
+        assert!(all_shown(&mut s.t.member, claims, &bad).is_err());
         let shown = taken_in(&bad).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
     }
@@ -860,7 +860,7 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
             None => println!("dark_ladder tamper region={region} word={word_idx}: refused at decode"),
             Some(forged) => {
                 let bad = vec![forged];
-                let err = all_shown(&mut s.t.member, claims, &bad, None)
+                let err = all_shown(&mut s.t.member, claims, &bad)
                     .expect_err(&format!("tampered region={region} word={word_idx} must be refused by all_shown"));
                 println!("dark_ladder tamper region={region} word={word_idx}: refused by all_shown ({err})");
                 if region == "file_mid_r0" {
@@ -879,7 +879,7 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
             1 => moves.amount += 1,
             _ => *nonce += 1,
         }
-        assert!(all_shown(&mut s.t.member, &changed.claims, &decoded, None).is_err());
+        assert!(all_shown(&mut s.t.member, &changed.claims, &decoded).is_err());
         assert!(crate::core::prove_span(&changed, crate::core::SPAN_ROOM, &inside, false).is_err());
     }
 
@@ -901,7 +901,7 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     let rev_quote: i128 = b_res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
     assert!(rev_quote < 0);
     assert_eq!(s.has(1), [mid_has[0] - rev_quote - i128::from(FEE), mid_has[1] - i128::from(e.dark_ladder_key.lot_size)]);
-    all_shown(&mut s.t.member, b.batch.claims(), &b.proofs, None).unwrap();
+    all_shown(&mut s.t.member, b.batch.claims(), &b.proofs).unwrap();
     assert!(OnL1::of(&s.t.member, b.batch.claims(), &b.proofs).unwrap().is_none());
 
     let replay = s.t.batch(&[], vec![forward], &[]);
@@ -1191,10 +1191,10 @@ fn an_agent_move_discharges_in_closing_lane_18_and_fails_when_omitted_or_mutated
     let proofs: Vec<_> = b4.proofs.iter().map(|p| decode_claim_proof(&encode_claim_proof(p).unwrap()).unwrap()).collect();
     assert!(matches!(&proofs[..], [Proof::ProvedAgent(_)]));
     assert!(OnL1::of(&t.member, claims, &proofs).unwrap().is_none());
-    all_shown(&mut t.member, claims, &proofs, None).unwrap();
+    all_shown(&mut t.member, claims, &proofs).unwrap();
 
     // Omitting the agent proof leaves the claim undischarged and fails all_shown.
-    assert!(all_shown(&mut t.member, claims, &[], None).is_err());
+    assert!(all_shown(&mut t.member, claims, &[]).is_err());
     let span_omitted = crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
     assert_eq!(span_omitted.claims.len(), 1, "omitted agent proof leaves claim undischarged");
 
@@ -1205,7 +1205,7 @@ fn an_agent_move_discharges_in_closing_lane_18_and_fails_when_omitted_or_mutated
             opening.0[0].secret[0] ^= 1;
         }
     }
-    assert!(all_shown(&mut t.member, claims, &bad_opening, None).is_err());
+    assert!(all_shown(&mut t.member, claims, &bad_opening).is_err());
     let bad_inside: Vec<_> = taken_in(&bad_opening).collect();
     assert!(crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &bad_inside, false).is_err());
 
@@ -1213,7 +1213,7 @@ fn an_agent_move_discharges_in_closing_lane_18_and_fails_when_omitted_or_mutated
     if let Proof::ProvedAgent(leg) = &mut bad_before[0] {
         leg.before.treasury ^= 1;
     }
-    assert!(all_shown(&mut t.member, claims, &bad_before, None).is_err());
+    assert!(all_shown(&mut t.member, claims, &bad_before).is_err());
     let bad_before_inside: Vec<_> = taken_in(&bad_before).collect();
     assert!(crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &bad_before_inside, false).is_err());
 
@@ -1384,7 +1384,7 @@ fn payword_proved_pool_open_close_and_expiry() {
         };
         let opened = s.t.batch(&[], vec![open], &[]);
         assert!(opened.results[0].is_ok(), "{:?}", opened.results);
-        all_shown(&mut s.t.member, opened.batch.claims(), &opened.proofs, None).unwrap();
+        all_shown(&mut s.t.member, opened.batch.claims(), &opened.proofs).unwrap();
         let (at, _) = tree.insert(spend.made[0]).unwrap();
         tree.insert(spend.made[1]).unwrap();
         tree.insert(spend.made[2]).unwrap();
@@ -1407,7 +1407,7 @@ fn payword_proved_pool_open_close_and_expiry() {
         let a = s.t.batch(&[], vec![action.clone()], &[]);
         assert!(a.results[0].is_ok(), "{:?}", a.results);
         assert!(OnL1::of(&s.t.member, a.batch.claims(), &a.proofs).unwrap().is_some());
-        all_shown(&mut s.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+        all_shown(&mut s.t.member, a.batch.claims(), &a.proofs).unwrap();
         let notes = s.t.state.notes.as_ref().unwrap();
         for cm in close.output_commitments() { assert!(notes.find(&cm).is_some()); }
         let replay = s.t.batch(&[], vec![action], &[]);

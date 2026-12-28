@@ -4,7 +4,6 @@
 //   npm run build && node scripts/shell-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
 import { recordNode } from "./demo-checks.mjs";
-import { keccak_256 } from "@noble/hashes/sha3.js";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
 import { generateKeyPairSync, sign as signRequest } from "node:crypto";
@@ -68,7 +67,6 @@ function fixture() {
     "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), provenContracts: false, provenTreasuries: false, ...OTHER_KIND, ...TO_COME },
     "/status": { certified_seq: null, settled_by: "proof", vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
-    "/evm": { accounts: [], admittedCircuits: [] },
     "/markets": null,
   };
 }
@@ -114,11 +112,6 @@ async function clearingChecks() {
       bounty: "80", principal: "100", maxNodes: "100", maxSteps: "50", number: "0", slbc: "01", slrn: "02",
       weights: { mul: "1", and: "2", shifted: "3", shout: "4" } };
     data["/state"].contracts.push(kernel);
-    // A one-leaf Ethereum account trie. Only the path check uses real evidence.
-    const hash = h => Buffer.from(keccak_256(Buffer.from(h, "hex"))).toString("hex");
-    const leaf = "f86aa120" + hash("ab".repeat(20)) + "b846f8448080a0" + word(20) + "a0" + word(21);
-    data["/evm"].accounts.push({ address: word(255), root: hash(leaf), asset: "0", seq: "0", chain: "1", token: "ab".repeat(20),
-      reserve: "12".repeat(20), vk: "cd".repeat(50), port: [], unit: "1", law: "weth9", hasLocalVault: true });
     data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), sqrtPrice: "18446744073709551616" },
       hall: { address: word(14), market: { goods: [] }, waiting: [], ended: [], resolved: [] },
       darkLadder: { address: word(4), asset: "1", lotSize: "10", cursor: 1, totalLots: 2, baseLots: "1", quoteLamports: "80",
@@ -195,7 +188,7 @@ async function clearingChecks() {
     });
     for (const [path, title] of [["/programs/deploy", "Deploy program"], ["/evm/create", "Deploy EVM circuit"],
                                   ["/programs/call", "Call program"], ["/evm/step", "Call EVM circuit"]]) {
-      await go(path.startsWith("/evm") ? "apps/evm/new" : "apps/programs", "Deploy or call a program");
+      await go("apps/programs", "Deploy or call a program");
       const call = path.endsWith("/call") || path.endsWith("/step");
       const envelope = signed(path, call ? { nonce: 0, fee: 1, asset: 17, lamports: 12, amount: 8, tx_hex: word(26) } : {});
       await loadRequest({ ...envelope, request: envelope.request + " " });
@@ -211,18 +204,6 @@ async function clearingChecks() {
         offered.body.request === envelope.request && offered.body.signature_hex === envelope.signature_hex &&
         !await page.getByText("Settled by proof", { exact: true }).count() && await fit());
     }
-    await go("apps/evm", "EVM account");
-    await page.getByText("Inspect storage root and code hash").click();
-    await fill({ path: leaf });
-    await button("Check account path").click();
-    await page.getByText("Storage root", { exact: true }).waitFor();
-    check("account path opens storage and code under the reported root",
-      await page.getByTitle(word(20)).count() === 1 && await page.getByTitle(word(21)).count() === 1);
-    await fill({ path: leaf.slice(0, -2) + "ff" });
-    await button("Check account path").click();
-    check("a changed leaf cannot retain the old storage root", !await page.getByTitle(word(20)).count());
-    check("legacy EVM account is read-only", !await button("Review step").count() && await fit());
-    if (SHOTS) await page.screenshot({path: SHOTS + "390-evm.png", fullPage: true});
     await go("apps/kernel/new", "Create kernel bounty");
     delete receipt.seq;
     await fill({ terms_hex: "01".repeat(136), slbc_hex: "01", slrn_hex: "02" });

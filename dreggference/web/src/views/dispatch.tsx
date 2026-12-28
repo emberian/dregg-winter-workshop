@@ -4,7 +4,6 @@ import { blocked, dispatch } from "../lib/action_outcome";
 import { actionJson, Unanswered, Unconfirmed } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { said } from "../format";
-import { directory } from "../objects";
 import { CopyButton, Lines, type Fact } from "../ui";
 
 export function Input(p: { name: string; label: string; initial?: string; help?: string; area?: boolean }) {
@@ -21,19 +20,14 @@ export const SaltFee = () => <>
 
 type Wire = { kind: string };
 type Draft = { request: Wire; facts: Fact[] };
-type Reply = { promised?: boolean; seq?: number | string; preconf_digest_hex?: string; root_hex?: string;
-  moved?: string; zk?: boolean; address_hex?: string; gasUsed?: string; gas_used?: string };
+type Reply = { promised: boolean; seq: number | string; preconf_digest_hex?: string };
 type Review = Draft & { scope: string; network: ReturnType<Chain["network"]>; url: string };
-function isReceipt(req: Wire, value: unknown): value is Reply {
+function isReceipt(value: unknown): value is Reply {
   const v = value as Reply;
   if (!v || typeof v !== "object" || "error" in v) return false;
   const seq = typeof v.seq === "number" ? Number.isSafeInteger(v.seq) && v.seq >= 0 :
     typeof v.seq === "string" && /^\d+$/.test(v.seq);
-  if ("promised" in v) return seq && typeof v.promised === "boolean";
-  // Some desks return the executed EVM result instead of a preconfirmation.
-  if (!v.root_hex || !/^[a-f0-9]{64}$/.test(v.root_hex)) return false;
-  if (req.kind === "evm_account_create") return !!v.address_hex && /^[a-f0-9]{64}$/.test(v.address_hex);
-  return req.kind === "evm_account_step" && seq && "after_root_hex" in req && req.after_root_hex === v.root_hex;
+  return seq && typeof v.promised === "boolean";
 }
 
 const readable = (k: string) => k.replaceAll("_", " ");
@@ -67,10 +61,9 @@ export function Dispatch(p: { chain: Chain; name: string; scope: string; prepare
     const node = chain.node(), req = r.request;
     try {
       const reply = await dispatch(node, req);
-      if (!isReceipt(req, reply)) throw new Unanswered("The node returned an incomplete receipt.");
+      if (!isReceipt(reply)) throw new Unanswered("The node returned an incomplete receipt.");
       if (chain.network() !== r.network || chain.url() !== r.url) return;
       setReceipt(reply);
-      if (reply.root_hex) void directory(chain).refreshEvm();
     } catch (e) {
       setReview();
       setPending(e instanceof Unanswered);
@@ -98,8 +91,6 @@ export function Dispatch(p: { chain: Chain; name: string; scope: string; prepare
         <p role="status">{typeof result().promised === "boolean" ?
           <>Submission receipt for <a href={"#/network/batch/" + result().seq}>batch {result().seq}</a>. {result().promised ? "Operator promise received." : "No operator promise."} Check inclusion and settlement in the batch.</> :
           "The node returned a result."}</p>
-        <Show when={result().root_hex}><Lines of={[["Resulting root", result().root_hex], ["Step", result().seq],
-          ["Movement", result().moved], ["Gas used", result().gasUsed ?? result().gas_used ?? "Not reported"]]} /></Show>
         <details class="chapter"><summary>Node receipt</summary>
           <For each={Object.entries(result())}>{([k, v]) => <p class="fine">{readable(k)} <code>{JSON.stringify(v)}</code></p>}</For>
         </details>

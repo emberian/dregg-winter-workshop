@@ -2112,7 +2112,6 @@ impl Server {
                 }
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
                 "/claims" => self.asked(RpcRequest::GetClaims).await,
-                "/evm" => self.asked(RpcRequest::GetEvmAccounts).await,
                 crate::front::DEPLOYED => self.asked(RpcRequest::GetDeployments).await,
                 "/chains" => self.asked(RpcRequest::GetChains).await,
                 "/bounties" => self.desk_list("bounties").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),

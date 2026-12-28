@@ -153,8 +153,6 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
     "autopoietic_venue_sound", "Zkvm/AutopoieticSound", "http-api/clearing-venues"],
   kernel: ["A run of kernel bounty moves preserves the circuit’s public statement and the number of given words.",
     "same_statement", "ZkLean/SkewRatchetBounty", "http-api/kernel-bounties"],
-  evm: ["For an accepted WETH9 circuit plan and satisfying witness, the transfer batch gives the stated final root for a matching state without empty accounts, subject to the hash assumption. Signatures and transaction fees are separate.",
-    "batch_state", "Evm/Weth9BlockCircuit", "http-api/evm-accounts"],
   contract: ["A sequence of accepted circuit improvements preserves the original floor.",
     "keeps_floor", "ZkLean/ParetoBountyAccount", "replaceable-verifiers/paid-improvement"],
   identity: ["Successive replacements preserve a history under the floor, unless the run exposes a bad challenge or a hash collision.",
@@ -170,14 +168,14 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
 // The command consumes the complete serialized request. A field list is not a
 // transaction template: roots and u64s must survive the wallet's own serializer.
 type Request = [path: string, instructions: string, guide: string, file?: string];
-const order = "Use act = order with venue, owner_key, signer_pubkey_hex, sell, amount, least, fee, until and signature_hex. The optional limit is a decimal string.";
+const order = "Use act = order with venue, owner_key, an empty signer_pubkey_hex, sell, amount, least, fee, until and signature_hex, which the account’s one-time key makes. The optional limit is a decimal string.";
 const NOTES: Request = ["/swap", "Send venueId, until, spend, flowCiphertext, flowAdmit, epochKey, payout and any change or admission. Where of.exit.legs in GET /state is true, keeperCap is required, and every producer reads your side, size and limit. Elsewhere omit it for owner collection and later submit the proof and both notes to /flow-settle. Sharing keeperCap reveals your terms.", "trading/a-private-order", "flow-order"];
 const REQUESTS: Record<Thing["kind"], Request> = {
   // The pool trades with the orders of private notes alone.
   pool: NOTES,
   proved: ["/state", "Read the one-time-key pool under provedPool if the node advertises it. Public pool orders require a signer.", "http-api/actions"],
   notes: NOTES,
-  clmm: ["/market", order, "trading/a-whole-trade", "order"],
+  clmm: ["/market", order, "trading/what-an-order-is", "order"],
   book: ["/market", order + " To post or remove an offer use act = quote with book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until and signature_hex.", "trading/the-acts", "order"],
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],
   claims: ["/market", "Use act = claims. For a bid, of contains do = bid, market, batch, limit, lots, basket, salt_hex, owner_hex, payer and fee. An account payer wraps signer_pubkey_hex and signature_hex under account.", "markets/from-a-program", "claim-bid"],
@@ -189,7 +187,6 @@ const REQUESTS: Record<Thing["kind"], Request> = {
   "autopoietic-venue": ["/markets/quote", "Use venue = autopoietic_venue with address, opening = true, and optional position or tip. On proof networks quote venue = venue_order and submit act = venue_order (lock, burn, tick, endow, trade, residual).", "http-api/clearing-venues"],
   "scoring-dealer": ["/markets/quote", "Use venue = scoring_dealer with the claim market address, receive and deliver.", "http-api/clearing-venues", "dealer-quote"],
   "polytope-margin": ["/markets", "Read polytopeCovers by escrow address. The margin quote uses venue = portfolio_margin.", "http-api/clearing-venues"],
-  evm: ["/evm", "Read the earlier EVM accounts here. A registered EVM circuit has its own program key and address.", "http-api/evm-accounts"],
   kernel: ["/submit", "On a direct node use kind = kernel_bounty_improve with address_hex, salt, slbc_hex, slrn_hex, certificate_hex and finder_hex. For a local payout supply to, to_new_commitment, auth_hex and any signer_pubkey_hex.", "http-api/kernel-bounties", "kernel-improvement"],
   identity: ["/verifier/check", "Check verifier and certificate with this account’s address. Include programs and same to check the proposed translation. This only checks the proposal.", "replaceable-verifiers/who-may-replace-a-verifier", "verifier"],
   agent: ["/submit", "For a letter use kind = agent_move with address_hex, number, what and with. Set what.move to mail with words and fee. Supply account, new_commitment, auth_hex and any signer_pubkey_hex under with.", "http-api/agents", "letter"],
@@ -232,7 +229,7 @@ function AccountReference(p: { item: Thing | undefined; address: string }) {
   }>
       <Show when={proof()} fallback={<BookScope />}>{r => <>
       <p>{r()[0]}</p>
-      <p><TheoremChip name={r()[1]} path={`${p.item?.kind === "evm" ? "dreggference/lean/Dreggference" : "panzk/lean/PanZk"}/${r()[2]}.lean`} /></p>
+      <p><TheoremChip name={r()[1]} path={`panzk/lean/PanZk/${r()[2]}.lean`} /></p>
       <a href={"#/docs/" + r()[3]}>Assumptions and scope</a>
       </>}</Show>
       <p class="fine">This result concerns the model. The balance check above covers the signed state separately from the node’s descriptions.</p>

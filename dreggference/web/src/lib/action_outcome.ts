@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { actionJson, type Node } from "../../wallet-ext/src/node";
 import { contractPair } from "./contract_pair";
-import { postWire } from "./kernel_evm";
 import type { Chain } from "../chain";
 import type { Action } from "./protocol_actions";
 
@@ -29,19 +28,13 @@ export function available(chain: Chain, action: Action): boolean {
 }
 
 type Wire = { kind: string } | { act: string };
-function dispatchPath(req: Wire) {
-  if ("act" in req) return "/market";
-  if (req.kind === "evm_account_create") return "/evm/create";
-  if (req.kind === "evm_account_step") return "/evm/step";
-  return "/submit";
-}
 export function blocked(chain: Chain, req: Wire) {
   if ("act" in req) return chain.runs().markets ? "" : "This network does not run markets.";
   if (!appEnabled(chain, "contracts")) return "This network does not settle contract actions by proof.";
   if (directNode(chain)) return "";
   const open = req.kind === "treasury_open" && chain.runs().provenTreasuries;
   const across = (chain.runs().provenContracts || chain.runs().provenTreasuries) && contractPair(req);
-  if (dispatchPath(req) === "/submit" && !open && !across) return "This gateway does not forward this action.";
+  if (!open && !across) return "This gateway does not forward this action.";
   const limit = open ? 2 : 16;
   if (new TextEncoder().encode(actionJson(req)).length > limit << 20) return `This request exceeds the public gateway’s ${limit} MiB limit.`;
   return "";
@@ -49,11 +42,6 @@ export function blocked(chain: Chain, req: Wire) {
 
 export async function dispatch(node: Node, req: Wire): Promise<unknown> {
   if ("act" in req) return node.market(req);
-  const path = dispatchPath(req);
-  if (path === "/evm/create" || path === "/evm/step") {
-    const { kind, ...body } = req;
-    return postWire(node, path, body);
-  }
   if (contractPair(req)) return node.reviewed("/improve", actionJson(req));
   return node.submit(req);
 }

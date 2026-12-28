@@ -6,7 +6,6 @@ import { settlementLabel } from "../../lib/settlement";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
 import { objectHref, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
-import { LAWS } from "../../lib/kernel_evm";
 import { Badge, Copy, DepthBar, type Fact, Panel } from "../../ui";
 import { priceOf } from "../../quoting";
 import { Key, Who } from "./parts";
@@ -119,9 +118,6 @@ function State(p: { chain: Chain; of: Thing }) {
           reading={sol(t.of.posted) + " of " + sol(t.of.separableCollateral)} />
       </Show>
     </>;
-    case "evm": return <Readings of={[["Chain ID", t.of.chain], ["Token contract", <Key of={t.of.token} />], ["Reserve", <Key of={t.of.reserve} />],
-      ["Asset", t.of.asset], ["Token units per asset unit", t.of.unit], ["Verifier", <Key of={t.of.vk} />],
-      ["Local vault", t.of.hasLocalVault ? "Yes" : "No"], ["Token code", LAWS[t.of.law]]]} />;
     case "kernel": return <Readings of={[["Owner", <Who of={t.of.owner} />], ["Sponsor", <Who of={t.of.sponsor} />],
       ["Bounty left", sol(t.of.bounty)], ["Reward per unit", sol(t.of.reward)], ["Principal", sol(t.of.principal)],
       ["Current weight", t.of.weight ?? "Unavailable"], ["Step limit", t.of.maxSteps], ["Node limit", t.of.maxNodes]]} />;

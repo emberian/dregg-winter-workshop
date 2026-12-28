@@ -23,10 +23,9 @@ use panzk_zkvm::solana_squared::blind_seq::{
 };
 use panzk_zkvm::solana_squared::economics::Prices;
 use panzk_zkvm::solana_squared::evidence::VkDesc;
-use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::self_upgrade::{Candidates, Treasury, interface};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
-use panzk_zkvm::solana_squared::step::{Ledger, Moves, Root, tx_of, wide};
+use panzk_zkvm::solana_squared::step::{Keys, Ledger, Moves, Root, home_of, orders, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, VaultProof};
 use panzk_zkvm::solana_squared::{Account, VkAccount, net, solana_key};
 use pqtr_sched::{PublishedTicketKey, TicketRelease};
@@ -91,6 +90,13 @@ fn address(k: &SigningKey) -> [u8; 32] {
     k.verifying_key().to_bytes()
 }
 
+/// The one-time keys that a user trades by, and the account under them.
+fn trader(u: &SigningKey) -> (Keys, Root) {
+    let keys = Keys::new(address(u));
+    let at = home_of(&keys.vk(), None, &PLAIN, 0);
+    (keys, at)
+}
+
 // --- A cluster's files ---
 
 struct Cluster {
@@ -125,6 +131,8 @@ fn cluster_with((n, f): (u32, u32), options: impl FnOnce(&mut KeygenOptions), ch
     for u in (0..USERS).map(user) {
         let pk = address(&u);
         let v = VkAccount { vk: wide(&vk_of(&VkDesc::Signer(pk))), floor: None, commitment: wide(&PLAIN), port: vec![(0, 0), (usd, 1 << 40)], nonce: 0 };
+        let (keys, at) = trader(&u);
+        accounts.push((at, Account::Vk(VkAccount { vk: wide(&keys.vk()), ..v.clone() })));
         accounts.push((key_of(&pk), Account::Vk(v)));
     }
     manifest.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
@@ -836,7 +844,11 @@ impl Sim {
     }
 
     fn account(&self, u: &SigningKey) -> VkAccount {
-        self.sequencer().unwrap().head().unwrap().ledger.get(&key_of(&address(u))).unwrap().as_vk().unwrap().clone()
+        self.account_at(&key_of(&address(u)))
+    }
+
+    fn account_at(&self, at: &Root) -> VkAccount {
+        self.sequencer().unwrap().head().unwrap().ledger.get(at).unwrap().as_vk().unwrap().clone()
     }
 
     fn slot(&self) -> u64 {
@@ -890,20 +902,24 @@ impl Sim {
         }
     }
 
+    /// An order of `u`'s one-time keys with the pool whose orders a batch's proof takes in. The account begins with tokens alone, so it sells, without a fee, until a sale has paid it.
     fn trade(&self, u: &SigningKey, sell: bool, amount: u64) -> MempoolAction {
-        let p = self.sequencer().unwrap().env().pool.clone().unwrap();
-        let (key, until) = (key_of(&address(u)), self.slot() + 50);
-        let order = Order { pool: wide(&p.pool), asset: p.amm.asset, ask: Ask { sell, amount, least: 1 }, fee: 1_000, until };
-        let signature = u.sign(&order.signed_digest(&self.inst(), &key, self.account(u).nonce)).to_bytes();
+        let p = self.sequencer().unwrap().env().pool.clone().unwrap().proved.unwrap();
+        let ((keys, at), last) = (trader(u), self.slot() + 50);
+        let v = self.account_at(&at);
+        let paid = net(&v.port, 0) >= i128::from(amount) + 1_000;
+        let (sell, fee) = (sell || !paid, if paid { 1_000 } else { 0 });
+        let order = orders::Order { market: p.at, asset: p.key.asset, sell, amount, least: 1, fee, last };
+        let signature = keys.sign(v.nonce, &order.said(&self.inst(), &at, v.nonce)).unwrap();
         MempoolAction::FissionOrder {
-            owner_key: key,
-            signer_pubkey_hex: hex::encode(address(u)),
+            owner_key: at,
+            signer_pubkey_hex: String::new(),
             sell,
             amount,
             least: 1,
-            fee: 1_000,
-            until,
-            signature_hex: hex::encode(signature),
+            fee,
+            until: last,
+            signature_hex: hex::encode(signature.to_bytes()),
         }
     }
 

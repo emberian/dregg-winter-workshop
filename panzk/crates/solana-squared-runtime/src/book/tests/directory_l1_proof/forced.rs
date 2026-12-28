@@ -91,7 +91,7 @@ impl Forced {
     fn take(&mut self, entries: Vec<Entry>) -> (Vec<([u8; 32], names::Outcome)>, Assembled) {
         let a = self.t.take(entries, vec![], &[]);
         assert!(OnL1::of(&self.t.member, a.batch.claims(), &a.proofs).unwrap().is_none());
-        all_shown(&mut self.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+        all_shown(&mut self.t.member, a.batch.claims(), &a.proofs).unwrap();
         let again = DeskState::from_bytes(&self.t.member, &self.t.state.to_bytes()).unwrap();
         assert_eq!(again.to_bytes(), self.t.state.to_bytes());
         (names_of(&a.data).unwrap().ordered, a)

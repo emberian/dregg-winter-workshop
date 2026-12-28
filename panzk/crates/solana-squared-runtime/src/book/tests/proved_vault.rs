@@ -130,7 +130,7 @@ fn settle_trades(bounded: bool) {
     }
     assert_eq!(a1.batch.claims().len(), 4);
     assert!(OnL1::of(&t.member, a1.batch.claims(), &a1.proofs).unwrap().is_none());
-    all_shown(&mut t.member, a1.batch.claims(), &a1.proofs, None).unwrap();
+    all_shown(&mut t.member, a1.batch.claims(), &a1.proofs).unwrap();
 
     // Prove Batch 1 through the real recursive span + L1 root prover pipeline.
     let inside: Vec<(u32, String)> = taken_in(&a1.proofs)
