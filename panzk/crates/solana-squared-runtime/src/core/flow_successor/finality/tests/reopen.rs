@@ -24,17 +24,33 @@ impl<'a> Register<'a> {
         c: &'a Common, l1: &'a InMemoryLiteSvmL1, files: &'a Archive<'a>,
         execution: &'a SettledExecution<'a>, pinned: &'a Installation,
     ) -> Result<Self, String> {
+        for h in execution.history {
+            if files.header(h.seq)? != *h { return Err("different archived Flow header".into()); }
+        }
         let prefix = execution.history.get(..3).ok_or("no settled Flow anchor")?;
         let replay = reopen_votes(c, files.root, prefix, pinned)?;
         Ok(Self { c, l1, files, execution, pinned, replay })
     }
 
-    fn parent(&self) -> Result<History, String> {
+    pub(super) fn parent(&self) -> Result<History, String> {
         let m = &self.c.manifest;
         let raw = fs::read(self.files.root.join("first/0/flow.public")).map_err(why)?;
         let parent = Public::from_bytes(self.files.parent.public, &raw).map_err(why)?;
         let policy = Policy::of(m, &PoolEnv::of(m)?.ok_or("missing original Flow pool")?)?;
-        History::genesis(m, policy, self.files.parent, &parent)
+        let history = History::genesis(m, policy, self.files.parent, &parent)?;
+        let env = &self.c.env;
+        let installed = env.pool.as_ref().ok_or("no installed Flow pool")?;
+        let old = &history.current.pool;
+        if installed.flow_key != old.flow_key || installed.flow_checks != old.flow_checks
+            || installed.flow_seating != old.flow_seating || env.members != history.policy.owners
+            || env.stakes != history.policy.stakes || env.inst != history.policy.step
+            || env.instance != history.policy.roster.instance || env.roster != history.policy.roster
+            || env.execution_digest != history.policy.execution || env.custody.is_some() || env.seated.is_some()
+            || !env.proved || !env.venues || !env.stakers || env.custody_room
+        {
+            return Err("different installed Flow parent".into());
+        }
+        Ok(history)
     }
 
     // A retained receipt cannot keep the old tip current. Re-read the same
@@ -165,7 +181,7 @@ impl History {
             verifier: window.verifier(m, &dir.join("verifier"))?,
             public,
         };
-        // No fallible operation follows the in-memory parent change.
+        // Commit only after every verifier and complete local bundle checked.
         self.previous.push(std::mem::replace(&mut self.current, window));
         self.start = x.candidate().claim().boundary;
         Ok(local)

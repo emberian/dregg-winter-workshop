@@ -553,6 +553,19 @@ fn exercise(case: Scenario) -> Result<(), String> {
         let receipt = settled(&checked, &rows, c, &l1, &image)?;
         assert!(c.flow_at(3, false).is_err());
         let pay_env = tempfile::tempdir_in(dir).map_err(why)?;
+        // The signed chain is already loaded. A different, valid local
+        // header in the archive still cannot stand in for its anchor.
+        let anchor = dir.join("header-2");
+        fs::write(&anchor, rows[1].to_bytes()).map_err(why)?;
+        let changed = Register::read(c, &l1, &files, &receipt, &installation).err().unwrap();
+        assert_eq!(changed, "different archived Flow header");
+        fs::write(&anchor, rows[2].to_bytes()).map_err(why)?;
+
+        // The manifest alone cannot supply a missing installed deal.
+        let parent = c.env.pool.as_mut().unwrap().flow_checks.take().unwrap();
+        let missing = Register::read(c, &l1, &files, &receipt, &installation)?.parent();
+        assert_eq!(missing.err().unwrap(), "different installed Flow parent");
+        c.env.pool.as_mut().unwrap().flow_checks = Some(parent);
         let read = Register::read(c, &l1, &files, &receipt, &installation)?;
         let (Reopened { votes, published, head, funded }, public, paid, mut env) = read.pay(&made, pay_env.path())?;
         let first = super::super::eligible(&receipt, &installation, &votes, &published)
@@ -627,6 +640,17 @@ fn exercise(case: Scenario) -> Result<(), String> {
         assert!(recover().is_err());
         fs::copy(dir.join("script-2"), &script).map_err(why)?;
         assert_eq!(recover().err().unwrap(), "different paid publication");
+        // The lock names the same public inputs in both scripts. Only
+        // re-execution can tell that the extra check never took place.
+        let raw = fs::read(&saved).map_err(why)?;
+        let mut extra = Script::from_bytes(&raw).unwrap();
+        let lock = PublicPart::locked(&extra.public)?;
+        extra.checks.push(false);
+        let altered = extra.to_bytes();
+        assert_ne!(altered, raw);
+        assert_eq!(PublicPart::locked(&Script::from_bytes(&altered).unwrap().public)?, lock);
+        fs::write(&script, altered).map_err(why)?;
+        assert_eq!(recover().err().unwrap(), "different paid execution");
         fs::rename(saved, script).map_err(why)?;
         let recovered = recover()?;
         let Reopened { votes, published, head, .. } = read.into_replay();
