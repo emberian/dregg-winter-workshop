@@ -113,6 +113,7 @@ macro_rules! entry {
 }
 
 pub mod kv_sdk;
+pub mod sdk;
 pub mod timelock;
 
 /// Entry point for a registered K-slot KV guest. The book enforces the exact
@@ -133,6 +134,45 @@ pub fn kv_contract<const K: usize>(
     let Ok(mut db) = KvStore::open(&mut rows) else { return 2 };
     if apply(&ctx, &mut db).is_err() { return 3; }
     write_digest_tail(rows.as_flattened(), K * ROW * 8);
+    write_digest_tail(&ctx.gains(), 16);
+    0
+}
+
+/// Entry point for a registered `(MAX_SLOTS, MAX_DELTAS)` multi-asset portfolio KV guest
+/// (`--rvcfg-portfolio-kv-leg`, `ssq_rvcfg_portfolio_kv_leg_v1`).
+///
+/// Embeds `"SSQKV-PORTFOL-01"` so `--rvcfg-leg`, `--rvcfg-port-leg`, and `--rvcfg-kv-leg`
+/// refuse unauthenticated or mismatched registration.
+pub fn portfolio_kv_contract<const MAX_SLOTS: usize, const MAX_DELTAS: usize>(
+    apply: fn(&sdk::Context<MAX_DELTAS>, &mut sdk::GuestKv<'_, MAX_SLOTS>) -> Result<(), sdk::ContractError>,
+) -> usize {
+    static PORTFOLIO_KV_ABI: [u8; 16] = sdk::PORTFOLIO_KV_MARKER;
+    core::hint::black_box(&PORTFOLIO_KV_ABI);
+    use sdk::*;
+    let mut rows = [[0u64; ROW_WORDS]; MAX_SLOTS];
+    let mut head = [0u64; PLACE_WORDS + HEADER_SUFFIX_WORDS];
+    let mut raw_deltas = [[0u64; DELTA_WORDS]; MAX_DELTAS];
+    if read(rows.as_flattened_mut()) != MAX_SLOTS * ROW_WORDS
+        || read(&mut head) != PLACE_WORDS + HEADER_SUFFIX_WORDS
+        || read(raw_deltas.as_flattened_mut()) != MAX_DELTAS * DELTA_WORDS
+    {
+        return 1;
+    }
+    // Reject any trailing bytes beyond the canonical stdin length (defense in depth alongside book len check).
+    let mut trailing = [0u64; 1];
+    if read(&mut trailing) != 0 {
+        return 1;
+    }
+    let Ok(ctx) = Context::<MAX_DELTAS>::decode_parts(&head, &raw_deltas) else {
+        return 2;
+    };
+    let Ok(mut db) = GuestKv::<MAX_SLOTS>::open(&mut rows, ctx.active_rows) else {
+        return 3;
+    };
+    if apply(&ctx, &mut db).is_err() {
+        return 4;
+    }
+    write_digest_tail(rows.as_flattened(), MAX_SLOTS * ROW_WORDS * 8);
     write_digest_tail(&ctx.gains(), 16);
     0
 }

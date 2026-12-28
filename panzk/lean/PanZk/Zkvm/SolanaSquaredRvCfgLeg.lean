@@ -1214,7 +1214,7 @@ def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
 
 /-- Build the 6-region `SemBook` for a parsed `RVCFGK01` key. -/
 def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
-    (check : Option StateCheck := none) : SemBook :=
+    (check : Option StateCheck := none) (bookName : Option String := none) : SemBook :=
   let dText := merkleDepth pk.text.size
   let textRoot := buildRoot compH dText (pk.text.toList.map (textLeaf compH))
   let dRom := merkleDepth pk.rom.size
@@ -1224,7 +1224,7 @@ def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
   let dData := merkleDepth dataCells.size
   let dataRoot := buildRoot compH dData (dataCells.toList.map fun (a, v) => dataLeaf compH a v)
   {
-    name := if check.isSome then "ssq_rvcfg_kv_leg_v1" else if asset.isSome then "ssq_rvcfg_port_leg_v1" else "ssq_rvcfg_leg_v1"
+    name := bookName.getD (if check.isSome then "ssq_rvcfg_kv_leg_v1" else if asset.isSome then "ssq_rvcfg_port_leg_v1" else "ssq_rvcfg_leg_v1")
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
     srcs := [
@@ -1237,24 +1237,37 @@ def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
     ]
   }
 
-/-- The KV SDK keeps a registration marker in a loaded ELF segment.
-Refuse ordinary port/state registration of a KV guest, and require the
-marker for `--rvcfg-kv-leg` so a stripped marker yields no book at all.
-The actual trust anchor is still the locally derived descriptor pinned
-by the account key. -/
-private def hasKvSdkMarker (segs : List SegImage) : Bool := Id.run do
-  let tag := "SSQKV-CALLER-v01".toUTF8
+/-- Search loaded ELF segments for a fixed ASCII ABI registration marker. -/
+private def hasElfMarker (segs : List SegImage) (marker : String) : Bool := Id.run do
+  let tag := marker.toUTF8
+  if tag.size == 0 then return false
+  let first := tag.get! 0
   for s in segs do
     for i in [:s.data.size] do
-      if s.data.get! i == 0x53 && s.data.extract i (i + tag.size) == tag then
+      if s.data.get! i == first && s.data.extract i (i + tag.size) == tag then
         return true
   return false
 
+/-- The caller-scoped KV SDK keeps `"SSQKV-CALLER-v01"` in a loaded ELF segment, and the
+multi-asset portfolio KV SDK keeps `"SSQKV-PORTFOL-01"`. Ordinary port/state registration refuses
+both markers, `--rvcfg-kv-leg` requires `"SSQKV-CALLER-v01"` alone, and `--rvcfg-portfolio-kv-leg`
+requires `"SSQKV-PORTFOL-01"` alone. The actual trust anchor is still the locally derived
+descriptor pinned by the account key. -/
+private def hasKvSdkMarker (segs : List SegImage) : Bool :=
+  hasElfMarker segs "SSQKV-CALLER-v01"
+
+private def hasPortfolioKvMarker (segs : List SegImage) : Bool :=
+  hasElfMarker segs "SSQKV-PORTFOL-01"
+
 #guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-CALLER-v01yy".toUTF8⟩] == true
 #guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "plain-guest-rodata".toUTF8⟩] == false
+#guard hasPortfolioKvMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-PORTFOL-01yy".toUTF8⟩] == true
+#guard hasPortfolioKvMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-CALLER-v01yy".toUTF8⟩] == false
+#guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-PORTFOL-01yy".toUTF8⟩] == false
 
 def emit (keyPath mosvkPath : String) (states : Nat) (dest : String)
-    (asset : Option UInt64 := none) (check : Option StateCheck := none) : IO Unit := do
+    (asset : Option UInt64 := none) (check : Option StateCheck := none)
+    (bookName : Option String := none) (expectedMarker : Option String := none) : IO Unit := do
   unless states > 0 do throw (IO.userError "expected positive state word count")
   let keyBytes ← IO.FS.readBinFile keyPath
   let mosvkBytes ← IO.FS.readBinFile mosvkPath
@@ -1262,11 +1275,21 @@ def emit (keyPath mosvkPath : String) (states : Nat) (dest : String)
     | .ok x => pure x
     | .error e => throw (IO.userError e)
   let kvMarked := hasKvSdkMarker pk.segs
-  if check.isNone && kvMarked then
-    throw (IO.userError "KV guest requires --rvcfg-kv-leg")
-  if check.isSome && !kvMarked then
-    throw (IO.userError "non-KV guest cannot use --rvcfg-kv-leg")
-  let book := buildBook pk states asset check
+  let portfolioMarked := hasPortfolioKvMarker pk.segs
+  if check.isNone then
+    if kvMarked then
+      throw (IO.userError "KV guest requires --rvcfg-kv-leg")
+    if portfolioMarked then
+      throw (IO.userError "portfolio KV guest requires --rvcfg-portfolio-kv-leg")
+  else
+    match expectedMarker with
+    | none =>
+      if !kvMarked || portfolioMarked then
+        throw (IO.userError "non-KV or portfolio guest cannot use --rvcfg-kv-leg")
+    | some tag =>
+      if !hasElfMarker pk.segs tag || kvMarked then
+        throw (IO.userError s!"guest must embed {tag} (and not SSQKV-CALLER-v01)")
+  let book := buildBook pk states asset check bookName
   let abi : StateAbi := if asset.isSome then ⟨4, 17⟩ else ⟨4, 3⟩
   IO.FS.writeBinFile dest (encodeStateBook book abi)
 

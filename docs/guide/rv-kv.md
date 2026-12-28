@@ -42,3 +42,15 @@ The vault packs its position ID in the low 32 bits of `argument` and an absolute
 5. Prove the batch and pass its claims to `closing_book().run` with `Shown::Bound`. This is where the example stops. Keep the `Witness::after()` snapshots provisional until a closing proof verifies against the expected registry, instance, ledger roots and an empty remaining claim list. A refused batch leaves the old snapshots usable.
 
 Each row adds 32 sibling digests and one intermediate root to the private arena. The guest's instruction and memory trace is separate and can be much larger. The [entry](../../panzk/lean/PanZk/Zkvm/SolanaSquaredKvLeg.lean) verifies both paths at the same index with the same siblings. The guest only reads and writes rows. The public statement has four terms, the two roots and 17 outputs regardless of the total number of positions. The proof is transparent to the batch maker. Keep witness directories private.
+
+## Several assets and full keys
+
+The [contract SDK](../../rvlift/guests/src/sdk/mod.rs) is for a contract that needs 64-bit namespaces with four-word keys, or that moves several assets in one transaction. [ssq_lending_swap](../../rvlift/guests/src/bin/ssq_lending_swap.rs) is a lending market with a constant-product pool written over it. Its rules are in [lending_swap.rs](../../rvlift/guests/src/sdk/lending_swap.rs).
+
+`StorageCell<T>`, `StorageMap<K, V>` and `CallerCell<V>` read and write opened rows. The path of a row is the first word of a 256-bit hash of its namespace and key, in a tree of depth 64. A stored zero differs from an absent row. If two keys share a path, the second one cannot be stored.
+
+`Context::mode` says which transaction binds the call. `Bundle` is the caller and contract pair described above. `Portfolio` is a signed [rights transaction](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SignedRights.lean). `portfolio_deltas` then lists what the contract gains or pays of each asset, and the call argument is the number of that transaction.
+
+Emit the book with `panzk-verifier-emit --rvcfg-portfolio-kv-leg cfg.key cfg.mosvk SLOTS DELTAS ASSET DEST`, with 1 to 8 of each of slots and deltas. The guest embeds the marker `SSQKV-PORTFOL-01`, and the other registrations refuse it. `--rvcfg-wrap DEST` emits the book that verifies one such proof and states the same roots and outputs.
+
+[SolanaSquaredPortfolioKvLegSound](../../panzk/lean/PanZk/Zkvm/SolanaSquaredPortfolioKvLegSound.lean) states what an accepted run of the book means. `portfolioKvBook_updates_store` gives the new store and leaves every other path unchanged. `portfolioKvBook_composes_with_rightsBook` says that the deltas the contract saw are those of the signed transaction, and that every asset sums to zero in it. The refinement of the RV64 steps to the guest's machine is not part of these theorems.

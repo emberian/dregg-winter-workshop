@@ -633,6 +633,8 @@ import PanZk.Pool.CompactDarkOrder
 import PanZk.Pool.OwlAgileComposablePrivacy
 import PanZk.Pool.OobCapabilityAndZodaRecovery
 import PanZk.Zkvm.SolanaSquaredKvLegSound
+import PanZk.Zkvm.SolanaSquaredPortfolioKvLegSound
+import PanZk.Zkvm.RvCfgWrap
 import PanZk.ZkLean.HolographicRatchet
 import PanZk.Zkvm.SolanaSquaredContractSound
 import PanZk.Zkvm.SolanaSquaredTreasury

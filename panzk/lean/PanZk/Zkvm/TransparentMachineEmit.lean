@@ -3,6 +3,8 @@ import PanZk.Zkvm.TransparentMachineChild
 import PanZk.Zkvm.TransparentHidingOpening
 import PanZk.Zkvm.SolanaSquaredMosaicLeg
 import PanZk.Zkvm.SolanaSquaredKvLeg
+import PanZk.Zkvm.SolanaSquaredPortfolioKvLeg
+import PanZk.Zkvm.RvCfgWrap
 import PanZk.Zkvm.CpiJoin
 import PanZk.Zkvm.LastProofHashing
 import PanZk.Zkvm.SemVmLinkChecks
@@ -94,6 +96,13 @@ def main (args : List String) : IO Unit :=
     let some a := asset.toNat? | throw (IO.userError "expected an asset id")
     unless a < 2^64 do throw (IO.userError "asset id out of range")
     SolanaSquared.KvLeg.emit keyPath mosvkPath n a.toUInt64 dest
+  | ["--rvcfg-portfolio-kv-leg", keyPath, mosvkPath, slots, deltas, asset, dest] => do
+    let some n := slots.toNat? | throw (IO.userError "expected an opening count")
+    let some d := deltas.toNat? | throw (IO.userError "expected a max portfolio delta count")
+    let some a := asset.toNat? | throw (IO.userError "expected an asset id")
+    unless a < 2^64 do throw (IO.userError "asset id out of range")
+    SolanaSquared.PortfolioKvLeg.emit keyPath mosvkPath n d a.toUInt64 dest
+  | ["--rvcfg-wrap", dest] => SolanaSquared.RvCfgWrap.emit dest
   | ["--rvcfg-leg", keyPath, mosvkPath, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
     SolanaSquared.RvCfgLeg.emit keyPath mosvkPath n dest
