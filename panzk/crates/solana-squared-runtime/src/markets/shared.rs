@@ -111,15 +111,118 @@ pub(super) fn view(k: Root, b: &lob::Book) -> Value {
                     makers.len()
                 }
             };
-            json!({"maker":maker, "orderId":dec(s.maker), "ask":s.ask, "price":dec(s.price),
-            "qty":dec(s.qty), "owed":dec(s.owed), "seq":dec(s.seq)})
+            let mut shown = json!({"maker":maker, "orderId":dec(s.maker), "ask":s.ask, "price":dec(s.price),
+                "qty":dec(s.qty), "owed":dec(s.owed), "seq":dec(s.seq)});
+            if s.maker != 0 {
+                // Already public on the signed posting leg. It remains part of
+                // the fills root even when the maker has since used other nonces.
+                shown["postingNonce"] = json!(dec(r.once));
+            }
+            shown
         })
         .collect();
     let root = b.root();
     json!({"address":hex::encode(address_of(&k)), "house":false, "shared":true, "proofMode":ProofMode::L1Proof,
         "l1Proved":true, "takersOnly":false, "batchStepLimit":lob::K, "capacity":lob::CAPACITY,
         "minQuote":dec(b.min_quote), "minBase":dec(b.min_base), "nextOrderId":dec(b.next+1), "ordersRoot":hex::encode(address_of(&root.orders)),
+        "reserves":{"lamports":dec(b.reserves.lamports),"tokens":dec(b.reserves.tokens),
+            "fees":dec(b.reserves.fees),"withheld":dec(b.reserves.withheld)},
         "fillsRoot":hex::encode(address_of(&root.fills)), "makers":makers, "slots":slots})
+}
+
+impl MarketsEnv {
+    /// Recover the shared book without replaying its trades. The caller
+    /// supplies an account already opened at `address` under its settled
+    /// ledger root, and the corresponding shared row of GET /markets.
+    pub fn open_shared_book(&self, address: Root, account: &Account, row: &Value) -> Option<lob::Book> {
+        let (market, vk) = self.shared?;
+        if market != address {
+            return None;
+        }
+        open_view(address, vk, self.asset, self.shared_minimum, account, row)
+    }
+}
+
+fn open_view(k: Root, vk: Root, asset: u64, minima: [u64; 2], account: &Account, row: &Value) -> Option<lob::Book> {
+    use panzk_zkvm::solana_squared::shielded_note::words;
+    let v = account.as_vk()?;
+    if v.vk != wide(&vk) {
+        return None;
+    }
+    let slots = row["slots"].as_array()?;
+    let makers = row["makers"].as_array()?;
+    if slots.len() != lob::CAPACITY || makers.len() > lob::CAPACITY {
+        return None;
+    }
+    let number = |n: &Value| n.as_str()?.parse::<u64>().ok();
+    let mut book = empty(minima);
+    book.next = number(&row["nextOrderId"])?.checked_sub(1)?;
+    let p = &row["reserves"];
+    book.reserves = Pool {
+        lamports: number(&p["lamports"])?, tokens: number(&p["tokens"])?,
+        fees: number(&p["fees"])?, withheld: number(&p["withheld"])?,
+    };
+    for (s, r) in slots.iter().zip(book.leaves.iter_mut()) {
+        let index = usize::try_from(s["maker"].as_u64()?).ok()?;
+        if index == 0 {
+            continue;
+        }
+        let owner = makers.get(index - 1)?.as_str()?;
+        r.owner = words(&decode_hex_exact::<32>("maker", owner).ok()?);
+        r.once = number(&s["postingNonce"])?;
+        r.slot = Slot {
+            maker: number(&s["orderId"])?, ask: s["ask"].as_bool()?, price: number(&s["price"])?,
+            qty: number(&s["qty"])?, owed: number(&s["owed"])?, seq: number(&s["seq"])?,
+        };
+    }
+    if !book.ok() || wide(&book.commitment()) != v.commitment {
+        return None;
+    }
+    let holds = account.holds();
+    let [cash, base] = book.reserves.holds();
+    // The canonical rendering checks the redundant roots, minima, compact
+    // maker indices and empty slots too. A newer shape requires a new reader.
+    if net(&holds, NATIVE) != i128::from(cash) || net(&holds, asset) != i128::from(base) || &view(k, &book) != row {
+        return None;
+    }
+    Some(book)
+}
+
+#[test]
+fn public_snapshot_opens_without_maker_history() {
+    let k = [21; 4];
+    let vk = [22; 4];
+    let asset = 9;
+    let minima = [100, 25];
+    let mut b = empty(minima);
+    b.next = 202;
+    b.reserves = Pool { lamports: 43, tokens: 37, fees: 17, withheld: 3 };
+    b.leaves[7] = lob::Receipt {
+        owner: [44; 4], once: (1 << 54) + 5,
+        slot: Slot { maker: 170, ask: true, price: 4_000_000, qty: 37, seq: 169, owed: 43 },
+    };
+    let account = |cash| Account::Vk(VkAccount {
+        vk: wide(&vk), floor: None, commitment: wide(&b.commitment()),
+        port: vec![(NATIVE, cash), (asset, 40)], nonce: 250,
+    });
+    let row = view(k, &b);
+    let read = |data: &Value| open_view(k, vk, asset, minima, &account(60), data);
+    assert_eq!(read(&row).as_ref(), Some(&b));
+    assert_eq!(row["slots"][7]["postingNonce"], "18014398509481989");
+    for (path, value) in [
+        ("/slots/7/postingNonce", json!("1")), ("/slots/7/owed", json!("42")),
+        ("/slots/7/maker", json!(2)), ("/slots/0/orderId", json!("1")),
+        ("/nextOrderId", json!("0")), ("/makers/0", json!("11".repeat(32))),
+        ("/reserves/fees", json!("16")), ("/reserves/withheld", json!("0")),
+        ("/ordersRoot", Value::Null), ("/fillsRoot", Value::Null),
+    ] {
+        let mut bad = row.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(read(&bad).is_none(), "{path}");
+    }
+    assert!(open_view(k, vk, asset, minima, &account(59), &row).is_none());
+    assert!(open_view(k, [23; 4], asset, minima, &account(60), &row).is_none());
+    assert!(open_view(k, vk, asset, [100, 26], &account(60), &row).is_none());
 }
 
 impl Work {

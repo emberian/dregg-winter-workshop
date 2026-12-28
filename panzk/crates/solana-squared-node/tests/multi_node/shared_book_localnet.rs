@@ -2,7 +2,7 @@
 //! A public, proof-settled localnet, three separate wallets and three L1 payers.
 //! No wallet process is running when a posted bid is filled.
 use super::*;
-use panzk_zkvm::solana_squared::{fission_child, fission_lob::Slot, step::{Signature, closing}};
+use panzk_zkvm::solana_squared::{fission_child, step::{Signature, closing}};
 use solana_squared_node::{cli::fresh_secret, l1::L1Rpc as _};
 use std::{fs, process::Command};
 
@@ -148,6 +148,7 @@ impl Trader {
 }
 
 struct Venue {
+    env: solana_squared_node::markets::MarketsEnv,
     key: PoolKey,
     market: Root,
     vk: Root,
@@ -169,7 +170,7 @@ impl Venue {
         assert_eq!(launch["proofMode"], "l1_proof");
         assert_eq!(root(&launch["address"]), market);
         assert_ne!(market, e.book);
-        Self { key, market, vk, book }
+        Self { env: e, key, market, vk, book }
     }
 
     fn quote(&self, n: &Net, amount: u64) -> Result<Value, String> {
@@ -180,7 +181,7 @@ impl Venue {
     // A settled account binds reserves, both trees and the next order ID.
     // Check what a restarting wallet sees, including the owner indirection
     // which can change when another maker collects.
-    fn reload(&self, n: &Net, retained: u64) -> Book {
+    fn reload(&self, n: &Net) -> Book {
         let (a, fees) = opened(n, self.market);
         let v = a.account.as_vk().unwrap();
         assert_eq!(v.vk, wide(&self.vk));
@@ -191,35 +192,7 @@ impl Venue {
         assert_eq!(view["proofMode"], "l1_proof");
         assert_eq!(view["shared"], true);
         assert_eq!(view["house"], false);
-        let mut b = Book {
-            next: num(&view["nextOrderId"]) - 1,
-            min_quote: num(&view["minQuote"]), min_base: num(&view["minBase"]),
-            reserves: Pool {
-                lamports: a.lamports.checked_sub(retained).unwrap(),
-                tokens: a.holds(self.key.asset).try_into().unwrap(), fees: retained, withheld: 0,
-            },
-            ..Book::default()
-        };
-        let slots = view["slots"].as_array().unwrap();
-        assert_eq!(slots.len(), shared::CAPACITY);
-        for (shown, r) in slots.iter().zip(b.leaves.iter_mut()) {
-            let id = num(&shown["orderId"]);
-            if id == 0 {
-                assert_eq!(num(&shown["maker"]), 0);
-                continue;
-            }
-            let i = num(&shown["maker"]) as usize;
-            let [price, qty, owed, seq] = ["price", "qty", "owed", "seq"].map(|k| num(&shown[k]));
-            // /markets omits the posting nonce. In this experiment each
-            // owner's first two actions post consecutive bids, at 0 and 1.
-            r.once = (id - 1) % 2;
-            r.owner = root(&view["makers"][i - 1]);
-            r.slot = Slot { maker: id, price, qty, owed, seq, ask: shown["ask"].as_bool().unwrap() };
-        }
-        assert!(b.ok());
-        assert_eq!(wide(&b.commitment()), v.commitment);
-        let tree = b.root();
-        assert_eq!((root(&view["ordersRoot"]), root(&view["fillsRoot"])), (tree.orders, tree.fills));
+        let b = self.env.open_shared_book(self.market, &a.account, view).expect("public snapshot must open against the settled account");
         println!("settled seq={} book_nonce={} network_fees={fees} {:?} root={}",
             n.see().seq, a.nonce, b.reserves, hex::encode(n.see().state));
         b
@@ -289,7 +262,7 @@ impl Venue {
         assert_eq!(after.holds(NATIVE) - before.holds(NATIVE), i128::from(delta.lamports));
         assert_eq!(after.holds(asset) - before.holds(asset), i128::from(delta.amount));
         println!("{op:?} by {} -> {expected:?}, wallet=[{},{}]", hex_of(&who.at), after.lamports, after.holds(asset));
-        self.book = self.reload(n, f.after.reserves.fees);
+        self.book = self.reload(n);
         assert_eq!(self.book, f.after);
         act
     }
@@ -403,10 +376,10 @@ fn independent_makers_recover_after_a_public_sweep() {
     let (stale, quoted) = venue.sign(&n, &seller, sell(SCALE));
     assert_eq!(quoted.answer, Answer::Paid(4_995_000));
     let MarketAct::Order { until, .. } = &stale else { unreachable!() };
-    // Throw away the observer's book. Recover using only the settled
-    // balances, public slots, known fee and order history above.
+    // Throw away the observer's book. Recover from the public snapshot
+    // and a settled account, without a fee tally or a posting journal.
     venue.book = Book::default();
-    venue.book = venue.reload(&n, BOOK_FEE);
+    venue.book = venue.reload(&n);
     check_sweep(&venue.book, owners);
     // Restart the wallets from their own journals and collect by saved ID.
     // The first collection removes the remaining better bid.
@@ -428,7 +401,7 @@ fn independent_makers_recover_after_a_public_sweep() {
             refuse(&n, &stale, "the book changed");
             assert_eq!(seller.account(&n).nonce, sold.nonce);
             refuse(&n, &claim, "sign the current account nonce");
-            assert_eq!(venue.reload(&n, BOOK_FEE), venue.book);
+            assert_eq!(venue.reload(&n), venue.book);
         }
     }
     assert!(venue.book.leaves.iter().all(|r| r.slot.maker == 0));
