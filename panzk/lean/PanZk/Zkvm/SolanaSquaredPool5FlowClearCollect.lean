@@ -37,14 +37,21 @@ def CollectionRun.anchors (c : CollectionRun) (o : OrdersRun) : Bool :=
       recAt c.mem (BitVec.ofNat 64 (Pool5FlowCollect.anchorsAt + 2*i)) =
         recAt o.mem (base + BitVec.ofNat 64 (2*i)))
 
+/-- The runtime's single-account collection salt, ssq-self in LE64. -/
+def collectionSalt (nonce : Word) : Dg := ⟨nonce, 0x666c65732d717373, 0, 0⟩
+
+def collectionTx (account : Dg) (nonce : Word) :=
+  Book.chain compress [compress (collectionSalt nonce) Dg.zero, account]
+
 def CollectionRun.pinned (c : CollectionRun) (p : Prior) (o : OrdersRun) (e : Effect) :=
   let m := c.mem
   let f := o.frame
   decide (c.entry.region = BitVec.ofNat 64 Pool5FlowCollect.entryId ∧ c.entry.status = 0 ∧
     dgAt c.entry.carry 0 = e.post ∧ dgAt c.entry.carry 4 = p.terms ∧
     c.entry.arg0 = 0 ∧ c.entry.arg1 = 0 ∧ c.entry.fuelIn = 0x100000000 ∧
-    recAt m 2 = p.account ∧ recAt m 4 = p.joint.installed ∧
+    recAt m 2#64 = p.account ∧ recAt m 4#64 = p.joint.installed ∧
     (m 6#64).1.toNat = p.nonce.toNat + 1 ∧ p.slot.toNat ≤ (m 6#64).2.toNat ∧
+    recAt m 8#64 = collectionSalt (m 6#64).1 ∧
     (m 7#64).2 = p.asset ∧ recAt m 10 = p.vk ∧ recAt m 12 = p.venue ∧
     recAt m 14 = f.terms.selfDesc ∧ recAt m 32 = f.terms.pool5Desc ∧ recAt m 34 = f.terms.wideDesc ∧
     (m 19#64).1.toNat = e.result.movement.reserve.1 ∧ (m 19#64).2.toNat = e.result.movement.reserve.2 ∧
@@ -110,6 +117,24 @@ theorem collected (ok : collectNext g root inbox p o b c = some (e, k, rest, pos
   exact ⟨run, prior, pin, window, nfs, pub, valid, same, (Pending.take_spec take).1, take,
     once.2.1, once.2.2, rfl, pub.1.trans (of_decide_eq_true digest).symm⟩
 
+/-- The owner invocation uses the next account nonce without wrap,
+and the same identity as the order frame. Its public words name the
+single-account transaction of the runtime. -/
+theorem collection_location (ok : collectNext g root inbox p o b c = some (e, k, rest, post)) :
+    let nonce := (c.mem 6#64).1
+    let slot := (c.mem 6#64).2
+    nonce.toNat = p.nonce.toNat + 1 ∧ p.slot.toNat ≤ slot.toNat ∧
+    recAt c.mem 8 = collectionSalt nonce ∧
+    outputs c.mem (c.mem c.entry.ret).2 17 =
+      [BitVec.ofNat 64 Pool5FlowCollect.opKindFlowSelfSettle, 0, 0] ++
+        (collectionTx p.account nonce).words ++ [nonce, slot] ++ p.account.words ++
+        p.joint.installed.words := by
+  obtain ⟨_, _, pin, _, _, pub, v, _⟩ := collected ok
+  obtain ⟨_, _, _, _, _, _, _, acct, inst, successor, later, salt, _⟩ := of_decide_eq_true pin
+  refine ⟨successor, later, salt, ?_⟩
+  rw [pub.2, Pool5FlowCollect.expected, ← v.alone, salt, acct, inst]
+  rfl
+
 theorem wrong_predecessor (ne : dgAt c.entry.carry 0 ≠ e.post) :
     collectNext g root inbox p o b c ≠ some (e, k, rest, post) :=
   fun ok => ne (collected ok).2.1
@@ -166,6 +191,6 @@ theorem both_checked {orders collection : SemVmLinks.Trace}
   rw [eq]
   rfl
 
-#assert_std_axioms collected wrong_predecessor both_checked
+#assert_std_axioms collected collection_location wrong_predecessor both_checked
 
 end PanZk.Zkvm.SolanaSquared.Pool5FlowClear
