@@ -114,6 +114,14 @@ impl Market {
         if before[..8] != self.initial[..8] || self.key != place.key || commitment(before) != current {
             return Err("another finality account or state".into());
         }
+        let input = Self::input(before, place, action)?;
+        let after = leg::execute(&input)?;
+        Ok(Transition { vk: self.vk, input, place, after })
+    }
+
+    /// The book must reject invalid anchors even if the host check is skipped.
+    /// Keep the encoding separate so controls can present exactly those tapes.
+    pub(super) fn input(before: &State, place: Place, action: Action<'_>) -> Result<Vec<u64>, String> {
         let mut w = Writer(before.to_vec());
         w.0.extend(place.outs());
         match action {
@@ -157,8 +165,7 @@ impl Market {
             Action::Resolve => w.0.push(leg::PAID),
             Action::Unwind => w.0.push(leg::UNWIND),
         }
-        let after = leg::execute(&w.0)?;
-        Ok(Transition { vk: self.vk, input: w.0, place, after })
+        Ok(w.0)
     }
 
 }
@@ -196,9 +203,12 @@ impl Transition {
     }
 
     pub(super) fn tape(&self) -> Vec<u64> {
-        let mut tape = self.input.clone();
-        if self.input[leg::STATES + 14] == leg::ETH {
-            tape.push(self.input[5] / 100_000_000);
+        Self::pad(self.input.clone())
+    }
+
+    pub(super) fn pad(mut tape: Vec<u64>) -> Vec<u64> {
+        if tape[leg::STATES + 14] == leg::ETH {
+            tape.push(tape[5] / 100_000_000);
         }
         // The variable-length sponge reads up to the next 136-byte boundary.
         tape.resize(tape.len().next_multiple_of(2) + 18, 0);
@@ -233,12 +243,14 @@ impl Transition {
             log_inv_rate: 6, final_vars: 7, grinding: 24, first_fold: 6, fold: 5,
         });
         // Entry, permutations, absorb blocks, header fields, branches,
-        // compact nibbles, nodes. The last three are only in trie books.
+        // compact nibbles, nodes, storage slots, accounts. The last five
+        // are only in trie books. An entry opens the same slots and accounts
+        // on every tape, so the last two are its own counts.
         let (activations, arena_words, opening) = match self.input[leg::STATES+14] {
             leg::ETH => (vec![1,8,8,32], 2048, LastOpening::ROOM),
-            leg::OP => (vec![1,256,256,64,128,1280,160], 32768, TRIE),
-            leg::ORBIT => (vec![1,128,128,32,64,320,80], 16384, TRIE),
-            leg::SHOWN | leg::SETTLE => (vec![1,64,64,0,32,128,40], 8192, TRIE),
+            leg::OP => (vec![1,256,256,64,128,1280,160,13,4], 32768, TRIE),
+            leg::ORBIT => (vec![1,128,128,32,64,320,80,3,1], 16384, TRIE),
+            leg::SHOWN | leg::SETTLE => (vec![1,64,64,0,32,128,40,1,1], 8192, TRIE),
             _ => (vec![1], 1024, LastOpening::ROOM),
         };
         (SemTileCounts { activations, arena_words, hash_ops: 64 }, opening)

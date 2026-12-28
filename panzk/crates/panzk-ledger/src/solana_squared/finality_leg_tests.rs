@@ -131,6 +131,24 @@ fn compact_executions() {
     compact_cases(false);
 }
 
+fn installed() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/finality")
+}
+
+/// A registered finality proof shares the closing with its batch. Catch
+/// oversized blocks before proving. The heavy test covers lanes and wire.
+#[test]
+#[ignore = "requires the emitted finality descriptors"]
+fn every_book_fits_a_program_call() {
+    use crate::solana_squared::step::{closing::descriptor, fold::root_room};
+    let cap = root_room().arena_words;
+    for name in port::BOOKS {
+        let shape = descriptor(&installed(), name).unwrap();
+        eprintln!("{name} descriptor {} words, block {} words", shape.words().len(), shape.block_words());
+        assert!(shape.block_words() <= cap, "{name} exceeds the ordinary program limit of {cap} words");
+    }
+}
+
 fn compact_cases(prove: bool) {
     use crate::sem_vm::SemVmProgram;
     use crate::solana_squared::step::{claims::Claim, closing::{ProvenKey, ProgramCall, descriptor}};
@@ -165,6 +183,10 @@ fn compact_cases(prove: bool) {
     let names = port::BOOKS;
     let books = names.map(|name| {
         let bytes = fs::read(dir.join(format!("{name}.semstate"))).unwrap();
+        if prove {
+            let shipped = fs::read(installed().join(format!("{name}.semstate"))).unwrap();
+            assert!(bytes == shipped, "{name} installed book differs from the emitter");
+        }
         &*Box::leak(Box::new(SemVmProgram::from_lean_state_book_bytes(&bytes).unwrap()))
     });
     let terms = port::TERMS;
@@ -213,6 +235,7 @@ fn compact_cases(prove: bool) {
     market.transition(&shown, commitment(&shown), at(market.key(),4,18), Action::Unwind).unwrap().execute(books[4], terms).unwrap();
 
     sparse_layouts(&books, terms);
+    anchor_games(books[0], books[1]);
     if !prove { return; }
     let descriptors = [0,1,2,3,4].map(|i| {
         let folder = dir.join(names[i]);
@@ -225,7 +248,9 @@ fn compact_cases(prove: bool) {
         assert!(Command::new(&emitter).arg("--descriptor").arg(&folder).status().unwrap().success());
         let shape = descriptor(&dir, names[i]).unwrap();
         eprintln!("{} descriptor {} words, block {} words, header {:?}",names[i],shape.words().len(),shape.block_words(),&shape.words()[..16]);
-        shape
+        let shipped = descriptor(&installed(), names[i]).unwrap();
+        assert!(shape.words() == shipped.words(), "{} installed verifier differs from recording", names[i]);
+        shipped
     });
     let key = ProvenKey { shapes: descriptors.iter().map(|d| d.digest()).collect(), terms, asset: 0 };
     use crate::solana_squared::step::{Batch, Ledger, closing::{Shown as Evidence, closing_book, room}, fold::Keys};
@@ -246,6 +271,8 @@ fn compact_cases(prove: bool) {
         eprintln!("{} node proof {} bytes", names[i], wire.len());
         let call = ProgramCall::from_node_bytes(&wire).unwrap();
         call.check_node(&HERE, &claim).unwrap();
+        assert_eq!(call.shapes().unwrap(), key.shapes);
+        assert!(!call.requires_first());
         assert!(call.check_node(&[5;4], &claim).is_err());
         for j in 0..7 {
             let mut altered = claim.clone();
@@ -288,6 +315,44 @@ fn compact_cases(prove: bool) {
         leg.proof.proof.inner.arena_link.as_mut().unwrap().rv.0[0].0 ^= 1;
         assert!(leg.proof.verify().is_err());
         assert!(closing.run(&HERE, &keys, &child, &[Evidence::Bound(&claim, &leg)]).is_err());
+    }
+}
+
+/// Give the book authenticated paths for invalid games. A malformed trie or
+/// a rejection by the host alone would not exercise the packed slot checks.
+fn anchor_games(eth: &crate::sem_vm::SemVmProgram, base: &crate::sem_vm::SemVmProgram) {
+    use crate::sem_vm::SemOutcome;
+    let raw = header_of(CHAIN_ID_BASE, &[0; 32], &[3; 32], &[4; 32], 191, 12);
+    for (version, blacklisted, retired, global, local, stamp, reason) in [
+        (1, false, 1, 0, 0, 9, "root claim"),
+        (0, true,  1, 0, 0, 9, "blacklisted"),
+        (0, false, 2, 0, 0, 9, "retired"),
+        (0, false, 1, 8, 0, 7_884_007, "paused"),
+        (0, false, 1, 0, 8, 7_884_007, "paused"),
+        (0, false, 1, 8, 8, 7_884_008, ""),
+    ] {
+        let (root, mut anchor) = controlled(&BASE, &raw, version, blacklisted, retired, global, local);
+        let Anchor::OpStack(p) = &mut anchor else { unreachable!() };
+        p.parent_header = header_of(CHAIN_ID_ETHEREUM, &[0; 32], &root, &[1; 32], 5, stamp);
+        let pin = keccak256_hash(&p.parent_header);
+        let market = Market::open([3; 4], [&pin].into_iter(), pin, 191, 1_500_000_000, 10, 18).unwrap();
+        let start = market.initial();
+        let l1 = market.transition(start, commitment(start), at(market.key(), 0, 6), Action::Ethereum(&p.parent_header)).unwrap();
+        l1.execute(eth, port::TERMS).unwrap();
+        let before = l1.after();
+        let pre = commitment(before);
+        let place = at(market.key(), 1, 7);
+        if reason.is_empty() {
+            let ok = market.transition(before, pre, place, Action::Rollup(&anchor)).unwrap();
+            ok.execute(base, port::TERMS).unwrap();
+        } else {
+            let input = Market::input(before, place, Action::Rollup(&anchor)).unwrap();
+            let why = leg::execute(&input).unwrap_err();
+            assert!(why.contains(reason), "{reason}: {why}");
+            let run = base.execute_with_args(0, 0, 0, &port::TERMS, 1 << 32, pre, port::Transition::pad(input)).unwrap();
+            assert_eq!(run.statement.outcome, SemOutcome::Trap, "{reason}");
+            assert_eq!(run.statement.settled_root, pre);
+        }
     }
 }
 

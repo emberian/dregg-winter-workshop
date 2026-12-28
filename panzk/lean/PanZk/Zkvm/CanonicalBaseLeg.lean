@@ -9,6 +9,10 @@ checkpoint, single requested Base height, centre and deadline come from
 the opening. The contract implementations, pool and feed are pinned.
 Header and trie lengths, branch masks, key positions and all roots are
 verified from the tape. Embedded trie children are unsupported.
+An account and a storage slot are each read by a region of their own,
+once for every one that an entry opens, so an entry's size is that of
+its calls and comparisons. A proof of an entry is carried and checked
+again in half a fold's room (`ProgramCall`), which bounds every book.
 These books have executable differential checks. A refinement theorem
 remains open.
 -/
@@ -95,7 +99,9 @@ def unpack (p : Wire) : Nat → SemM (List Wire)
     let (x, next) ← consReadW p.toConsPtr
     return x :: (← unpack next n)
 
-def digest (raw : List Wire) (len : Nat) : SemM (List Wire) := do
+/-- The inline reader used by ReverseOrderLeg unpacks the whole final state.
+The finality entries need just its first four words. -/
+def digest (raw : List Wire) (len : Nat) (compact := false) : SemM (List Wire) := do
   let z ← lit 0
   let blocks := len / 136 + 1
   let mut st := List.replicate 25 z
@@ -112,12 +118,10 @@ def digest (raw : List Wire) (len : Nat) : SemM (List Wire) := do
       chunk := value :: chunk
     let input ← xorL chunk.reverse st
     let p ← callW (← lit 1) z z input
-    st ← unpack p 25
+    st ← unpack p (if compact && i + 1 == blocks then 4 else 25)
   return st.take 4
 
-def getByte (xs : List Wire) (i : Nat) : SemM Wire := do
-  let z ← lit 0
-  byteAt (fun j => xs[j]?.getD z) i
+def compactDigest (raw : List Wire) (len : Nat) := digest raw len true
 
 def bytesBE (value size : Nat) : SemM (List Wire) :=
   (List.range ((size+7)/8)).mapM fun i =>
@@ -125,7 +129,7 @@ def bytesBE (value size : Nat) : SemM (List Wire) :=
       let k := i*8+j
       if k < size then w + (value / 256^(size-1-k) % 256) * 256^j else w) 0)
 
-def keyOf (value size : Nat) : SemM (List Wire) := do digest (← bytesBE value size) size
+def keyOf (value size : Nat) : SemM (List Wire) := do compactDigest (← bytesBE value size) size
 
 /-- Word and byte offsets into the input arena. A variable byte shift
 uses three constant shifts, selected by the three low offset bits. -/
@@ -134,6 +138,47 @@ def plus (x : Wire) (n : Nat) := addKW x (w64 n)
 def load (i : Wire) : SemM Wire := do
   let (lo,hi) ← consReadW (← shrW i 1).toConsPtr
   muxW (← bit0W i) hi lo
+
+/-- Read `m` words starting at word `i`. The first may be either half of a cell. -/
+def loads (i : Wire) (m : Nat) : SemM (List Wire) := do
+  MlDsaBook.fromW (← bit0W i) (← MlDsaBook.cellsW (← shrW i 1) 0 (m / 2 + 1)) m
+
+/-- `n` little-endian words from a byte address, by one shift network
+for all of them. Up to three words after the last are read. -/
+def readWords (addr : Wire) (n : Nat) : SemM (List Wire) := do
+  let i ← shrW addr 3
+  let mut xs ← loads i (n + 1)
+  for k in List.range 3 do
+    let cut ← bit0W (← if k == 0 then pure addr else shrW addr k.toUInt8)
+    let ys ← MlDsaBook.shiftL (8 * 2^k) xs
+    xs ← (xs.zip ys).mapM fun (x, y) => muxW cut y x
+  return xs.take n
+
+/-- Byte `i` of a list of little-endian words. Shifts alone. -/
+def byteOf (ws : List Wire) (i : Nat) : SemM Wire := do
+  let w := ws[i / 8]?.getD (← lit 0)
+  let up := 56 - 8 * (i % 8)
+  shrW (← if up == 0 then pure w else shlW w up.toUInt8) 56
+
+/-- The big-endian integer of bytes `off .. off + n`, `n ≤ 8`. -/
+def beOf (ws : List Wire) (off n : Nat) : SemM Wire := do
+  let mut acc ← lit 0
+  for i in List.range n do
+    let b ← byteOf ws (off + i)
+    let up := 8 * (n - 1 - i)
+    acc ← acc ^w (← if up == 0 then pure b else shlW b up.toUInt8)
+  return acc
+
+/-- Bytes `off .. off + n` are the big-endian `value`: one comparison a word. -/
+def expectOf (ws : List Wire) (off n value : Nat) : SemM Unit := do
+  let z ← lit 0
+  for j in List.range ((off + n + 7) / 8) do
+    let inside := (List.range 8).filter fun i => decide (off ≤ 8 * j + i) && decide (8 * j + i < off + n)
+    let want := (inside.map fun i => (value / 256 ^ (off + n - 1 - (8 * j + i)) % 256) * 256 ^ i).sum
+    let mask := (inside.map fun i => 255 * 256 ^ i).sum
+    let w := ws[j]?.getD z
+    if inside.length == 8 then requireEqW w (← lit want)
+    else if inside.length != 0 then requireEqW (← andW w (← lit mask)) (← lit want)
 
 def bytesDown (lo hi i : Wire) : SemM Wire := do
   let mut a := lo
@@ -169,6 +214,14 @@ def be (p : Wire) (off count : Nat) : SemM Wire := do
 def pack (xs : List Wire) : SemM Wire := do
   SolanaSquared.MosaicLeg.packOutsGo (← lit 0) xs.reverse
 
+/-- A one at byte `n % 8` and the mask of all bytes below it. -/
+def byteMask (n : Wire) : SemM (Wire × Wire) := do
+  let one ← lit 1
+  let mut pad := one
+  for k in List.range 3 do
+    pad ← muxW (← bit0W (← shrW n k.toUInt8)) (← shlW pad (8*2^k : Nat).toUInt8) pad
+  return (pad, ← subW pad one)
+
 /-- Keccak on a variable number of bytes. The last invocation absorbs
 the padding even when the byte count was exactly a multiple of 136.
 At most 17 extra words are read. The tape has a guard of 18 words. -/
@@ -176,14 +229,10 @@ def sponge : SemM Wire := do
   let p ← arg0W
   let n ← arg1W
   let z ← lit 0
-  let one ← lit 1
-  let mut pad := one
-  for k in List.range 3 do
-    pad ← muxW (← bit0W (← shrW n k.toUInt8)) (← shlW pad (8*2^k : Nat).toUInt8) pad
-  let mask ← subW pad one
+  let (pad,mask) ← byteMask n
   let stop ← shrW n 3
   let more ← (← lit 136) <=w n
-  let raw ← MlDsaBook.fromW (← bit0W p) (← MlDsaBook.cellsW (← shrW p 1) 0 9) 17
+  let raw ← loads p 17
   let input ← raw.zipIdx.mapM fun (x,k) => do
     let i ← lit k
     let last ← i === stop
@@ -268,7 +317,8 @@ def headerFields : SemM Wire := do
   let ret ← pack [number,root,stamp]
   MlDsaBook.loopW 3#64 more next endPos [← plus i 1,number,root,stamp] ret
 
-def blockHeader (p : Wire) (hash : List Wire) : SemM (Wire × Wire × List Wire × Wire) := do
+def blockHeader (p : Wire) (hash : List Wire)
+    (readRoot : Wire → SemM (List Wire) := fun a => rootAt a) : SemM (Wire × Wire × List Wire × Wire) := do
   let (next,data,n) ← blob p hash 4096
   let first ← listBody data n
   let z ← lit 0
@@ -276,7 +326,7 @@ def blockHeader (p : Wire) (hash : List Wire) : SemM (Wire × Wire × List Wire 
   let (number,rest) ← consReadW ret.toConsPtr
   let (root,r) ← consReadW rest.toConsPtr
   let (stamp,_) ← consReadW r.toConsPtr
-  return (next,number,← rootAt root,stamp)
+  return (next,number,← readRoot root,stamp)
 
 /-- Select the requested big-endian nibble of the secure key. -/
 def secureNibble (key : List Wire) (depth : Wire) : SemM Wire := do
@@ -329,7 +379,7 @@ of nibbles in its authenticated RLP item. Only a divergent compact path,
 an empty branch child or an empty trie may supply a missing value.
 All offsets start at word 59 and can advance by at most 65 bounded
 blobs per path. A length never enters address arithmetic unchecked. -/
-def walk : SemM Wire := do
+def walkWith (readRoot : Wire → SemM (List Wire)) : SemM Wire := do
   let p ← arg0W
   let left ← arg1W
   let depth ← carryInW 0
@@ -370,10 +420,15 @@ def walk : SemM Wire := do
     requireLtW z size
     requireEqW more (← andW equal (← notW leaf))
     return (finishAt,← muxW (← andW equal leaf) value endPos)
-  let child ← rootAt (← muxW more (← muxW pair value ptr) raw)
+  let child ← readRoot (← muxW more (← muxW pair value ptr) raw)
   let ret ← pack [next,← muxW pair payload endPos,endPos]
   let after ← muxW pair pos (← plus depth 1)
   MlDsaBook.loopW 6#64 more next (← subKW left 1#64) ([after] ++ child ++ key) ret
+
+/-- Inline readers for the seven-region reverse order book retain its installed layout. -/
+def walk : SemM Wire := walkWith (fun a => rootAt a)
+
+def readRootWords (a : Wire) := readWords a 4
 
 def path (p : Wire) (root key : List Wire) : SemM (Wire × Wire × Wire) := do
   let count ← load p
@@ -386,7 +441,8 @@ def path (p : Wire) (root key : List Wire) : SemM (Wire × Wire × Wire) := do
   let (endPos,_) ← consReadW s.toConsPtr
   return (next,value,endPos)
 
-def account (p : Wire) (root key : List Wire) : SemM (Wire × List Wire × List Wire) := do
+def account (p : Wire) (root key : List Wire)
+    (readRoot : Wire → SemM (List Wire) := fun a => rootAt a) : SemM (Wire × List Wire × List Wire) := do
   let (next,value,endPos) ← path p root key
   requireLtW value endPos
   let first ← listBody value (← subW endPos value)
@@ -397,7 +453,7 @@ def account (p : Wire) (root key : List Wire) : SemM (Wire × List Wire × List 
   requireEqW stop endPos
   requireEqW rn (← lit 32)
   requireEqW cn (← lit 32)
-  return (next, ← rootAt storageRoot, ← rootAt codeHash)
+  return (next, ← readRoot storageRoot, ← readRoot codeHash)
 
 /-- A storage scalar is left-padded with zeroes to 32 bytes. Check
 its canonical integer encoding before extracting any packed subfield. -/
@@ -405,8 +461,10 @@ structure Scalar where
   first : Wire
   start : Wire
 
-def storage (p : Wire) (root key : List Wire) : SemM (Wire × Scalar) := do
-  let z ← lit 0
+/-- The empty trie consumes its optional empty-string node. Otherwise a
+walk returns the start of the scalar and the address 32 bytes before its end. -/
+def storagePath (p : Wire) (root key : List Wire) (z : Wire) :
+    SemM (W .mask × Wire × Wire × Wire × Wire) := do
   let emptyRoot ← bytesBE 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421 32
   let mut empty ← trueW
   for (x,y) in root.zip emptyRoot do
@@ -430,6 +488,11 @@ def storage (p : Wire) (root key : List Wire) : SemM (Wire × Scalar) := do
       requireLtW z (← octet data)
       return data
     return (next,← muxW present data endPos,← subKW endPos 32#64)
+  return (empty,skip,next,first,base)
+
+def storage (p : Wire) (root key : List Wire) : SemM (Wire × Scalar) := do
+  let z ← lit 0
+  let (empty,skip,next,first,base) ← storagePath p root key z
   return (← muxW empty skip next, ⟨← muxW empty (← lit 32) first, ← muxW empty z base⟩)
 
 def packed (v : Scalar) (off n : Nat) : SemM Wire := do
@@ -448,13 +511,53 @@ def packedRoot (v : Scalar) : SemM (List Wire) := do
       w ← orW w (← shlW (← packed v (8*j+i) 1) (8*i : Nat).toUInt8)
     return w
 
-def expectPacked (v : Scalar) (off n value : Nat) : SemM Unit := do
-  for i in List.range n do
-    requireEqW (← packed v (off+i) 1) (← lit (value / 256^(n-1-i) % 256))
+/-- An account of the state trie `carried 0 4` at the secure key
+`carried 4 4`, read from word `arg0`: the next word, its storage root
+and its code hash. One activation an account. -/
+def opened : SemM Wire := do
+  let (next,storageRoot,codeHash) ← account (← arg0W) (MlDsaBook.carried 0 4) (MlDsaBook.carried 4 4) readRootWords
+  pack ([next] ++ storageRoot ++ codeHash)
+
+def callAccount (p : Wire) (root key : List Wire) : SemM (Wire × List Wire × List Wire) := do
+  let z ← lit 0
+  let r ← unpack (← callW (← lit 8) p z (root ++ key)) 9
+  return (r[0]?.getD z, (r.drop 1).take 4, r.drop 5)
+
+/-- A storage scalar, left-padded with zeroes to 32 bytes. -/
+structure PaddedScalar where
+  /-- The bytes before the value: 32 when the slot is absent. -/
+  lead : Wire
+  /-- The 32 bytes as four little-endian words, zero before the value. -/
+  words : List Wire
+
+/-- A slot of the storage trie `carried 0 4` at the secure key
+`carried 4 4`, read from word `arg0`: the next word and the scalar.
+Check its canonical integer encoding before any subfield is taken.
+One activation a slot. -/
+def slot : SemM Wire := do
+  let p ← arg0W
+  let root := MlDsaBook.carried 0 4
+  let key := MlDsaBook.carried 4 4
+  let z ← lit 0
+  let (empty,skip,next,first,base) ← storagePath p root key z
+  let start ← muxW empty z base
+  let lead ← subW (← muxW empty (← lit 32) first) start
+  requireLeW lead (← lit 32)
+  let (_,low) ← byteMask lead
+  let whole ← shrW lead 3
+  let words ← (← readWords start 4).zipIdx.mapM fun (x,j) => do
+    let i ← lit j
+    muxW (← i <w whole) z (← muxW (← i === whole) (← x ^w (← andW x low)) x)
+  pack ([← muxW empty skip next, lead] ++ words)
+
+def callSlot (p : Wire) (root key : List Wire) : SemM (Wire × PaddedScalar) := do
+  let z ← lit 0
+  let r ← unpack (← callW (← lit 7) p z (root ++ key)) 6
+  return (r[0]?.getD z, ⟨r[1]?.getD z, r.drop 2⟩)
 
 def missingSlot (p : Wire) (root key : List Wire) : SemM Wire := do
-  let (next,scalar) ← storage p root key
-  requireEqW scalar.first (← plus scalar.start 32)
+  let (next,scalar) ← callSlot p root key
+  requireEqW scalar.lead (← lit 32)
   return next
 
 def header : SemM Wire := do
@@ -472,7 +575,7 @@ def header : SemM Wire := do
   requireLtW (w 6) (w 7)
   requireLeW (← lit 800000000) (w 5)
   requireLeW (w 5) (← lit (2^63-1-800000000))
-  let (next,height,root,_) ← blockHeader (← lit 59) (xs.take 4)
+  let (next,height,root,_) ← blockHeader (← lit 59) (xs.take 4) readRootWords
   let (centre, over) ← ProofFission.Book.mulW (← load next) (← lit 100000000)
   requireEqW over z
   requireEqW centre (w 5)
@@ -493,10 +596,10 @@ def slot0 : SemM Wire := do
   requireW (← orW (← notW settle) (← w 6 <=w w 49))
   requireW (← orW settle (← w 58 === (← lit 8)))
   let key ← keyOf 0xd0b53d9277642d899df5c87a3966a349a798f224 20
-  let (p,root,_) ← account (← lit 59) ((xs.drop 19).take 4) key
-  let (_,v) ← storage p root (← keyOf 0 32)
-  let hi ← packed v 12 4
-  let x ← packed v 16 8
+  let (p,root,_) ← callAccount (← lit 59) ((xs.drop 19).take 4) key
+  let (_,v) ← callSlot p root (← keyOf 0 32)
+  let hi ← beOf v.words 12 4
+  let x ← beOf v.words 16 8
   let (low,top) ← ProofFission.Book.mulW x x
   let unit ← lit 1000000000000000000
   let (_,carry) ← ProofFission.Book.mulW low unit
@@ -516,13 +619,9 @@ def secondary : Nat :=
   0x2b1dbce74324248c222f0ec2d5ed7bd323cfc425b336f0253c5ccfda7265546d
 
 
-def expectBytes (p : Wire) (off n value : Nat) : SemM Unit := do
-  for i in List.range n do
-    tag p (off+i) (value / 256^(n-1-i) % 256)
-
 def pinnedAddress (p : Wire) (root : List Wire) (slot expected : Nat) : SemM Wire := do
-  let (next,v) ← storage p root (← keyOf slot 32)
-  expectPacked v 0 32 expected
+  let (next,v) ← callSlot p root (← keyOf slot 32)
+  expectOf v.words 0 32 expected
   return next
 
 /-- Robinhood Chain on Nitro with BoLD. The value in slot 116 must
@@ -540,27 +639,28 @@ def orbit : SemM Wire := do
   requireLtW (w 49) (w 7)
   requireEqW (w 58) (← lit 4)
   let target ← keyOf 0x23a19d23e89166adedbdcb432518ab01e4272d94 20
-  let (p,root,_) ← account (← lit 59) ((xs.drop 10).take 4) target
+  let (p,root,_) ← callAccount (← lit 59) ((xs.drop 10).take 4) target
   let p ← pinnedAddress p root implementation 0xab7a44ce7e66963d2116dce74ab63eef88266c82
   let p ← pinnedAddress p root secondary 0xedc23dfc7d1e57ec07ea5ff7419634dbae08ed2c
-  let (p,v) ← storage p root (← keyOf 116 32)
-  let q ← shlW p 3
-  let hash ← rootAt q 32
-  let inbox ← be q 96 8
-  let position ← be q 104 8
+  let (p,v) ← callSlot p root (← keyOf 116 32)
+  let t ← loads p 22
+  let four := fun (i : Nat) => (t.drop i).take 4
+  let hash := four 4
+  let inbox ← beOf t 96 8
+  let position ← beOf t 104 8
   let status ← lit (2^56)
-  let global ← digest (hash ++ (← rootAt q 64) ++ [z,z,z,inbox,z,z,z,position,z,z,z,status] ++ (← rootAt q 112)) 192
-  let assertion ← digest ((← rootAt q) ++ global ++ (← rootAt q 144)) 96
-  sameL assertion (← packedRoot v)
-  let (_,number,state,_) ← blockHeader (← plus p 22) hash
+  let global ← compactDigest (hash ++ four 8 ++ [z,z,z,inbox,z,z,z,position,z,z,z,status] ++ four 14) 192
+  let assertion ← compactDigest (four 0 ++ global ++ four 18) 96
+  sameL assertion v.words
+  let (_,number,state,_) ← blockHeader (← plus p 22) hash readRootWords
   let flags ← addW (w 8) (← lit 4)
   finish xs (xs.take 8 ++ [flags] ++ (xs.drop 9).take 14 ++ [number] ++ hash ++ state ++ (xs.drop 32).take 12) z
 
 
 /-- Solidity mapping slot, then Ethereum secure-trie key. -/
 def mapping (id : List Wire) (slot : Nat) : SemM (List Wire) := do
-  let storageKey ← digest (id ++ (← bytesBE slot 32)) 64
-  digest storageKey 32
+  let storageKey ← compactDigest (id ++ (← bytesBE slot 32)) 64
+  compactDigest storageKey 32
 
 def systemAddress : Nat := 0x73a79fab69143498ed3712e519a88a918e1f4072
 def superchainAddress : Nat := 0xb535ff7f118260a952ce65e7ff41b1743de8ee6c
@@ -570,35 +670,35 @@ def portal : Nat := 0x49048044d57e1c92a77f79988d21fa8faf74e97e
 /-- Pause timestamp zero is absent. A nonzero timestamp must fit in
 uint64, precede the checkpoint time and have aged a full 7,884,000 seconds. -/
 def unpaused (p : Wire) (sc key : List Wire) (stamp : Wire) : SemM Wire := do
-  let (next,v) ← storage p sc key
-  requireLeW (← plus v.start 24) v.first
-  let since ← packed v 24 8
+  let (next,v) ← callSlot p sc key
+  requireLeW (← lit 24) v.lead
+  let since ← beOf v.words 24 8
   let expired ← andW (← since <=w stamp) (← (← lit 7884000) <=w (← subW stamp since))
   requireW (← orW (← since === (← lit 0)) expired)
   return next
 
 def checkConfig (p : Wire) (state : List Wire) (stamp : Wire) : SemM Wire := do
-  let (p,sys,_) ← account p state (← keyOf systemAddress 20)
+  let (p,sys,_) ← callAccount p state (← keyOf systemAddress 20)
   let p ← pinnedAddress p sys implementation 0x56ca4f4f5ba9b42d360b48429e8c4a60c5a0795d
-  let (p,v) ← storage p sys (← keyOf 108 32)
-  expectPacked v 12 20 superchainAddress
+  let (p,v) ← callSlot p sys (← keyOf 108 32)
+  expectOf v.words 12 20 superchainAddress
   let p ← pinnedAddress p sys
     0x4b6c74f9e688cb39801f2112c14a8c57232a3fc5202e1444126d4bce86eb19ac portal
   let feature ← bytesBE 0x4554485f4c4f434b424f58000000000000000000000000000000000000000000 32
   let p ← missingSlot p sys (← mapping feature 109)
-  let (p,sc,_) ← account p state (← keyOf superchainAddress 20)
+  let (p,sc,_) ← callAccount p state (← keyOf superchainAddress 20)
   let p ← pinnedAddress p sc implementation 0xc4ceeb264fa35a022e470acc3c6a522308f3ec02
   let p ← unpaused p sc (← mapping (← bytesBE 0 32) 1) stamp
   unpaused p sc (← mapping (← bytesBE portal 32) 1) stamp
 
 def checkGame (p : Wire) (state registry game id : List Wire) (stamp : Wire) : SemM Wire := do
   let p ← missingSlot p registry (← mapping id 5)
-  let (p,retired) ← storage p registry (← keyOf 6 32)
-  let timestamp ← packed retired 20 8
-  let (p,system) ← storage p registry (← keyOf 0 32)
-  expectPacked system 10 20 systemAddress
-  let (p,created) ← storage p game (← keyOf 0 32)
-  requireLtW timestamp (← packed created 24 8)
+  let (p,retired) ← callSlot p registry (← keyOf 6 32)
+  let timestamp ← beOf retired.words 20 8
+  let (p,system) ← callSlot p registry (← keyOf 0 32)
+  expectOf system.words 10 20 systemAddress
+  let (p,created) ← callSlot p game (← keyOf 0 32)
+  requireLtW timestamp (← beOf created.words 24 8)
   checkConfig p state stamp
 
 /-- The registry names the game. Both the code hash and the storage
@@ -616,30 +716,33 @@ def baseAnchor : SemM Wire := do
   requireEqW (w 58) (← lit 2)
   let state := (xs.drop 10).take 4
   let registryKey ← keyOf 0x909f6cf47ed12f010a796527f562bfc26c7f4e72 20
-  let (p,reg,_) ← account (← lit 59) state registryKey
+  let (p,reg,_) ← callAccount (← lit 59) state registryKey
   let p ← pinnedAddress p reg implementation 0x4483f964f6711cb55f633820ed174e780369b99d
-  let (p,v) ← storage p reg (← keyOf 2 32)
-  requireLeW (← plus v.start 12) v.first
-  requireLtW v.first (← plus v.start 32)
-  let id ← packedRoot v
+  let (p,v) ← callSlot p reg (← keyOf 2 32)
+  requireLeW (← lit 12) v.lead
+  requireLtW v.lead (← lit 32)
+  let id := v.words
   let zAt := fun i => id[i]?.getD z
   let first ← orW (← shrW (zAt 1) 32) (← shlW (zAt 2) 32)
   let middle ← orW (← shrW (zAt 2) 32) (← shlW (zAt 3) 32)
-  let gameKey ← digest [first,middle,← shrW (zAt 3) 32] 20
-  let (p,number,parent,stamp) ← blockHeader p (xs.take 4)
+  let gameKey ← compactDigest [first,middle,← shrW (zAt 3) 32] 20
+  let (p,number,parent,stamp) ← blockHeader p (xs.take 4) readRootWords
   sameL state parent
   requireEqW number (w 9)
-  let (p,game,codeHash) ← account p state gameKey
+  let (p,game,codeHash) ← callAccount p state gameKey
   let (p,code,n) ← blob p codeHash 4096
   requireLeW (← lit 150) n
-  expectBytes code 0 65 0x36602c57343d527f9e4ac34f21c619cefc926c8bd93b54bf5a39c7ab2127a895af1cc0691d7e3dff593da1005b363d3d373d3d3d3d61030a806062363936013d73
-  expectBytes code 65 20 0x25bc6cc6b8731d038d87c5ca1cb707f16f927f46
-  expectBytes code 85 13 0x5af43d3d93803e606057fd5bf3
-  let q ← shlW p 3
-  let l2 ← rootAt q
-  let hash ← rootAt q 64
-  sameL (← rootAt code 118) (← digest ([z,z,z,z] ++ l2 ++ (← rootAt q 32) ++ hash) 128)
-  let (p,number,base,_) ← blockHeader (← plus p 12) hash
+  let body ← loads (← shrW code 3) 19
+  expectOf body 0 65 0x36602c57343d527f9e4ac34f21c619cefc926c8bd93b54bf5a39c7ab2127a895af1cc0691d7e3dff593da1005b363d3d373d3d3d3d61030a806062363936013d73
+  expectOf body 65 20 0x25bc6cc6b8731d038d87c5ca1cb707f16f927f46
+  expectOf body 85 13 0x5af43d3d93803e606057fd5bf3
+  let t ← loads p 12
+  let l2 := t.take 4
+  let hash := t.drop 8
+  -- The root claim: bytes 20 to 51 of the immutable arguments, which follow the clone's 98 bytes.
+  let claim ← MlDsaBook.shiftL 48 ((body.drop 14).take 5)
+  sameL (claim.take 4) (← compactDigest ([z,z,z,z] ++ l2 ++ (t.drop 4).take 4 ++ hash) 128)
+  let (p,number,base,_) ← blockHeader (← plus p 12) hash readRootWords
   requireEqW (w 4) number
   sameL base l2
   let _ ← checkGame p state reg game id stamp
@@ -659,7 +762,9 @@ def book (name : String) (entry : SemM Wire) : SemBook where
     (if ["ssq_slot0", "ssq_orbit", "ssq_base_anchor"].contains name then
       [SemM.regionCF 4 "branch" 1 2 branch,
        SemM.regionCF 5 "segment" 1 7 segment,
-       SemM.regionCF 6 "walk" 1 9 walk] else [])
+       SemM.regionCF 6 "walk" 1 9 (walkWith readRootWords),
+       SemM.regionCF 7 "slot" 1 8 slot,
+       SemM.regionCF 8 "account" 1 8 opened] else [])
 
 def emit (dir : System.FilePath) : IO Unit := do
   IO.FS.createDirAll dir
