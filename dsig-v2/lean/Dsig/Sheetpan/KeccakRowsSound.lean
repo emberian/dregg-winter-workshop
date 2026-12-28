@@ -1199,7 +1199,243 @@ theorem layerB_spec (wr : Wiring) (hnz : cell d 9 w 0 aNz = 1) :
     rw [← this]
     grind
 
+/-! ## Lane 31 -/
+
+omit hd
+
+/-- Every row of lane 31's list holds. -/
+def EOk (d : Decode F) (w : Seg) (r : Array Row) : Prop := ∀ q ∈ r, q.Holds d 9 w
+
+/-- On a table on which all rows hold that `m` leaves, the rows before `m` hold and `m` returned something with `P`. -/
+def ESpec {α : Type} (d : Decode F) (w : Seg) (m : KeccakRows.E α) (P : α → Prop) : Prop :=
+  ∀ r : Array Row, EOk d w (m r).2 → EOk d w r ∧ P (m r).1
+
+theorem ESpec.pure {α : Type} {P : α → Prop} {a : α} (h : P a) : ESpec d w (pure a : KeccakRows.E α) P :=
+  fun _ ho => ⟨ho, h⟩
+
+theorem ESpec.bind {α β : Type} {m : KeccakRows.E α} {f : α → KeccakRows.E β} {P : α → Prop} {Q : β → Prop}
+    (hm : ESpec d w m P) (hf : ∀ a, ESpec d w (f a) fun b => P a → Q b) : ESpec d w (m >>= f) Q := by
+  intro r ho
+  have h2 := hf (m r).1 (m r).2 ho
+  have h1 := hm r h2.1
+  exact ⟨h1.1, h2.2 h1.2⟩
+
+theorem ESpec.weaken {α : Type} {m : KeccakRows.E α} {P Q : α → Prop} (h : ESpec d w m P) (hq : ∀ a, P a → Q a) :
+    ESpec d w m Q := fun r ho => ⟨(h r ho).1, hq _ (h r ho).2⟩
+
+/-- A fold over a list whose step takes an invariant at the prefix done to one at the prefix one longer. -/
+theorem ESpec.foldlM_list {α β : Type} {f : β → α → KeccakRows.E β} (I : List α → β → Prop)
+    (h : ∀ pre x acc, ESpec d w (f acc x) fun b => I pre acc → I (pre ++ [x]) b) :
+    ∀ (xs pre : List α) init, ESpec d w (xs.foldlM f init) fun b => I pre init → I (pre ++ xs) b
+  | [], pre, init => by simp only [List.foldlM_nil, List.append_nil]; exact .pure id
+  | x :: xs, pre, init => by
+    rw [List.foldlM_cons]
+    refine .bind (h pre x init) fun acc => ?_
+    refine (ESpec.foldlM_list I h xs (pre ++ [x]) acc).weaken fun b hb h0 hi => ?_
+    rw [show pre ++ x :: xs = pre ++ [x] ++ xs by simp]
+    exact hb (h0 hi)
+
+/-- The value of a form on lane 31. -/
+abbrev V (d : Decode F) (w : Seg) (a : Lin) : F := E d w boundary a
+
+include hd
+
+theorem emul_spec (x y : Lin) : ESpec d w (emul x y) fun v => V d w v = V d w x * V d w y := by
+  intro r ho
+  refine ⟨fun q hq => ho q (Array.mem_push_of_mem _ hq), ?_⟩
+  have e := ho _ Array.mem_push_self boundary (Nat.le_refl _) (show boundary < boundary + 1 by unfold boundary; omega)
+  have := hd.char2 (V d w (slot (r.filter fun q => q.a ≠ zero).size))
+  change E d w boundary x * E d w boundary y + E d w boundary (slot _) = 0 at e
+  change E d w boundary (slot _) = _
+  grind
+
+theorem echeck_spec (id : Nat) (v : Lin) : ESpec d w (echeck id v) fun _ => V d w (read id) = V d w v := by
+  intro r ho
+  refine ⟨fun q hq => ho q (Array.mem_push_of_mem _ hq), ?_⟩
+  have e := ho _ Array.mem_push_self boundary (Nat.le_refl _) (show boundary < boundary + 1 by unfold boundary; omega)
+  change E d w boundary zero * E d w boundary zero + E d w boundary (read id + v) = 0 at e
+  rw [E_zero hd, E_add hd] at e
+  have := hd.char2 (V d w v)
+  change E d w boundary (read id) = E d w boundary v
+  grind
+
+/-- The product of a list's values. -/
+def prodV (d : Decode F) (w : Seg) (xs : List Lin) : F := (xs.map (V d w)).foldl (· * ·) 1
+
+theorem eprod_spec (xs : List Lin) : ESpec d w (eprod xs) fun v => V d w v = prodV d w xs := by
+  cases xs with
+  | nil => exact .pure (E_unit hd boundary)
+  | cons x xs =>
+    unfold eprod
+    refine (ESpec.foldlM_list (d := d) (w := w) (fun pre acc => V d w acc = prodV d w (x :: pre)) (fun pre y acc => ?_)
+      xs [] x).weaken fun v h => h (by simp only [prodV, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]; grind)
+    refine (emul_spec hd acc y).weaken fun v hv hI => ?_
+    rw [hv, hI]
+    simp only [prodV, List.map_cons, List.map_append, List.foldl_cons, List.foldl_append, List.map_nil, List.foldl_nil]
+
+omit hd in
+theorem ESpec.mapM_at {g : Lin → KeccakRows.E Lin} (f : Lin → F) (hg : ∀ x, ESpec d w (g x) fun y => V d w y = f x) :
+    ∀ xs : List Lin, ESpec d w (xs.mapM g) fun ys => ys.length = xs.length ∧ ∀ i, i < xs.length → V d w (at' ys i) = f (at' xs i)
+  | [] => by rw [List.mapM_nil]; exact .pure ⟨rfl, fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | x :: xs => by
+    rw [List.mapM_cons]
+    refine .bind (hg x) fun y => .bind (ESpec.mapM_at f hg xs) fun ys => .pure fun hys hy => ⟨by simp [hys.1], fun i hi => ?_⟩
+    cases i with
+    | zero => exact hy
+    | succ i => exact hys.2 i (by simp at hi; omega)
+
+omit hd in
+theorem ESpec.forIn_unit {α : Type} {f : α → KeccakRows.E Unit} (P : α → Prop) (hf : ∀ x, ESpec d w (f x) fun _ => P x) :
+    ∀ xs : List α, ESpec d w (forIn xs PUnit.unit fun x _ => do f x; Pure.pure (ForInStep.yield PUnit.unit))
+      fun _ => ∀ x ∈ xs, P x
+  | [] => by rw [List.forIn_nil]; exact .pure fun _ h => by cases h
+  | x :: xs => by
+    rw [List.forIn_cons]
+    simp only [bind_assoc, pure_bind]
+    refine .bind (hf x) fun _ => (ESpec.forIn_unit P hf xs).weaken fun _ hxs hx y hy => ?_
+    rcases List.mem_cons.1 hy with rfl | hy
+    · exact hx
+    · exact hxs y hy
+
+omit hd in
+theorem at'_zip_map (a b : List Lin) (g : Lin × Lin → Lin) (i : Nat) (ha : i < a.length) (hb : i < b.length) :
+    at' ((a.zip b).map g) i = g (at' a i, at' b i) := by
+  have hz : i < (a.zip b).length := by simp; omega
+  simp only [at', List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hz, List.getElem_zip,
+    Option.map_some, Option.getD_some, List.getElem?_eq_getElem ha, List.getElem?_eq_getElem hb]
+
+omit hd in
+theorem eqT_one (y : F) : eqT [y] 0 = 1 + y ∧ eqT [y] 1 = y := by
+  constructor <;> simp [eqT] <;> grind
+
+/-- One halving of a table by `t`: entry `i` is `f(2i) + (f(2i) + f(2i+1)) t`. -/
+def halveV (t : F) (f : List F) : List F :=
+  (List.range (f.length / 2)).map fun i => f.getD (2 * i) 0 + (f.getD (2 * i) 0 + f.getD (2 * i + 1) 0) * t
+
+omit hd in
+theorem ESpec.mapM_eq {α : Type} {g : α → KeccakRows.E Lin} (val : α → F) (hg : ∀ x, ESpec d w (g x) fun y => V d w y = val x) :
+    ∀ xs : List α, ESpec d w (xs.mapM g) fun ys => ys.map (V d w) = xs.map val
+  | [] => by rw [List.mapM_nil]; exact .pure rfl
+  | x :: xs => by
+    rw [List.mapM_cons]
+    exact .bind (hg x) fun y => .bind (ESpec.mapM_eq val hg xs) fun ys => .pure fun hys hy => by simp [hys, hy]
+
+theorem V_add (a b : Lin) : V d w (a + b) = V d w a + V d w b := E_add hd boundary a b
+
+theorem V_at' (l : List Lin) (i : Nat) : V d w (at' l i) = (l.map (V d w)).getD i 0 := by
+  unfold at'
+  rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases l[i]? with
+  | none => exact E_zero hd boundary
+  | some v => rfl
+
+omit hd in
+theorem at'_append (a b : List Lin) (i : Nat) : at' (a ++ b) i = if i < a.length then at' a i else at' b (i - a.length) := by
+  unfold at'
+  by_cases h : i < a.length
+  · rw [if_pos h, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+  · rw [if_neg h, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega)]
+
+theorem ends31_spec :
+    ESpec d w ends31 fun _ =>
+      let r := fun i => V d w (read (r0 + i))
+      let x := fun i => V d w (read (ka 0 (aX + i)))
+      (∀ i, i < 16 → V d w (read (ka 16 (bMu + i))) = eqT [r 11, r 12, r 13, r 14] i) ∧
+      V d w (read (ka 16 bV)) = V d w (read topValue) +
+        (((rcBits.filter fun z => (rc 23).toNat.testBit z).map fun z =>
+          prodV d w ((List.range 11).map fun i => place (read (r0 + i)) i z)).foldl (· + ·) 0) ∧
+      V d w (read ((pos 0 + 11) * 8)) = ((([(0, 10), (1024, 9), (1536, 6)] : List (Nat × Nat)).map fun bf =>
+          prodV d w ((List.range bf.2).map fun i => unit + read (r0 + i) + read (ka 0 (aX + i))) *
+          (((List.range 11).drop bf.2).map fun i =>
+            V d w (place (read (r0 + i)) i bf.1) * V d w (place (read (ka 0 (aX + i))) i bf.1)).foldl (· * ·) 1).foldl
+          (· + ·) 0) * V d w (read (kb 0 bF)) ∧
+      V d w (read (kb 12 bF)) = ((List.range 4).foldl (fun f b => halveV (V d w (read ((input + 11 + b) * 8 + 3))) f)
+          ((List.range 16).map fun i => V d w (read (kb 11 (bMu + i))))).getD 0 0 * V d w (read inputValue) := by
+  unfold ends31
+  dsimp only
+  let g := fun b => V d w (read (r0 + (11 + b)))
+  refine .bind (ESpec.foldlM_list (d := d) (w := w) (fun pre mu => mu.length = 2 ^ pre.length ∧
+      ∀ i, i < 2 ^ pre.length → V d w (at' mu i) = eqT (pre.map g) i) (fun pre b mu => ?_) (List.range 4) [] [unit])
+    fun mu => ?_
+  · refine .bind (ESpec.mapM_eq (fun m => V d w m * g b) (fun m => emul_spec hd m _) mu) fun hi => .pure fun hhi hI => ?_
+    obtain ⟨hl, hv⟩ := hI
+    have hlen : hi.length = mu.length := by simpa using congrArg List.length hhi
+    have vhi : ∀ i, i < mu.length → V d w (at' hi i) = V d w (at' mu i) * g b := fun i hi' => by
+      rw [V_at' hd, V_at' hd, hhi]
+      simp [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hi']
+    have h2 : 2 ^ (pre ++ [b]).length = 2 ^ pre.length + 2 ^ pre.length := by simp [Nat.pow_succ]; omega
+    refine ⟨by simp only [List.length_append, List.length_map, List.length_zip, hlen, Nat.min_self, hl, List.length_cons,
+      List.length_nil, Nat.pow_succ]; omega, fun i hi' => ?_⟩
+    rw [h2] at hi'
+    rw [List.map_append, eqT_append, List.length_map, at'_append]
+    simp only [List.length_map, List.length_zip, hlen, Nat.min_self, List.map_cons, List.map_nil]
+    by_cases e : i < 2 ^ pre.length
+    · rw [if_pos (by omega), at'_zip_map _ _ _ _ (by omega) (by omega), Nat.mod_eq_of_lt e, Nat.div_eq_of_lt e]
+      show V d w (at' mu i + at' hi i) = _
+      rw [V_add hd, hv i e, vhi i (by omega), (eqT_one (g b)).1]
+      grind
+    · rw [if_neg (by omega), vhi _ (by omega), hv _ (by omega),
+        Nat.div_eq_of_lt_le (k := 1) (by omega) (by omega), (eqT_one (g b)).2, Nat.mod_eq_sub_mod (by omega),
+        Nat.mod_eq_of_lt (by omega)]
+      rw [show i - mu.length = i - 2 ^ pre.length by rw [hl]]
+  refine .bind (ESpec.forIn_unit _ (fun i => echeck_spec hd _ _) _) fun _ => ?_
+  let gz := fun z => prodV d w ((List.range 11).map fun i => place (read (r0 + i)) i z)
+  refine .bind (ESpec.foldlM_list (d := d) (w := w) (fun pre top => V d w top = V d w (read topValue) +
+      ((pre.map gz).foldl (· + ·) 0)) (fun pre z top => ?_) _ [] (read topValue)) fun top => ?_
+  · refine .bind (eprod_spec hd _) fun p => .pure fun hp hI => ?_
+    rw [V_add hd, hI, hp, List.map_append, List.foldl_append]
+    simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil]
+    grind
+  refine .bind (echeck_spec hd _ _) fun _ => ?_
+  let hv := fun (base i : Nat) => V d w (place (read (r0 + i)) i base) * V d w (place (read (ka 0 (aX + i))) i base)
+  let wp := fun (bf : Nat × Nat) => prodV d w ((List.range bf.2).map fun i => unit + read (r0 + i) + read (ka 0 (aX + i))) *
+    ((((List.range 11).drop bf.2).map (hv bf.1)).foldl (· * ·) 1)
+  refine .bind (ESpec.foldlM_list (d := d) (w := w) (fun pre wv => V d w wv = (pre.map wp).foldl (· + ·) 0)
+      (fun pre bf wv => ?_) _ [] zero) fun wv => ?_
+  · obtain ⟨base, free⟩ := bf
+    refine .bind (eprod_spec hd _) fun p0 => ?_
+    refine .bind (ESpec.foldlM_list (d := d) (w := w) (fun pre' part => V d w part = V d w p0 * ((pre'.map (hv base)).foldl
+        (· * ·) 1)) (fun pre' i part => ?_) _ [] p0) fun part => .pure fun hpart hp0 hI => ?_
+    · refine .bind (emul_spec hd _ _) fun e1 => .bind (emul_spec hd _ _) fun e2 => .pure fun he2 he1 hI' => ?_
+      rw [he2, he1, hI', List.map_append, List.foldl_append]
+      simp only [List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil, hv]
+      grind
+    have e := hpart (by simp only [List.map_nil, List.foldl_nil]; grind)
+    simp only [V_add hd, hI, e, hp0, List.map_append, List.foldl_append, List.map_cons, List.map_nil, List.foldl_cons,
+      List.foldl_nil, List.nil_append, wp]
+  refine .bind (emul_spec hd _ _) fun topEnd => ?_
+  refine .bind (echeck_spec hd _ _) fun _ => ?_
+  let tb := fun b => V d w (read ((input + 11 + b) * 8 + 3))
+  let F0 := (List.range 16).map fun i => V d w (read (kb 11 (bMu + i)))
+  refine .bind (ESpec.foldlM_list (d := d) (w := w) (fun pre f => f.map (V d w) = pre.foldl (fun g b => halveV (tb b) g) F0)
+      (fun pre b f => ?_) _ [] _) fun folded => ?_
+  · refine (ESpec.mapM_eq (fun i => V d w (at' f (2 * i)) + (V d w (at' f (2 * i)) + V d w (at' f (2 * i + 1))) * tb b)
+      ?_ _).weaken fun f' hf hI => ?_
+    · intro i
+      exact .bind (emul_spec hd _ _) fun p => .pure fun hp => by simp only [V_add hd, hp, tb]
+    rw [hf, List.foldl_append, List.foldl_cons, List.foldl_nil, ← hI]
+    unfold halveV
+    rw [List.length_map]
+    refine List.map_congr_left fun i _ => ?_
+    rw [V_at' hd, V_at' hd]
+  refine .bind (emul_spec hd _ _) fun factor => ?_
+  refine .bind (echeck_spec hd _ _) fun _ => .pure ?_
+  intro hcF hfac hfold hcE hte hw hcV htop hfor hmu
+  have mu1 := hmu ⟨rfl, fun j hj => by
+    obtain rfl : j = 0 := by simpa using hj
+    exact E_unit hd boundary⟩
+  refine ⟨fun i hi => ?_, ?_, ?_, ?_⟩
+  · rw [hfor i (List.mem_range.2 hi), mu1.2 i (by simpa using hi)]
+    rfl
+  · rw [hcV, htop (by simp only [List.map_nil, List.foldl_nil]; grind)]
+    rfl
+  · rw [hcE, hte, hw (E_zero hd boundary)]
+    rfl
+  · rw [hcF, hfac, V_at' hd, hfold (by simp [F0, List.map_map])]
+    rfl
+
 #assert_std_axioms mul_spec copy_spec put_spec check_spec eq3_spec eq25_spec karatsuba_spec rot_split E_frob E_shift wiring_spec
-  powers_spec horner_spec embed_val readBit_spec constantWeights_spec layerB_spec
+  powers_spec horner_spec embed_val readBit_spec constantWeights_spec layerB_spec emul_spec echeck_spec
+  eprod_spec ends31_spec
 
 end Dsig.Sheetpan.KeccakRowsSound
