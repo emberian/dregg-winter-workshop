@@ -122,7 +122,7 @@ impl BoundDirectoryEnv {
         let env = Profile::ALL.into_iter()
             .filter_map(|p| Self::for_genesis(m, inst, p).ok())
             .find(|e| held.vk == wide(&e.key.bound_vk()))
-            .ok_or("the genesis directory key is of none of the descriptors that are installed here, or of other pins than the manifest's")?;
+            .ok_or("genesis directory key or frame disagrees with the installed descriptors and manifest pins")?;
         if held.vk != wide(&env.key.bound_vk()) || held.commitment != wide(&env.genesis_frame().commitment()) {
             return Err("genesis directory key or frame disagrees with the installed descriptors and manifest pins".into());
         }
