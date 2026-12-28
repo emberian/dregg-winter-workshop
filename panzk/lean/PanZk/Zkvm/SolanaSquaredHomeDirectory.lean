@@ -88,7 +88,7 @@ theorem wrong_key : check turbo (fun _ => 0#64) (genesis Dg.zero []).accounts = 
 `note_box_vk()` in the no-pool fixture, with no bridged mints. The nonce,
 floor and empty port are those of `step::account`. -/
 def firstKey : Dg := ⟨0xcaeea95135f5c3c2#64, 0x7803cdaa6377b9bf#64, 0x633929ee6e3be95c#64, 0x618dddaa67d0bd24#64⟩
-def noteBox : Dg := ⟨0xc380ab984d33cbcb#64, 0x9707cf5fa151ef25#64, 0x43c0bbe4810b16a4#64, 0x6d61f8aaf4f86c5f#64⟩
+def noteBox : Dg := ⟨0x4485a1eb13d5ddfa#64, 0x5602e8d1a720a173#64, 0x1cedfa797c94b7ea#64, 0x0075362093287454#64⟩
 def start : L2State := genesis firstKey [wide noteBox]
 
 set_option maxHeartbeats 2500000 in

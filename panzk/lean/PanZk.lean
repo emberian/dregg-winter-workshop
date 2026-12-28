@@ -647,3 +647,4 @@ import PanZk.Zkvm.RvCfgWrap
 import PanZk.ZkLean.HolographicRatchet
 import PanZk.Zkvm.SolanaSquaredContractSound
 import PanZk.Zkvm.SolanaSquaredTreasury
+import PanZk.Zkvm.SolanaSquaredNoteBoxSound

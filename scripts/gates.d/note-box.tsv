@@ -1,0 +1,2 @@
+note-box	panzk-ledger	lib	-	solana_squared::note_box::tests::	light	-	--nocapture
+note-box-l1	solana-squared-runtime	lib	-	book::tests::note_box_tests::	heavy	GATE_GB=26	--test-threads=1 --nocapture

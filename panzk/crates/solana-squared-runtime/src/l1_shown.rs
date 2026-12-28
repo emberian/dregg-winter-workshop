@@ -241,7 +241,7 @@ impl Shown {
                 issue.checked(&env.inst, &claims[at..at + issue.count()])?;
             }
         }
-        for (claim, proof) in claims.iter().zip(proofs) {
+        for (i, (claim, proof)) in claims.iter().zip(proofs).enumerate() {
             if let Proof::Proven(t) = proof {
                 if !env.proved || env.code_below().is_err() {
                     return Err("a program leg needs a recursive proof root".into());
@@ -259,6 +259,24 @@ impl Shown {
                     return Err("a bound directory or studio leg needs a recursive proof root".into());
                 }
                 w.check(&env.inst, claim)?;
+            }
+            if let Proof::NoteBox(b) = proof {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("a note box leg needs a recursive proof root".into());
+                }
+                let Some(Proof::Shielded(leg)) = proofs.get(i + 1) else {
+                    return Err("a note box needs its shielded companion on L1".into());
+                };
+                b.check_paired(claim, claims.get(i + 1))?;
+                let pool = env.pool.as_ref().ok_or("no account of private notes")?;
+                let panzk_zkvm::solana_squared::shielded_amm::Op::Shield { notes, .. } = &leg.op else {
+                    return Err("a note box must make a note".into());
+                };
+                if pool.notes != b.notes || pool.shielded != leg.key
+                    || !matches!(notes.as_slice(), [n] if n.commitment() == b.note && n.amount == b.lamports)
+                {
+                    return Err("a shield for another invoice".into());
+                }
             }
             if let Proof::ProvedAgent(leg) = proof {
                 if !env.proved || env.code_below().is_err() {

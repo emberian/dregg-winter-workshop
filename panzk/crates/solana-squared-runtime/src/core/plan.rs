@@ -21,7 +21,7 @@ impl Inside<'_> {
             Self::Program(_, p) if p.requires_first() => Phase::First,
             Self::Traded { .. } | Self::Cleared { .. } => Phase::Trade,
             Self::Issue(..) => Phase::Issue,
-            Self::Program(..) | Self::Door(..) | Self::Directory(..) | Self::Agent(..) | Self::Pending(..) => Phase::Program,
+            Self::Program(..) | Self::Door(..) | Self::Directory(..) | Self::NoteBox(..) | Self::Agent(..) | Self::Pending(..) => Phase::Program,
             Self::Below(..) => Phase::Below,
         }
     }
@@ -32,7 +32,7 @@ impl Inside<'_> {
             Self::Cleared { first, signatures, .. } => (*first, signatures.len() + 1),
             Self::Issue(at, issue) => (*at, issue.count()),
             Self::Door(at, _) | Self::Directory(at, _) | Self::Program(at, _) | Self::Agent(at, _)
-            | Self::Below(at, _) | Self::Pending(at, ..) => (*at, 1),
+            | Self::NoteBox(at, _) | Self::Below(at, _) | Self::Pending(at, ..) => (*at, 1),
         }
     }
 }
@@ -96,6 +96,15 @@ pub(crate) fn preflight<'a>(
         }
         group.fill(true);
     }
+    // The closing of a note box reads the leg after it too, and leaves that one for L1.
+    for step in &steps {
+        if let Inside::NoteBox(at, by) = step {
+            by.check_paired(&claims[*at], claims.get(at + 1))?;
+            if seen[at + 1] {
+                return Err("the leg after a note box's must stay for L1".into());
+            }
+        }
+    }
     // Stable within each phase, including agents among ordinary programs.
     steps.sort_by_key(Inside::phase);
     let mut left = claims.len();
@@ -125,10 +134,10 @@ pub(crate) fn preflight<'a>(
                 }
                 budget.bound(desc, key, companion)
             }
-            // An agent is a local Closes::Bound, with no ProgramCall wire.
-            // It still consumes its claim and changes the next companion.
+            // An agent is a local Closes::Bound and a note box a Closes::Paired, with no
+            // ProgramCall wire. Each still consumes its claim and changes the next companion.
             Inside::Traded { .. } | Inside::Cleared { .. } | Inside::Issue(..)
-            | Inside::Agent(..) | Inside::Below(..) => continue,
+            | Inside::Agent(..) | Inside::NoteBox(..) | Inside::Below(..) => continue,
         }.and_then(|d| d.check_left(left).map(|()| d))
             .map_err(|reason| PlanError::Program { at, companion, reason })?;
         programs.push(ProgramBudget { at, left, demand });

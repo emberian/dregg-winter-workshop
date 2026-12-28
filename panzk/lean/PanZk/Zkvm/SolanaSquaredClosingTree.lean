@@ -196,6 +196,7 @@ theorem marks_join : ∀ (l m : List (Dg × Bool)), m.map (·.1) = kept l →
 /-- **A closing over a span whose claims are shown or left is one**, with any additional discharged claims removed from the remaining chain. -/
 theorem closing_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap} {pre inst keys left : Dg} {r : Word} (run : ClosingRun H Q C mem pre inst keys r left) {By : Dg → Prop}
     (child : ClosedBy H Q By inst (kidAt mem 0).pre (kidAt mem 0).post (kidAt mem 0).outs) (one : ∀ y, ByOne H Q C mem inst keys y → By y)
+    (pair_ : ∀ y₀ y₁, PairedWith H Q C mem inst y₀ y₁ → By y₀)
     (some_ : ∀ x x', Stretch H Q C mem inst keys x x' → ∃ m : List Dg, ChainIn H Q x m ∧ chainFrom H x m = x' ∧ ∀ y ∈ m, By y) :
     ClosedBy H Q By inst pre (recAt mem (mem r).1) ((List.range 13).map (spineWord mem (mem r).2)) := by
   obtain ⟨ps, x, l, step, xin, xl, xb, xk, xo⟩ := child
@@ -204,7 +205,7 @@ theorem closing_closed (nb : ¬ Book.Broken H Q) {C : SRec → Prop} {mem : Heap
   obtain ⟨o0, o⟩ := o
   obtain ⟨o1, o⟩ := List.append_inj o rfl
   obtain ⟨o2, o3⟩ := List.append_inj o rfl
-  obtain ⟨m, by_, hc, e, hk, out⟩ := run.walked.walked one some_
+  obtain ⟨m, by_, hc, e, hk, out⟩ := run.walked.walked one pair_ some_
   have ec : m.map (·.1) = kept l := chain_eq nb hc xk (e.trans (dg_of_words o1).symm)
   obtain ⟨j, j1, j2, j3⟩ := marks_join l m ec
   refine ⟨ps, x, j, ?_, xin, j1.trans xl, fun y h => (j3 y h).elim (xb y) (by_ y), by rw [j2]; exact hk, ?_⟩
@@ -310,7 +311,7 @@ theorem tree_runs (hs : IsComp H Q sponge) (nb : ¬ Book.Broken H Q) {ns : List 
   | closing mem r hder hreg hst hkeys _ sound _ ih below =>
     obtain ⟨left, run⟩ := closingBook_run hs mem r hder hreg hst
     rw [hkeys] at run
-    refine .fold (closing_closed nb run ih.unfold (fun y h => ?_) fun x x' h => ?_)
+    refine .fold (closing_closed nb run ih.unfold (fun y h => ?_) (fun _ _ hp => .inl (hp.shown sound)) fun x x' h => ?_)
     · rcases h with h | ⟨g, program, ds, es, l, base, j, b⟩
       · exact .inl (h.shown sound)
       · refine .inr (.inr ⟨g, program, _, ⟨b.nothing, b.entered.2, b.exited.2, b.fits, b.leg, b.asked⟩, below g program ds es l base j (b.leg ▸ b)⟩)

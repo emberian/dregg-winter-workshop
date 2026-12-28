@@ -3359,17 +3359,26 @@ pub(crate) fn tree_keys() -> Result<Arc<fold::Keys>, String> {
 /// the span with no residual claims. Exercise the proof L1 actually takes.
 #[cfg(test)]
 pub(crate) fn check_venue_root(tape: &ProvingTape, span: &fold::Child) {
+    check_root_claims(tape, span, &[]);
+}
+
+/// Prove a real L1 root over `span`, asserting its residual claims equal
+/// `expected_claims` and that mutating the final ledger root invalidates it.
+#[cfg(test)]
+pub(crate) fn check_root_claims(tape: &ProvingTape, span: &fold::Child, expected_claims: &[Root]) -> Vec<u64> {
     span.holds().unwrap();
-    assert!(span.claims.is_empty());
+    assert_eq!(span.claims, expected_claims);
     let keys = tree_keys().unwrap();
     let mut root = root_book().unwrap().prove_l1(
         &tape.inst, &keys, span, Opening1::EVERYDAY, [57; 32],
     ).unwrap();
-    root.verify().unwrap();
     assert_eq!((root.statement.pre_root, root.statement.settled_root), (tape.pre, tape.post));
-    assert_eq!(root.statement.outs[1..5], [0; 4]);
+    assert_eq!(root.statement.outs[1..5], chain(expected_claims));
+    // Encoding the L1 transcript verifies the proof.
+    let words = root.words().unwrap();
     root.statement.settled_root[0] ^= 1;
     assert!(root.verify().is_err(), "a different final ledger must invalidate the L1 proof");
+    words
 }
 
 /// The root's program.
@@ -3504,6 +3513,20 @@ pub(crate) fn credential_leg_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(installed(closing::credential_door::ACT_SHAPE)?)).clone())
 }
 
+fn note_box_descriptor() -> Result<Arc<Descriptor>, String> {
+    use panzk_zkvm::solana_squared::note_box;
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    let d = installed(note_box::SHAPE)?;
+    if d.digest() != note_box::NOTE_BOX_SHAPE {
+        return Err("note-box verifier descriptor digest mismatch".into());
+    }
+    Ok(read.insert(Arc::new(d)).clone())
+}
+
 /// The descriptor order is shared with the receiver's World::venue_shapes.
 fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
     static READ: Mutex<Option<[Arc<Descriptor>; 2]>> = Mutex::new(None);
@@ -3543,7 +3566,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Door(_) | Proof::Directory(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Door(_) | Proof::Directory(_) | Proof::NoteBox(_) | Proof::ProvedAgent(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3558,6 +3581,8 @@ pub(crate) enum Inside<'a> {
     Program(usize, &'a closing::ProgramCall),
     /// A leg of the doors, which [`prove_span`] makes a program's proof of first.
     Door(usize, &'a closing::credential_door::DoorWork),
+    /// The leg of a note box, closed together with the leg of the notes after it, which stays for L1 (`Closes::Paired`).
+    NoteBox(usize, &'a panzk_zkvm::solana_squared::note_box::NoteBox),
     /// Only in a draft, before the producer has made the bound proof.
     Pending(usize, &'a Descriptor, &'a closing::ProvenKey),
     /// A leg of the account of names and pieces, which [`prove_span`] makes a program's proof of first.
@@ -3614,6 +3639,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
             Proof::Door(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Door(at, w)),
             Proof::Directory(w) if orders.is_empty() && payments.is_empty() => all.push(Inside::Directory(at, w)),
+            Proof::NoteBox(b) if orders.is_empty() && payments.is_empty() => all.push(Inside::NoteBox(at, b)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
@@ -3748,6 +3774,21 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
                     }
                     _ => unreachable!(),
                 };
+                span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
+                program_seed += 1;
+                left.remove(place);
+            }
+            Inside::NoteBox(at, by) => {
+                let place = left.binary_search(&at).map_err(|_| "missing note box claim")?;
+                if left.get(place + 1) != Some(&(at + 1)) {
+                    return Err("the leg after a note box's is gone".into());
+                }
+                let (of, peer, shape) = (claim(at)?, claim(at + 1)?, note_box_descriptor()?);
+                let leg = on_device(gpu, || by.prove_paired(&tape.inst, of, peer, &shape, seed(program_seed)))?.map_err(why)?;
+                program_seed += 1;
+                // The closing reads both claims and takes away the first.
+                let mut closes = vec![Closes::Left; left.len() - 1];
+                closes[place] = Closes::Paired(of, &leg, peer);
                 span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed)))?.map_err(why)?;
                 program_seed += 1;
                 left.remove(place);

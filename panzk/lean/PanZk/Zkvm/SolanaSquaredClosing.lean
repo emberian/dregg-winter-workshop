@@ -60,6 +60,7 @@ def tradedId : Nat := 16
 def belowId : Nat := 17
 def boundId : Nat := 18
 def rightsId : Nat := 19
+def pairedId : Nat := 21
 
 /-! ## The lanes of claims -/
 
@@ -101,6 +102,13 @@ def boundHead (asset : Word) : Dg := ⟨23#64, asset, 0#64, 0#64⟩
 /-- **The key of an account whose legs are shown by proofs that say where they are**: `provenKey`, of the other kind. Its programs state the transaction, the account's count, the slot, the account and the instance after the
 account's gains (`boundProg`): what they show may depend on who else the transaction pays. -/
 def boundKey (H : Book.Comp) (names terms : Dg) (asset : Word) : Dg := Book.chainFrom H (boundHead asset) (provenBlocks names terms)
+
+/-- Where the key of a program that pays a companion leg starts: a block of another kind than `provenHead` (`18`) and `boundHead` (`23`), so no single-claim lane takes a leg of it without checking the companion leg. -/
+def pairedHead (asset : Word) : Dg := ⟨24#64, asset, 0#64, 0#64⟩
+
+/-- **The key of an account whose legs are shown by proofs paired with a kept companion leg**: `boundKey`, of kind `24`. Its programs state `Where` (outputs 3..17) and the companion account `peer` and native lamports `paid`
+(outputs 17..22); `pairedProg` checks that the immediately following claim is a leg of `peer` in the same transaction, instance and slot receiving `+paid` native lamports and no other asset, leaving that claim in `left` for L1. -/
+def pairedKey (H : Book.Comp) (names terms : Dg) (asset : Word) : Dg := Book.chainFrom H (pairedHead asset) (provenBlocks names terms)
 
 /-- The names at the cells from `first` on, `count` of them, hash to `names`; the result is the one with the number `j`. -/
 def namedM (names : DW) (z : DW) (j first count : W .u64) : SemM DW := do
@@ -255,6 +263,42 @@ def rightsProg : SemM (W .u64) := do
   let acc ← fourM (fun i => wordM o (nameWords + i)) settledAt
   let q ← addKW p 2#64
   nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
+
+/-- `pairedId` (21): a leg under a `pairedKey` together with the claim immediately after it, which stays in `left` for L1. At `p`: the `pairedKey` leg (`legM 24#64`, 18 cells `p..p+18`), then the companion claim's commitment after (`p+18`),
+commitment before (`p+20`), key (`p+22`), `(nonce₁, _)` (`p+24`), and one pad cell (`p+25`). Checks `Where` (outputs 3..17) and reads `peer` (outputs 17..21) and `paid` (output 21), opens the companion leg in the same transaction,
+instance and slot for `peer` gaining `+paid` native lamports and no other asset, consumes both claims from `acc`, and pushes the companion claim onto `left`. -/
+def pairedProg : SemM (W .u64) := do
+  let p ← arg0W
+  let zero ← constW 0#64
+  let one ← constW 1#64
+  let z : DW := ⟨zero, zero, zero, zero⟩
+  let l ← legM 24#64 p (dwAt 14)
+  let tx ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 3)
+  sameD tx l.tx
+  let nonce ← wordM l.out (nameWords + (outsAt + 7))
+  requireEqW nonce l.nonce
+  let slot ← wordM l.out (nameWords + (outsAt + 8))
+  requireEqW slot l.slot
+  let key ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 9)
+  sameD key l.key
+  let inst ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 13)
+  sameD inst (dwAt 14)
+  let peer ← fourM (fun i => wordM l.out (nameWords + i)) (outsAt + 17)
+  let paid ← wordM l.out (nameWords + (outsAt + 21))
+  let p₁ ← addKW p 18#64
+  let com₁ ← readD p₁
+  let p₂ ← addKW p 20#64
+  let before₁ ← readD p₂
+  let p₃ ← addKW p 22#64
+  let vk₁ ← readD p₃
+  let p₄ ← addKW p 24#64
+  let (nonce₁, _) ← consReadW p₄.toConsPtr
+  let y₁ ← chainM z [l.tx, peer, com₁, ⟨paid, zero, zero, zero⟩, before₁, vk₁, dwAt 14, ⟨one, nonce₁, l.slot, zero⟩]
+  let acc₁ ← hashD (dwAt 2) l.y
+  let acc₂ ← hashD acc₁ y₁
+  let left₁ ← hashD (dwAt 10) y₁
+  let q ← addKW p 26#64
+  nextM q acc₂ (dwAt 6) left₁ (dwAt 14) (dwAt 18)
 
 /-! ## A ledger inside this one -/
 
@@ -500,17 +544,18 @@ def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
 def boundSrc : SemSrc := SemM.regionC boundId "ssq_claim_bound" 1 20 boundProg
 def rightsSrc : SemSrc := SemM.regionC rightsId "ssq_claims_rights" 1 20 rightsProg
 def executedSrc : SemSrc := SemM.regionC rSbpfEvidence "ssq_claims_executed" 1 20 (sbpfEvidenceProg takenM nextM)
+def pairedSrc : SemSrc := SemM.regionC pairedId "ssq_claim_paired" 1 20 pairedProg
 
 /-- The book. The hash of its keys is in its statement, as in a fold's. -/
 def closingBook : SemBook :=
   { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc, executedSrc] }
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc, executedSrc, pairedSrc] }
 
 /-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "usage: ssq-closing-emit <dir>")
   writeBook dir "solana_squared_closing" closingBook (foldAbi none)
 
-#assert_std_axioms leftProg provedProg boundProg tradedProg rightsProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
+#assert_std_axioms leftProg provedProg boundProg tradedProg rightsProg pairedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
 
 end PanZk.Zkvm.SolanaSquared.Closing

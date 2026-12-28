@@ -15,6 +15,7 @@ mod doors_vault;
 mod flow_orders_tests;
 mod locked_generated;
 mod locked_tests;
+mod note_box_tests;
 mod private_lane;
 mod proved_tests;
 mod proved_vault;
@@ -777,10 +778,7 @@ fn a_payment_signed_once_is_taken_in_a_later_batch() {
 fn a_box_lands_its_note_and_nobody_signs() {
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
-    let env = |n: u8| Env::local_steps(&m, &dir.path().join(n.to_string()));
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, &m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
+    let mut t = Two::proof(&m, dir.path());
     let (note, fee) = (DrgPool5Note::standard([0; 32], SOL, [0x21; 32], [0x43; 24]), 5_000);
     let b = NoteBox { notes: t.member.pool.as_ref().unwrap().notes, note: note.commitment(), lamports: SOL, fee, memo: [0; 32] };
     let land = |fee| MempoolAction::LandNote {
@@ -813,10 +811,7 @@ fn a_box_lands_its_note_and_nobody_signs() {
 fn land_note_preserves_recipient_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
-    let env = |n: u8| Env::local_steps(&m, &dir.path().join(n.to_string()));
-    let (sequencer, member) = (env(1), env(2));
-    let state = DeskState::genesis(&member, &m).unwrap();
-    let mut t = Two::new(sequencer, member, state);
+    let mut t = Two::proof(&m, dir.path());
     let mut recipient = Trader::new(7);
     let (note, r) = amm::pay_to(&recipient.payee(), NATIVE, SOL, &[0x43; 32]).unwrap();
     let memo = panzk_zkvm::solana_squared::evm_onboarding::memo_digest(&r.kem[..], &r.body);
@@ -840,16 +835,10 @@ fn land_note_preserves_recipient_discovery() {
     assert!(bad.results.iter().all(Result::is_err), "{:?}", bad.results);
     assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), i128::from(SOL + b.fee));
     assert!(t.state.notes.as_ref().unwrap().find(&b.note).is_none() && t.records.is_empty());
-    // Native discovery does not put a note-box claim in the proof book.
-    let mut proof = Two::proof(&m, dir.path());
-    proof.batch(&deposits, vec![], &[]);
-    let denied = proof.batch(&[], vec![land(memo, Some(wired(&r)))], &[]);
-    assert!(denied.results[0].as_ref().is_err_and(|why| why.contains("nothing here shows L1 this claim")), "{:?}", denied.results);
-    assert_eq!(net(&proof.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), i128::from(SOL + b.fee));
-    assert!(proof.state.notes.as_ref().unwrap().find(&b.note).is_none() && proof.records.is_empty());
 
     let good = t.batch(&[], vec![land(memo, Some(wired(&r)))], &[]);
     assert!(good.results[0].is_ok(), "{:?}", good.results);
+    assert_eq!(net(&t.state.ledger.get(&b.address()).unwrap().holds(), NATIVE), 0);
     assert_eq!(t.records.len(), 1);
     assert_eq!(t.records[0].leaf_index, t.state.notes.as_ref().unwrap().find(&b.note).unwrap() as u64);
     assert_eq!(recipient.notes(&t, NATIVE)[0].note, note);

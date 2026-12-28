@@ -144,6 +144,11 @@ a vault that accepts the order and a gate that authenticates that vault's record
    derived from the note and current box nonce, and original regular record
    without swap metadata. Retain these until the wallet finds the note.
    An unfilled order needs a proved expiry for the escrow to refund the maker.
+   The batch settles by its proof. The proof takes in the box's leg and names
+   the leg after it, which the vault checks as a shield. That leg has to be of
+   the notes account, in the same transaction and slot, and take in exactly
+   the note's lamports (`noteBox_closing_run_leaves_notes_leg`). A payment out
+   of the notes in its place is refused, though it can carry the same salt.
 
 The [settlement proof](../../dreggference/lean/Dreggference/NamedCrosschainInvoice.lean)
 spells out the signature and bank assumptions. The recipient is responsible

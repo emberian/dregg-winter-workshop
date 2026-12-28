@@ -59,7 +59,7 @@ pub use program_plan::{
 pub use program_call::ProgramCall;
 pub(crate) use program_call::VERIFIER_BOOK;
 
-/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`, `rightsId`).
+/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`, `rightsId`, `rSbpfEvidence`, `pairedId`).
 const ENTRY: u64 = 9;
 const LEFT: u64 = 13;
 const PROVED: u64 = 14;
@@ -68,6 +68,7 @@ const TRADED: u64 = 16;
 const BELOW: u64 = 17;
 const BOUND: u64 = 18;
 const RIGHTS_LANE: u64 = 19;
+const PAIRED: u64 = 21;
 
 /// The market whose proofs' shape Lean emits ([`crate::solana_squared::fission_child`]), and the proofs of orders: directories beside those of the rooms.
 pub const MARKET: &str = "cpmm";
@@ -92,7 +93,7 @@ pub fn room() -> SemTileCounts {
     most(&mut room.activations[7], 5_120);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
-    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1, 3]);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1, 3, 1]);
     room
 }
 
@@ -119,6 +120,12 @@ impl ProvenKey {
     /// The key of an account whose proofs say where their leg is ([`Place`]; Lean `boundKey`). It is no [`Self::vk`], and no lane takes a leg of the one for a leg of the other.
     pub fn bound_vk(&self) -> Root {
         self.of_kind(23)
+    }
+
+    /// The key of an account whose proofs say where their leg is AND name the companion account and native lamports it must receive (Lean `pairedKey`).
+    /// Neither lane 14 nor lane 18 can discharge it; only `pairedProg` (region 21) can, leaving the companion claim in `left` for L1.
+    pub fn paired_vk(&self) -> Root {
+        self.of_kind(24)
     }
 
     fn of_kind(&self, kind: u64) -> Root {
@@ -198,6 +205,8 @@ pub enum Shown<'a> {
     Proven(&'a Claim, &'a ProvenLeg),
     /// The proof shows a leg of an account under a [`ProvenKey::bound_vk`], and says where it is.
     Bound(&'a Claim, &'a ProvenLeg),
+    /// The proof shows a leg under a [`ProvenKey::paired_vk`], checks the immediately following companion leg, and leaves the companion claim in `left` for L1.
+    Paired(&'a Claim, &'a ProvenLeg, &'a Claim),
     /// The first proof shows as many claims as it has orders, and the second the market's leg, which is the claim after them.
     Traded(&'a OrdersLegs, &'a Claim, &'a ProvenLeg),
     /// The proof shows the claims of a transaction of rights but for its programs' legs, which are the claims before.
@@ -214,6 +223,7 @@ impl Shown<'_> {
             Self::Executed(by) => by.count(),
             Self::Traded(orders, ..) => orders.proof.statement.outs[0] as usize + 1,
             Self::Rights(r) => r.claims,
+            Self::Paired(..) => 2,
             _ => 1,
         }
     }
@@ -376,6 +386,15 @@ impl ClosingBook {
                     records.extend([if matches!(s, Shown::Bound(..)) { BOUND } else { PROVED }, 0, 0, 0]);
                     records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
                 }
+                Shown::Paired(claim, by, peer) => {
+                    next(2)?;
+                    records.extend([PAIRED, 0, 0, 0]);
+                    records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
+                    let Claim::Leg { commitment, before, vk, nonce, .. } = peer else {
+                        return Err(StepError::Shape("a companion claim that is no leg"));
+                    };
+                    records.extend_from_slice([*commitment, *before, *vk, [*nonce, 0, 0, 0]].as_flattened());
+                }
                 Shown::Traded(orders, claim, by) => {
                     next(orders.proof.statement.outs[0])?;
                     next(1)?;
@@ -487,8 +506,10 @@ impl ClosingBook {
         let proof = LastWireProof::of(&self.program, exec, FOLD_OPENING, &room(), entropy)?;
         let (mut claims, mut at) = (Vec::new(), 0);
         for s in shown {
-            if matches!(s, Shown::Left) {
-                claims.push(batch.claims[at]);
+            match s {
+                Shown::Left => claims.push(batch.claims[at]),
+                Shown::Paired(..) => claims.push(batch.claims[at + 1]),
+                _ => {}
             }
             at += s.claim_count();
         }

@@ -136,6 +136,11 @@ theorem ledgerKey_is_not_bound (nb : ¬ Book.Broken H Q) {p k names terms : Dg} 
     (h' : ChainIn H Q (boundHead a) (provenBlocks names terms)) : ledgerKey H p k ≠ boundKey H names terms a := fun e =>
   absurd (congrArg Dg.a (chainFrom_inj nb (by simp [ledgerBlocks, provenBlocks]) h h' e).1) (by decide : (20#64 : Word) ≠ 23#64)
 
+/-- Nor of one that proofs move paired with a kept companion leg. -/
+theorem ledgerKey_is_not_paired (nb : ¬ Book.Broken H Q) {p k names terms : Dg} {a : Word} (h : ChainIn H Q ledgerHead (ledgerBlocks p k))
+    (h' : ChainIn H Q (pairedHead a) (provenBlocks names terms)) : ledgerKey H p k ≠ pairedKey H names terms a := fun e =>
+  absurd (congrArg Dg.a (chainFrom_inj nb (by simp [ledgerBlocks, provenBlocks]) h h' e).1) (by decide : (20#64 : Word) ≠ 24#64)
+
 /-- **A leg of a ledger's account is its own.** Whoever holds one proof that leaves nothing knows that each leg of the account of a ledger inside, which has the key `ledgerKey`, is of what that ledger did: from the root that it
 was at to the one it is at, with what it took in less what it paid. No one-time key signs such a leg and no program's proof shows it, but by a digest that is one of three blocks. -/
 theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement} {pr : E}
@@ -151,7 +156,7 @@ theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg �
   rcases inside_covered h with h | h
   · left
     classical
-    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | leg⟩ := of_decide_eq_true h
+    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | leg | ⟨S, l, terms, name, _, _, _, _, _, _, e, hc, _⟩⟩ := of_decide_eq_true h
     · exact one (wide_inj ev ▸ o)
     · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_no_program nb hk hc)
     · obtain ⟨s, path, o'⟩ := good.signed
@@ -167,6 +172,7 @@ theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg �
         exact ⟨a, b, q, .inr (.inr (.inr (.inr ⟨r.home, r.kind, d.symm.trans ((wide_inj ev).trans e)⟩)))⟩
       · obtain ⟨a, b, q, d⟩ := tailed_last (by simp [ledgerBlocks]) hk
         exact ⟨a, b, q, .inr (.inr (.inr (.inl (d.symm.trans ((wide_inj ev).trans e)))))⟩
+    · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_not_paired nb hk hc)
   · exact .inr h
 
 /-- What a proof of the constant-product pool's book states, by the words of its out record: the book took the orders its outputs name (`cpmmFissionBook_sound`). -/
@@ -507,7 +513,7 @@ theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word
     obtain ⟨time, paid⟩ := step.paid nb token (good o mem) (legs o mem)
     exact ⟨good o mem, time, u, v, front, step, back, paid⟩
 
-#assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program a_ledgers_leg_is_its_own pool_leg
+#assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program ledgerKey_is_not_paired a_ledgers_leg_is_its_own pool_leg
   openings_of_discharges openings_of_found applied_of_legAllCfg applied_of_exec AppliedLeg.opened AppliedLegs.split signedAmounts AppliedLeg.paid orders_are_filled
 
 /-! ## Signed takers of the concentrated pool and the limit order book -/

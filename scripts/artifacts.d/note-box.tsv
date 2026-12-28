@@ -1,0 +1,5 @@
+panzk/note-box	lean	panzk/lean	ssq-note-box-emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm	panzk/crates/panzk-zkvm/artifacts/sem_vm/note_box.semstate	8	-
+panzk/recorded-note-box	cmd	.	cargo run --locked -q --profile test -p panzk-zkvm --example record_note_box	-- @OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/header.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/cursors.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/calls.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/shape.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/runs.txt	12	panzk/note-box,panzk/verifier
+# reviewed-command	panzk/recorded-note-box	5e85542d44fb586e2e9cba1a
+panzk/verifier-note-box	cmd	panzk/lean	sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit --descriptor "$1/note_box"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/note_box/verifier.desc	12	panzk/recorded-note-box
+# reviewed-command	panzk/verifier-note-box	751e02eb028f520f1afdf09f

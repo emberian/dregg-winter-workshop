@@ -96,6 +96,11 @@ root = "SsqClosingEmit"
 name = "ssq-contract-emit"
 root = "SsqContractEmit"
 
+# NoteBox state book for paired closing lane: `lake exe ssq-note-box-emit <panzk-zkvm/artifacts/sem_vm>`.
+[[lean_exe]]
+name = "ssq-note-box-emit"
+root = "SsqNoteBoxEmit"
+
 # The verifier of a batch's transparent proof as straight-line programs, for the L1 program's key:
 # `lake exe ssq-l1-emit <panzk-zkvm/artifacts/sem_vm/solana_squared_l1/<room>>`.
 [[lean_exe]]

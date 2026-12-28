@@ -49,7 +49,8 @@ export function invoiceNameKey(name: string, owner: string) {
 function boxAddress(state: Uint8Array) {
   const zero = new Uint8Array(32), tag = zero.slice();
   tag[0] = 5;
-  const vk = digest("solana-squared.vk.note-box/v2").slice(0, 32);
+  // note_box_vk(): the Rust test named_invoice_ts_pins_exact_note_box_vk compares these bytes.
+  const vk = unhex("faddd513eba1854473a120a7d1e80256eab7947c79faed1c5474289320367500");
   const commitment = digest("solana-squared.note-box/state/v1", state).slice(0, 32);
   let address = zero;
   for (const block of [vk, zero, commitment, tag]) address = turbo(address, block).slice(0, 32);

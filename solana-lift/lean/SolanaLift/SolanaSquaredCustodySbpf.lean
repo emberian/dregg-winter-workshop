@@ -73,6 +73,7 @@ structure Receivers (H : Comp) (Q : Asked) (be : Backend E) (C : SRec → Prop) 
   known : ChainIn H Q Dg.zero ns
   joined : Joined H Q be C mem ns
   one : ∀ y, ByOne H Q C mem inst (chain H ns) y → Answer H Q be inst y
+  paired : ∀ y₀ y₁, PairedWith H Q C mem inst y₀ y₁ → Answer H Q be inst y₀
   orders : ∀ x y, Traded H Q C mem inst (chain H ns) x y →
     ∃ l : List Dg, ChainIn H Q x l ∧ chainFrom H x l = y ∧ ∀ z ∈ l, Answer H Q be inst z
   rights : ∀ x y, Righted H Q C mem inst (chain H ns) x y →
@@ -106,7 +107,7 @@ theorem closing_checks (hs : IsComp H Q sponge) (nb : ¬ Broken H Q)
   obtain ⟨x, proof, hin, outs⟩ := step
   obtain ⟨_, claims, dep, pay⟩ := outs_eq (a := (kidAt mem 0).claims) (b := (kidAt mem 0).deposits)
     (c := (kidAt mem 0).exits) (n := (kidAt mem 0).acts) outs
-  obtain ⟨l, shown, asked, last, keptIn, residual⟩ := run.walked.walked recv.one
+  obtain ⟨l, shown, asked, last, keptIn, residual⟩ := run.walked.walked recv.one recv.paired
     (fun a b h => h.elim (recv.orders a b) (fun h => h.elim (recv.rights a b) (execution_answers nb recv.known recv.joined)))
   have same : l.map (·.1) = x.claims := chain_eq nb asked hin.claims (last.trans claims.symm)
   have none : kept l = [] := chain_eq nb keptIn (show ChainIn H Q Dg.zero [] from trivial) (residual.symm.trans empty)

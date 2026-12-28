@@ -74,7 +74,7 @@ pub fn room(name: &str) -> Option<Room> {
 /// measures the verifier lanes for each pair of shapes. The heap adds up to 52 words for the header and keys and four per payload block to the two child blocks.
 /// The last region has room for 1,009 payload blocks, eight keys and seven terminal lanes. The table has `2^32` bits.
 pub fn fold_room() -> SemTileCounts {
-    SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 54_272, 229_376, 4_096, 6, 1, CHAIN_LANES], arena_words: 3 << 20, hash_ops: 2_048 }
+    SemTileCounts { activations: vec![2, 40_960, 5_120, 7_680, 48, 55_296, 229_376, 4_096, 6, 1, CHAIN_LANES], arena_words: 3 << 20, hash_ops: 2_048 }
 }
 
 /// The counts of a root's proof, which is of one child and is no child itself: half as much of all that checks a child, so half the time and half the memory. They hold any child
@@ -107,7 +107,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         autopoietic::SHAPE, hall::SHAPE, margin_plan::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, AGENT_FULFIL_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
-        super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
+        super::super::note_box::SHAPE, super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
         "pool5", "payword", "payword_leg", "masp_leg", "masp_wrap",
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
