@@ -35,4 +35,18 @@ fn main() {
         )],
         "sheetpan_unified_sched",
     );
+    // The transcript schedule of an opening a cycle key verifies (`transition::wrap::transcript`, which supplies
+    // `os_step`).
+    lean_c_link::link(
+        &Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Sheetpan/OpeningSchedC.lean",
+        &[
+            ("os_run", "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
+            (
+                "os_pool",
+                "uint64_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)",
+            ),
+        ],
+        "sheetpan_opening_sched",
+    );
 }

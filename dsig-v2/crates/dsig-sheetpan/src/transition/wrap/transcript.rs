@@ -4,30 +4,29 @@
 //! ([`record`]). One opening of several children's tables
 //! (`dsig_binfield::pcs::forest`) starts a duplex of its own that absorbs
 //! every child's state ([`anchor`], [`record_pool`]).
+//!
+//! Which words of a data segment a stream is replayed into, and in which
+//! order they are absorbed and drawn, is `Dsig.Sheetpan.OpeningSchedC`, the
+//! Lean program compiled into this crate (`build.rs`): `run` for an opening
+//! of one table, `pool` for one opening of several. [`record`] and
+//! [`record_pool`] run them and supply their one operation, `os_step`.
+//! `PanZk.Zkvm.CycleOpeningSched.calls_run`: the words `run` absorbs and
+//! draws, in order, are those of `BinPcsVerify.coinsBound`'s event list
+//! (`TransparentOpening.coinsO`).
 
 use crate::lean_piece::{TAPE_STATE, TAPE_WORK, Template, install_with};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, pcs::forest::ForestProof};
 use dsig_slab::{Layout, SegId, SlabOpening};
+use std::ops::Range;
 
 pub const INSTANCES: usize = 2048;
+// The words of a data segment where `begin` writes the state a child's
+// prefix verifier ended in and its table's root. Every other word of a
+// stream is named by the compiled schedule.
 const PREFIX: usize = 34048;
 const ROOT: usize = PREFIX + 32;
-const INNER: usize = ROOT + 8;
-const ETA: usize = 34304;
-const START: usize = ETA + 8;
-const LANES: usize = START + 8;
-// One opening of several tables: the coin that batches the tables, then
-// each round over the table index as its two terms and its coin. Four
-// rounds fit below `ROUNDS`.
-const GAMMA: usize = LANES + 64 * 8;
-const INDEX: usize = GAMMA + 8;
-const INDEX_ROUNDS: usize = (ROUNDS - INDEX) / 24;
-const ROUNDS: usize = 34944;
-const ALPHA: usize = ROUNDS + 32;
-const BETA: usize = ROUNDS + 23 * 64;
-const FINAL: usize = 0;
 
 #[derive(Clone, Copy)]
 pub struct Segs {
@@ -65,13 +64,18 @@ pub struct Ports {
     /// Stride 64. Each round has c0 and c2 at offsets 0 and 8.
     /// Fold rounds also use offsets 16 and 24 for e0 and e1.
     pub round_word: usize,
+    /// Stride 64: the coin of each round, a fold round's first.
     pub alpha_word: usize,
+    /// Stride 8: the second coin of each fold round.
     pub beta_word: usize,
+    /// Stride 1. The work draw is the word before it.
     pub query_word: usize,
-    /// In one opening of several tables, the coin that batches them.
+    /// In one opening of several tables, the coin that batches them. An
+    /// opening of one table has none, and `usize::MAX` here.
     pub gamma_word: usize,
     /// Stride 24: each round over the table index has c0, c2 and its
-    /// coin at offsets 0, 8 and 16.
+    /// coin at offsets 0, 8 and 16. An opening of one table has none, and
+    /// `usize::MAX` here.
     pub index_word: usize,
     pub state_word: usize,
     pub root_word: usize,
@@ -83,46 +87,249 @@ pub struct Ports {
     pub calls: usize,
 }
 
-struct Tape<'a> {
-    rec: &'a mut TranscriptRecorder,
-    seg: SegId,
-    data: &'a mut [u64],
-    dst: &'a mut Vec<SqueezeDstSpan>,
+unsafe extern "C" {
+    /// `Dsig.Sheetpan.OpeningSchedC.run`: the replay of an opening of one
+    /// table, as calls of `os_step` on `cx`.
+    fn os_run(cx: u64, t: u64, k0: u64, k1: u64, k2: u64, fv: u64, q: u64) -> u64;
+    /// `Dsig.Sheetpan.OpeningSchedC.pool`: the replay of one opening of
+    /// `2^kx` tables.
+    #[allow(clippy::too_many_arguments)]
+    fn os_pool(cx: u64, t: u64, kx: u64, halves: u64, k0: u64, k1: u64, k2: u64, fv: u64, q: u64) -> u64;
 }
 
-impl Tape<'_> {
-    fn write(&mut self, at: usize, v: BinExt) {
-        self.data[at..at + 5].copy_from_slice(&v.0.map(|x| x.0));
+/// The tags `Dsig.Sheetpan.OpeningSchedC` gives its steps (the tables at
+/// its `run` and `pool`).
+mod tag {
+    pub const LANES: usize = 0;
+    pub const ETA: usize = 1;
+    pub const START: usize = 2;
+    pub const TERMS: usize = 3;
+    pub const FOLD_TERMS: usize = 4;
+    pub const ALPHA: usize = 5;
+    pub const BETA: usize = 6;
+    pub const INNER_ROOT: usize = 7;
+    pub const FINAL: usize = 8;
+    pub const POINT: usize = 9;
+    pub const NONCE: usize = 10;
+    pub const WORK: usize = 11;
+    pub const QUERY: usize = 12;
+    pub const STATE: usize = 13;
+    pub const GAMMA: usize = 14;
+    pub const INDEX: usize = 15;
+    pub const INDEX_COIN: usize = 16;
+    pub const COUNT: usize = 18;
+}
+
+/// The tape a compiled schedule is replayed on, the opened tables' data
+/// segments in their order, and what the opening's prover sent, by the tag
+/// of the steps that take it.
+struct Live<'a> {
+    rec: &'a mut TranscriptRecorder,
+    dst: &'a mut Vec<SqueezeDstSpan>,
+    words: &'a mut [u64],
+    context: &'a [u8],
+    segs: Vec<(SegId, Range<usize>)>,
+    exts: [Vec<BinExt>; tag::COUNT],
+    raw: [Vec<u64>; tag::COUNT],
+    taken: [usize; tag::COUNT],
+}
+
+impl<'a> Live<'a> {
+    /// A tape with the rounds of `p` to send: everything of an opening
+    /// from its first fold round on.
+    fn new(
+        rec: &'a mut TranscriptRecorder,
+        dst: &'a mut Vec<SqueezeDstSpan>,
+        words: &'a mut [u64],
+        context: &'a [u8],
+        segs: Vec<(SegId, Range<usize>)>,
+        p: &BinPcsProof,
+    ) -> Self {
+        let mut exts: [Vec<BinExt>; tag::COUNT] = std::array::from_fn(|_| vec![]);
+        let mut raw: [Vec<u64>; tag::COUNT] = std::array::from_fn(|_| vec![]);
+        exts[tag::TERMS] = p.sumcheck.iter().flatten().copied().collect();
+        exts[tag::FOLD_TERMS] = p.fold_terms.iter().flatten().copied().collect();
+        exts[tag::FINAL] = p.final_coeffs.clone();
+        raw[tag::INNER_ROOT] = p.inner_roots.iter().flat_map(root).collect();
+        raw[tag::NONCE] = vec![p.pow_nonce];
+        Self { rec, dst, words, context, segs, exts, raw, taken: [0; tag::COUNT] }
     }
-    fn exts(&mut self, at: usize, values: &[BinExt]) {
-        for (i, &v) in values.iter().enumerate() {
-            self.write(at + 8 * i, v);
+}
+
+/// What `os_step` works on while a compiled schedule runs: the word of
+/// every step by its tag, with the number of its segment, and the tape.
+/// Without a tape the steps only name their words ([`Ports::at`]).
+struct Replay<'a> {
+    live: Option<Live<'a>>,
+    at: [Vec<(usize, usize)>; tag::COUNT],
+    failed: bool,
+}
+
+impl<'a> Replay<'a> {
+    fn new(live: Option<Live<'a>>) -> Self {
+        Self { live, at: std::array::from_fn(|_| vec![]), failed: false }
+    }
+
+    /// One step of the schedule (the kinds at
+    /// `Dsig.Sheetpan.OpeningSchedC`): 0 and 1 absorb the next `n`
+    /// extension values or words of the field `tag` from word `w` of
+    /// segment `seg`, 2 absorbs the count `n`, 3 starts a new duplex, 4
+    /// aligns, 5 and 6 draw an extension value or a word into `w`.
+    fn step(&mut self, kind: u64, tag: u64, seg: u64, w: u64, n: u64) {
+        self.failed |= self.run(kind, tag, seg, w, n).is_none();
+    }
+
+    fn run(&mut self, kind: u64, tag: u64, seg: u64, w: u64, n: u64) -> Option<()> {
+        let [tag, seg, w, n] = [tag, seg, w, n].map(|x| usize::try_from(x).ok());
+        let (tag, seg, w, n) = (tag?, seg?, w?, n?);
+        if self.failed || kind > 6 || tag >= tag::COUNT {
+            return None;
         }
-        self.rec.absorb_witness_exts(self.seg, at, values);
+        if matches!(kind, 0 | 1 | 5 | 6) {
+            self.at[tag].push((seg, w));
+        }
+        let Some(live) = self.live.as_mut() else {
+            return Some(());
+        };
+        match kind {
+            2 => live.rec.absorb_const_count(n),
+            3 => live.rec.restart(live.context),
+            4 => live.rec.align(),
+            _ => {
+                let (id, range) = live.segs.get(seg)?.clone();
+                let data = &mut live.words[range];
+                let span = [n.checked_mul(8)?, n, 0, 0, 0, 8, 1][kind as usize];
+                if w.checked_add(span)? > data.len() {
+                    return None;
+                }
+                let from = live.taken[tag];
+                let drawn = |elem_words| SqueezeDstSpan {
+                    sqz_word_offset: live.rec.squeezed_words(),
+                    sqz_word_stride: 0,
+                    seg: id,
+                    base_word: w,
+                    stride_words: 0,
+                    count: 1,
+                    elem_words,
+                };
+                match kind {
+                    0 => {
+                        let values = live.exts[tag].get(from..from + n)?;
+                        live.taken[tag] += n;
+                        for (j, v) in values.iter().enumerate() {
+                            data[w + 8 * j..w + 8 * j + 5].copy_from_slice(&v.0.map(|x| x.0));
+                        }
+                        live.rec.absorb_witness_exts(id, w, values);
+                    }
+                    1 => {
+                        let values = live.raw[tag].get(from..from + n)?;
+                        live.taken[tag] += n;
+                        data[w..w + n].copy_from_slice(values);
+                        live.rec.absorb_witness_words(id, w, values);
+                    }
+                    5 => {
+                        live.dst.push(drawn(5));
+                        let x = live.rec.challenge_ext().0;
+                        data[w..w + 5].copy_from_slice(&x.0.map(|x| x.0));
+                    }
+                    _ => {
+                        live.dst.push(drawn(1));
+                        data[w] = live.rec.draw_word().0;
+                    }
+                }
+            }
+        }
+        Some(())
     }
-    fn dst(&mut self, base_word: usize, elem_words: usize) {
-        self.dst.push(SqueezeDstSpan {
-            sqz_word_offset: self.rec.squeezed_words(),
-            sqz_word_stride: 0,
-            seg: self.seg,
-            base_word,
-            stride_words: 0,
-            count: 1,
-            elem_words,
-        });
+
+    /// The first word of the steps of `tag`, which are in the stream's
+    /// segment `stride` words apart; `None` if there is no such step.
+    fn strided(&self, tag: usize, stride: usize) -> Result<Option<usize>, String> {
+        let steps = &self.at[tag];
+        let Some(&(_, first)) = steps.first() else {
+            return Ok(None);
+        };
+        if steps.iter().enumerate().any(|(i, &step)| step != (0, first + stride * i)) {
+            return Err("PCS transcript layout".into());
+        }
+        Ok(Some(first))
     }
-    fn ext(&mut self, at: usize) -> BinExt {
-        self.dst(at, 5);
-        let x = self.rec.challenge_ext().0;
-        self.write(at, x);
-        x
+
+    /// The ports of the replayed stream, with nothing read from the tape
+    /// yet. The schedule chooses the words; what [`Ports`] tells its
+    /// readers of their strides is checked here.
+    fn ports(&self, tape: SegId, seg: SegId) -> Result<Ports, String> {
+        if self.failed {
+            return Err("PCS transcript layout".into());
+        }
+        let need = |tag, stride| self.strided(tag, stride)?.ok_or_else(|| "PCS transcript layout".to_string());
+        let round_word = need(tag::TERMS, 64)?;
+        let alpha_word = need(tag::ALPHA, 64)?;
+        let query_word = need(tag::QUERY, 1)?;
+        let index_word = self.strided(tag::INDEX, 24)?;
+        let later = alpha_word + 64 * self.at[tag::ALPHA].len();
+        if need(tag::FOLD_TERMS, 64)? != round_word + 16
+            || self.strided(tag::POINT, 64)?.is_some_and(|w| w != later)
+            || need(tag::WORK, 0)? + 1 != query_word
+            || self.strided(tag::INDEX_COIN, 24)? != index_word.map(|w| w + 16)
+        {
+            return Err("PCS transcript layout".into());
+        }
+        Ok(Ports {
+            tape,
+            seg,
+            final_word: need(tag::FINAL, 0)?,
+            lane_evals_word: match self.at[tag::LANES].first() {
+                Some(&(0, w)) => w,
+                _ => return Err("PCS transcript layout".into()),
+            },
+            eta_word: need(tag::ETA, 0)?,
+            start_word: need(tag::START, 0)?,
+            round_word,
+            alpha_word,
+            beta_word: need(tag::BETA, 8)?,
+            query_word,
+            gamma_word: self.strided(tag::GAMMA, 0)?.unwrap_or(usize::MAX),
+            index_word: index_word.unwrap_or(usize::MAX),
+            state_word: PREFIX,
+            root_word: ROOT,
+            inner_root_word: need(tag::INNER_ROOT, 8)?,
+            folds: vec![],
+            raw_queries: vec![],
+            pins: vec![],
+            calls: 0,
+        })
     }
-    fn word(&mut self, at: usize) -> u64 {
-        self.dst(at, 1);
-        let x = self.rec.draw_word().0;
-        self.data[at] = x;
-        x
+
+    /// The ports of the replayed stream with the coins it drew. Every
+    /// value the prover sent must have been taken.
+    fn finish(self, tape: SegId) -> Result<Ports, String> {
+        let live = self.live.as_ref().ok_or("PCS transcript layout")?;
+        let (seg, range) = live.segs.first().ok_or("PCS transcript layout")?.clone();
+        let mut ports = self.ports(tape, seg)?;
+        let sent = |tag: usize| live.exts[tag].len() + live.raw[tag].len();
+        if (0..tag::COUNT).any(|tag| live.taken[tag] != sent(tag)) {
+            return Err("PCS transcript shape".into());
+        }
+        let data = &live.words[range];
+        let ext = |&(_, w): &(usize, usize)| BinExt(core::array::from_fn(|j| dsig_binfield::GF2_64(data[w + j])));
+        ports.folds = self.at[tag::ALPHA].iter().map(&ext).zip(self.at[tag::BETA].iter().map(&ext)).collect();
+        ports.raw_queries = self.at[tag::QUERY].iter().map(|&(_, w)| data[w]).collect();
+        Ok(ports)
     }
+}
+
+/// The schedules' one operation (`Dsig.Sheetpan.OpeningSchedC.Ops.step`).
+///
+/// # Safety
+/// `cx` is the address of the [`Replay`] that its owner passes to `os_run`
+/// or `os_pool` for the duration of that call, and nothing else borrows it
+/// meanwhile.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn os_step(cx: u64, t: u64, kind: u64, tag: u64, seg: u64, w: u64, n: u64) -> u64 {
+    let replay = unsafe { &mut *(cx as usize as *mut Replay<'_>) };
+    replay.step(kind, tag, seg, w, n);
+    t.wrapping_add(1)
 }
 
 fn root(bytes: &[u8; 48]) -> [u64; 6] {
@@ -135,6 +342,15 @@ fn registered(params: &BinPcsParams) -> Result<(), String> {
     match (params.word_vars, params.total_folds(), params.final_vars) {
         (21, 12, 9) if params.fold_schedule == [6, 3, 3] => Ok(()),
         (22, 13, 9) if params.fold_schedule == [6, 4, 3] => Ok(()),
+        _ => Err("unsupported verifier schedule".into()),
+    }
+}
+
+// What the compiled schedules take of `params`: the rounds of its three
+// fold stages, the rounds after them and the queries.
+fn sizes(params: &BinPcsParams) -> Result<[u64; 5], String> {
+    match params.fold_schedule[..] {
+        [k0, k1, k2] => Ok([k0, k1, k2, params.final_vars, params.queries].map(|x| x as u64)),
         _ => Err("unsupported verifier schedule".into()),
     }
 }
@@ -181,48 +397,6 @@ fn begin(
     Ok((state, prior, origin))
 }
 
-// The stream of an opening from its first fold round to its last draw:
-// the rounds with their fold terms and coins, each inner root after its
-// stage, the final coefficients, the remaining rounds, the nonce, the
-// work draw and the query draws. `query` is the word of the first query
-// draw, after the nonce and the work draw. Returns the fold coins and the
-// query draws.
-fn rounds(
-    t: &mut Tape<'_>,
-    p: &BinPcsProof,
-    params: &BinPcsParams,
-    query: usize,
-) -> (Vec<(BinExt, BinExt)>, Vec<u64>) {
-    let n_folds = params.total_folds();
-    let data = t.seg;
-    let mut folds = Vec::with_capacity(n_folds);
-    for (stage, &count) in params.fold_schedule.iter().enumerate() {
-        for _ in 0..count {
-            let i = folds.len();
-            let at = ROUNDS + 64 * i;
-            t.exts(at, &p.sumcheck[i]);
-            t.exts(at + 16, &p.fold_terms[i]);
-            folds.push((t.ext(at + 32), t.ext(BETA + 8 * i)));
-        }
-        if let Some(inner) = p.inner_roots.get(stage) {
-            t.rec
-                .absorb_witness_words(data, INNER + 8 * stage, &root(inner));
-        }
-    }
-    t.exts(FINAL, &p.final_coeffs);
-    for (i, msg) in p.sumcheck.iter().enumerate().skip(n_folds) {
-        let at = ROUNDS + 64 * i;
-        t.exts(at, msg);
-        t.ext(at + 32);
-    }
-    let (nonce, pow) = (query - 2, query - 1);
-    t.data[nonce] = p.pow_nonce;
-    t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
-    t.word(pow);
-    let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
-    (folds, raw_queries)
-}
-
 // Whether `p` has the shape of the rounds of an opening under `params`.
 fn shaped(p: &BinPcsProof, params: &BinPcsParams) -> bool {
     p.sumcheck.len() == params.word_vars
@@ -252,10 +426,6 @@ pub(in crate::transition) fn record(
     if op.batch.is_some() || p.lane_evals.len() != 1 || !shaped(p, params) {
         return Err("PCS transcript shape".into());
     }
-    let query = INNER + 8 * p.inner_roots.len() + 2;
-    if query + params.queries > ETA {
-        return Err("PCS transcript layout".into());
-    }
     let (state, prior, origin) =
         begin(layout, segs, recorder, &op.commitment.root, words, spec, params)?;
     if origin != 0 {
@@ -263,86 +433,45 @@ pub(in crate::transition) fn record(
     }
     let Segs { tape, data, .. } = segs;
     let dw = layout.word_range(data);
-    let mut t = Tape {
-        rec: recorder,
-        seg: data,
-        data: &mut words[dw.clone()],
-        dst,
-    };
-    let mut pins = state.to_vec();
-    pins.extend(root(&op.commitment.root));
+    let [k0, k1, k2, fv, q] = sizes(params)?;
+    let mut live = Live::new(recorder, dst, words, &[], vec![(data, dw.clone())], p);
+    live.exts[tag::LANES] = p.lane_evals[0].to_vec();
+    let mut replay = Replay::new(Some(live));
+    // SAFETY: `replay` outlives the call, and only `os_step` reaches it meanwhile.
+    unsafe { os_run(&raw mut replay as usize as u64, 0, k0, k1, k2, fv, q) };
+    let mut ports = replay.finish(tape)?;
+    ports.pins = state.to_vec();
+    ports.pins.extend(root(&op.commitment.root));
     for (i, bytes) in p.inner_roots.iter().enumerate() {
-        let at = INNER + 8 * i;
-        let digest = root(bytes);
-        t.data[at..at + 6].copy_from_slice(&digest);
-        spec.dynamic_positions
-            .extend(dw.start + at..dw.start + at + 6);
-        pins.extend(digest);
+        let at = dw.start + ports.inner_root_word + 8 * i;
+        spec.dynamic_positions.extend(at..at + 6);
+        ports.pins.extend(root(bytes));
     }
-    t.exts(LANES, &p.lane_evals[0]);
-    t.ext(ETA);
-    t.ext(START);
-    let (folds, raw_queries) = rounds(&mut t, p, params, query);
     // The stream ends with its last draw. What the enclosing key appends
     // to the tape is not part of it.
-    let calls = t.rec.calls() - prior;
-    if calls > INSTANCES {
+    ports.calls = recorder.calls() - prior;
+    if ports.calls > INSTANCES {
         return Err("PCS transcript call overflow".into());
     }
-    work(layout, data, query - 1, params, words, spec)?;
-    Ok((
-        Ports {
-            tape,
-            seg: data,
-            final_word: FINAL,
-            lane_evals_word: LANES,
-            eta_word: ETA,
-            start_word: START,
-            round_word: ROUNDS,
-            alpha_word: ALPHA,
-            beta_word: BETA,
-            query_word: query,
-            gamma_word: GAMMA,
-            index_word: INDEX,
-            state_word: PREFIX,
-            root_word: ROOT,
-            inner_root_word: INNER,
-            folds,
-            raw_queries,
-            pins,
-            calls,
-        },
-        prior,
-    ))
+    work(layout, data, ports.query_word - 1, params, words, spec)?;
+    Ok((ports, prior))
 }
 
 #[cfg(test)]
 impl Ports {
-    /// The ports of a stream with `folds` fold rounds at the offsets
-    /// `record` and `record_pool` use, without a recorded stream: for the
-    /// tests of the modules that read them.
+    /// The ports of a stream with `folds` fold rounds at the words the
+    /// compiled schedules use, without a recorded stream: for the tests
+    /// of the modules that read them.
     pub(super) fn at(tape: SegId, seg: SegId, folds: usize) -> Self {
-        Self {
-            tape,
-            seg,
-            final_word: FINAL,
-            lane_evals_word: LANES,
-            eta_word: ETA,
-            start_word: START,
-            round_word: ROUNDS,
-            alpha_word: ALPHA,
-            beta_word: BETA,
-            query_word: INNER + 18,
-            gamma_word: GAMMA,
-            index_word: INDEX,
-            state_word: PREFIX,
-            root_word: ROOT,
-            inner_root_word: INNER,
-            folds: vec![(BinExt::ZERO, BinExt::ZERO); folds],
-            raw_queries: vec![],
-            pins: vec![],
-            calls: 1,
-        }
+        let mut replay = Replay::new(None);
+        // The words do not depend on how the fold rounds are divided into
+        // stages, on the rounds after them or on the number of queries.
+        // SAFETY: `replay` outlives the call, and only `os_step` reaches it meanwhile.
+        unsafe { os_pool(&raw mut replay as usize as u64, 0, 1, 0, folds as u64, 0, 0, 0, 1) };
+        let mut ports = replay.ports(tape, seg).unwrap();
+        ports.folds = vec![(BinExt::ZERO, BinExt::ZERO); folds];
+        ports.calls = 1;
+        ports
     }
 }
 
@@ -409,87 +538,49 @@ pub(in crate::transition) fn record_pool(
 ) -> Result<(Ports, usize), String> {
     let n = anchors.len();
     let p = &proof.rest;
-    let query = INNER + 8 * p.inner_roots.len() + 2;
     let lead = anchors.first().ok_or("an opening needs a table")?;
-    if !n.is_power_of_two()
-        || n < 2
-        || n.ilog2() as usize > INDEX_ROUNDS
+    if n > 64
         || lead.origin != 0
         || proof.lane_evals.len() != n
         || proof.lane_evals.iter().any(|lanes| lanes.len() != 1)
-        || proof.index_rounds.len() != n.ilog2() as usize
         || !p.lane_evals.is_empty()
         || !shaped(p, params)
-        || query + params.queries > ETA
         || words.len() != layout.words()
     {
         return Err("PCS transcript shape".into());
     }
     let prior = recorder.calls();
-    recorder.restart(context);
-    for a in anchors {
-        recorder.absorb_witness_words(a.seg, PREFIX - a.origin, &a.state);
-    }
-    recorder.absorb_const_count(n);
-    recorder.align();
-    for (a, lanes) in anchors.iter().zip(&proof.lane_evals) {
-        let at = layout.word_range(a.seg).start + LANES - a.origin;
-        for (i, v) in lanes[0].iter().enumerate() {
-            words[at + 8 * i..at + 8 * i + 5].copy_from_slice(&v.0.map(|x| x.0));
-        }
-        recorder.absorb_witness_exts(a.seg, LANES - a.origin, &lanes[0]);
-    }
-    let data = lead.seg;
-    let dw = layout.word_range(data);
-    let mut t = Tape {
-        rec: recorder,
-        seg: data,
-        data: &mut words[dw.clone()],
-        dst,
+    let dw = layout.word_range(lead.seg);
+    let [k0, k1, k2, fv, q] = sizes(params)?;
+    let halves = (0..n).fold(0u64, |m, i| m | u64::from(anchors[i].origin != 0) << i);
+    let segs = anchors.iter().map(|a| (a.seg, layout.word_range(a.seg))).collect();
+    let mut live = Live::new(recorder, dst, words, context, segs, p);
+    live.raw[tag::STATE] = anchors.iter().flat_map(|a| a.state).collect();
+    live.exts[tag::LANES] = proof.lane_evals.iter().flat_map(|lanes| lanes[0]).collect();
+    live.exts[tag::INDEX] = proof.index_rounds.iter().flatten().copied().collect();
+    let mut replay = Replay::new(Some(live));
+    let kx = proof.index_rounds.len() as u64;
+    // SAFETY: `replay` outlives the call, and only `os_step` reaches it meanwhile.
+    unsafe { os_pool(&raw mut replay as usize as u64, 0, kx, halves, k0, k1, k2, fv, q) };
+    // Every table's state is absorbed from where `begin` wrote it, and
+    // its lanes are `origin` words below the first table's.
+    let each = |tag: usize, word: usize| {
+        let placed = (0..n).map(|i| word.checked_sub(anchors[i].origin).map(|w| (i, w)));
+        replay.at[tag].iter().copied().map(Some).eq(placed)
     };
-    let mut pins = lead.state.to_vec();
-    pins.extend_from_slice(&t.data[ROOT..ROOT + 6]);
-    for (i, bytes) in p.inner_roots.iter().enumerate() {
-        let at = INNER + 8 * i;
-        t.data[at..at + 6].copy_from_slice(&root(bytes));
+    let placed = each(tag::STATE, PREFIX) && replay.at[tag::LANES].first().is_some_and(|&(_, w)| each(tag::LANES, w));
+    let mut ports = replay.finish(lead.tape)?;
+    if !placed {
+        return Err("PCS transcript shape".into());
     }
-    t.ext(ETA);
-    t.ext(START);
-    t.ext(GAMMA);
-    for (j, msg) in proof.index_rounds.iter().enumerate() {
-        t.exts(INDEX + 24 * j, msg);
-        t.ext(INDEX + 24 * j + 16);
-    }
-    let (folds, raw_queries) = rounds(&mut t, p, params, query);
-    let calls = t.rec.calls() - prior;
-    if calls > INSTANCES {
+    ports.pins = lead.state.to_vec();
+    ports.pins.extend_from_slice(&words[dw.start + ROOT..dw.start + ROOT + 6]);
+    ports.calls = recorder.calls() - prior;
+    if ports.calls > INSTANCES {
         return Err("PCS transcript call overflow".into());
     }
-    work(layout, data, query - 1, params, words, spec)?;
-    Ok((
-        Ports {
-            tape: lead.tape,
-            seg: data,
-            final_word: FINAL,
-            lane_evals_word: LANES,
-            eta_word: ETA,
-            start_word: START,
-            round_word: ROUNDS,
-            alpha_word: ALPHA,
-            beta_word: BETA,
-            query_word: query,
-            gamma_word: GAMMA,
-            index_word: INDEX,
-            state_word: PREFIX,
-            root_word: ROOT,
-            inner_root_word: INNER,
-            folds,
-            raw_queries,
-            pins,
-            calls,
-        },
-        prior,
-    ))
+    work(layout, lead.seg, ports.query_word - 1, params, words, spec)?;
+    Ok((ports, prior))
 }
 
 // The work draw at word `pow` of `data` has its low `pow_bits` bits zero (`Dsig.Sheetpan.Tape.work`).
