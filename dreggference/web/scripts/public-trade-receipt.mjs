@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { address32, hex, unhex } from "../wallet-ext/src/wire.ts";
 import { compressStep, stepChain, stepWord } from "../wallet-ext/src/polytope.ts";
+import { quoteOrderbookLocal } from "../src/quoting.ts";
 import { bookTransfer } from "./shared-book-check.mjs";
 
 const fee = 5_000n, deposited = 300_000_000n, lot = 2_000_000n;
@@ -20,7 +21,7 @@ export function listingId(signed, cash, tokens) {
   return hex(stepChain(compressStep(salt, stepWord()), stepWord(...(a.book ?? a.venue)), unhex(owner)));
 }
 
-export function checkPersonalBook(tape, { maker, taker, book, asset, post, fill, collect, price, bought, owed }) {
+export function checkPersonalBook(tape, { maker, taker, book, asset, post, fill, collect, price, bought, owed, feeParts }) {
   assert.equal(new Set([maker, taker, book]).size, 3);
   assert.deepEqual([post.owner, fill.owner, collect.owner], [maker, taker, maker]);
   const [p, f, c] = [post.action, fill.action, collect.action];
@@ -28,6 +29,15 @@ export function checkPersonalBook(tape, { maker, taker, book, asset, post, fill,
   assert.deepEqual([c.act, c.ask, c.slot, c.price, c.qty], ["quote", true, p.slot, 0n, 0n]);
   assert.deepEqual([f.act, f.sell, f.amount], ["order", false, 4_000_000n]);
   assert.ok(bought > 0n && bought < lot && bought >= f.least && owed > fee && owed <= f.amount);
+  // In this fresh personal book only the posted ask can have filled.
+  // Compute the venue toll and rounding from the pre-trade terms. An
+  // internally consistent underpayment at collection must still fail.
+  const quote = quoteOrderbookLocal({
+    slots: [{ maker: 1, ask: true, price: String(p.price), qty: String(p.qty), seq: "0" }],
+    feePartsBps: BigInt(feeParts), sellTokens: f.sell, giveAtoms: f.amount, limitPriceLamports: BigInt(f.limit),
+  });
+  assert.deepEqual([quote.crosses, quote.lastPrice, quote.paysAtoms, f.amount - quote.feeAtoms],
+    [1, price, bought, owed], "personal fill differs from the quoted price or toll");
   const actions = [[post, 0n, -lot], [fill, -f.amount, bought], [collect, owed, lot - bought]];
   const ids = actions.map(([signed, cash, tokens], i) => {
     const actual = bookTransfer(tape, signed, { book, asset, position: BigInt(i), cash, tokens });
@@ -39,6 +49,8 @@ export function checkPersonalBook(tape, { maker, taker, book, asset, post, fill,
 }
 
 export function checkPublicTrade(history, { tip, pool, poolOrder, makerAccount, takerAccount, grant, treasury, stages, ...order }) {
+  assert.equal(BigInt(tip.seq) + 1n, BigInt(history.length));
+  assert.match(tip.digest, /^(?!0{64})[0-9a-f]{64}$/);
   const tape = history.flat();
   const { maker, taker, asset, bought, owed } = order;
   const ids = checkPersonalBook(tape, order);
@@ -58,9 +70,17 @@ export function checkPublicTrade(history, { tip, pool, poolOrder, makerAccount, 
   const a = poolOrder.action;
   assert.deepEqual([poolOrder.owner, a.act, a.sell, a.amount, a.fee, key(a.venue)],
     [maker, "order", false, 50_000_000n, fee, pool]);
+  // Only listings carry a separate once field. The pool nonce comes
+  // from the signature, and the claimed leg has its own expiry.
+  assert.equal(a.once, undefined);
+  assert.equal(a.limit, null);
   assert.ok(paid >= a.least && paid >= lot);
   const byWallet = tape.filter(t => t.items.some(i => i.is === "leg" && [maker, taker].includes(i.account)));
   const [registration, swap, ...later] = byWallet;
+  assert.match(swap.digest, /^(?!0{64})[0-9a-f]{64}$/);
+  assert.equal(new Set([swap.digest, ...ids]).size, 4);
+  const makerLegs = byWallet.flatMap(tx => tx.items.filter(i => i.is === "leg" && i.account === maker));
+  assert.deepEqual(makerLegs.map(leg => leg.nonce), [0n, 1n, 2n, 3n, 4n, 5n, 6n]);
   const one = (tx, kind) => {
     const rows = tx.items.filter(i => i.is === kind);
     assert.equal(rows.length, 1, kind);
@@ -70,7 +90,7 @@ export function checkPublicTrade(history, { tip, pool, poolOrder, makerAccount, 
   const payment = (tx, to, amount, cost) => {
     const debit = tx.items.filter(i => i.is === "leg" && i.account === maker);
     assert.equal(debit.length, 1);
-    assert.deepEqual([debit[0].signed, debit[0].lamports, debit[0].amount], [true, -amount - cost, 0n]);
+    assert.deepEqual([debit[0].signed, debit[0].asset, debit[0].lamports, debit[0].amount], [true, "0", -amount - cost, 0n]);
     assert.deepEqual(one(tx, "exit"), { is: "exit", to: address32(to), lamports: amount });
     charge(tx, cost);
   };

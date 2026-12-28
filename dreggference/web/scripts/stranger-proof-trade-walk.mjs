@@ -304,7 +304,7 @@ try {
       assert.equal(taker.orders.length, 1);
       const [poolOrder, post, collect] = stranger.orders.map(signedAction);
       receipt = { maker: stranger.owner, taker: taker.owner, treasury: payee, pool: first.clmm.address, grant: given,
-        book: own, asset: first.asset, price: BigInt(offer.price), bought: BigInt(take.paid), owed: BigInt(now.owed),
+        book: own, asset: first.asset, feeParts: first.feeParts, price: BigInt(offer.price), bought: BigInt(take.paid), owed: BigInt(now.owed),
         poolOrder, post, collect, fill: signedAction(taker.orders[0]) };
     }
   }
@@ -357,14 +357,18 @@ try {
     }
     assert.equal(history.length, batches);
     checkCoverage(chain.links, heads);
-    const account = async address => settledKey(net, address, await ask("/light/account/" + address));
+    const account = address => until("the closing account opening for " + address, async () => {
+      const candidate = await ask("/light/account/" + address);
+      if (BigInt(candidate.seq) < BigInt(tip.seq)) return false;
+      return settledKey(net, address, candidate);
+    });
     const [makerAccount, takerAccount] = await Promise.all([account(receipt.maker), account(receipt.taker)]);
     payments = checkPublicTrade(history.reverse(), { ...receipt, tip, stages: walked, makerAccount, takerAccount });
     console.log("Checked final account effects", JSON.stringify(payments));
   }
   step("all settled by proof", { batches, settlementsOnSolana: chain.settled, withoutProof: 0, refusedOnSolana: chain.refused });
   const approvals = chain.links.map(({ first, seq, ...link }) => ({ ...link, first: String(first), seq: String(seq) }));
-  const report = { payments, approvals, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
+  const report = { payments, approvals, checkedWallets: payments ? 2 : 0, ok: true, build: (await ask("/status")).build, vault, walked, unwalked, seconds: seconds() };
   if (shots) writeFileSync(join(shots, "walk.json"), JSON.stringify(report, null, 1));
   const six = ["account", "deposit", "name", "swap", "rest", "withdraw"], done = six.filter(n => walked.some(w => w.name === n));
   assert.deepEqual([...done, ...Object.keys(unwalked)].sort(), [...six].sort(), "each of the six steps is walked, or named as not walked");
