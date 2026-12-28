@@ -76,7 +76,7 @@ try {
       },
     };
     Object.assign(Node.prototype, {
-      state, status, markets,
+      state: async () => state(), status: async () => status(), markets: async () => markets(),
       account: async () => ({ escape: { one_time: {} }, owner_hex: null, package_hex: "00" }),
       async marketQuote({ venue, order }) {
         calls.quotes++;
@@ -126,7 +126,12 @@ try {
   await panel.getByLabel(/Claimant’s Solana² account/).fill(beneficiary);
   await button("Check funding").click();
   const approve = panel.getByRole("button", { name: /Approve and lock/ });
-  await approve.waitFor();
+  const checked = async () => {
+    const failed = panel.locator('.outcome[data-is="failed"]');
+    await approve.or(failed).first().waitFor();
+    assert.ok(await approve.isVisible(), await failed.allTextContents().then(t => t.join(" ")));
+  };
+  await checked();
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 850 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Portfolio fits " + width);
@@ -143,6 +148,7 @@ try {
   assert.equal(await page.evaluate(() => window.portfolio.calls.approvals), 0);
   await page.evaluate(() => window.portfolio.corrupt(false));
   await button("Check funding").click();
+  await checked();
   await approve.click();
   await visible(/payment may still enter a batch/);
   const seen = await page.evaluate(async () => ({ ...window.portfolio.calls, entry: (await window.portfolio.activity())[0] }));
@@ -154,6 +160,12 @@ try {
   assert.ok(!("signature_hex" in seen.entry.venuePayment));
   assert.deepEqual(errors, []);
   console.log("PASS portfolio market tab, exact payouts, 1280/390 layout, admission, changed review and lost POST journal");
+} catch (e) {
+  const page = browser?.contexts()[0]?.pages()[0];
+  if (page) console.error(await page.evaluate(() => ({
+    calls: window.portfolio?.calls, page: document.querySelector("main")?.innerText.slice(-2600),
+  })).catch(() => "The page closed."));
+  throw e;
 } finally {
   await browser?.close();
   await server.close();
