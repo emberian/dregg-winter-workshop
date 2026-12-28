@@ -15,13 +15,14 @@ in both programs, `H (H ⟨0x5353515752415031, 0, 0, 0⟩ inner_shape) inner_arg
 
 ## RV64IMC and Portfolio-KV with inner entry 0
 
-An unwrapped proof of a guest exceeds `ClosingBook::room()` (4,608 word checks of region 7, 3,145,728 arena words) and can
-exceed `ProgramCall::MAX_BYTES`, so it cannot settle on L1 by itself. This book is meant to bring it under both.
+The lending guest in `panzk-ledger/tests/rv_lending_wrap.rs` uses a room of 4,435 steps.
+Its multiplier has six products per lane and four words per product. The verifier reads
+24 strided columns of 8,192 lanes and 16 individual copies. The test expands the columns
+and compares all 196,624 copies to the uncompressed wiring.
 
-Its size grows with the child's: it absorbs the child's shape and evaluates every wired copy in it. No proof of this book has
-been made. For the guest `ssq_lending_swap` (4,435 steps) the child's wiring lists 196,624 word copies, 196,608 of them the
-operands of the multiplier (8,192 slots, 8 products of 3 words). `--descriptor` did not finish on that shape in 52 minutes.
-Such a child needs its multiplier operands wired by stride, with a closed form that the verifier evaluates, or far fewer steps.
+The direct call exceeds the node's byte limit. The wrapped call passed the node receiver
+and closed with the rights proof, leaving zero claims. The test verifies the root proof
+locally. See `docs/guide/rv-kv.md` for the command and measured budgets.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.RvCfgWrap
