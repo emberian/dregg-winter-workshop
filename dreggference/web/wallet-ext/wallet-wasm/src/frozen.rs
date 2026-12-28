@@ -24,7 +24,7 @@ record! {
 }
 
 /// The blob holds the L1 vault bytes, genesis snapshot and one group per
-/// settled batch. Strings of bytes are prefixed by a LE32 size. A group
+/// certified header. Strings of bytes are prefixed by a LE32 size. A group
 /// starts with a LE32 count, followed by that many framed HTTP replies.
 pub fn prepare(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
     let mut input = Reader(blob);
@@ -45,7 +45,19 @@ pub fn prepare(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> R
     job.extend((genesis.len() as u32).to_le_bytes());
     job.extend(genesis);
     let mut trail = [0; 32];
-    for seq in 0..v.batch_seq {
+    // V3 counts settlement proofs. Each covers at least one header. Only
+    // the state and consumed inbox are pinned, never a unique history.
+    // SSQLED02 places the inbox after the root, vault balance and fees.
+    let mut inbox = u64::from_le_bytes(*genesis.get(56..).and_then(|b| b.first_chunk()).ok_or("truncated genesis")?);
+    let mut seq = 0u64;
+    let frozen = dsig_solana_wire::ledger_run::wide(&dsig_solana_wire::claim_run::dg(&v.state_root));
+    let reached = |next, state, consumed| next >= v.batch_seq && state == frozen && consumed == v.consumed_seq;
+    // Each iteration consumes a framed group already in the blob. No
+    // untrusted count determines how many groups to fetch or allocate.
+    while !input.0.is_empty() {
+        if v.batch_seq == 0 || reached(seq, prev, inbox) {
+            return Err("extra headers after the frozen state".into());
+        }
         let mut header = None;
         let mut count = 0u32;
         let mut at = 0;
@@ -60,18 +72,24 @@ pub fn prepare(pins: &crate::intent::Pins, account: &[u8; 32], blob: &[u8]) -> R
                 job.extend([0; 4]);
                 header = Some(h);
             }
-            if Some(h) == header {
-                count += 1;
-                job.extend((packet.len() as u32).to_le_bytes());
-                job.extend(packet);
+            if Some(h) != header {
+                return Err("conflicting certified headers".into());
             }
+            count += 1;
+            job.extend((packet.len() as u32).to_le_bytes());
+            job.extend(packet);
         }
         let h = header.ok_or("no certified header")?;
         job[at..at + 4].copy_from_slice(&count.to_le_bytes());
+        if h.inbox < inbox || h.inbox > v.consumed_seq {
+            return Err("header outside the frozen inbox".into());
+        }
+        inbox = h.inbox;
         prev = h.post_state;
         trail = h.leaves(&HostKeccak256);
+        seq += 1;
     }
-    if !input.0.is_empty() || prev[..32] != v.state_root {
+    if !reached(seq, prev, inbox) {
         return Err("headers do not end at the frozen vault".into());
     }
     Ok(job)

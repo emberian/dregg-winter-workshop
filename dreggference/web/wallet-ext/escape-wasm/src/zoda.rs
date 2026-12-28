@@ -106,8 +106,9 @@ fn opening(ledger: &Ledger, key: &[u64; 4]) -> Option<Vec<u8>> {
     ledger.escape(key, 0).map(|mut data| data.split_off(1))
 }
 
-/// Replay a verified `SSQZODA1` stripe blob and return account openings, bridged-token
-/// openings, and private-note history directly from the coded batches.
+/// An uploaded SSQZODA1 carries rows and headers without their certificates.
+/// Replay checks internal continuity. The caller checks the resulting state
+/// against Solana. The replay length alone cannot attest to settled history.
 pub fn replay_zoda(inp: &ReplayZodaInput, blob: &[u8]) -> Result<ReplayZodaOutput, String> {
     fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Result<&'a [u8; N], String> {
         let (a, rest) = b.split_first_chunk().ok_or("truncated SSQZODA1 job")?;
@@ -130,11 +131,17 @@ pub fn replay_zoda(inp: &ReplayZodaInput, blob: &[u8]) -> Result<ReplayZodaOutpu
     let _primary_account = take::<32>(&mut b)?;
     let mut ledger = Ledger::from_snapshot_bytes(frame(&mut b)?).ok_or("invalid genesis snapshot")?;
     let mut seq = 0u64;
+    let mut trail = [0; 32];
+    let mut instance = None;
     let mut notes = NoteFrames::new(&POOL5_QUAD_ZERO_HASHES[POOL5_QUAD_DEPTH]);
 
     while !b.is_empty() {
+        let prev = ledger.commitment();
+        if &prev[..32] == root && ledger.inbox == inbox {
+            return Err("extra batches after the frozen state".into());
+        }
         let h = Header::from_bytes(take(&mut b)?);
-        if h.prev_state != ledger.commitment() || h.seq != seq {
+        if h.prev_state != prev || h.seq != seq || h.trail != trail || h.instance != *instance.get_or_insert(h.instance) {
             return Err(format!("discontinuous replay at batch {seq}"));
         }
         let mut rows = stripes::Collector::new(&h.zoda);
@@ -147,6 +154,7 @@ pub fn replay_zoda(inp: &ReplayZodaInput, blob: &[u8]) -> Result<ReplayZodaOutpu
             return Err(format!("batch {seq} leaves another state"));
         }
         notes.batch(seq, &data)?;
+        trail = h.leaves(&dsig_solana_wire::keccak::HostKeccak256);
         seq += 1;
     }
     if &ledger.commitment()[..32] != root || ledger.inbox != inbox {
@@ -169,7 +177,10 @@ fn read_end(mut b: &[u8]) -> Result<(u64, Ledger, Option<ToldWire>), String> {
     if !b.is_empty() {
         return Err("a last state with something after it".into());
     }
-    let told = (!notes.is_empty()).then(|| serde_json::from_slice(notes)).transpose().map_err(|e| format!("the notes' history: {e}"))?;
+    let told = (!notes.is_empty()).then(|| serde_json::from_slice::<ToldWire>(notes)).transpose().map_err(|e| format!("the notes' history: {e}"))?;
+    if told.as_ref().is_some_and(|t| t.seq != settled) {
+        return Err("the notes and ledger name different batch counts".into());
+    }
     Ok((settled, Ledger::from_snapshot_bytes(ledger).ok_or("a last state with no ledger")?, told))
 }
 

@@ -363,3 +363,84 @@ fn replay_a_frozen_account_from_authenticated_stripes() {
     v.frozen = false;
     assert!(replay(&blob(&v, &[&first, &rest])).is_err());
 }
+
+use solana2_wallet::frozen as reader;
+#[path = "frozen_trace.rs"]
+mod trace;
+
+#[test]
+fn frozen_span_needs_the_certified_prefix_through_the_exact_freeze() {
+    use trace::{ACCOUNT, frame};
+    let (instance, mut v) = vault();
+    let keys = super::committee(20);
+    let mut roster = super::roster(&keys, 7, ZERO, ZERO);
+    roster.instance = instance;
+    let mut pins = pins();
+    pins["anchor"] = json!(hex(&roster.to_bytes()));
+    let request = json!({"reconstructEscape": {"account":hex(&ACCOUNT), "pins":pins}});
+    let group = |h: &v::Header, packet: &[u8]| {
+        let cert = super::certificate(&keys, &v::cert_message(&h.digest(&H)), &[0, 2, 3]);
+        let mut reply = frame(&[0]);
+        reply.extend(h.to_bytes());
+        reply.extend([4, 3]);
+        reply.extend(cert.members.as_flattened());
+        reply.push(0);
+        for (i, sig) in cert.signatures { reply.push(i as u8); reply.extend(sig); }
+        reply.extend(packet);
+        [1u32.to_le_bytes().to_vec(), frame(&reply)].concat()
+    };
+    let replay = |vault: &v::VaultV3, groups: &[Vec<u8>]| {
+        let blob = [frame(&vault.to_bytes()), frame(&reader::Ledger::default().to_snapshot_bytes()), groups.concat()].concat();
+        ask(request.clone(), &blob)
+    };
+    v.frozen = true;
+    for (exits, repeat) in [(true, false), (false, true)] {
+        let (ledger, batches) = trace::trace(instance, exits, repeat);
+        let groups: Vec<_> = batches.iter().map(|(h, packet)| group(h, packet)).collect();
+        v.state_root = ledger.commitment()[..32].try_into().unwrap();
+        v.consumed_seq = ledger.inbox;
+        v.batch_seq = 9;
+        let one_to_one = replay(&v, &groups[..9]).unwrap();
+        assert_eq!(one_to_one["tapes"].as_array().unwrap().len(), 9);
+        assert_eq!(bytes(&one_to_one["opening"]), ledger.escape(&dsig_solana_wire::claim_run::dg(&ACCOUNT), 0).unwrap());
+        v.batch_seq = 2;
+        eprintln!("simulated settlements={} logical=9 inbox={} repeat={repeat}", v.batch_seq, v.consumed_seq);
+        assert_eq!(replay(&v, &groups[..9]).unwrap(), one_to_one);
+        for n in [2, 8, 10] { assert!(replay(&v, &groups[..n]).is_err()); }
+        for raw in [0, 10, u64::MAX] {
+            v.batch_seq = raw;
+            assert!(replay(&v, &groups[..9]).is_err());
+        }
+        v.batch_seq = 2;
+        v.consumed_seq -= 1;
+        assert!(replay(&v, &groups[..9]).is_err());
+        v.consumed_seq += 1;
+        v.state_root[0] ^= 1;
+        assert!(replay(&v, &groups[..9]).is_err());
+        v.state_root[0] ^= 1;
+        let mut broken = groups[..9].to_vec();
+        broken.swap(4, 5);
+        assert!(replay(&v, &broken).is_err());
+        let (mut h, packet) = batches[4].clone();
+        h.trail[0] ^= 1;
+        broken.clone_from_slice(&groups[..9]);
+        broken[4] = group(&h, &packet);
+        assert!(replay(&v, &broken).is_err());
+
+        let (last, packet) = &batches[8];
+        broken.clone_from_slice(&groups[..9]);
+        for bad in [
+            v::Header { instance: [99; 32], ..*last },
+            v::Header { epoch: 8, ..*last }, // no handoff
+            v::Header { inbox: last.inbox - 1, ..*last },
+        ] {
+            broken[8] = group(&bad, packet);
+            assert!(replay(&v, &broken).is_err());
+        }
+        // Two quorum-signed answers at the same position. Refuse even
+        // when the first one would have opened the requested account.
+        let other = group(&v::Header { exits_total: last.exits_total + 1, ..*last }, packet);
+        broken[8] = [&2u32.to_le_bytes()[..], &groups[8][4..], &other[4..]].concat();
+        assert!(replay(&v, &broken).is_err());
+    }
+}

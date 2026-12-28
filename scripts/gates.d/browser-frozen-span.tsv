@@ -1,0 +1,2 @@
+browser-frozen-span	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	custody::frozen_span_needs_the_certified_prefix_through_the_exact_freeze	light	-	--exact
+browser-frozen-span	path:dreggference/web/wallet-ext/escape-wasm	test:frozen_span	-	frozen_files_distinguish_state_from_header_count	light	-	--exact
