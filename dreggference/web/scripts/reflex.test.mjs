@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template } from "../src/lib/reflex.ts";
+import { reflexHome } from "../src/lib/reflex_home.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
 
 const root = "23".repeat(32), beacon = { depth: 22, roots: [root] }, addr = "af".repeat(32);
@@ -20,6 +21,13 @@ test("one public grant has the exact CLI terms and Mind::Reflex bytes", () => {
   assert.match(request.body, /"number":18446744073709551615\b/);
   assert.deepEqual(JSON.parse(request.body.replace(instance, "5")), { kind: "agent_create",
     terms_hex: draft.terms_hex, mind_hex: draft.mind_hex, number: 5, brain: null });
+});
+
+test("the grant editor reaches the address pinned by the shared native fixture", () => {
+  const roots = ["11".repeat(32), "22".repeat(32)];
+  const { draft } = reflexRequest(template("Grants"), { depth: 20, roots }, "0");
+  assert.equal(reflexHome(draft.terms_hex, draft.mind_hex, 0n, "0123456789abcdef".repeat(4)),
+    "f44da8712916c4e04f2c4552a03a577fee8ac71bd11be0c22b915a1708a8d3d9");
 });
 
 test("tagged relay uses a 50-byte key and keeps remote request and mail fee separate", () => {
@@ -99,4 +107,3 @@ test("timer follows lifetime uses across epoch changes and charges a final empty
   p.rules[0].actions[0].after = "4294967297";
   assert.throws(() => compileRules(p), /Wake delay/);
 });
-

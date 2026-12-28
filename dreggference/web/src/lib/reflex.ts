@@ -197,4 +197,3 @@ export function schedule(plan: Plan, input: {
   }
   return { rows, stop };
 }
-
