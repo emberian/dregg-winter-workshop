@@ -234,6 +234,11 @@ inductive Room where
   | upgrade
   deriving DecidableEq
 
+/-- Recover the room from the wrapper's actual name comparison. A successful
+entry also proves the opposite comparison has the opposite result. -/
+def roomOf (mem : Heap) : Room :=
+  if dgS (stated mem 6#64) 0 = recAt mem 2#64 then .step else .upgrade
+
 def digest (D : List Word) := dgAt (nameOf 12 D) 0
 
 def TermsCollision (mem : Heap) (step upgrade args : Dg) : Prop :=
@@ -286,7 +291,8 @@ theorem registered_child {s : SRec}
     (abi : ∀ k, (c k).stated.length = 36) (args : Dg)
     (pin : dgAt s.carry 4 = terms compression (digest (D .step)) (digest (D .upgrade)) args) :
     TermsCollision mem (digest (D .step)) (digest (D .upgrade)) args ∨
-    ∃ k : Room, (∀ j, dgS (stated mem 6#64) 0 = digest (D j) ↔ j = k) ∧
+    let k := roomOf mem
+    (∀ j, dgS (stated mem 6#64) 0 = digest (D j) ↔ j = k) ∧
       (NameCollision mem (D k) ∨
         ∃ S : Streams, IsProof (c k) S ∧ (∀ i < 36, childStatement (c k) S i = statement mem i) ∧
           Forwarded (childStatement (c k) S) args (dgAt s.carry 0)
@@ -301,10 +307,14 @@ theorem registered_child {s : SRec}
     have f := w.forwarded
     rw [hx] at f
     rcases pick with ⟨name, other⟩ | ⟨name, other⟩
-    · refine .inr ⟨.step, ?_, transfer (s := s) w.checked name (hD .step) (abi .step) f⟩
+    · apply Or.inr
+      rw [roomOf, ha, ite_eq_left name]
+      refine ⟨?_, transfer (s := s) w.checked name (hD .step) (abi .step) f⟩
       intro j
       cases j <;> simp [name, show digest (D .step) ≠ digest (D .upgrade) from name ▸ other]
-    · refine .inr ⟨.upgrade, ?_, transfer (s := s) w.checked name (hD .upgrade) (abi .upgrade) f⟩
+    · apply Or.inr
+      rw [roomOf, ha, ite_eq_right other]
+      refine ⟨?_, transfer (s := s) w.checked name (hD .upgrade) (abi .upgrade) f⟩
       intro j
       cases j <;> simp [name, show digest (D .upgrade) ≠ digest (D .step) from name ▸ other]
   · exact .inl ⟨eq, w.binding.pin.symm.trans pin⟩
