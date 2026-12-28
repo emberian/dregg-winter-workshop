@@ -563,6 +563,13 @@ impl Env {
                 crate::l1::room_name(room).to_owned()
             },
             room: match &m.execution {
+                // A posted call is proved by prove_child. Only the recursive open room
+                // includes its credit and account writes. Keep the standalone key unchanged.
+                _ if m.execution.custody_span() && !m.programs.is_empty() && crate::l1::is_local(&m.l1_rpc_url)
+                    && m.proof_programs().is_some_and(|p| p.allow_forced_public_tx) => {
+                    let room = panzk_zkvm::solana_squared::step::fold::room(crate::core::SPAN_ROOM).ok_or("missing recursive room")?;
+                    Some(room.counts().map_err(why)?)
+                }
                 L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM => Some(mosaic::step_room().map_err(why)?),
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
             },
