@@ -280,10 +280,13 @@ theorem checked_renew {base : Word}
 open PanZk.Zkvm.SemVmField192 (checked_links_sound192 checkProducts192)
 
 private theorem closing_compatible : Compatible Closing.closingBook := by
-  refine extra (b := Closing.closingBook) [Closing.entrySrc, Closing.chainSrc, Closing.enteredSrc, Closing.exitedSrc, Closing.leftSrc, Closing.provedSrc, Closing.doneSrc,
-    Closing.tradedSrc, Closing.belowSrc, Closing.boundSrc, Closing.rightsSrc, Closing.executedSrc] rfl ?_
-  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true]
-  exact ⟨typed, typed, typed, typed, typed, typed, typed, typed, typed, typed, typed, typed⟩
+  -- Check every region after the verifier, including new closing lanes.
+  refine extra (b := Closing.closingBook)
+    (Closing.closingBook.srcs.drop TransparentMachine.machineBook.srcs.length) ?_ ?_
+  · simp only [Closing.closingBook, List.drop_left]
+  · simp only [Closing.closingBook, List.drop_left, List.forall_mem_cons,
+      List.not_mem_nil, false_implies, implies_true, and_true]
+    repeat' first | exact typed | apply And.intro
 
 private def received (mem : Heap) (base : Word) (r : SRec) : Prop :=
   r = ⟨0#64, 0#64, base, r.fuelIn, (mem (base + 4#64)).2, r.fuelOut, 0#64, []⟩
