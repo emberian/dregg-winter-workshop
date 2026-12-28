@@ -10,7 +10,7 @@ import { base58, count, decimal, lasts, short, sol, some, token } from "./format
 import { THEMES, type ThemePref, proverPhase, setTheme, theme } from "./lens";
 import { type Session, createSession } from "./session";
 import { type Home, live } from "./explorer";
-import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryWrite, doors, families, kinds, label, objectHref, recordLink, usableReserves } from "./objects";
+import { KINDS, PLACES, type Kind, type Thing, chainHeads, directory, directoryWrite, doors, families, kinds, label, objectHref, outsideProof, recordLink, usableReserves } from "./objects";
 import { medianMs, settlementSeries } from "./views/explorer/pace";
 import { Badge, DepthBar, Metric, MetricStrip, SparklineSvg, bad, onceOpen } from "./ui";
 import { Names } from "./views/names";
@@ -168,7 +168,9 @@ function MarketDeck(p: { chain: Chain }) {
     const state = chain.state();
     return state?.window.filter(order => !order.shut && BigInt(order.until) >= BigInt(state.slot)).length;
   });
-  const claims = () => markets()?.claims ?? [];
+  // What no proof covers takes no orders here, and is found among the accounts.
+  const open = () => dir.all().filter(t => !outsideProof(t));
+  const claims = () => (markets()?.claims ?? []).filter(c => open().some(t => t.kind === "claims" && t.address === c.of.address));
   const curves = () => claims().filter(c => "curve" in c.of.shape);
   const dealers = createMemo(() => claims().flatMap(c => c.dealer ? [c.dealer] : []));
   const ladder = () => markets()?.darkLadder, venues = () => markets()?.autopoieticVenues;
@@ -188,11 +190,11 @@ function MarketDeck(p: { chain: Chain }) {
         <Show when={reserves()}><span class="market-sub">{some(waiting() ?? 0, "offer")} waiting</span></Show>
       </Destination>
       <Destination mark="lp" title="Token launches" href="#/markets/launches" value="On a curve" note="Launch a token, or buy one privately" />
-      <Destination mark="claims" title="Claim markets" href={route("claims")}
+      <Show when={!dir.read() || !markets() || claims().length}><Destination mark="claims" title="Claim markets" href={route("claims")}
         value={markets() ? some(claims().length, "market") : missing()}
         note={markets() ? some(curves().length, "B-spline curve") : "B-spline payouts"}>
         <Show when={claims().length}><span class="market-sub">{count(claims().filter(c => !c.outcome).length)} unresolved</span></Show>
-      </Destination>
+      </Destination></Show>
       <Show when={!dir.read() || dealers().length}><Destination mark="dealer" title="Scoring dealers" href={route("scoring-dealer")}
         value={dealers().length ? <CompactSol value={dealers().reduce((n, d) => n + BigInt(d.cash), 0n)} /> : missing()}
         note={dealers().length ? "Cash across " + some(dealers().length, "dealer") : "Basket pricing"}>
@@ -218,7 +220,7 @@ function MarketDeck(p: { chain: Chain }) {
     </div>
     <nav class="related" aria-label="Other markets">
       <For each={["pool", "proved", "clmm", "book", "hall"] as const}>{kind =>
-        <Show when={dir.all().some(t => t.kind === kind)}><a href={route(kind)}>{KINDS[kind].many}</a></Show>
+        <Show when={open().some(t => t.kind === kind)}><a href={route(kind)}>{KINDS[kind].many}</a></Show>
       }</For>
     </nav>
   </section>;

@@ -45,7 +45,7 @@ export function InterchainAtomic(p: { at?: string; chain?: LiveChain | undefined
       <EvmOnboardingCard chain={p.chain} session={p.session} />
     </>}>
     <Show when={selected()} keyed fallback={<>
-      <div class="ia-toolbar"><h1>Interchain</h1><a class="ia-desk-link" href="#/markets/interchain/bridge">Open private bridge desk →</a></div>
+      <div class="ia-toolbar"><h1>Interchain</h1><a class="ia-desk-link" href="#/markets/interchain/bridge">Open private bridge desk (a simulation: no solver runs here yet) →</a></div>
       <Show when={p.at}><p class="banner" role="alert">Unknown chain. Select a recorded block below.</p></Show>
       <Panel title="Recorded prices" note="Select a chain to check the recorded block and its price proof. Prices are historical.">
         <table class="stacks">

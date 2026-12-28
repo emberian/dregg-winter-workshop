@@ -5,7 +5,7 @@ import { For, type JSX, Show, createMemo } from "solid-js";
 import { settlementLabel } from "../../lib/settlement";
 import type { Chain } from "../../chain";
 import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
-import { objectHref, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
+import { objectHref, outsideProof, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
 import { Badge, Copy, DepthBar, type Fact, Panel } from "../../ui";
 import { priceOf } from "../../quoting";
 import { Key, Who } from "./parts";
@@ -229,7 +229,10 @@ function price(t: Thing) {
 /** A kind is a route so Back returns to the same list after opening an account. */
 export function Things(p: { chain: Chain; kind: string; place?: "markets" | "apps" }) {
   const things = directory(p.chain);
-  const items = () => things.all().filter(t => !p.place || KINDS[t.kind].place === p.place);
+  const placed = () => things.all().filter(t => !p.place || KINDS[t.kind].place === p.place);
+  // A place to trade in is listed among the markets. One that takes no order here is an account like others, and is found with those.
+  const items = () => p.place === "markets" ? placed().filter(t => !outsideProof(t)) : placed();
+  const shut = () => placed().length - items().length;
   const totals = createMemo(() => {
     const counts = new Map<Kind, number>();
     for (const t of items()) counts.set(t.kind, (counts.get(t.kind) ?? 0) + 1);
@@ -274,5 +277,6 @@ export function Things(p: { chain: Chain; kind: string; place?: "markets" | "app
         </Show>
       </div>
     </Show>
+    <Show when={shut()}><p class="fine">{count(shut())} more {shut() === 1 ? "venue takes" : "venues take"} no orders on this network, because no proof covers {shut() === 1 ? "it" : "them"} yet. <a href="#/network/accounts">See all accounts</a></p></Show>
   </Show>;
 }

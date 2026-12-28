@@ -4,7 +4,7 @@
 // that each one names, so that any page can say of an address what it is and what else is its. A kind of thing that the ledger gets is added here once.
 // All of it is the node's word. What an account holds is checked where it is shown.
 import { createMemo, createResource, createRoot, createSignal } from "solid-js";
-export { venueSettlement } from "./lib/settlement";
+export { outsideProof, venueSettlement } from "./lib/settlement";
 import type { VenueStatus, VenueSummary, DarkLadder, PolytopeCover, ScoringDealer, Agent, ClaimMarket, Contract, Evolving, Markets, NodeNames, NodeState, NodeStudio } from "../wallet-ext/src/node";
 import { actionReadiness, registrationReadiness, type Readiness } from "../wallet-ext/src/readiness";
 import { actionMethod } from "./lib/settlement";

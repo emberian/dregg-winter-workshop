@@ -93,6 +93,9 @@ export function settlementLabel(mode: unknown, l1Proved?: boolean): string {
   return table[mode as ProofMode];
 }
 
+/** Whether the node says that no proof covers the venue, so nobody can trade in it here. A node that says nothing of it leaves that open. */
+export const outsideProof = (t: Thing): boolean => venueSettlement(t) === labels.unproved;
+
 /** Keep the mode with the exact snapshot used to display the position, including after a node switch. */
 export function venueSettlement(t: Thing, l1Proved?: boolean): string | undefined {
   const reported = (v?: VenueStatus | null) => settlementLabel(v?.proofMode, l1Proved === false ? false : v?.l1Proved);
