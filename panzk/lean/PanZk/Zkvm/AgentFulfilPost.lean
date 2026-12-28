@@ -145,10 +145,9 @@ theorem inbox_of_run {mem : Heap} {r : SRec} (hs : IsComp H Q sp)
   rw [hr] at result
   exact result
 
-/-- The ledger post digest is that of the semantic step whenever the host
-recognizes the call and the returned words open the answer commitment.
-The existence of such a receipt is not part of this theorem. -/
-theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
+/-- The exact updated agent follows from an opening of the word digest.
+Only the interpretation of a receipt by `step` needs a host. -/
+theorem updated_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     (nb : ¬ SolanaSquared.Book.Broken H Q)
     (kt : TermsIn H Q T) (ft : FitsTerms T) (eqT : T.dg H = dgAt r.carry 4)
     (ks : AgentIn H Q s) (fit : Fits T s) (good : Good T s) (eqS : s.dg H = dgAt r.carry 0)
@@ -157,12 +156,16 @@ theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     let i := (cellD mem cArg).c.toNat
     ∃ d ask, s.dues[i]? = some d ∧ d.way = .call ask ∧
       nar d.to = chain H (requestCells mem) ∧ hi d.to = Dg.zero ∧
-      ∀ (host : Host Reflex) (receipt : List UInt8) (keeper : Key) (words : List Nat),
-        host.answers receipt = some ⟨d.to, ask, keeper, words⟩ →
-        wordsD H (words.take T.words) = cellD mem cWordsDg →
-        ∃ t, step host T (cellD mem cAt).b.toNat s (.fulfil keeper receipt) = some t ∧
-          recAt mem (mem r.ret).1 = t.dg H ∧
-          (WordsIn H Q (words.take T.words) → AgentIn H Q t) := by
+      feeWord mem = w64 (T.reply d.lamports) ∧
+      ∀ words : List Nat, wordsD H (words.take T.words) = cellD mem cWordsDg →
+        let letter : Letter := ⟨d.to, words.take T.words, T.reply d.lamports⟩
+        let t := { s with dues := s.dues.eraseIdx i, inbox := s.inbox ++ [letter] }
+        recAt mem (mem r.ret).1 = t.dg H ∧
+        (WordsIn H Q (words.take T.words) → AgentIn H Q t) ∧
+        ∀ (host : Host Reflex) (receipt : List UInt8) (keeper : Key),
+          host.answers receipt = some ⟨d.to, ask, keeper, words⟩ →
+          step host T (cellD mem cAt).b.toNat s (.fulfil keeper receipt) = some t ∧
+          (Move.fulfil keeper receipt).gain host T s = -((d.lamports - T.reply d.lamports : Nat) : Int) := by
   obtain ⟨qT, eT, qO, eO, opened, _, _, tag, space, lt, q, deletion⟩ := prefix_of_run hs run hr ok
   have hT := chain_eq nb kt.whole qT (eqT.trans eT.symm)
   have hS := chain_eq nb ks.whole qO (eqS.trans eO.symm)
@@ -190,11 +193,11 @@ theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     by_cases h : T.least < d.lamports
     · rw [ite_eq_left h, Terms.reply, Nat.min_eq_left (Nat.le_of_lt h)]
     · rw [ite_eq_right h, Terms.reply, Nat.min_eq_right (Nat.le_of_not_lt h)]
-  refine ⟨d, ask, here, call, request.symm.trans opened.digest.symm, high, ?_⟩
-  intro host receipt keeper words answer wordEq
+  refine ⟨d, ask, here, call, request.symm.trans opened.digest.symm, high, fee, ?_⟩
+  intro words wordEq
   let letter : Letter := ⟨d.to, words.take T.words, T.reply d.lamports⟩
   let t := { s with dues := s.dues.eraseIdx (cellD mem cArg).c.toNat, inbox := s.inbox ++ [letter] }
-  refine ⟨t, (accepted host receipt keeper words _ answer).1, ?_⟩
+
   obtain ⟨counts, ql, qi, n5⟩ := inbox_of_run hs run hr ok
   obtain ⟨whole, post, _⟩ := returned_of_run hs run hr ok
   have blocks : answerCells mem = letter.blocks H := by
@@ -223,9 +226,35 @@ theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
     rfl
   unfold newCells at post whole
   rw [after.blocks] at post whole
-  refine ⟨post, fun win => ⟨?_, whole⟩⟩
+  refine ⟨post, fun win => ⟨?_, whole⟩, fun host receipt keeper answer =>
+    accepted host receipt keeper words _ answer⟩
   have lin : LetterIn H Q letter := ⟨win, ql⟩
   exact ⟨ks.mind, ks.memory, ks.inbox.append lin qi, ks.cut, known, ks.next, ks.assets⟩
 
-#assert_std_axioms inbox_region inbox_of_run post_of_entry
+/-- The ledger post digest is that of the semantic step whenever the host
+recognizes the call and the returned words open the answer commitment.
+The existence of such a receipt is not part of this theorem. -/
+theorem post_of_entry {mem : Heap} {r : SRec} {T : Terms} {s : Agent Reflex}
+    (nb : ¬ SolanaSquared.Book.Broken H Q)
+    (kt : TermsIn H Q T) (ft : FitsTerms T) (eqT : T.dg H = dgAt r.carry 4)
+    (ks : AgentIn H Q s) (fit : Fits T s) (good : Good T s) (eqS : s.dg H = dgAt r.carry 0)
+    (hs : IsComp H Q sp)
+    (run : BookSem book mem sp r) (hr : r.region = 0#64) (ok : r.status = 0#64) :
+    let i := (cellD mem cArg).c.toNat
+    ∃ d ask, s.dues[i]? = some d ∧ d.way = .call ask ∧
+      nar d.to = chain H (requestCells mem) ∧ hi d.to = Dg.zero ∧
+      ∀ (host : Host Reflex) (receipt : List UInt8) (keeper : Key) (words : List Nat),
+        host.answers receipt = some ⟨d.to, ask, keeper, words⟩ →
+        wordsD H (words.take T.words) = cellD mem cWordsDg →
+        ∃ t, step host T (cellD mem cAt).b.toNat s (.fulfil keeper receipt) = some t ∧
+          recAt mem (mem r.ret).1 = t.dg H ∧
+          (WordsIn H Q (words.take T.words) → AgentIn H Q t) := by
+  obtain ⟨d, ask, here, way, req, hi, _, updated⟩ :=
+    updated_of_entry nb kt ft eqT ks fit good eqS hs run hr ok
+  refine ⟨d, ask, here, way, req, hi, ?_⟩
+  intro host receipt keeper words answer wordEq
+  obtain ⟨post, known, accepted⟩ := updated words wordEq
+  exact ⟨_, (accepted host receipt keeper answer).1, post, known⟩
+
+#assert_std_axioms inbox_region inbox_of_run updated_of_entry post_of_entry
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook

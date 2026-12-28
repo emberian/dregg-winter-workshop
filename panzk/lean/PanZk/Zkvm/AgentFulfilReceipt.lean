@@ -9,10 +9,11 @@ The payout, deleted obligation and verified message all belong to one
 execution. The statement below hides its heap. The pins, server and
 template are those in the unique opened request. The session ID and both
 commitments are in the very message that the majority signed. The records
-open to an HTTP 200 response. Its body contains the bytes hashed into the
-letter, including the length prefix and the quota from the agent's terms.
-The scanner interval alone does not characterize lookup at the request's
-JSON path. The final implication uses a matching host answer.
+open to an HTTP 200 response. The scanner captures bytes from this
+body. Prefixing their length, packing them and applying the agent's quota
+gives the actual letter and hence the exact updated agent. The interval
+alone does not characterize lookup at the requested JSON path. A host
+that returns these words takes this step.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
@@ -23,6 +24,7 @@ open PanZk.Zkvm.MlDsaBook (arrBytes arrBytes_length)
 open PanZk.Zkvm.FpPcsLink (shifted)
 open PanZk.WitnessedCall.Quorum (pkLen87 sha3_256 mldsa87Decoded keccak256 asciiBytes)
 
+open PanZk.Zkvm.SolanaSquared.PublicHttps.Json (allWords)
 open PanZk.WitnessedCall (Bytes toU8 ByteRange appStream realPrimitives readResponse HttpResponse)
 open PanZk.WitnessedCall.RecordBook (Secret32)
 open PqTlsn.Spec.Records (commitment responseDomain)
@@ -33,7 +35,7 @@ set_option maxHeartbeats 1800000
 
 /-- All signers verify the same bytes. Both the message and the ordered set
 of seats give the seat commitment in the paid request. -/
-def attestedFields (H : Comp) (Q : Asked) (room : Nat) (wordRoot : Dg) (n t : Nat) (pins server template : Dg) : Prop :=
+def attestedFields (n t : Nat) (pins server template : Dg) (body : Bytes) : Prop :=
   1 ≤ t ∧ t ≤ n ∧ n ≤ 4 ∧ n < 2 * t ∧
   ∃ (msg : List UInt8) (seat : Nat → List UInt8) (signers : List Nat),
     msg.length = 408 ∧ (∀ i < n, (seat i).length = 32) ∧
@@ -54,22 +56,24 @@ def attestedFields (H : Comp) (Q : Asked) (room : Nat) (wordRoot : Dg) (n t : Na
         some ((msg.drop 376).take 32) ∧
       appStream realPrimitives true secret 0 records = some plain ∧
       readResponse plain = some resp ∧ resp.status = 200 ∧
-      LetterInterval H Q room wordRoot resp.body
+      resp.body = body
 
-/-- The public receipt of the fulfilment leg. The captured interval opens
-the word commitment. Recovering an actual step needs the host to
-recognize the request and return words with that commitment. -/
+/-- The updated agent and its commitment are determined before the host
+is consulted. The last implication also covers any other opening of the
+word commitment supplied by a host. -/
 def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
     (post tx key : Dg) (gain amount slot : Word) : Prop :=
     ∃ (i : Nat) (d : Due) (ask : Ask) (header pins server template metadata path keeper salt wordRoot : Dg)
-      (old new : List Dg) (fee : Word),
+      (old new : List Dg) (fee : Word) (body raw left right : Bytes),
       let blocks := [header, pins, server, template, metadata, path]
       s.dues[i]? = some d ∧ d.way = .call ask ∧
       nar d.to = chain H blocks ∧ hi d.to = Dg.zero ∧ ChainIn H Q Dg.zero blocks ∧
       (∀ xs, ChainIn H Q Dg.zero xs → chain H xs = nar d.to → xs = blocks) ∧
       header.a = 0x2f5447412f515353#64 ∧ header.b = 9#64 ∧
       metadata.b = 1#64 ∧ 1 ≤ metadata.c.toNat ∧ metadata.c.toNat ≤ 8 ∧ metadata.d = 0#64 ∧
-      attestedFields H Q T.words wordRoot header.c.toNat header.d.toNat pins server template ∧
+      attestedFields header.c.toNat header.d.toNat pins server template body ∧
+      body = left ++ raw ++ right ∧ raw ≠ [] ∧ ByteRange raw ∧
+      fee = w64 (T.reply d.lamports) ∧
       gain = BitVec.ofInt 64 (-((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
       amount = 0#64 ∧ key ≠ keeper ∧ tx = chain H [H salt Dg.zero, key, keeper] ∧
       ChainIn H Q Dg.zero old ∧ chain H old = s.dg H ∧
@@ -78,6 +82,15 @@ def SignedClosing (H : Comp) (Q : Asked) (T : Terms) (s : Agent Reflex)
       (let letter := [nar d.to, (⟨0#64, 0#64, 0#64, fee⟩ : Dg), wordRoot]
        ChainIn H Q Dg.zero letter ∧ Q (old.getD 6 Dg.zero) (chain H letter) ∧
        new.getD 6 Dg.zero = H (old.getD 6 Dg.zero) (chain H letter)) ∧
+      (let answer := raw.length :: (allWords raw).map BitVec.toNat
+       let ws := answer.take T.words
+       let letter : Letter := ⟨d.to, ws, T.reply d.lamports⟩
+       let t := { s with dues := s.dues.eraseIdx i, inbox := s.inbox ++ [letter] }
+       wordRoot = wordsD H ws ∧ WordsIn H Q ws ∧ post = t.dg H ∧ AgentIn H Q t ∧
+       ∀ (host : Host Reflex) (receipt : List UInt8),
+         host.answers receipt = some ⟨d.to, ask, wide keeper, answer⟩ →
+         step host T slot.toNat s (.fulfil (wide keeper) receipt) = some t ∧
+         (Move.fulfil (wide keeper) receipt).gain host T s = -((d.lamports - T.reply d.lamports : Nat) : Int)) ∧
       ∀ (host : Host Reflex) (receipt : List UInt8) (words : List Nat),
         host.answers receipt = some ⟨d.to, ask, wide keeper, words⟩ →
         wordsD H (words.take T.words) = wordRoot →
@@ -102,46 +115,51 @@ theorem signed_closing {H : Comp} {Q : Asked} {T : Terms} {s : Agent Reflex}
   obtain ⟨lo, le, hi, maj, distinct, ⟨signers, nodup, count, signed⟩, pins, server, template⟩ :=
     entry_majority hp hs hd he ok
   obtain ⟨_, _, field⟩ := fields_of_run hd he ok
+  obtain ⟨secret, records, _, _, resp, h32, _, sats, release, _, len, ranged, opened,
+    _, _, _, _, parsed, status, _⟩ := entry_http hp hs hd he ok
+  have ht := chain_eq nb kt.whole askedT (terms.symm.trans termsEq.symm)
+  have installed : IsTerms H (termD mem) T := isTerms_of (List.cons.inj ht).2.symm
+  have size : (cellD mem (cT 1)).c.toNat = T.words := by
+    change (termD mem 1).c.toNat = T.words
+    rw [installed.b1, numD_c (by have := ft.words; omega)]
+  have interval := entry_interval hs hd he ok resp parsed
+  rw [size] at interval
+  obtain ⟨raw, left, right, body, ne, bytes, root, wordsIn⟩ := interval
+  obtain ⟨d', ask', here, call, _, _, fee, update⟩ :=
+    updated_of_entry nb kt ft terms.symm ks fit good before.symm hs hd he ok
+  have eq : d' = d := Option.some.inj (here.symm.trans atDue)
+  subst d'
+  have eqAsk : ask' = ask := Way.call.inj (call.symm.trans way)
+  subst ask'
   refine ⟨(cellD mem cArg).c.toNat, d, ask, cellD mem (cCall 0), cellD mem (cCall 1),
     cellD mem (cCall 2), cellD mem (cCall 3), cellD mem (cCall 4), cellD mem (cCall 5),
     cellD mem cKeeper, cellD mem cSalt, cellD mem cWordsDg, oldCells mem, newCells mem,
-    feeWord mem, atDue, way, request, narrow,
+    feeWord mem, resp.body, raw, left, right, atDue, way, request, narrow,
     req.asked, fun xs hx eq => chain_eq nb hx req.asked (eq.trans request),
-    req.domain, req.kind, req.publicOnly, req.nonempty, req.short, req.reserved, ?_,
+    req.domain, req.kind, req.publicOnly, req.nonempty, req.short, req.reserved, ?_, body, ne, bytes, fee,
     gainEq, zero, diff, ?_, knownOld, oldEq.trans before, knownPost, postEq.symm,
-    removed, ?_, ?_⟩
+    removed, ?_, ?_, ?_⟩
   · let arena := shifted mem (cellD mem cFulfil).a
-    obtain ⟨secret, records, _, _, resp, h32, _, sats, release, _, len, ranged, opened,
-      _, _, _, _, parsed, status, _⟩ := entry_http hp hs hd he ok
     obtain ⟨_, bounds, _⟩ := responseCalls_of_run hp hd he ok
     refine ⟨lo, le, hi, maj, arrBytes arena 128#64 408,
       fun i => arrBytes arena (154#64 + w64 (2 * i)) 32, signers, arrBytes_length ..,
       fun _ _ => arrBytes_length .., distinct, nodup, count, signed, pins, field, server, template,
-      secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status, ?_⟩
+      secret, records, _, resp, h32, ?_, ?_, ranged, sats, release, opened, parsed, status, rfl⟩
     · rw [len]; exact bounds.1
     · rw [len]; exact bounds.2
-    · have ht := chain_eq nb kt.whole askedT (terms.symm.trans termsEq.symm)
-      have installed : IsTerms H (termD mem) T := isTerms_of (List.cons.inj ht).2.symm
-      have size : (cellD mem (cT 1)).c.toNat = T.words := by
-        change (termD mem 1).c.toNat = T.words
-        rw [installed.b1, numD_c (by have := ft.words; omega)]
-      rw [← size]
-      exact entry_interval hs hd he ok resp parsed
   · rw [me, txEq, req.transaction]
   · have reqEq : nar d.to = cellD mem (cX 1) := request.trans req.digest
     rw [reqEq]
     exact ⟨letterIn, linked, appended⟩
-  · obtain ⟨d', ask', here, call, _, _, postStep⟩ :=
-      post_of_entry nb kt ft terms.symm ks fit good before.symm hs hd he ok
-    have eq : d' = d := Option.some.inj (here.symm.trans atDue)
-    subst d'
-    have eqAsk : ask' = ask := Way.call.inj (call.symm.trans way)
-    subst ask'
-    intro host receipt words answer wordEq
-    obtain ⟨t, doneStep, result, known⟩ :=
-      postStep host receipt (wide (cellD mem cKeeper)) words answer wordEq
+  · obtain ⟨postRoot, known, accepted⟩ := update (raw.length :: (allWords raw).map BitVec.toNat) root.symm
+    refine ⟨root, wordsIn, after.symm.trans postRoot, known wordsIn, ?_⟩
+    intro host receipt answer
     rw [slotEq]
-    exact ⟨t, doneStep, after.symm.trans result, known⟩
+    exact accepted host receipt _ answer
+  · intro host receipt words answer wordEq
+    obtain ⟨postRoot, known, accepted⟩ := update words wordEq
+    rw [slotEq]
+    exact ⟨_, (accepted host receipt _ answer).1, after.symm.trans postRoot, known⟩
 
 #assert_std_axioms signed_closing
 end PanZk.Zkvm.SolanaSquared.Sovereign.FulfilBook
