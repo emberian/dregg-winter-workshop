@@ -4,7 +4,7 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal, onC
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type Credential, type NodeDesk, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
-import { type Door, directory, directoryWrite, doors as doorIds, recordLink } from "../objects";
+import { type Door, directory, directoryReadiness, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, some } from "../format";
@@ -35,7 +35,8 @@ type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
 export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
   const { issuerResult: current, issuer: now, refreshIssuer: refetch, issuerLoading } = directory(chain);
-  const writable = () => directoryWrite(chain, "credentials");
+  const readiness = () => directoryReadiness(chain, "credentials");
+  const writable = () => readiness() === "available";
   const [device, setDevice] = createSignal(false);
   const doors = () => doorIds.filter(d => now()?.venues[d] != null);
   const door = (): Door => doors().find(id => id === p.at) ?? "faucet";
@@ -46,6 +47,15 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
     const d = now(), account = session.me()?.address, network = chain.network();
     if (!d || !account || !network || session.elsewhere()) return;
     return JSON.stringify([account, chain.url(), network.vault, d.issuer, d.venues[door()]!.schema]);
+  });
+  // Loading the issuer, including the refetch after a vote or claim, revokes
+  // permission to send. Keep the form and receipt for the same wallet and
+  // issuer while checking again. Only a fresh read enables its buttons.
+  const forms = createMemo<string | undefined>(last => {
+    const who = whose(), d = now();
+    if (!who || !d) return;
+    const key = JSON.stringify([who, d.account]);
+    return writable() || (readiness() === "unknown" && key === last) ? key : undefined;
   });
   /** The same, as the issuer's list stands: the wallet is asked again in a new era and when somebody enrols. */
   const identity = createMemo(() => { const w = whose(), d = now(); return w && d ? JSON.stringify([w, d.era, d.enrolled]) : undefined; });
@@ -101,7 +111,14 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
         <Show when={p.at && !(era() === d().era || doors().some(id => id === p.at))} fallback={
           <div class="columns found">
           <div class="stack">
-            <Show when={!writable()}><p class="empty" role="status">Enrollment, votes and claims require a credential proof on this network.</p></Show>
+            <Show when={!writable()}>
+              <Show when={readiness() === "unknown"} fallback={<p class="empty" role="status">Enrollment, votes and claims require a credential proof on this network.</p>}>
+                <div class="actions">
+                  <p role="status">Waiting for current issuer data before you can enroll, vote or claim.</p>
+                  <button type="button" disabled={issuerLoading()} onClick={() => void refetch()}>Refresh issuer</button>
+                </div>
+              </Show>
+            </Show>
             <Panel title="Your credential">
               <div class="form">
                 <Choice name="Venue" of={doors().map(d => [d, DOORS[d]] as const)} value={door()} set={setDoor} />
@@ -120,7 +137,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                     <Show when={h().summary} fallback={<p class="empty">No credential for this issuer and venue.</p>}>
                       <Held whole={h().whole} standing={h().summary!.standing} />
                     </Show>
-                    <Show when={writable()}><Enroll session={session} then={changed} any={!!h().summary} /></Show>
+                    <Show when={forms()}><Enroll writable={writable()} session={session} then={changed} any={!!h().summary} /></Show>
                   </>}</Match>
                 </Switch>
               </div>
@@ -138,9 +155,9 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                 <p class="fine">Use fictional details. The issuer knows them. Venues see only the attributes they request. A rare combination can identify you. <a href="#/docs/credentials">How credentials work</a></p>
               </Panel>
             }>
-              <Show when={writable() && door() === "poll" && d().venues.poll.schema === mine()?.summary?.schema}><Poll desk={d()} session={session} then={refetch} /></Show>
-              <Show when={writable() && door() === "faucet" && d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
-                <Faucet desk={d()} session={session} then={refetch} which={mine()?.whole?.slot} />
+              <Show when={forms() && door() === "poll" && d().venues.poll.schema === mine()?.summary?.schema}><Poll writable={writable()} desk={d()} session={session} then={refetch} /></Show>
+              <Show when={forms() && door() === "faucet" && d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
+                <Faucet writable={writable()} desk={d()} session={session} then={refetch} which={mine()?.whole?.slot} />
               </Show></Show>
               <Show when={session.credentials.handed()}>{a => <Left admission={a()} />}</Show>
             </Show>
@@ -226,7 +243,7 @@ function Held(p: { whole: Credential | undefined; standing: { era: string; among
   return <><Facts of={facts()} /><Show when={!p.whole}><p class="fine">Only the wallet extension can display your attributes.</p></Show></>;
 }
 
-function Enroll(p: { session: Session; then: () => Promise<void>; any: boolean }) {
+function Enroll(p: { writable: boolean; session: Session; then: () => Promise<void>; any: boolean }) {
   const [open, setOpen] = createSignal(!p.any), [age, setAge] = createSignal("34"), [region, setRegion] = createSignal("756"), [accredited, setAccredited] = createSignal(false);
   const go = doing(async () => {
     const [a, r] = [age(), region()].map(t => /^\d{1,3}$/.test(t.trim()) ? Number(t) : undefined);
@@ -236,12 +253,12 @@ function Enroll(p: { session: Session; then: () => Promise<void>; any: boolean }
     await p.then();
     return `Enrolled, as one of ${count(s.among)}.`;
   });
-  return <Show when={open()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setOpen(true)}>Get another test credential</button></p>}>
-    <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); void go.start(); }}>
+  return <Show when={open()} fallback={<p class="fine"><button type="button" class="text" disabled={!p.writable} onClick={() => setOpen(true)}>Get another test credential</button></p>}>
+    <form class="form" onInput={go.clear} onSubmit={e => { e.preventDefault(); if (p.writable) void go.start(); }}>
       <p class="fine">Use made-up details. The test issuer receives what you enter and accepts it without checking documents. Your wallet uses the newest matching credential.</p>
       <div class="pair"><Field name="Age" value={age()} set={setAge} numeric /><Field name="Region, by its ISO number" value={region()} set={setRegion} numeric help="756 is Switzerland." /></div>
       <Choice name="Accredited" of={[["no", "Not accredited"], ["yes", "Accredited"]]} value={accredited() ? "yes" : "no"} set={v => setAccredited(v === "yes")} />
-      <Go of={go} name="Get a test credential" busy="Asking the issuer…" />
+      <Go disabled={!p.writable} of={go} name="Get a test credential" busy="Asking the issuer…" />
       <Show when={p.any}><button type="button" class="text" disabled={go.state().is === "busy"} onClick={() => setOpen(false)}>Cancel</button></Show>
     </form></Show>;
 }
@@ -269,7 +286,7 @@ function At(p: { desk: NodeDesk; door: Door; session: Session; which: string | u
   </Panel>;
 }
 
-type Acts = { desk: NodeDesk; session: Session; then: () => unknown };
+type Acts = { writable: boolean; desk: NodeDesk; session: Session; then: () => unknown };
 
 function Faucet(p: Acts & { which: string | undefined }) {
   const [paid, setPaid] = createSignal<{ day: string; which: string | undefined; tag: string }>();
@@ -298,11 +315,11 @@ function Faucet(p: Acts & { which: string | undefined }) {
   return <Panel title="The faucet, once a day for each credential" note={`${p.desk.faucet.lamports ? sol(p.desk.faucet.lamports) + " a claim. " : ""}${some(p.desk.faucet.acted, "claim")} today.`}>
     <div class="form">
       <p class="fine">The L1 proof binds your daily tag to the receiving address. The faucet sends the payment separately. If payment fails, retry with the same address. Your claim may already count for today.</p>
-      <Go of={go} name="Claim for my account" busy="Proving on this device…" />
+      <Go disabled={!p.writable} of={go} name="Claim for my account" busy="Proving on this device…" />
       <Show when={p.which !== undefined && paid()?.day === p.desk.faucet.window && paid()?.which === p.which}>
         <details><summary>Today’s tag</summary><Copy text={paid()!.tag} what="the tag" /></details>
         <p class="fine">A second claim with the same credential uses the same tag, even at a new address. The faucet should reject it.</p>
-        <Go of={other} name="Claim again for a new address" busy="Proving on this device…" quiet />
+        <Go disabled={!p.writable} of={other} name="Claim again for a new address" busy="Proving on this device…" quiet />
       </Show>
     </div>
   </Panel>;
@@ -311,7 +328,7 @@ function Faucet(p: Acts & { which: string | undefined }) {
 function Poll(p: Acts) {
   const vote = (i: number) => doing(async () => { await p.session.credentials.doors().vote(i, p.desk); await p.then(); return "Counted. This credential has voted in this poll."; });
   return <Panel title="A poll, one vote for each credential" note={p.desk.poll.question}>
-    <ul class="log"><For each={p.desk.poll.options}>{(name, i) => { const go = vote(i()); return <li><strong>{name}</strong><span>{some(p.desk.poll.tally[i()] ?? 0, "vote")}</span><Go of={go} name="Vote for this" busy="Proving on this device…" quiet /></li>; }}</For></ul>
+    <ul class="log"><For each={p.desk.poll.options}>{(name, i) => { const go = vote(i()); return <li><strong>{name}</strong><span>{some(p.desk.poll.tally[i()] ?? 0, "vote")}</span><Go disabled={!p.writable} of={go} name="Vote for this" busy="Proving on this device…" quiet /></li>; }}</For></ul>
   </Panel>;
 }
 

@@ -414,10 +414,23 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   const last = page.locator("main .outcome[data-is=done]").last(), told = await last.innerText();
   let failed = 0;
   await page.route(NODE + "/credentials", r => { failed++; return r.fulfill({ status: 400, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: '{"error":"it does not have the state of this ledger yet: ask again"}' }); });
-  await until("the page reads the issuer again", () => failed >= 10, 90_000);
+  const refresh = page.getByRole("button", { name: "Refresh issuer", exact: true });
+  const action = page.getByRole("button", { name: receipt ? "Claim for my account" : "Vote for this", exact: true }).first();
+  await until("the page reads the issuer again", () => failed > 0, 90_000);
+  // On a quiet ledger only the periodic read is automatic. Ask again
+  // through the same page, with the issuer still unavailable.
+  while (failed < 10) {
+    const n = failed;
+    await refresh.click();
+    await until("the issuer was asked again", () => failed > n, 10_000);
+  }
   await sleep(1_000);
+  assert.equal(await action.isDisabled(), true, "a stale issuer enabled another submission");
   assert.equal(await last.innerText({ timeout: 2_000 }).catch(() => "(gone)"), told, "a reading that failed took away what came of the act");
   await page.unroute(NODE + "/credentials");
+  if (await refresh.isVisible()) await refresh.click({ timeout: 5_000 });
+  await until("the issuer is current again", () => action.isEnabled(), 90_000);
+  assert.equal(await last.innerText(), told);
   if (!receipt) return v.end();
   const submitted = claims;
   assert.ok(submitted > 0);
