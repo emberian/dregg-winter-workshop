@@ -89,6 +89,9 @@ pub fn room() -> SemTileCounts {
     let mut room = fold_room();
     let most = |x: &mut usize, n: usize| *x = n.max(*x);
     most(&mut room.activations[0], 4);
+    // A later stretch replays the previous closing and the sparse evidence
+    // together (2,378 + 2,923 at b29cd8fc9). A fold never has that pair.
+    most(&mut room.activations[2], 5_376);
     most(&mut room.activations[4], 64);
     // The parent batch and two child ledgers each need 1,564 word checks in the open room.
     most(&mut room.activations[7], 5_120);

@@ -1,1 +1,2 @@
 sbpf-closing-mixed	panzk-zkvm	test:sbpf_closing_mixed	-	executions_beside_another_claim_are_closed_and_it_stays	heavy	GATE_GB=32	--exact --nocapture
+sbpf-closing-room	panzk-ledger	lib	-	solana_squared::step::closing::tests::sparse_execution_fits_beside_a_batch_and_a_closing	light	-	--exact

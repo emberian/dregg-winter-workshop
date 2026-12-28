@@ -33,6 +33,20 @@ fn keys() -> Keys {
     Keys::read(&verifier_dir()).unwrap()
 }
 
+// The first stretch consumes the batch. Every subsequent stretch consumes
+// the previous closing, even for just one call. Check the installed shapes
+// before spending time proving the mixed batch.
+#[test]
+fn sparse_execution_fits_beside_a_batch_and_a_closing() {
+    let demand = |name: &str| FixedDemand::of(&descriptor(name)).unwrap();
+    let evidence = demand("sbpf-evidence");
+    let cap = room();
+    for name in ROOMS.into_iter().chain([SHAPE]) {
+        let pair = evidence.pair(demand(name), &cap);
+        assert_eq!(pair.excess(&cap), None, "sparse evidence with {name}: {pair:?}");
+    }
+}
+
 fn market() -> ProvenKey {
     let t = TERMS;
     ProvenKey { shapes: vec![descriptor("cpmm").digest()], terms: [t.fee.parts, t.fee.cap, t.transfer.parts, t.transfer.cap], asset: TOKEN }
