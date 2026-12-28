@@ -107,7 +107,8 @@ fn pins_from_network(network: &Value, gateway: &str) -> Value {
     .map(|k| (k.to_string(), network[k].clone()))
     .into_iter()
     .collect();
-    pins["flow"]["keeper"] = json!(gateway);
+    // The fields of the market that `Wallet.pins` takes, and no other.
+    pins["flow"] = ["epochKey", "base", "step", "size"].map(|k| (k.to_string(), network["flow"][k].clone())).into_iter().chain([("keeper".to_string(), json!(gateway))]).collect::<serde_json::Map<_, _>>().into();
     Value::Object(pins)
 }
 

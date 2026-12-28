@@ -36,7 +36,8 @@ fn a_wallet_reads_this_node_and_the_next_one() {
     // `Wallet.pins`.
     let mut pins: serde_json::Map<String, Value> =
         ["bridge", "vault", "chain", "instance", "solana", "programs", "sealers", "tickets", "anchor", "flow"].map(|k| (k.to_string(), network[k].clone())).into_iter().collect();
-    pins["flow"]["keeper"] = json!(n.gateway);
+    // Of the market it takes these fields and names the node itself; what else a node says of it (`proofWindow`) the page reads, and the core is not told.
+    pins["flow"] = ["epochKey", "base", "step", "size"].map(|k| (k.to_string(), network["flow"][k].clone())).into_iter().chain([("keeper".to_string(), json!(n.gateway))]).collect::<serde_json::Map<_, _>>().into();
     let pins = Value::Object(pins);
     solana2_wallet::open(&mut [9; 32]);
     let address = call("address", json!({ "nonce": "1" }), &[]).unwrap()["address"].clone();

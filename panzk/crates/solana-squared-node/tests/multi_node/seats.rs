@@ -36,11 +36,11 @@ fn free() -> String {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
 }
 
-/// Epochs of three batches and then of four. In the first, the holder of seat 2 gives it away; from the third on it is the other's. Then the old holder's process and another member's are gone, so that nothing
+/// Epochs of four batches. The network begins with one that sets its directory of names up. In the first epoch, the holder of seat 2 gives it away; from the third on it is the other's. Then the old holder's process and another member's are gone, so that nothing
 /// is locked, certified or handed over without the new one. Everybody who began with the manifest's committee follows.
 #[test]
 fn a_seat_goes_to_somebody_outside() {
-    let n = Net::with(|o| (o.pool, o.first_epoch, o.max_seqs, o.ticket_bits) = (false, Some(3), 4, 0));
+    let n = Net::with(|o| (o.pool, o.first_epoch, o.max_seqs, o.ticket_bits) = (false, Some(4), 4, 0));
     let theirs = tempfile::tempdir().unwrap();
     let at = |f: &str| theirs.path().join(f).to_string_lossy().into_owned();
     std::fs::create_dir(at("web")).unwrap();
@@ -63,7 +63,7 @@ fn a_seat_goes_to_somebody_outside() {
         assert_eq!(n.shown(&account_of(&alice)).lamports, paid);
         seq
     };
-    assert_eq!(settle("the first members"), 1);
+    assert_eq!(settle("the first members"), 2);
 
     // Its key is made where it stays, and a word goes to who has the seat.
     let dir = at("member");
@@ -76,7 +76,7 @@ fn a_seat_goes_to_somebody_outside() {
     let holder = n.of.dir.join("keys/committee-2.ed25519.key");
     let given = says(&["seat", "give", "--manifest", &url, "--key-file", &holder.to_string_lossy(), "--to", word]).unwrap();
     assert!(given.contains("from epoch 2 on"), "{given}");
-    assert_eq!(n.still().0, 3, "a batch of its own brought it, the last of the first epoch");
+    assert_eq!(n.still().0, 4, "a batch of its own brought it, the last of the first epoch");
 
     says(&["seat", "take", "--manifest", &url, "--dir", &dir, "--bind-addr", &home]).unwrap();
     let config = format!("{dir}/member.toml");
@@ -88,7 +88,7 @@ fn a_seat_goes_to_somebody_outside() {
     until("the new member's node to answer", || ureq::get(&format!("http://{home}/health")).call().is_ok().then_some(()));
     until("the new member to have its keys for the third epoch", || {
         let s = status()?;
-        (s["state_seq"] == 3 && s["keys_of_epochs"] == json!([2]) && s["has_its_seat"] == false).then_some(())
+        (s["state_seq"] == 4 && s["keys_of_epochs"] == json!([2]) && s["has_its_seat"] == false).then_some(())
     });
     // Strangers are answered what is everybody's, and told to nobody else.
     let peer = |msg: WireMsg| http("POST", &format!("http://{home}/peer"), &[("Content-Type", "application/json")], Some(json!({ "from": PeerId::Sequencer, "msg": msg }).to_string().as_bytes())).0;
@@ -97,17 +97,17 @@ fn a_seat_goes_to_somebody_outside() {
     let (status_of_peer, _) = http("POST", &format!("{url}/peer"), &[("Content-Type", "application/json")], Some(json!({ "from": PeerId::Committee(2), "msg": WireMsg::FetchHandoffs { from: 1 } }).to_string().as_bytes()));
     assert!(status_of_peer == 401 || status_of_peer == 404, "{status_of_peer}");
 
-    assert_eq!([settle("the epoch between"), settle(""), settle(""), settle("its last")], [3, 4, 5, 6]);
+    assert_eq!([settle("the epoch between"), settle(""), settle(""), settle("its last")], [4, 5, 6, 7]);
     until("the hand-over to a roster with the new member", || (n.see().roster.to_handoff().unwrap().epoch == 2).then_some(()));
     ["committee-2", "committee-0"].iter().for_each(|p| n.of.kill(p).unwrap());
-    assert_eq!([settle("two of the operator's and the new member"), settle("")], [7, 8]);
+    assert_eq!([settle("two of the operator's and the new member"), settle("")], [8, 9]);
     let held = n.see().roster.to_handoff().unwrap();
     assert!(n.m().is_with(&held) && held.members_root != n.m().handoff().unwrap().members_root);
     let s = status().unwrap();
     assert!(s["has_its_seat"] == true && num(&s["headers_signed"]) >= 2, "{s}");
 
     // It signs the next hand-over too: without it there is no quorum.
-    assert_eq!([settle(""), settle("the last of the third epoch")], [9, 10]);
+    assert_eq!([settle(""), settle("the last of the third epoch")], [10, 11]);
     until("the hand-over by the new member's signature", || (n.see().roster.to_handoff().unwrap().epoch == 3).then_some(()));
-    assert_eq!(settle("the fourth epoch"), 11);
+    assert_eq!(settle("the fourth epoch"), 12);
 }
