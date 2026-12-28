@@ -32,6 +32,9 @@ use super::*;
 use crate::sem_vm::TableOpening;
 use crate::solana_squared::solana_key;
 
+#[path = "custody_span_joint.rs"]
+pub mod joint;
+
 /// Emitted book file in `artifacts/sem_vm/` (`scripts/emit-all panzk/solana-squared-custody-span`).
 pub const SPAN_BOOK: &str = "solana_squared_custody_span.semstate";
 

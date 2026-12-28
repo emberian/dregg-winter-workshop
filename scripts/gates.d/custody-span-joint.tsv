@@ -1,0 +1,1 @@
+custody-span-joint	panzk-ledger	lib	-	solana_squared::step::closed::custody_span::joint::tests::	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--test-threads=1
