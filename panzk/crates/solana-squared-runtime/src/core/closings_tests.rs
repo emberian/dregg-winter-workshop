@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Orders at the public pool on a network whose vault is Lean's: the nodes take them into a batch, the closing of the batch takes in the proof of the pool's leg and those of its orders, and the
-//! vault takes the last proof over it in LiteSVM. Solana is shown nothing of the orders.
+//! What the proof of a batch takes in on a network whose vault is Lean's: an order at the public pool, an issuer's word and a vote under a credential. The nodes take each into a batch, the
+//! closing of the batch takes in its proofs, and the vault takes the last proof over it in LiteSVM. Solana is shown nothing of them.
 use super::*;
 use crate::book::{PLAIN, address_of};
 use crate::core::{RpcRequest, is_taken_in};
@@ -8,11 +8,20 @@ use crate::wire::{MempoolAction, ProverOutput};
 use panzk_zkvm::solana_squared::step::{Keys, Root, home_of, orders};
 use panzk_zkvm::solana_squared::{NATIVE, net};
 
+#[path = "../../../solana-squared-node/tests/holder/mod.rs"]
+mod holder;
+
 const SOL: u64 = 1_000_000_000;
 const FEE: u64 = 5_000;
 
 fn emitted(file: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/dsig-lastproof/artifacts").join(file)
+}
+
+/// The emitted circuit of spans and the program that checks its proofs.
+fn span_verifier() -> ([u8; 32], Vec<u8>) {
+    let pin = std::fs::read_to_string(emitted("last_proof_span.name")).expect("scripts/emit-all solift/last-proof-custody-span");
+    (crate::config::decode_hex_exact("the span circuit", pin.trim()).unwrap(), std::fs::read(emitted("last_proof_span.so")).unwrap())
 }
 
 struct Market {
@@ -22,8 +31,8 @@ struct Market {
 }
 
 impl Market {
-    /// A network with its pools, on the vault that takes last proofs of the span circuit `pin`, and somebody's account with lamports.
-    fn open(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> Self {
+    /// A network on the vault that takes last proofs of the span circuit `pin`, whose own prover is not up yet.
+    fn begin(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8], options: KeygenOptions) -> Self {
         let made = generate_cluster_configs(&KeygenOptions {
             custody: true,
             batch_circuit: Some(pin),
@@ -33,16 +42,15 @@ impl Market {
             ticket_bits: 0,
             tickets: 0,
             relays: Some(0),
-            ..KeygenOptions::new(dir.join("net"))
+            ..options
         })
         .unwrap();
         let m = &made.manifest;
-        assert!(m.genesis_pool.as_ref().unwrap().proved.is_some(), "a pool whose orders a closing takes in");
         assert!(crate::vault_program::beside(m).unwrap().iter().any(|p| p.so == "last_proof_span.so"));
-        let mut begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
-        begins.extend(m.genesis_markets.as_ref().unwrap().deposits().unwrap());
         let l1 = bootstrap_l1_with_verifier(m, crate::vault_program::LEAN, &made.keys_dir, Some(verifier)).unwrap();
-        for (to, lamports) in begins {
+        let begins = m.genesis_pool.as_ref().map_or(vec![], |p| p.deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect());
+        let venues = m.genesis_markets.as_ref().map_or(vec![], |v| v.deposits().unwrap());
+        for (to, lamports) in begins.into_iter().chain(venues) {
             l1.enqueue(Kind::Deposit, to, lamports, None, &[], None).unwrap();
         }
         let b = Bus {
@@ -57,6 +65,13 @@ impl Market {
         let helper = crate::prove::OUTSIDE;
         let config = RoleConfig { prover_id: Some(helper), wal_dir: dir.join("helper"), ..RoleConfig::load(&s.b.made.provers[0]).unwrap() };
         s.b.nodes.insert(PeerId::Prover(helper), NodeCore::open(&config, &s.b.made.manifest).unwrap());
+        s
+    }
+
+    /// One with its pools, and somebody's account with lamports.
+    fn open(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> Self {
+        let mut s = Self::begin(dir, pin, verifier, KeygenOptions::new(dir.join("net")));
+        assert!(s.b.made.manifest.genesis_pool.as_ref().unwrap().proved.is_some(), "a pool whose orders a closing takes in");
         let total = s.b.l1.head().unwrap().total;
         s.until("the first deposits", |b| b.nodes[&PeerId::Sequencer].common.state().ledger.inbox == total);
         s.acts(MempoolAction::CreateAccount { vk: s.keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None });
@@ -102,9 +117,30 @@ impl Market {
         });
         let (at, asset) = (self.at, p.key.asset);
         self.until("the order is filled", |b| net(&b.nodes[&PeerId::Sequencer].common.state().ledger.get(&at).unwrap().as_vk().unwrap().port, asset) > 0);
+        self.certified()
+    }
+
+    /// The newest batch, once it is certified.
+    fn certified(&mut self) -> u64 {
         let seq = self.b.nodes[&PeerId::Sequencer].common.state().seq - 1;
-        self.until("its batch is certified", |b| b.certified.contains(&seq));
+        self.until("the newest batch is certified", |b| b.certified.contains(&seq));
         seq
+    }
+
+    /// Prove all batches that wait and settle them by the one proof, and say how it went.
+    fn settles(&mut self, what: &str, seq: u64) {
+        let (job, batches) = self.job();
+        assert!(batches as u64 > seq);
+        let root = self.b.nodes[&PeerId::Sequencer].common.views[&(batches as u64 - 1)].state.ledger.root();
+        let job = crate::core::custody::local_job(&self.b.made.manifest, job).unwrap();
+        let began = std::time::Instant::now();
+        let ProverOutput::Custody { frame, proof, .. } = crate::core::custody::prove(&job, false).unwrap() else { panic!("no last proof") };
+        let proved = began.elapsed();
+        let units = self.b.l1.settle_custody_span(&frame, &proof).unwrap();
+        let head = self.b.l1.head().unwrap();
+        assert_eq!((head.batch, head.state), (1, dsig_solana_wire::ledger_run::bytes(&root)));
+        assert!(self.b.l1.settle_custody_span(&frame, &proof).unwrap_err().contains("not current"));
+        println!("SETTLED on vault_node.so: {what}, {batches} batches, the last of it in batch {seq}, proved in {:.1} s, {units} units to settle and to close the entries it consumed", proved.as_secs_f64());
     }
 
     /// The job of the prover that settles, as it comes over the wire, with the number of batches in it.
@@ -146,24 +182,152 @@ fn an_order_at_the_pool_reaches_the_prover_of_the_lean_vault() {
 #[test]
 #[ignore = "proves each batch, closes the order's and makes the last proof of 2^19 rows"]
 fn an_order_at_the_pool_settles_on_the_lean_vault() {
-    let pin = std::fs::read_to_string(emitted("last_proof_span.name")).expect("scripts/emit-all solift/last-proof-custody-span");
-    let pin = crate::config::decode_hex_exact("the span circuit", pin.trim()).unwrap();
-    let verifier = std::fs::read(emitted("last_proof_span.so")).unwrap();
+    let (pin, verifier) = span_verifier();
     let dir = tempfile::tempdir().unwrap();
     let mut s = Market::open(dir.path(), pin, &verifier);
     let seq = s.buys();
-    let (job, batches) = s.job();
-    assert!(batches as u64 > seq);
-    let root = s.b.nodes[&PeerId::Sequencer].common.views[&(batches as u64 - 1)].state.ledger.root();
-    let job = crate::core::custody::local_job(&s.b.made.manifest, job).unwrap();
-    let began = std::time::Instant::now();
-    let ProverOutput::Custody { frame, proof, .. } = crate::core::custody::prove(&job, false).unwrap() else { panic!("no last proof") };
-    let proved = began.elapsed();
-    let units = s.b.l1.settle_custody_span(&frame, &proof).unwrap();
-    let head = s.b.l1.head().unwrap();
-    assert_eq!((head.batch, head.state), (1, dsig_solana_wire::ledger_run::bytes(&root)));
-    assert!(s.b.l1.settle_custody_span(&frame, &proof).unwrap_err().contains("not current"));
-    println!("ORDER SETTLED on vault_node.so: {batches} batches, the order in batch {seq}, proved in {:.1} s, SETTLE {units} units", proved.as_secs_f64());
+    s.settles("an order at the pool", seq);
     let c = &s.b.nodes[&PeerId::Sequencer].common;
     assert!(net(&c.state().ledger.get(&s.at).unwrap().as_vk().unwrap().port, NATIVE) < i128::from(19 * SOL));
+}
+
+/// A taker's order at the concentrated pool and one at the house's book, one after the other by one account.
+fn takes(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> (Market, [u64; 2]) {
+    let mut s = Market::open(dir, pin, verifier);
+    let e = s.b.nodes[&PeerId::Sequencer].common.env.markets.as_ref().unwrap();
+    let (venues, asset) = ([e.clmm, e.book], e.asset);
+    let seqs = venues.map(|venue| {
+        let had = s.tokens();
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        let ledger = &c.state().ledger;
+        let (nonce, until) = (ledger.get(&s.at).unwrap().as_vk().unwrap().nonce, ledger.slot + 40);
+        let o = orders::Order { market: venue, asset, sell: false, amount: SOL, least: 1, fee: FEE, last: until };
+        let signature = s.keys.sign(nonce, &o.said(&c.env.inst, &s.at, nonce)).unwrap();
+        let act = crate::markets::MarketAct::Order {
+            venue, owner_key: s.at, signer_pubkey_hex: String::new(), sell: false, amount: SOL, least: 1, fee: FEE, until, limit: None, once: None,
+            signature_hex: hex::encode(signature.to_bytes()),
+        };
+        s.acts(MempoolAction::Market { act });
+        let at = s.at;
+        s.until("the taker's order is filled", |b| net(&b.nodes[&PeerId::Sequencer].common.state().ledger.get(&at).unwrap().as_vk().unwrap().port, asset) > had);
+        s.certified()
+    });
+    (s, seqs)
+}
+
+/// The members certify orders at the concentrated pool and at the house's book on the Lean vault's network, and the prover's job has what shows each of their claims.
+#[test]
+fn takers_orders_reach_the_prover_of_the_lean_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seqs) = takes(dir.path(), [1; 32], crate::vault_program::LEAN);
+    let (job, _) = s.job();
+    let v = serde_json::to_value(&job).unwrap();
+    for seq in seqs {
+        let shown: Vec<_> = v["span"]["batches"][seq as usize]["runs_hex"].as_array().unwrap().iter()
+            .map(|p| crate::wire::decode_claim_proof(&hex::decode(p.as_str().unwrap()).unwrap()).unwrap()).collect();
+        assert!(shown.len() >= 2 && shown.iter().all(is_taken_in));
+    }
+}
+
+/// **Orders at the concentrated pool and at the house's book settle on the vault that Lean writes.**
+#[test]
+#[ignore = "proves each batch, closes the orders' and makes the last proof of 2^19 rows"]
+fn takers_orders_settle_on_the_lean_vault() {
+    let (pin, verifier) = span_verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, [_, seq]) = takes(dir.path(), pin, &verifier);
+    s.settles("orders at the concentrated pool and at the book", seq);
+}
+
+/// An issuer's word and then a vote under the credential that it named, each in a batch that every member certifies.
+fn votes(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> (Market, u64) {
+    use crate::doors::DoorAct;
+    use panzk_zkvm::solana_squared::credentials::vote_subject;
+    let mut s = Market::begin(dir, pin, verifier, KeygenOptions { pool: false, credentials: true, ..KeygenOptions::new(dir.join("net")) });
+    let config = RoleConfig::load(&s.b.made.sequencer).unwrap().credentials.unwrap();
+    let mut issuer = crate::credentials::Office::open(&config, 20_000).unwrap();
+    let (attrs, blind) = ([34, 756, 1, 0, 20_000, 0xa11ce], [1, 2, 3]);
+    let slot = issuer.enroll(attrs, panzk_zkvm::uniform_blind_vc::vc_hold(&blind)).unwrap();
+    let account = |s: &Market| {
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        let at = c.env.doors.as_ref().unwrap().bound.account;
+        (at, c.state().ledger.get(&at).unwrap().as_vk().unwrap().nonce)
+    };
+    let act = {
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        let told = c.state().doors.as_ref().unwrap().told(c.env.doors.as_ref().unwrap(), &c.state().ledger).unwrap();
+        issuer.next_act(&told, &c.env.inst, 20_000).unwrap().unwrap()
+    };
+    let changed = |s: &mut Market, act: DoorAct, what: &str| {
+        let (at, before) = account(s);
+        s.acts(MempoolAction::Door { act });
+        s.until(what, |b| b.nodes[&PeerId::Sequencer].common.state().ledger.get(&at).unwrap().as_vk().unwrap().nonce > before);
+        s.certified()
+    };
+    changed(&mut s, act, "the issuer's word");
+    let vote = {
+        let c = &s.b.nodes[&PeerId::Sequencer].common;
+        let (rules, doors) = (c.env.doors.as_ref().unwrap(), c.state().doors.as_ref().unwrap());
+        let told = doors.describe(rules);
+        let credential = holder::credential(&told, &doors.tree().unwrap(), slot, attrs, blind);
+        let shown = holder::act_vote_bound(&holder::policy(&told, "poll"), &credential, c.env.inst, rules.bound.account, 1, 1, &vote_subject(1, 1), 23).unwrap();
+        DoorAct::Vote { poll: 1, choice: 1, admission_hex: hex::encode(shown.to_bytes().unwrap()) }
+    };
+    let seq = changed(&mut s, vote, "the vote");
+    (s, seq)
+}
+
+/// The members certify an issuer's word and a vote on the Lean vault's network, and the prover's job has the work that shows each.
+#[test]
+fn a_vote_reaches_the_prover_of_the_lean_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = votes(dir.path(), [1; 32], crate::vault_program::LEAN);
+    let (job, _) = s.job();
+    let v = serde_json::to_value(&job).unwrap();
+    let shown: Vec<_> = v["span"]["batches"].as_array().unwrap().iter().flat_map(|b| b["runs_hex"].as_array().unwrap())
+        .map(|p| crate::wire::decode_claim_proof(&hex::decode(p.as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert_eq!(shown.iter().filter(|p| matches!(p, panzk_zkvm::solana_squared::evidence::Proof::Door(_))).count(), 2);
+    assert!(shown.iter().all(is_taken_in));
+}
+
+/// **A credential's vote settles on the vault that Lean writes.**
+#[test]
+#[ignore = "proves each batch, closes the word's and the vote's and makes the last proof of 2^19 rows"]
+fn a_vote_settles_on_the_lean_vault() {
+    let (pin, verifier) = span_verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = votes(dir.path(), pin, &verifier);
+    s.settles("an issuer's word and a vote", seq);
+}
+
+/// The directory of names set up as the network's founder signed it, which is the first leg of the directory's account.
+fn names(dir: &std::path::Path, pin: [u8; 32], verifier: &[u8]) -> (Market, u64) {
+    let mut s = Market::begin(dir, pin, verifier, KeygenOptions { pool: false, ..KeygenOptions::new(dir.join("net")) });
+    let op: crate::names::v2::Op = serde_json::from_slice(&std::fs::read(s.b.made.keys_dir.join(crate::cli::DIRECTORY_SETUP)).unwrap()).unwrap();
+    s.acts(MempoolAction::Name { tx_hex: hex::encode(op.encode()) });
+    s.until("the directory's setup", |b| b.nodes[&PeerId::Sequencer].common.state().names.v2.setup.is_some());
+    let seq = s.certified();
+    (s, seq)
+}
+
+/// The members certify the directory's setup on the Lean vault's network, and the prover's job has the work that shows it.
+#[test]
+fn the_directory_reaches_the_prover_of_the_lean_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = names(dir.path(), [1; 32], crate::vault_program::LEAN);
+    let (job, _) = s.job();
+    let v = serde_json::to_value(&job).unwrap();
+    let shown: Vec<_> = v["span"]["batches"][seq as usize]["runs_hex"].as_array().unwrap().iter()
+        .map(|p| crate::wire::decode_claim_proof(&hex::decode(p.as_str().unwrap()).unwrap()).unwrap()).collect();
+    assert!(!shown.is_empty() && shown.iter().all(|p| matches!(p, panzk_zkvm::solana_squared::evidence::Proof::Directory(_))));
+}
+
+/// **The directory's setup settles on the vault that Lean writes.**
+#[test]
+#[ignore = "proves the directory's leg, closes it and makes the last proof of 2^19 rows"]
+fn the_directory_settles_on_the_lean_vault() {
+    let (pin, verifier) = span_verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, seq) = names(dir.path(), pin, &verifier);
+    s.settles("the directory's setup", seq);
 }
