@@ -612,37 +612,75 @@ try {
     // The extension requires permission to see notes. The embedded wallet
     // already lives on the page. Both must match only the exact commitment.
     {
+      const { InvoiceDrawer } = await import("/src/views/named_invoice.tsx");
       const { Cash } = await import("/src/views/cash.tsx");
-      const n = { asset: "0", commitment: "ac".repeat(32), amount: "2000001", leafIndex: "4", spent: false };
+      const f = await import("/scripts/note-box-fixture.mjs");
+      const n = { asset: "0", commitment: f.record.commitment, amount: f.opened.amount, leafIndex: "1", spent: false };
       const other = { ...n, commitment: "bd".repeat(32), leafIndex: "3" };
-      const [target, choose] = createSignal({ commitment: n.commitment, amount: n.amount, landing: 6,
-        holder: "here", vault: "test", anchor: "test-anchor" });
-      const [revealed, reveal] = createSignal(false), [seq, move] = createSignal(6);
-      const [walletSeq, refresh] = createSignal(6);
-      const [spent, mark] = createSignal(false);
+      const [target, choose] = createSignal(), [address, switchHolder] = createSignal(f.holder);
+      const [revealed, reveal] = createSignal(false), [seq, move] = createSignal(10);
+      const [walletSeq, refresh] = createSignal(10), [spent, mark] = createSignal(false);
       const used = { ...n, spent: true };
-      const network = { ...chain, light: () => undefined, network: () => ({ vault: "test", anchor: "test-anchor" }),
-        state: () => ({ batches: String(seq() + 1), commitment: "head" + seq(), of: { asset: "7777", records: [] } }) };
-      const recipient = { ...session, hasExtension: () => true, invoiceNote: target, selectInvoiceNote: choose, showing: revealed,
-        show: async () => { reveal(true); }, trouble: () => undefined, waits: () => false, unsaved: () => false,
+      const tip = { seq: 10, digest: f.receipt.header, raw: { header_hex: "00" }, steps: [f.tx],
+        header: { instance: f.network.vault, postState: "head10", inbox: 8n } };
+      const core = { call(q) {
+        if (q.verifyLight) return { digest: tip.digest };
+        if (q.verifyAccount && q.verifyAccount.account.address === f.expected.box) return f.box;
+        if (q.vaultV3) return { stateRoot: tip.header.postState, consumedSeq: "8" };
+        throw Error("unexpected invoice call");
+      } };
+      const l = { wallet: { core, network: async () => f.network, pins: async () => ({}),
+        lists: () => ({ get: async key => key === "note-box-receipts-v1" ? [f.saved] : undefined }) } };
+      const state = () => ({ batches: String(seq() + 1), commitment: "head" + seq(), of: { ...f.of, asset: "7777" } });
+      const network = { ...chain, light: () => undefined, network: () => f.network, state, url: () => f.network.sequencer,
+        batch: async () => tip, node: () => ({ state, account: async () => ({ escape: { self: "00" }, package_hex: "00" }) }) };
+      let shows = 0;
+      const recipient = { ...session, me: () => ({ address: address() }), ledger: () => l,
+        find: async () => ({ ...f.person, receipt: { batch: "10" } }), checkReceipt: async () => ({ ...f.receipt, batch: "10" }),
+        scanNotes: async () => [f.opened], hasExtension: () => true, invoiceNote: target, selectInvoiceNote: choose,
+        showing: revealed, show: async () => { shows++; reveal(true); }, trouble: () => undefined, waits: () => false, unsaved: () => false,
         view: () => ({ ...session.view(), batch: { seq: String(walletSeq()), postState: "head" + walletSeq() },
           waiting: [], notes: revealed() ? [other, spent() ? used : n] : [] }) };
-      dispose = render(() => Cash({ chain: network, session: recipient, kind: "balance", at: "add" }), root);
       const findButton = name => [...root.querySelectorAll("button")].find(b => b.textContent.trim() === name);
+      const original = window.fetch;
+      window.fetch = (url, options) => new URL(url, location.href).origin === f.network.rpc
+        ? Promise.resolve(Response.json({ result: { value: { owner: f.owner, lamports: 1, data: [btoa("\0".repeat(424)), "base64"] } } }))
+        : original(url, options);
+      try {
+        location.hash = "#/markets/interchain/bridge";
+        dispose = render(() => InvoiceDrawer({ chain: network, session: recipient }), root);
+        findButton("Build a bridge invoice").click(); await tick();
+        el("dialog[open] details summary").click();
+        const rpc = [...root.querySelectorAll("dialog label")].find(x => x.textContent.includes("Trusted Solana RPC"));
+        input(rpc.querySelector("input"), f.network.rpc);
+        findButton("Check note credit").click();
+        const link = () => [...root.querySelectorAll("dialog a")].find(a => a.textContent === "Open in Your notes");
+        for (let i = 0; i < 40 && !link(); i++) await tick();
+        if (!link()) throw Error("Receipt lookup did not produce a link. " + el("dialog details .outcome")?.textContent);
+        check("verified receipt points to the private notes page", link().getAttribute("href") === "#/you/notes");
+        link().click(); await tick();
+        check("receipt closes and navigates without a note identifier", !el("dialog[open]") &&
+          location.hash === "#/you/notes" && target()?.commitment === n.commitment && !shows);
+        dispose();
+      } finally { window.fetch = original; }
+      dispose = render(() => Cash({ chain: network, session: recipient, kind: "balance", at: "add" }), root);
       const marked = () => [...root.querySelectorAll("ul.notes li")].filter(x => x.textContent.includes("From this invoice"));
-      check("following an invoice keeps extension notes hidden", !revealed() && !root.innerText.includes("Saved invoice") && !!findButton("Show my notes"));
+      check("following an invoice keeps extension notes hidden", !shows && !revealed() && !root.innerText.includes("Saved invoice") && !!findButton("Show my notes"));
       findButton("Show my notes").click(); await tick();
-      check("only the exact invoice matches a same-size note", marked().length === 1 && marked()[0].textContent.includes("note 4") &&
-        root.innerText.includes("listed as unspent") && !location.hash.includes(n.commitment));
-      move(7);
+      check("only the exact invoice matches a same-size note", marked().length === 1 && marked()[0].textContent.includes("note 1") &&
+        root.innerText.includes("listed as unspent") && shows === 1);
+      switchHolder("different");
+      check("switching accounts hides the receipt and the marker", !marked().length && !root.innerText.includes("Saved invoice"));
+      switchHolder(f.holder);
+      move(11);
       check("advancing without a fresh opening drops the match", !marked().length && !root.innerText.includes("listed as unspent"));
-      mark(true); refresh(7);
+      mark(true); refresh(11);
       check("fresh wallet reading can report that same note spent", marked().length === 1 && root.innerText.includes("listed as spent"));
       findButton("Clear selection").click(); await tick();
       check("clearing keeps the wallet view and drops the selection", !marked().length && root.querySelectorAll("ul.notes li").length === 2);
       dispose();
       reveal(false);
-      choose({ holder: "here", vault: "test", anchor: "test-anchor", commitment: n.commitment, amount: n.amount, landing: 6 });
+      choose({ holder: f.holder, vault: f.network.vault, anchor: f.network.anchor, commitment: n.commitment, amount: n.amount, landing: 10 });
       dispose = render(() => Cash({ chain: network, session: { ...recipient, hasExtension: () => false }, kind: "balance", at: "add" }), root);
       await tick();
       check("the embedded wallet still opens its own notes", revealed() && marked().length === 1);
