@@ -51,13 +51,16 @@ function opening(c: ProvenContract): string {
 export async function prepare(node: Node, c: ProvenContract, fund: Funding | undefined, first: boolean, slot: string) {
   const fields = opening(c);
   const [tag, a, b] = fund ? [0n, fund.principal, fund.bounty] as const : [1n, BigInt(c.treasury!.cap), BigInt(first)] as const;
+  // Fund also opens a witness for one whole payment. Use the cap
+  // checked against the first circuit by matches(), never a server quote.
+  const move = fund ? [tag, a, b, BigInt(c.treasury!.cap)] : [tag, a, b];
   const gain = fund ? a + b : -a;
   const job = { opening: c.opening, address: c.address, owner: c.owner, nonce: new U64(c.nonce), slot: new U64(slot),
     principal: new U64(fund?.principal ?? 0n), bounty: new U64(fund?.bounty ?? 0n), pay: new U64(fund ? 0n : a), first };
   const got = await node.preparePayment(job);
   if (got.address !== c.address || got.owner !== c.owner || got.nonce !== c.nonce || got.slot !== slot || got.lamports !== String(gain)
     || !root.test(got.salt) || !root.test(got.commitment) || got.proof.length % 2 || !/^[0-9a-f]+$/.test(got.proof)
-    || got.opening !== "535351434f4e3031" + fields + [tag, a, b].map(le).join(""))
+    || got.opening !== "535351434f4e3031" + fields + move.map(le).join(""))
     throw new Error("The returned proof describes another payment.");
   return {
     salt: got.salt,

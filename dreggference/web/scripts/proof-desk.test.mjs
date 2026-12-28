@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { activeKernel, buildSubmission, floorDigest, limbExample, measure, rewardPool } from "../src/lib/praod.ts";
+import { firstCode, prepare } from "../wallet-ext/src/praod.ts";
 import { pqtr16 } from "../src/lib/pqtr16.ts";
 import { registrations } from "../src/lib/naming_status.ts";
 
@@ -15,6 +16,29 @@ const id = n => Buffer.alloc(32, n);
 const frame = p => join(u32(p.length), p);
 const words = join(Buffer.alloc(50, 0x19), Buffer.alloc(6), Buffer.alloc(50, 0x3c), Buffer.alloc(6), le(7));
 const framed = (...parts) => join(...parts.flatMap(p => [le(p.length), p]));
+
+test("Treasury funding opens exactly one payment size, releases keep their circuit selector", async () => {
+  const address = hex(id(1)), owner = hex(id(2)), shapes = [hex(id(3)), hex(id(4))];
+  const first = firstCode({ unit: 150001n, share: 7n, rows: 4n, reward: 1000n, number: 9n });
+  const statement = { root: Array(6).fill("1"), depth: "4" }, cap = 4200028n;
+  const circuit = framed(Buffer.from(first, "hex"));
+  const fields = hex(join(id(2), ...[1000, 9, ...statement.root, statement.depth].map(le), circuit, ...[0, 0, 0].map(le), circuit));
+  const c = { address, owner, shapes, statement, first, circuit: first, number: "9", reward: "1000", nonce: "0",
+    principal: "0", released: "0", bounty: "0", opening: shapes.join("") + fields, treasury: { cap: String(cap) } };
+  const funding = { principal: 2n * cap, bounty: 9000n };
+  const ask = (fund, ...move) => prepare({ preparePayment: async () => ({
+    address, owner, nonce: "0", slot: "8", lamports: String(fund ? funding.principal + funding.bounty : -cap),
+    salt: hex(id(8)), commitment: hex(id(9)), proof: "0102",
+    opening: hex(join("SSQCON01", Buffer.from(fields, "hex"), ...move.map(le))),
+  }) }, c, fund ? funding : undefined, !fund, "8");
+  const fund = [0, funding.principal, funding.bounty];
+  await ask(true, ...fund, cap);
+  for (const tail of [[], [cap + 1n], [0], [cap, cap]])
+    await assert.rejects(ask(true, ...fund, ...tail), /another payment/);
+  await ask(false, 1, cap, 1);
+  await assert.rejects(ask(false, 1, cap, 0), /another payment/);
+  await assert.rejects(ask(false, 1, cap, 1, cap), /another payment/);
+});
 
 // The empty substitution pass removes the duplicate row. A single definition
 // suffices for both kernels because it defines the same public output.

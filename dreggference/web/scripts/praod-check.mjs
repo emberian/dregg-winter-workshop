@@ -97,7 +97,7 @@ function answer(path, body) {
     assert.equal(req.opening, row.opening);
     return { ...req, slot: String(req.slot), nonce: String(req.nonce), salt: word(9), commitment: word(11), proof: "0102",
       lamports: String(req.principal + req.bounty - req.pay),
-      opening: "535351434f4e3031" + row.opening.slice(128) + (req.pay ? [1, req.pay, +req.first] : [0, req.principal, req.bounty]).map(le).join("") };
+      opening: "535351434f4e3031" + row.opening.slice(128) + (req.pay ? [1, req.pay, +req.first] : [0, req.principal, req.bounty, row.treasury.cap]).map(le).join("") };
   } else if (path === "/improve") {
     assert.equal(req.kind, "across_instances");
     const job = prepares.at(-1), [wallet, program] = job.pay ? req.legs.slice().reverse() : req.legs;
