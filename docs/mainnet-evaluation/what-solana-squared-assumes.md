@@ -125,7 +125,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **Challenges that are read off a hash are as good as coins.** The error counted round by round over drawn coins carries over, by the stated bounds, to a prover that makes its own challenges with the permutation, also with quantum queries; and the coins of a proof that was shown did not fall in the counted set of bad ones.
 
-*What stands behind it.* For the classical duplex, `OpeningFs.Query.fs_unrecovered_bound` charges the round error and collision budget plus the fraction of false acceptances whose commitment or transcript locations are not recovered. It requires round-by-round soundness and bounds on calls and selected starts. The remaining work is to bound unmatched runs for the deployed transcript and polynomial commitment opening, relate the model to the measured verifier, and justify the quantum bounds in a quantum query model.
+*What stands behind it.* For the classical duplex, `OpeningFs.Query.fs_unrecovered_bound` charges the round error and collision budget plus the fraction of false acceptances whose commitment or transcript locations are not recovered. It requires round-by-round soundness and bounds on calls and selected starts. For a fixed claim and one random 256-bit draw per phase, `RomFiatShamir.HashChainProtocol.rom_fiat_shamir_sound` gives `(q + R) ε + (q + R)(q + R + 1)/2^257`. The WHIR instance assumes the query bound `DigestCoinOk`. The running verifier uses multiple calls per query and derives the claim from its transcript. The remaining work is to bound unmatched runs for the deployed transcript and polynomial commitment opening, relate the model to the measured verifier, and justify the quantum bounds in a quantum query model.
 
 | Where it enters | What is taken there |
 |---|---|
@@ -135,6 +135,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `PanZk.Zkvm.LineFold.Leak` | the bad event of a round; theorems take its negation on the tape |
 | `Solana.QAx.CallsEqsHold` | callsEqsHold_of_verifyCalls proves the equations for the merged Lean layout. Applying it to dsig_agg::wiring requires agreement with that Rust verifier, authentication of the PCS boundary evaluation and the Fiat-Shamir challenges. |
 | `Solana.QAx.CertTableSound` | certTableSound_of_verifyCalls still needs the roster and weight checks, KeccakRows, a true boundary opening and nonexceptional challenges for the certificate actually accepted. |
+| `SolanaLift.LastProof.RomFiatShamir.DigestCoinOk` | the abstract one-digest query map sends at most 2^-127 of the digests into any set allowed by Opening.PhaseBound. No such map is established here. |
 | `SolanaLift.SolanaSquared.Whole.Broke` | four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run |
 
 ### SIGNATURE-UNFORGEABILITY

@@ -7,6 +7,7 @@ premise never established	SolanaLift.Compile.Bushel.Chk.inBuf	size: comparison b
 premise never established	SolanaLift.Consensus.Finality.Within	run: each block's limits against its bank
 premise never established	SolanaLift.LastProof.HashSpec.Agree	meant: the invariant of run_val over a straight-line piece; hash_vals_at starts it with no room known
 premise never established	SolanaLift.LastProof.OpeningRbr.DktLineMca	cited [PROXIMITY-BOUNDS]: the exact exceptional count for a line of interleaved Reed-Solomon words in ePrint 2026/2056, Theorem 5.12 and Corollary 7.7 (4.4 and 6.6 in the November 2 version)
+premise never established	SolanaLift.LastProof.RomFiatShamir.DigestCoinOk	trust [FIAT-SHAMIR]: the abstract one-digest query map sends at most 2^-127 of the digests into any set allowed by Opening.PhaseBound. No such map is established here.
 premise never established	SolanaLift.LastProof.RowsSpec.Tracked	meant: the addresses the straight code follows, a heap room or the input; Shape checks it of each operand
 premise never established	SolanaLift.LastProof.Step.Does	run: what a run of the step code made of the memory; steps_exec gives the chain of them from StepOk
 premise never established	SolanaLift.LastProof.Step.Holds	run: Post where Pre held, on a run of the step code; steps_exec and chain_mem give it inside Chain

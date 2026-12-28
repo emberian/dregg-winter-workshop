@@ -160,6 +160,8 @@ The conclusion is a disjunction. The other cases are events in this very batch:
 
 The counts are over coins that are drawn. The programs read their coins off a hash, and no theorem on this path carries the counts over to that.
 
+[`RomFiatShamir.HashChainProtocol.rom_fiat_shamir_sound`](../../solana-lift/lean/SolanaLift/LastProof/RomFiatShamir.lean) treats a claim fixed before the random function is drawn. In a chain with one 256-bit draw per phase, an adaptive prover making `q` calls reaches a bad coin on at most `(q + R) ε + (q + R)(q + R + 1)/2²⁵⁷` of the finite oracle tables. The domain covers the prover’s calls and all frames. Here `R` counts phases and `ε` bounds the share of bad digests in each phase. Counting the 40-bit limbs modulo `p` gives `2⁻¹²⁷` for the field phases. For a false fixed claim, `lastproof_whir_rom_bound` uses `ε = 2⁻¹²⁷` under the paper premise `DktLineMca` and the one-digest query assumption `DigestCoinOk`. The verifier makes several calls per query phase and reads the opening claim from the same hash.
+
 ## What it still assumes
 
 [What Solana² assumes](what-solana-squared-assumes.md) explains the names in capitals. This table has the premises of this theorem, each under the name that it falls under. For the two table extractions the table also gives the sufficient conditions used by the plain specialization.
