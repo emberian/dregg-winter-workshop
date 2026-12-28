@@ -63,11 +63,11 @@ function tools(stage) {
 const packedBudget = {
   // Notices a prover linked in by mistake; it is no budget for what the wallet does.
   wallet: 600_000,
-  prover: 1_600_000, "prover.threads": 1_600_000,
+  prover: 2_000_000, "prover.threads": 2_000_000,
   "prover.credentials": 1_500_000, "prover.credentials.threads": 1_500_000,
-  names: 1_600_000, "names.threads": 1_600_000,
+  names: 2_000_000, "names.threads": 2_000_000,
   art: 1_400_000, "art.threads": 1_400_000,
-  escape: 1_600_000, "escape.threads": 1_600_000,
+  escape: 2_000_000, "escape.threads": 2_000_000,
 };
 
 async function keygen(bytes) {

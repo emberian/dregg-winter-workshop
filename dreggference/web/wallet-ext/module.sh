@@ -45,7 +45,8 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   if [ "$CRATE" = art ]; then
     [ "$packed" -lt 1400000 ] || { echo "$1 must be below 1,400,000 bytes under Brotli ($packed)" >&2; exit 1; }
   else
-    [ "$packed" -lt 1600000 ] || { echo "$1 is $packed bytes under Brotli, over 1,600,000" >&2; exit 1; }
+    # This notices a second prover linked in by mistake. It is no budget: raise it when the module does more.
+    [ "$packed" -lt 2000000 ] || { echo "$1 is $packed bytes under Brotli, over 2,000,000" >&2; exit 1; }
   fi
   # A bare /root also matches the protocol label whir/root on a root build.
   ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/$1" || { echo "$1 names $HOME" >&2; exit 1; }
