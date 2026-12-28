@@ -248,13 +248,23 @@ def names (c : Trace) :=
 def boxLeg (inst tx key com before : Dg) (d0 a d1 nonce slot : Word) :=
   legOf tx key com d0 a d1 before (pairedKey compress (chain compress [installed]) Dg.zero 0) inst nonce slot
 
-open GiftDelivery (StateTrace closingAbi publicOut) in
+open GiftDelivery (closingAbi publicOut) in
+/-- A successful wide entry over the closing's own hash rows. Both the
+ordinary state-trace proof and the 192-bit product checks supply this. -/
+structure ClosingEntry (c : Trace) : Prop where
+  sponge : ∀ io, c.spongeRel io → realSponge 12 0x1f io
+  sem : BookSem closingBook (arena c) c.spongeRel (GiftDelivery.entry c closingAbi)
+  region : (GiftDelivery.entry c closingAbi).region = BitVec.ofNat 64 Closing.entryId
+  success : (GiftDelivery.entry c closingAbi).status = 0
+  outs : publicOut c closingAbi = GiftDelivery.outputs (arena c) (GiftDelivery.entry c closingAbi) 13
+
+open GiftDelivery (closingAbi publicOut) in
 /-- The closing trace identifies the call to open. Ordinary backend,
 orders and rights composition and the collision alternative are retained.
 The child evidence must pass the comparison *at that address*. A proof
 of the retained shield claim is still owed by L1. -/
-theorem closing_trace {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop}
-    (extra : Queries) (ct : StateTrace closingBook c closingAbi Closing.entryId)
+theorem closing_trace_of_entry {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop}
+    (extra : Queries) (ct : ClosingEntry c)
     (net : dgAt (GiftDelivery.entry c closingAbi).carry 4 = inst)
     (given : chain compress cs = (kidAt (arena c) 0).claims)
     (left : chain compress ls = dgAt (publicOut c closingAbi) 1)
@@ -279,10 +289,9 @@ theorem closing_trace {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat →
     intro x y z h
     obtain ⟨e, ask⟩ := compression_of_rows ct.sponge x y z h
     exact ⟨e, .inl ask⟩
-  obtain ⟨sem, reg, success, _, outs⟩ := ct.opened (sp := c.spongeRel) (fun _ h => h)
-  obtain ⟨rest, run⟩ := closingBook_run hs _ _ sem reg success
+  obtain ⟨rest, run⟩ := closingBook_run hs _ _ ct.sem ct.region ct.success
   have kept : chain compress ls = rest :=
-    left.trans (congrArg (fun ws => dgAt ws 1) (outs.trans run.outs))
+    left.trans (congrArg (fun ws => dgAt ws 1) (ct.outs.trans run.outs))
   have nm : chain compress (names c) = dgAt (GiftDelivery.entry c closingAbi).carry 8 := run.named.1
   have asked : ChainIn compress q Dg.zero (names c) := run.named.2
   rw [net, ← nm] at run
@@ -303,6 +312,33 @@ theorem closing_trace {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat →
       (arena c) installed inst tx key com before d0 a d1 nonce slot cs ls base peer paid :=
     ⟨r.checked.mono (SemVmLinks.bookSem_mono _ _ ct.sponge), r.native, r.gains, r.location, r.paired, r.kept⟩
   exact .inr ⟨base, peer, paid, real, fun _ _ _ _ ok => real.open_trace ok⟩
+
+open GiftDelivery (StateTrace closingAbi publicOut) in
+/-- The ordinary state-trace interface. -/
+theorem closing_trace {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop}
+    (extra : Queries) (ct : StateTrace closingBook c closingAbi Closing.entryId)
+    (net : dgAt (GiftDelivery.entry c closingAbi).carry 4 = inst)
+    (given : chain compress cs = (kidAt (arena c) 0).claims)
+    (left : chain compress ls = dgAt (publicOut c closingAbi) 1)
+    (member : chain compress (boxLeg inst tx key com before d0 a d1 nonce slot) ∈ cs)
+    (closed : chain compress (boxLeg inst tx key com before d0 a d1 nonce slot) ∉ ls)
+    (sound : ∀ b name, Checked (BookSem closingBook (arena c) c.spongeRel) (arena c) b name →
+      Says name (outOf (arena c) b)) :
+    let q := questions c (boxLeg inst tx key com before d0 a d1 nonce slot) cs ls extra
+    (∀ name, (names c)[ordersKey]? = some name → ∀ s, Says name s → OrdersSay compress q s) →
+    (∀ name, (names c)[rightsKey]? = some name → ∀ s, Says name s → RightsSay compress q s) →
+    Joined compress q ev Says (names c) → ¬ Book.Broken compress q →
+    (∃ x y, q x y ∧ (compress x y = provenTail ∨ compress x y = pairedHead 0 ∨
+      (∃ j, compress x y = genOf j) ∨ compress x y = rightsKeyOf ∨
+      ∃ home kind, compress x y = rightVk rightsPerm home kind)) ∨
+    ∃ base peer paid, Receipt compress q (BookSem closingBook (arena c) (realSponge 12 0x1f))
+      (arena c) installed inst tx key com before d0 a d1 nonce slot cs ls base peer paid ∧
+      ∀ ds child t n, check c base ds child t n = true →
+        ProofOf child t ∧
+        Payment (invoice (arena t)) n inst tx key com before peer d0 a d1 nonce slot paid := by
+  obtain ⟨sem, reg, success, _, outs⟩ := ct.opened (sp := c.spongeRel) (fun _ h => h)
+  exact closing_trace_of_entry (ev := ev) extra ⟨ct.sponge, sem, reg, success, outs⟩
+    net given left member closed sound
 
 /-- The ledger equation for exactly these two legs has a unique solution. -/
 theorem Payment.fee_iff {x : Invoice}
@@ -351,7 +387,7 @@ theorem Receipt.reject_changed_payment
   exact wrong.elim (· p.credit) (· ((p.fee_iff f).mp balance))
 
 #assert_std_axioms compatible real_perm entry_eq replay_invoice replay_says replay_outputs
-  checked_streams Receipt.open_trace closing_trace Payment.fee_iff reject_substitution reject_wrong_record
+  checked_streams Receipt.open_trace closing_trace_of_entry closing_trace Payment.fee_iff reject_substitution reject_wrong_record
   reject_missing_record Receipt.reject_changed_payment
 
 end PanZk.Zkvm.SolanaSquared.NoteBox
