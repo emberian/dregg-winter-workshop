@@ -2219,10 +2219,15 @@ impl Backend<Proof> for Verifier<'_> {
                 }
             }),
             Proof::BasketStore(s) if self.name(&s.digest()) == *vk => self.step_ledger().and_then(|_| self.orders.store(st, s)),
-            Proof::ProvedAgent(p) if self.world.agents.shape.is_some() && self.name(&agent_vk(&p.terms, self.world.agents.shape)) == *vk => self.step_ledger().and_then(|of| {
+            Proof::ProvedAgent(p) if self.world.agents.shape_of(&p.before.mind).is_some_and(|s| self.name(&agent_vk(&p.terms, Some(s))) == *vk) => self.step_ledger().and_then(|of| {
                 p.check_step(&|d| self.name(d), &self.world.agents, st)?;
                 // A move that nobody could prove would keep its batch, and all after it, from being settled.
-                p.run_in_room(&step::closing::Place { tx: step::short(&st.tx), nonce: st.nonce, slot: st.slot, key: step::short(&st.key), inst: of.instance() }).map(|_| ())
+                let brain = match &p.before.mind {
+                    agent::Mind::Vk(k) => self.world.agents.brain(k),
+                    _ => None,
+                };
+                agent::provable(&p.terms, &p.before.mind, brain.map(AsRef::as_ref))?;
+                p.run_shown(&step::closing::Place { tx: step::short(&st.tx), nonce: st.nonce, slot: st.slot, key: step::short(&st.key), inst: of.instance() }, brain).map(|_| ())
             }),
             Proof::Agent(p) if self.name(&p.terms.digest()) == *vk => self.step_ledger().and_then(|_| {
                 let rest = p.check_step(&|d| self.name(d), &self.world.agents, st)?;

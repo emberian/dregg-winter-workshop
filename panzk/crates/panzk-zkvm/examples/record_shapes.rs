@@ -205,6 +205,12 @@ fn run() -> Result<(), Failed> {
                     write(&format!("verifier/{venue}"), &mut || Ok(fission_child::venue_shape_files(venue)?))?;
                 }
             }
+            "agent-brain" => {
+                use panzk_zkvm::solana_squared::agent::brain_book;
+                write(&format!("verifier/{}", brain_book::SHAPE), &mut || {
+                    brain_book::shape_files(&artifacts).map_err(Failed)
+                })?;
+            }
             "last" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {
                     write(&format!("solana_squared_l1/{name}-last"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;

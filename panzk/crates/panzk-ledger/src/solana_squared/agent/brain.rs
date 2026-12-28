@@ -17,7 +17,9 @@ use dsig_binfield::pcs::BinTarget;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent, verify_slab_circuit_transparent};
 
-use super::{Act, Agent, Cut, Digest, Letter};
+use super::brain_book::{self, HidingBrain};
+use super::{Act, Agent, Cut, Digest, Key, Letter};
+use crate::solana_squared::step::{Root, short};
 use crate::bushel_host::digest50;
 use crate::soonvar::{PipelineMode, SoonPortHeader};
 
@@ -32,6 +34,10 @@ pub const GIVEN: usize = 24 + LETTERS * (9 + WORDS);
 const GIVES: usize = 1 + MEMORY + ACTS * ACT;
 /// Bytes of a brain's circuit and of its run order, at most.
 pub const MOST_BRAIN: usize = 1 << 20;
+/// What the first part of a brain with a `verifier.desc` begins with; the circuit's length is after it.
+pub const HIDING: &[u8; 8] = b"SSQBHD01";
+/// Bytes of a first part, at most: a circuit and a descriptor.
+pub const MOST_PART: usize = 5 << 20;
 const TARGET: BinTarget = BinTarget::Everyday80;
 const CONTEXT: &[u8] = b"SSQ/AGENT/BRAIN/v1";
 
@@ -45,10 +51,13 @@ pub struct Shown {
 enum Engine {
     Words(LoadedSlabCircuit),
     Rv64 { vk: RvCfgVerifyingKey, shape: RvCfgShape, outputs: usize },
+    /// One whose thought a batch's proof takes in ([`super::brain_book`]).
+    Hiding(Box<HidingBrain>),
 }
 
-/// The two registered parts are SLBC/SLRN or RVCFGK01/SSQBRV01. Both
-/// use the same prompt, thought decoder, and the same external spend rules.
+/// The two registered parts are SLBC/SLRN, RVCFGK01/SSQBRV01, or [`HIDING`] with an SLBC and its
+/// `verifier.desc`/SLRN. The spend rules outside are the same for all. The first two use one prompt and
+/// thought decoder, the last those of [`super::brain_book`].
 pub struct Brain {
     engine: Engine,
     slbc: Vec<u8>,
@@ -107,6 +116,15 @@ pub fn given(s: &Agent, cut: &Cut, seed: &Digest) -> Result<Vec<u64>, String> {
         padded(&mut w, &l.words, WORDS);
     }
     Ok(w)
+}
+
+/// What an episode asks a brain: the agent at `me` as it is, what was cut, and the draw with the seed that is made of all of it.
+pub struct Prompt<'a> {
+    pub me: &'a Key,
+    pub agent: &'a Agent,
+    pub cut: &'a Cut,
+    pub draw: Root,
+    pub seed: Digest,
 }
 
 /// The bytes of four words, the low ones first.
@@ -196,7 +214,11 @@ pub fn places(words: &[u64]) -> Vec<u64> {
 
 impl Brain {
     pub fn load(slbc: Vec<u8>, slrn: Vec<u8>) -> Result<Self, String> {
-        if slbc.len() > MOST_BRAIN || slrn.len() > MOST_BRAIN {
+        let part = |b: &[u8]| b.len() <= MOST_BRAIN;
+        if slbc.starts_with(HIDING) {
+            return Err("a hiding circuit needs its locally installed verifier".into());
+        }
+        if !part(&slbc) || !part(&slrn) {
             return Err("a brain larger than a receiver takes".into());
         }
         if slbc.starts_with(b"RVCFGK01") {
@@ -210,6 +232,42 @@ impl Brain {
         Ok(Brain { engine: Engine::Words(circuit), slbc, slrn, key })
     }
 
+    /// The brain whose thoughts a batch's proof takes in.
+    pub fn of(b: HidingBrain) -> Self {
+        let n = u32::try_from(b.slbc.len()).expect("a circuit that was loaded");
+        let slbc = [&HIDING[..], &n.to_le_bytes(), &b.slbc, &b.desc_bytes].concat();
+        Brain { slbc, slrn: b.slrn.clone(), key: b.mind_key(), engine: Engine::Hiding(Box::new(b)) }
+    }
+
+    pub fn hiding(&self) -> Option<&HidingBrain> {
+        if let Engine::Hiding(b) = &self.engine { Some(b) } else { None }
+    }
+
+    /// What the brain is shown of an episode.
+    fn asked(&self, p: &Prompt<'_>) -> Result<Vec<u64>, String> {
+        if self.hiding().is_some() { brain_book::in_words(&short(p.me), p.agent, p.cut, &p.draw) } else { given(p.agent, p.cut, &p.seed) }
+    }
+
+    /// The brain's thought of an episode, with its proof.
+    pub fn prove_episode(&self, p: &Prompt<'_>) -> Result<Shown, String> {
+        let given = self.asked(p)?;
+        let Some(b) = self.hiding() else { return self.prove(&given) };
+        b.prove(&given, &brain_book::context(&p.seed)).map(|(words, proof)| Shown { words, proof })
+    }
+
+    /// The memory and the acts that `shown` says the brain thought in an episode, if its proof shows it.
+    pub fn thought(&self, p: &Prompt<'_>, shown: &Shown) -> Result<(Vec<u64>, Vec<Act>), String> {
+        let given = self.asked(p)?;
+        let Some(b) = self.hiding() else { return self.verify(&given, shown).map(|()| read(&shown.words)) };
+        b.verify(&given, &shown.words, &brain_book::context(&p.seed), &shown.proof)?;
+        Ok(brain_book::read_thought(&shown.words))
+    }
+
+    /// The places of its words that hold an act ([`places`]). A brain with a `verifier.desc` has two, which say nothing of letters.
+    pub fn places(&self, words: &[u64]) -> Vec<u64> {
+        if self.hiding().is_some() { vec![] } else { places(words) }
+    }
+
     /// The network that reads letters. A letter for it is a `1`, the lamports that it asks for, and its text ([`letter`]).
     pub fn letters() -> &'static Arc<Brain> {
         static B: OnceLock<Arc<Brain>> = OnceLock::new();
@@ -219,7 +277,7 @@ impl Brain {
         })
     }
 
-    /// The key that an agent has this brain by: a digest of the circuit and of its run order, so whoever has the key has what it takes to run the brain.
+    /// The mind key. For a hiding child this is the widened descriptor name.
     pub fn digest(&self) -> Digest {
         self.key
     }
@@ -255,6 +313,7 @@ impl Brain {
         }
         let circuit = match &self.engine {
             Engine::Words(circuit) => circuit,
+            Engine::Hiding(_) => return Err("a thought that is checked with its episode".into()),
             Engine::Rv64 { vk, shape, outputs } => {
                 if shown.words[*outputs..].iter().any(|&w| w != 0) {
                     return Err("nonzero thought padding".into());
@@ -361,7 +420,7 @@ impl Agent {
         if !matches!(brain.engine, Engine::Rv64 { .. }) {
             return Err("not an RV64 brain".into());
         }
-        let (cut, seed) = self.ready(terms, me, slot, opening, host)?;
-        Ok(rv_bytes(&given(self, cut, &seed)?))
+        let p = self.ready(terms, me, slot, opening, host)?;
+        Ok(rv_bytes(&given(self, p.cut, &p.seed)?))
     }
 }

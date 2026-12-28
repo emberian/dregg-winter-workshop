@@ -105,8 +105,8 @@ impl Outside for Kat {
         self.0.get(&slot).map(short).ok_or("no draw of this slot".into())
     }
 
-    fn verify(&self, brain: &Digest, _: &[u64], shown: &Shown) -> Result<(), String> {
-        if *brain == key(BRAIN) && shown.proof == [1] { Ok(()) } else { Err("not a proof".into()) }
+    fn thought(&self, brain: &Digest, _: &Prompt<'_>, shown: &Shown) -> Result<(Vec<u64>, Vec<Act>), String> {
+        if *brain == key(BRAIN) && shown.proof == [1] { Ok(brain::read(&shown.words)) } else { Err("not a proof".into()) }
     }
 
     fn brain(&self, _: &Digest) -> Option<&Brain> {

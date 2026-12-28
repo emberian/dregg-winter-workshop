@@ -48,11 +48,12 @@ use crate::soonvar::{PipelineMode, SoonPortHeader};
 pub mod beacon;
 pub mod book;
 pub mod brain;
+pub mod brain_book;
 pub mod call;
 pub mod digest;
 pub mod fulfil;
 pub use beacon::{Beacon, BeaconTree, Opening, Secret};
-pub use brain::{Brain, Shown};
+pub use brain::{Brain, Prompt, Shown};
 
 // Compiled from panzk/lean/PanZk/Zkvm/SovereignSpend.lean by build.rs: `spend64_iff` says that it is Lean `SpendOk`, and `admits_eq_spend64` that it is what admits an act. The other two are what an
 // accepted spend leaves (`spend64_after`).
@@ -728,8 +729,10 @@ pub trait Outside {
     fn draw(&self, t: &Terms, slot: u64, opening: &Opening) -> Result<Root, String> {
         t.beacon.draw(slot, opening)
     }
-    /// Whether `shown` is what the brain with this key gives on a prompt's words.
-    fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String>;
+    /// What the brain with this key thought on `p`, if `shown` shows it.
+    fn thought(&self, brain: &Digest, p: &Prompt<'_>, shown: &Shown) -> Result<(Vec<u64>, Vec<Act>), String> {
+        self.brain(brain).ok_or("a brain that this receiver does not know")?.thought(p, shown)
+    }
     /// The brain with this key, if the receiver has it.
     fn brain(&self, key: &Digest) -> Option<&Brain>;
     /// What a receipt says, if it is one of a call that the agent at `me` asked for.
@@ -739,25 +742,33 @@ pub trait Outside {
     }
 }
 
+/// Whether some program shows what an agent under these terms with this mind does, which takes the mind's `brain` if it has one.
+pub fn provable(t: &Terms, mind: &Mind, brain: Option<&Brain>) -> Result<(), String> {
+    if matches!(mind, Mind::Vk(_)) { brain_book::provable(t, mind, brain) } else { book::provable(t, mind) }
+}
+
 /// The brains that a receiver knows. It knows [`Brain::letters`] without being told.
 #[derive(Clone, Debug, Default)]
 pub struct Host {
     /// Where proofs show the moves of agents, the name of the shape of those proofs ([`book`]). It is in the agents' keys.
     pub shape: Option<Root>,
+    /// The same of agents with a brain ([`brain_book`]).
+    pub brain_shape: Option<Root>,
     pub brains: BTreeMap<Digest, Arc<Brain>>,
 }
 
 impl Host {
+    /// The shape of the proofs of an agent with this mind. An agent of a network of proofs keeps its kind of mind: no program shows a change.
+    pub fn shape_of(&self, mind: &Mind) -> Option<Root> {
+        if matches!(mind, Mind::Vk(_)) { self.brain_shape } else { self.shape }
+    }
+
     pub fn brain(&self, key: &Digest) -> Option<&Arc<Brain>> {
         self.brains.get(key).or_else(|| Some(Brain::letters()).filter(|b| b.digest() == *key))
     }
 }
 
 impl Outside for Host {
-    fn verify(&self, brain: &Digest, given: &[u64], shown: &Shown) -> Result<(), String> {
-        self.brain(brain).ok_or("a brain that this receiver does not know")?.verify(given, shown)
-    }
-
     fn brain(&self, key: &Digest) -> Option<&Brain> {
         Host::brain(self, key).map(|b| &**b)
     }
@@ -1075,7 +1086,7 @@ impl Agent {
     pub fn prize(&self, t: &Terms, slot: u64, out: &dyn Outside, parts: &Parts, certificate: &[u8], finder: &[u8; 32]) -> Result<u64, String> {
         let asks = t.asks.ok_or("this agent pays for no cheaper brain")?;
         let Mind::Vk(key) = &self.mind else { return Err("the agent's mind is no brain".into()) };
-        let old = out.brain(key).ok_or("a brain that this receiver does not know")?;
+        let old = out.brain(key).filter(|b| b.hiding().is_none()).ok_or("a brain that this receiver does not know, or that no certificate is about")?;
         let [was, is] = word_ratchet::improvement(old.parts(), (&parts.slbc.0, &parts.slrn.0), certificate, finder, &asks.weights, brain::GIVEN)?;
         Ok(u64::try_from((was - is).saturating_mul(asks.reward.into())).unwrap_or(u64::MAX).min(self.spare(t, slot)))
     }
@@ -1104,8 +1115,8 @@ impl Agent {
         self.cut.as_ref().map(|c| c.slot + 1)
     }
 
-    /// The cut whose episode can be made in `slot`, and its seed.
-    fn ready(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, out: &dyn Outside) -> Result<(&Cut, Digest), String> {
+    /// The episode that can be made in `slot`.
+    fn ready<'a>(&'a self, t: &Terms, me: &'a Key, slot: u64, opening: &Opening, out: &dyn Outside) -> Result<Prompt<'a>, String> {
         let c = self.cut.as_ref().ok_or("no episode is under way")?;
         if slot < c.slot + 2 {
             return Err("the slot that draws for this episode is not over yet".into());
@@ -1114,18 +1125,16 @@ impl Agent {
             return Err("nobody made this episode in time".into());
         }
         let draw = out.draw(t, c.slot + 1, opening)?;
-        Ok((c, self.seed(t, me, c, &draw)))
+        Ok(Prompt { me, agent: self, cut: c, draw, seed: self.seed(t, me, c, &draw) })
     }
 
     /// The episode that is under way, as whoever takes `shown` has it, or why it cannot be made in `slot`.
     pub fn episode(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, out: &dyn Outside, shown: Option<&Shown>) -> Result<(&Cut, Outcome), String> {
-        let (c, seed) = self.ready(t, me, slot, opening, out)?;
+        let p = self.ready(t, me, slot, opening, out)?;
+        let (c, seed) = (self.cut.as_ref().ok_or("no episode is under way")?, p.seed);
         let thought = match (&self.mind, shown) {
             (Mind::Reflex(r), None) => reflex(r, &self.memory, c, &seed, self.episode)?,
-            (Mind::Vk(key), Some(x)) => {
-                out.verify(key, &brain::given(self, c, &seed)?, x)?;
-                brain::read(&x.words)
-            }
+            (Mind::Vk(key), Some(x)) => out.thought(key, &p, x)?,
             (Mind::Reflex(_), Some(_)) => return Err("there is nothing to show of a reflex".into()),
             (Mind::Vk(_), None) => return Err("an episode of a brain needs a proof of its thought".into()),
         };
@@ -1135,8 +1144,8 @@ impl Agent {
     /// What a keeper shows for the episode that is under way: a brain's thought and its proof, which takes the brain; for a reflex, nothing.
     pub fn prove(&self, t: &Terms, me: &Key, slot: u64, opening: &Opening, host: &Host) -> Result<Option<Shown>, String> {
         let Mind::Vk(key) = &self.mind else { return Ok(None) };
-        let (c, seed) = self.ready(t, me, slot, opening, host)?;
-        host.brain(key).ok_or("this keeper does not have the brain")?.prove(&brain::given(self, c, &seed)?).map(Some)
+        let p = self.ready(t, me, slot, opening, host)?;
+        host.brain(key).ok_or("this keeper does not have the brain")?.prove_episode(&p).map(Some)
     }
 
     /// The agent at `me` after a move in the ledger's slot `slot`, and the lamports that its account gains (Lean `step`, `Move.gain`).
@@ -1194,7 +1203,10 @@ impl Agent {
                 (s.memory, s.episode, s.cut) = (o.memory.clone(), self.episode + 1, None);
                 (s.treasury, s.spent) = (self.treasury.checked_sub(paid).ok_or("more than the treasury")?, self.spent + paid);
                 let (letters, proof) = (c.letters.clone(), shown.as_ref().map_or(0, |x| x.proof.len() as u64));
-                let places = shown.as_ref().map_or(vec![], |x| brain::places(&x.words));
+                let places = match (&self.mind, shown) {
+                    (Mind::Vk(key), Some(x)) => out.brain(key).map_or_else(|| brain::places(&x.words), |b| b.places(&x.words)),
+                    _ => vec![],
+                };
                 made = Some(Episode { number: s.episode, letters, woke: c.woke, reward: c.reward, outcome: o, proof, places });
                 -i128::from(c.reward)
             }

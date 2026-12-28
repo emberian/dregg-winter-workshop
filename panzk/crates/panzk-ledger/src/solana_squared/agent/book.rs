@@ -4,13 +4,13 @@
 //! The account's key is the bound key of this program's proofs and of the agent's terms ([`key`]). A run opens the terms and the agent's commitment, makes one move, and states the commitment after, the
 //! lamports gained and the leg's place ([`Place`]). Lean `agentBook_sound`: an accepted run is a move of the agent by `Sovereign.step`, under the draw that the terms' own beacon has for the slot after a cut.
 //!
-//! **Which moves.** A letter, lamports, a cut, an episode of a reflex, an episode passed over, and a payment that is collected or goes back, for an agent of lamports alone ([`provable`]). There is no program for
-//! a brain's thought, an answered call, another mind, a cheaper brain and the moves of other assets: on a ledger whose claims are shown by proofs an agent makes none of them.
+//! **Which moves.** A letter, lamports, a cut, an episode of a reflex, an episode passed over, and a payment that is collected or goes back, for an agent of lamports alone ([`provable`]). An agent with a brain that comes with
+//! its `verifier.desc` has its own program ([`super::brain_book`]). There is no program for the thought of another brain, an answered call, another mind, a cheaper brain and the moves of other assets: on a ledger whose claims are shown by proofs an agent makes none of them.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::digest::{self, high, low, luck, tag};
-use super::{Agent, AgentLeg, Amount, Cut, Does, Due, Letter, Mind, Move, Rule, Terms, Way};
+use super::{Agent, AgentLeg, Amount, Brain, Cut, Does, Due, Letter, Mind, Move, Rule, Terms, Way};
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::solana_squared::step::claims::Claim;
 use crate::solana_squared::step::closing::{Place, ProvenKey, ProvenLeg};
@@ -97,11 +97,25 @@ const DRAW: usize = 72;
 const ARG2: usize = 74;
 const FREE: usize = 76;
 
-struct Heap(Vec<u64>);
+pub(super) struct Heap(Vec<u64>);
 
 impl Heap {
+    /// One whose first `cells` cells are written by number.
+    pub(super) fn of(cells: usize) -> Self {
+        Heap(vec![0; 2 * cells])
+    }
+
+    pub(super) fn all(&mut self) -> &mut Vec<u64> {
+        &mut self.0
+    }
+
+    pub(super) fn done(mut self) -> Vec<u64> {
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+        self.0
+    }
+
     /// Write blocks from a fixed cell on.
-    fn at(&mut self, cell: usize, blocks: &[Root]) {
+    pub(super) fn at(&mut self, cell: usize, blocks: &[Root]) {
         self.0[2 * cell..2 * cell + 4 * blocks.len()].copy_from_slice(blocks.as_flattened());
     }
 
@@ -113,12 +127,12 @@ impl Heap {
         at
     }
 
-    fn blocks(&mut self, blocks: &[Root]) -> u64 {
+    pub(super) fn blocks(&mut self, blocks: &[Root]) -> u64 {
         self.put(blocks.as_flattened())
     }
 
     /// Words, one a cell.
-    fn words(&mut self, ws: &[u64]) -> u64 {
+    pub(super) fn words(&mut self, ws: &[u64]) -> u64 {
         self.put(&ws.iter().flat_map(|w| [*w, 0]).collect::<Vec<_>>())
     }
 }
@@ -189,8 +203,7 @@ impl AgentLeg {
             let draw = self.terms.beacon.draw(c.slot + 1, opening)?;
             self.episode_heap_with(&mut heap, &wide(&p.key), opening, draw)?;
         }
-        heap.0.resize(heap.0.len().next_multiple_of(4), 0);
-        Ok(heap.0)
+        Ok(heap.done())
     }
 
     /// [`Self::arena`] without what an episode adds.
@@ -199,7 +212,7 @@ impl AgentLeg {
         let region = region(&self.action).ok_or("a move that no program shows")?;
         let me = wide(&p.key);
         let asks = self.action.asks(&me, s, self.number)?;
-        let mut heap = Heap(vec![0; 2 * FREE]);
+        let mut heap = Heap::of(FREE);
         heap.at(TERMS, &t.blocks());
         heap.at(TX, &[p.tx]);
         heap.at(AT, &[[p.nonce, p.slot, region, gain as i64 as u64]]);
@@ -299,6 +312,42 @@ impl AgentLeg {
             return Err("the program does not take this move".into());
         }
         Ok(e)
+    }
+
+    /// [`Self::run_in_room`] of whichever program shows the moves of an agent with such a mind. `brain` is the agent's, of a crank.
+    pub fn run_shown(&self, p: &Place, brain: Option<&Arc<Brain>>) -> Result<SemExecution, String> {
+        if let Mind::Reflex(_) = self.before.mind {
+            return self.run_in_room(p);
+        }
+        if self.receiver.is_some() {
+            return Err("a move of lamports has no receiving account beside".into());
+        }
+        self.brain_run(p, brain)
+    }
+
+    /// Check the complete claim before taking this leg out of the set left to L1.
+    pub fn check_shown(&self, inst: &Root, claim: &Claim, shape: Root, brain: Option<&Arc<Brain>>) -> Result<SemExecution, String> {
+        let place = Place::of(inst, claim).ok_or("a claim that is no leg")?;
+        let Claim::Leg { vk, before, commitment, moves, .. } = claim else { return Err("not an agent leg".into()) };
+        if *vk != key(&self.terms, shape).bound_vk() || *before != self.before.root() {
+            return Err("a leg of another account than this agent's".into());
+        }
+        let execution = self.run_shown(&place, brain)?;
+        if execution.statement.settled_root != *commitment || *moves != crate::solana_squared::step::Moves::lamports(execution.statement.outs[1] as i64) {
+            return Err("another agent post-state or payout".into());
+        }
+        Ok(execution)
+    }
+
+    /// The proof of the leg that `claim` is of, by whichever program shows the moves of an agent with such a mind. `shape` is that program's.
+    pub fn prove_shown(&self, inst: &Root, claim: &Claim, shape: Descriptor, brain: Option<&Arc<Brain>>, entropy: [u8; 32]) -> Result<ProvenLeg, String> {
+        if let Mind::Reflex(_) = self.before.mind {
+            return self.prove(inst, claim, shape, entropy);
+        }
+        let key = key(&self.terms, shape.digest());
+        let run = self.check_shown(inst, claim, shape.digest(), brain)?;
+        let proof = LastWireProof::of(super::brain_book::book(), run, LastOpening::ROOM, super::brain_book::room(), entropy).map_err(|e| format!("{e:?}"))?;
+        Ok(ProvenLeg { key, shape, proof })
     }
 
     /// The proof of the leg that `claim` is of, for a closing's lane of bound legs. `shape` is the installed descriptor, which the account's key names.

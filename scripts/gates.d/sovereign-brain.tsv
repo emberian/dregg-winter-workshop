@@ -1,0 +1,1 @@
+sovereign-brain-book	panzk-ledger	lib	-	solana_squared::agent::brain_book::tests::	heavy	GATE_GB=20	--test-threads=1 --nocapture

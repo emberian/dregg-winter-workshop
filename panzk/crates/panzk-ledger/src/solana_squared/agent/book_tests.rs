@@ -230,10 +230,6 @@ impl super::super::Outside for Any {
         Ok(self.0)
     }
 
-    fn verify(&self, _: &super::super::Digest, _: &[u64], _: &super::super::Shown) -> Result<(), String> {
-        Err("no brain here".into())
-    }
-
     fn brain(&self, _: &super::super::Digest) -> Option<&super::super::Brain> {
         None
     }

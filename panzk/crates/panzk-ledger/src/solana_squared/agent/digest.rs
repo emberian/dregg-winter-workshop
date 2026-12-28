@@ -42,7 +42,7 @@ pub fn of_words(ws: &[u64]) -> Root {
     chain(&ws.iter().map(|w| [*w, 0, 0, 0]).collect::<Vec<_>>())
 }
 
-fn amounts(l: &[(u64, u64)]) -> Root {
+pub fn amounts(l: &[(u64, u64)]) -> Root {
     chain(&l.iter().map(|(a, n)| [*a, *n, 0, 0]).collect::<Vec<_>>())
 }
 
@@ -167,11 +167,20 @@ impl Mind {
     }
 }
 
+pub fn asset_vaults(vs: &[AssetVault]) -> Root {
+    chain(&vs.iter().map(|v| [v.asset, v.treasury, v.spent, 0]).collect::<Vec<_>>())
+}
+
+pub fn asset_due(d: &AssetDue) -> Root {
+    chain(&[low(&d.to), high(&d.to, d.last), amounts(&d.deltas)])
+}
+
+pub fn asset_dues(ds: &[AssetDue]) -> Root {
+    chain(&ds.iter().map(asset_due).collect::<Vec<_>>())
+}
+
 fn assets(vs: &[AssetVault], ds: &[AssetDue]) -> Root {
-    pair(
-        chain(&vs.iter().map(|v| [v.asset, v.treasury, v.spent, 0]).collect::<Vec<_>>()),
-        chain(&ds.iter().map(|d| chain(&[low(&d.to), high(&d.to, d.last), amounts(&d.deltas)])).collect::<Vec<_>>()),
-    )
+    pair(asset_vaults(vs), asset_dues(ds))
 }
 
 pub fn wake(w: Option<u64>) -> Root {
