@@ -669,6 +669,16 @@ def rTree : Nat := 22
 def rNest : Nat := 23
 def rLone : Nat := 24
 
+/-- Addresses shared by the three place regions and their callers.
+Use the same words for the program's calls and the source indices. -/
+structure PlaceIds where
+  climb : Word
+  tree : Word
+  nest : Word
+  lone : Word
+
+def stepPlaceIds : PlaceIds := ⟨1#64, w64 rTree, w64 rNest, w64 rLone⟩
+
 /-- Call the region of the next item, whose tag is the first word of cell `p`; its own cells follow. -/
 def jumpM (p : W .u64) (c : CW) : SemM (W .u64) := do
   let t ← consReadW p.toConsPtr
@@ -826,9 +836,9 @@ def digitM (x : DW) (q : W .u64) : SemM (W .u64) := do
   let t ← shlW y 32
   shrW t 32
 
-/-- `21`: one tree of the 32 levels over a digit. Carried: what is left of the key's place, and what the key has and gets; `arg1` is the digit's number. At `p`: `(siblings, whether
+/-- One tree of the 32 levels over a digit. Carried: what is left of the key's place, and what the key has and gets; `arg1` is the digit's number. At `p`: `(siblings, whether
 the leaf is more than the key's own)`, `_`; what shows that follows. Returns the roots before and after. -/
-def treeProg : SemM (W .u64) := do
+def treeProgAt (ids : PlaceIds) : SemM (W .u64) := do
   let p ← arg0W
   let q ← arg1W
   let at_ : DW := dwAt 2
@@ -838,20 +848,20 @@ def treeProg : SemM (W .u64) := do
   let more ← bit0W how
   let below ← withGuard more (do
     let p' ← addKW p 2#64
-    let nest ← constW (BitVec.ofNat 64 rNest)
+    let nest ← constW ids.nest
     let o ← callW nest p' q (at_.wires ++ (v.wires ++ w.wires))
     rootsM o)
   let u ← muxD more below.1 v
   let u' ← muxD more below.2 w
   let hi ← shlW at_.a 32
   let idx ← shrW hi 32
-  let one ← constW 1#64
+  let climb ← constW ids.climb
   let levels ← constW 32#64
-  callW one sib levels (idx :: (u.wires ++ u'.wires))
+  callW climb sib levels (idx :: (u.wires ++ u'.wires))
 
-/-- `22`: a leaf that is more than the key's own: the tree of several, or another key's record, for which the two get a tree. Carried as in `21`. At `p`: `(what shows the tree
+/-- A leaf that is more than the key's own: the tree of several, or another key's record, for which the two get a tree. Carried as in `treeProgAt`. At `p`: `(what shows the tree
 of the next digit, how)`; then the other key and the five blocks of its record, or one. The lowest bit of `how` says whether it is another's record, and the next whether that has six blocks. -/
-def nestProg : SemM (W .u64) := do
+def nestProgAt (ids : PlaceIds) : SemM (W .u64) := do
   let p ← arg0W
   let q ← arg1W
   let at_ : DW := dwAt 2
@@ -865,7 +875,7 @@ def nestProg : SemM (W .u64) := do
   let seven ← constW 7#64
   requireLtW q seven
   let left ← shiftD at_
-  let tree ← constW (BitVec.ofNat 64 rTree)
+  let tree ← constW ids.tree
   let o ← callW tree next q' (left.wires ++ (v.wires ++ w.wires))
   let T ← rootsM o
   let down ← hashD z T.1
@@ -892,7 +902,7 @@ def nestProg : SemM (W .u64) := do
   let idx ← digitM place q'
   withGuard split (do
     sameD v z
-    let lone ← constW (BitVec.ofNat 64 rLone)
+    let lone ← constW ids.lone
     let levels ← constW 32#64
     let o ← callW lone zero levels (idx :: (x.wires ++ z.wires))
     let t ← readD o
@@ -903,8 +913,8 @@ def nestProg : SemM (W .u64) := do
   let ret ← consAllocW a.fromHashPtr c.fromHashPtr
   pure ret.fromConsPtr
 
-/-- `23`: one lane a level of a tree with one leaf `x` at `idx`, all others being `e` (`Lone`). -/
-def loneProg : SemM (W .u64) := do
+/-- One lane a level of a tree with one leaf `x` at `idx`, all others being `e` (`Lone`). -/
+def loneProgAt (ids : PlaceIds) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let idx ← carryInW 0
@@ -912,7 +922,7 @@ def loneProg : SemM (W .u64) := do
   let e : DW := dwAt 7
   let zero ← constW 0#64
   let one ← constW 1#64
-  let self ← constW (BitVec.ofNat 64 rLone)
+  let self ← constW ids.lone
   let more ← neZeroW n
   let r ← withGuard more (do
     let odd ← bit0W idx
@@ -928,6 +938,10 @@ def loneProg : SemM (W .u64) := do
     requireEqW idx zero
     allocD x)
   muxW more r (⟨o.id⟩ : W .u64)
+
+def treeProg := treeProgAt stepPlaceIds
+def nestProg := nestProgAt stepPlaceIds
+def loneProg := loneProgAt stepPlaceIds
 
 /-- A chain's value at `p`, walked to the chain's end from the place the two bits of `w` at `off` say, and hashed into `acc`; `sum`
 with those bits added. An even digit is one step from the next odd one, and a digit below two is two steps from the one two above. -/
@@ -1920,9 +1934,17 @@ def tokensSrc : SemSrc := SemM.regionC 18 "ssq_tokens" 1 ncarry tokensProg
 def bringSrc : SemSrc := SemM.regionC 19 "ssq_bring" 1 ncarry bringProg
 def sendSrc : SemSrc := SemM.regionC 20 "ssq_send" 1 ncarry sendProg
 def drawSrc : SemSrc := SemM.regionC 21 "ssq_draw" 1 ncarry drawProg
+def treeSrcAt (ids : PlaceIds) (name : String) : SemSrc := SemM.regionC ids.tree.toNat name 1 12 (treeProgAt ids)
+def nestSrcAt (ids : PlaceIds) (name : String) : SemSrc := SemM.regionC ids.nest.toNat name 1 12 (nestProgAt ids)
+def loneSrcAt (ids : PlaceIds) (name : String) : SemSrc := SemM.regionC ids.lone.toNat name 1 9 (loneProgAt ids)
+
 def treeSrc : SemSrc := SemM.regionC rTree "ssq_tree" 1 12 treeProg
 def nestSrc : SemSrc := SemM.regionC rNest "ssq_nest" 1 12 nestProg
 def loneSrc : SemSrc := SemM.regionC rLone "ssq_lone" 1 9 loneProg
+
+example : treeSrcAt stepPlaceIds "ssq_tree" = treeSrc := rfl
+example : nestSrcAt stepPlaceIds "ssq_nest" = nestSrc := rfl
+example : loneSrcAt stepPlaceIds "ssq_lone" = loneSrc := rfl
 
 /-- **The SolanaSquared step book.** -/
 def solanaSquaredStepBook : SemBook where

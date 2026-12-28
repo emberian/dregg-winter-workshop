@@ -121,15 +121,31 @@ theorem carried_twelve {V : Nat → Word} {cs : List Word} (h : ∀ i, i < 12 �
   ⟨Dg.ext (h 0 (by decide)) (h 1 (by decide)) (h 2 (by decide)) (h 3 (by decide)), Dg.ext (h 4 (by decide)) (h 5 (by decide)) (h 6 (by decide)) (h 7 (by decide)),
     Dg.ext (h 8 (by decide)) (h 9 (by decide)) (h 10 (by decide)) (h 11 (by decide))⟩
 
-theorem tree_paid (budget : Option Nat) : PaysRow H Q sponge budget treeSrc := by
+/-- Addresses at which a book supplies the usual place contracts.
+The two families can differ at every other address, including at
+budgeted step rows. -/
+structure PlaceContracts (H : Comp) (Q : Asked) {book : SemBook} (ids : PlaceIds)
+    (K : BookContracts book) : Prop where
+  climb : K ids.climb.toNat = stepContracts H Q 1
+  tree : K ids.tree.toNat = stepContracts H Q rTree
+  nest : K ids.nest.toNat = stepContracts H Q rNest
+  lone : K ids.lone.toNat = stepContracts H Q rLone
+
+theorem step_places (budget : Option Nat) : PlaceContracts H Q stepPlaceIds (stepContractsAt H Q budget) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem tree_paid_at {book : SemBook} {ids : PlaceIds} {K R : BookContracts book}
+    (before : PlaceContracts H Q ids K) (after : PlaceContracts H Q ids R) (name : String) :
+    RegionAdvances book sponge K R (treeSrcAt ids name) := by
   apply regionAdvances_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
+  rw [after.tree]
   obtain ⟨c0, c1, c2⟩ := carried_twelve hvc
   clear hvc hcs
-  show SemBWP mem sponge _ V _ true _ es₁ treeProg (fun r _ _ => ∀ i, LeftOf H (dgAt cs 0) a1.toNat i →
+  show SemBWP mem sponge _ V _ true _ es₁ (treeProgAt ids) (fun r _ _ => ∀ i, LeftOf H (dgAt cs 0) a1.toNat i →
     Under32 H Q i (dgAt cs 4) (dgAt cs 8) a1.toNat (recAt mem (mem (V r.id)).1) (recAt mem (mem (V r.id)).2))
   rw [← c0, ← c1, ← c2]
-  unfold treeProg
+  unfold treeProgAt
   bstep p h1
   refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
   intro q _ _ _ ⟨_, _, _, _, h2⟩
@@ -162,7 +178,7 @@ theorem tree_paid (budget : Option Nat) : PaysRow H Q sponge budget treeSrc := b
   intro i left
   have h15 := h15 rfl rfl
   dsimp only at h15
-  rw [h13, h14] at h15
+  rw [h13, h14, before.climb] at h15
   have h15 : Climbs H Q (V idx.id).toNat 32 (u.v V) (u'.v V) (recAt mem (mem (V r.id)).1) (recAt mem (mem (V r.id)).2) := h15
   rw [h12, h11, show (V (dwAt 2).a.id <<< (32 : UInt8).toNat >>> (32 : UInt8).toNat).toNat = digit a1.toNat (placeOf H i) from left.low.symm] at h15
   obtain ⟨sibs, len, old, new⟩ := h15
@@ -172,7 +188,7 @@ theorem tree_paid (budget : Option Nat) : PaysRow H Q sponge budget treeSrc := b
   · have t : (true && (V more.id).getLsbD 0) = true := by rw [h4, maskOf_getLsbD_zero, b]; rfl
     have h7 := h7 t rfl
     dsimp only at h7
-    rw [h6, h2] at h7
+    rw [h6, h2, before.nest] at h7
     have h7 : ∀ i, LeftOf H ((dwAt 2).v V) a1.toNat i → Rises H Q i ((dwAt 6).v V) ((dwAt 10).v V) (a1.toNat + 1) (recAt mem (mem (V o.id)).1) (recAt mem (mem (V o.id)).2) := h7
     rw [h9, h10, b, ite_eq_left rfl, ite_eq_left rfl, (h8 t).1, (h8 t).2]
     exact h7 i left
@@ -199,16 +215,19 @@ theorem Lone.step {idx n : Nat} {x e r : Dg} (hx : if idx % 2 = 1 then Q e x els
     · rw [show set (fun _ => e) idx x (2 * i + 1) = e from set_else (by omega), show 2 * i = idx by omega, set_self]; exact hx
     · rw [show set (fun _ => e) idx x (2 * i) = e from set_else (by omega), show set (fun _ => e) idx x (2 * i + 1) = e from set_else (by omega)]; exact he
 
-theorem lone_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q sponge budget loneSrc := by
+theorem lone_paid_at {book : SemBook} {ids : PlaceIds} {K R : BookContracts book}
+    (hs : IsComp H Q sponge) (before : PlaceContracts H Q ids K) (after : PlaceContracts H Q ids R) (name : String) :
+    RegionAdvances book sponge K R (loneSrcAt ids name) := by
   apply regionAdvances_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
+  rw [after.lone]
   have hi : V 2 = cs.getD 0 0#64 := hvc 0 (by decide)
   have hv : DW.v V (dwAt 3) = dgAt cs 1 := Dg.ext (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide)) (hvc 4 (by decide))
   have hw : DW.v V (dwAt 7) = dgAt cs 5 := Dg.ext (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide)) (hvc 8 (by decide))
   clear hvc hcs
-  show SemBWP mem sponge _ V _ true _ es₁ loneProg (fun r _ _ => Lone H Q (cs.getD 0 0#64).toNat a1.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (V r.id)))
+  show SemBWP mem sponge _ V _ true _ es₁ (loneProgAt ids) (fun r _ _ => Lone H Q (cs.getD 0 0#64).toNat a1.toNat (dgAt cs 1) (dgAt cs 5) (recAt mem (V r.id)))
   rw [← hi, ← hv, ← hw]
-  unfold loneProg
+  unfold loneProgAt
   bstep p h1
   refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
   intro n _ _ _ ⟨_, _, _, _, h2⟩
@@ -259,7 +278,7 @@ theorem lone_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q s
     simp only [ne_eq, z, not_false_eq_true, decide_true, ite_true]
     have c := h15 t rfl
     dsimp only at c
-    rw [h6] at c
+    rw [h6, before.lone] at c
     have c : Lone H Q (V idx'.id).toNat (V n'.id).toNat (x'.v V) (e'.v V) (recAt mem (V next.id)) := c
     obtain ⟨j, hj, hj'⟩ := step_down z
     rw [h14, h5, hj', h13, show (V 2 >>> (1 : UInt8).toNat).toNat = (V 2).toNat / 2 from half _] at c
@@ -274,15 +293,18 @@ theorem lone_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q s
 
 /-! ## A leaf of more than one key -/
 
-theorem nest_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q sponge budget nestSrc := by
+theorem nest_paid_at {book : SemBook} {ids : PlaceIds} {K R : BookContracts book}
+    (hs : IsComp H Q sponge) (before : PlaceContracts H Q ids K) (after : PlaceContracts H Q ids R) (name : String) :
+    RegionAdvances book sponge K R (nestSrcAt ids name) := by
   apply regionAdvances_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
+  rw [after.nest]
   obtain ⟨c0, c1, c2⟩ := carried_twelve hvc
   clear hvc hcs
-  show SemBWP mem sponge _ V _ true _ es₁ nestProg (fun r _ _ => ∀ i, LeftOf H (dgAt cs 0) a1.toNat i →
+  show SemBWP mem sponge _ V _ true _ es₁ (nestProgAt ids) (fun r _ _ => ∀ i, LeftOf H (dgAt cs 0) a1.toNat i →
     Rises H Q i (dgAt cs 4) (dgAt cs 8) (a1.toNat + 1) (recAt mem (mem (V r.id)).1) (recAt mem (mem (V r.id)).2))
   rw [← c0, ← c1, ← c2]
-  unfold nestProg
+  unfold nestProgAt
   bstep p h1
   refine (SemBWP.of_semWP (wp_arg1W _ (by wlt))).step ?_
   intro q _ _ _ ⟨_, _, _, _, h2⟩
@@ -357,7 +379,7 @@ theorem nest_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q s
     omega
   have h10 := h10 rfl rfl
   dsimp only at h10
-  rw [h9] at h10
+  rw [h9, before.tree] at h10
   have h10 : ∀ i, LeftOf H (left.v V) (V q'.id).toNat i → Under32 H Q i ((dwAt 6).v V) ((dwAt 10).v V) (V q'.id).toNat (recAt mem (mem (V o.id)).1) (recAt mem (mem (V o.id)).2) := h10
   rw [low.2, h8, ← (h11 rfl).1, ← (h11 rfl).2] at h10
   obtain ⟨u₁, u₁', sibs, len, old, new_, rest⟩ := h10 i hl.right
@@ -370,7 +392,7 @@ theorem nest_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q s
     have lt := low.1
     have h37 := h37 t0 rfl
     dsimp only at h37
-    rw [h35, h36] at h37
+    rw [h35, h36, before.lone] at h37
     have h37 : Lone H Q (V idx.id).toNat 32 (x.v V) (DW.v V ⟨zero, zero, zero, zero⟩) (recAt mem (V o'.id)) := h37
     rw [z, h33, Dg.dig_nat _ _ (by rw [low.2]; exact lt), low.2] at h37
     have ep : (place.v V).nat = placeOf H (slotOf (j.v V)) := by rw [h21.1, placeOf, dgOf_slotOf]
@@ -387,12 +409,21 @@ theorem nest_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q s
   · rw [h40, ite_eq_right b0, h12.1]
     exact .down _ (T.1.v V) (T.2.v V) u₁ u₁' sibs len old new_ h12.2 h13.2 rest
 
+theorem tree_paid (budget : Option Nat) : PaysRow H Q sponge budget treeSrc := by
+  exact tree_paid_at (step_places budget) (step_places (budget.map Nat.succ)) "ssq_tree"
+
+theorem lone_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q sponge budget loneSrc := by
+  exact lone_paid_at hs (step_places budget) (step_places (budget.map Nat.succ)) "ssq_lone"
+
+theorem nest_paid (hs : IsComp H Q sponge) (budget : Option Nat) : PaysRow H Q sponge budget nestSrc := by
+  exact nest_paid_at hs (step_places budget) (step_places (budget.map Nat.succ)) "ssq_nest"
+
 theorem tree_region : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) treeSrc := tree_paid none
 
 theorem lone_region (hs : IsComp H Q sponge) : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) loneSrc := lone_paid hs none
 
 theorem nest_region (hs : IsComp H Q sponge) : RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) nestSrc := nest_paid hs none
 
-#assert_std_axioms tree_paid lone_paid nest_paid LeftOf.right Dg.dig_nat shiftD_bwp digitM_bwp tree_region lone_region nest_region
+#assert_std_axioms step_places tree_paid_at nest_paid_at lone_paid_at tree_paid lone_paid nest_paid LeftOf.right Dg.dig_nat shiftD_bwp digitM_bwp tree_region lone_region nest_region
 
 end PanZk.Zkvm.SolanaSquared.Book
