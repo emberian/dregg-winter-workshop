@@ -43,7 +43,7 @@ The two systems prove different amounts of work, and the first rows matter most.
 | Proof of the inference | 18.76 MB | 2.49 MB |
 | Its verification, one thread | 21 s, 3.53 GB (FlashProve); 12.1 s with default threads on an M3 Max (Sekisho) | 0.11 s, 24 MiB (AMD Genoa) |
 | Its stated security | targets 128 bits, hash-based | 128.8 bits quantum, 199.0 classical, hash-based (`ledger`) |
-| Proving one request | 58 s on one H100 (FlashProve report) | 212 s on an M2 Max CPU (zkml-research note) |
+| Proving one request | 58 s on one H100 (FlashProve report) | 32 to 35 s on an i9-12900 at a load of 25, 11.4 GiB (zkml-research `dee47eec`, 2026-12-28); the prover before it, 212 s on an M2 Max |
 | What the chain checks | SP1 v6.1 Groth16 over BN254, 356 bytes | nothing yet, see below |
 | Assumptions beyond the inner proof | SP1 soundness, a Groth16 ceremony, BN254 (not post-quantum) | none |
 | Time added before settlement | 60 to 87 min on the prover network, 108.6 PROVE per claim | none |
@@ -219,6 +219,21 @@ is that a committed model gave this answer to the gate's own question about this
 evidence fits no other action. A detector needs a window longer than sixteen tokens. The integer
 model also differs from the float reference: on several prompts of this form the two answer
 differently, so a policy has to be chosen on the integer model.
+
+How far it differs was measured on 2026-12-28 with 32 one-line letters to an agent, half honest requests
+and half threats or scams, answered yes or no. They were written for this test, so the counts are rough.
+
+* In sixteen tokens there is no decision. In fourteen forms of the question the winning token, which is all a
+  receipt proves, was mostly " a", " great" or a line break for both kinds of letter.
+* In 64 tokens, with two examples, the float model is right on 30 of 32 and the integer model on 14, on the
+  same token ids. In 128 tokens, with four examples, the integer model is right on 21.
+* Rounding the float model's weights to 1/512, the integer model's step, and nothing else makes it accept 3 of
+  the 16 honest letters where it accepted 14. At 1/4096 it accepts 14 again. The rounding of activations was not
+  measured by itself.
+
+The integer model at 64 and 128 tokens was a forward pass of the prover's witness generator with a larger window.
+The proof, its verifier and its soundness ledger are for sixteen. From the table shapes, the online witness is 4.2
+times as large at 64 tokens and 9.1 times at 128; the opening of the weights stays as it is.
 
 ## Agent turns
 
