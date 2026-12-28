@@ -2,7 +2,7 @@
 // A node of a SolanaSquared network, and a Solana RPC, over HTTP. What they answer is data: what it is worth is for `ledger.ts` to
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
 import type { NodeDesk, NodeTree } from "./credentials.ts";
-import { evidence, type Published } from "./tape.ts";
+import { lightPackage, type Published } from "./tape.ts";
 import { readState } from "./record-history.ts";
 import { concat, encode, hex, unhex } from "./wire.ts";
 
@@ -520,6 +520,18 @@ export type MessageStatus = { entry: number; status: "waiting" | "in a batch" | 
 /** What a file would be on the ledger, by the loader of the node that was asked. */
 export type ProgramQuote = { address_hex: string; account: (number | string)[]; name: (number | string)[]; name_hex: string; file_hex: string; bytes: number; price: string; version: number; lacks: string[] };
 
+type PackageReply = Pick<NodeBatch, "seq" | "handoffs_hex" | "header_hex" | "cert_hex"> &
+  ({ availability_base64: string } | { availability_hex: string });
+
+function packageBytes(body: string, limit: number) {
+  if (typeof body !== "string" || !body.length || body.length > Math.ceil(limit / 3) * 4)
+    throw new Error("Invalid base64 light package length.");
+  const binary = atob(body);
+  // atob accepts missing padding, whitespace and nonzero pad bits.
+  if (binary.length > limit || btoa(binary) !== body) throw new Error("Invalid base64 light package.");
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
+}
+
 export class Node {
   readonly url: string;
   constructor(url: string) { this.url = baseUrl(url, "node's address"); }
@@ -579,19 +591,19 @@ export class Node {
       if (light.length % 2 === 0 && !/[^0-9a-f]/.test(light)) return state;
       let bytes: Uint8Array;
       if (light.startsWith("base64:")) {
-        const body = light.slice("base64:".length);
-        if (!body.length || body.length > 2048000) throw new Error("Invalid base64 light package length.");
-        const binary = atob(body);
-        // atob accepts missing padding, whitespace and nonzero pad bits.
-        if (btoa(binary) !== body) throw new Error("Invalid base64 light package.");
-        bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+        bytes = packageBytes(light.slice("base64:".length), 1500 * 1024);
       } else {
         const pin = /^batch:(0|[1-9][0-9]{0,19}):([0-9a-f]{64})$/.exec(light);
         if (!pin || (BigInt(pin[1]!) + 1n).toString() !== state.batches) throw new Error("Invalid light batch reference.");
         // Derive a local path. A reply cannot redirect the wallet off its gateway.
-        const batch = await this.batch(BigInt(pin[1]!));
+        const batch = await this.#ask<PackageReply>("/light/batch/" + pin[1] + "?package=1");
         if (batch?.seq !== pin[1]) throw new Error("Wrong light batch.");
-        bytes = evidence(batch).package;
+        if (("availability_base64" in batch) === ("availability_hex" in batch))
+          throw new Error("Expected exactly one batch sample.");
+        // A gateway that does not understand the query returns a full batch.
+        const sample = "availability_base64" in batch
+          ? packageBytes(batch.availability_base64, 55 + (16 << 20)) : unhex(batch.availability_hex);
+        bytes = lightPackage(batch, sample);
         const digest = await crypto.subtle.digest("SHA-256", Uint8Array.from(bytes));
         if (hex(new Uint8Array(digest)) !== pin[2]) throw new Error("Batch differs from the state light package.");
       }

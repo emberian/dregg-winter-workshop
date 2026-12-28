@@ -8,15 +8,24 @@ export type Published = { handoffs_hex: string; header_hex: string; cert_hex: st
 
 /** What the wallet's module checks: the hand-overs from the committee it pins to the batch's, the header, its certificate and its sample in the light client's form (`light::Package`), and then the published bytes. */
 export function evidence(b: Published): { package: Uint8Array; data: Uint8Array } {
-  const cert = new Reader(b.cert_hex), av = new Reader(b.availability_hex), out: Uint8Array[] = [unhex(b.handoffs_hex), unhex(b.header_hex)];
+  return { package: lightPackage(b, unhex(b.availability_hex)), data: unhex(b.data_hex) };
+}
+
+/** The framed availability sample is identical on both routes. Only a
+ * full batch carries the separate published transaction data. */
+export function lightPackage(b: Pick<Published, "cert_hex" | "handoffs_hex" | "header_hex">, av: Uint8Array) {
+  const cert = new Reader(b.cert_hex), out: Uint8Array[] = [unhex(b.handoffs_hex), unhex(b.header_hex)];
   const members = cert.u32(), keys = cert.take(32 * members), staked = cert.u32(), stakes = cert.take(8 * staked), signers = cert.u32();
   // A roster that names stakes names one for each member.
   if (staked && staked !== members) throw new Error("The node's certificate names stakes of others than its members.");
   out.push(Uint8Array.of(members, signers), keys, Uint8Array.of(staked ? 1 : 0), stakes);
   for (let i = 0; i < signers; i++) out.push(Uint8Array.of(cert.u32()), cert.take(64));
-  out.push(av.take(51));
-  out.push(av.take(av.u32()));
-  return { package: concat(out), data: unhex(b.data_hex) };
+  // word_vars and published, then the little-endian u32 sample length.
+  if (av.length < 55 || av.length > 55 + (16 << 20) ||
+      new DataView(av.buffer, av.byteOffset, av.byteLength).getUint32(51, true) !== av.length - 55)
+    throw new Error("Invalid batch sample length.");
+  out.push(av.subarray(0, 51), av.subarray(55));
+  return concat(out);
 }
 
 /** The words of each kind of item after its tag. */

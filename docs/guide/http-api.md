@@ -3,7 +3,7 @@
 What a node answers. A wallet asks a light client, which answers reads itself and passes on to the sequencer what changes the ledger.
 
 * Most answers carry `ok` or `error`. A pending swap returns HTTP 202 with only `pending`. `/metrics` is text, and `/rpc` has its own shape.
-* Bytes are lower-case hex without `0x`, except for large light packages on `GET /state`. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
+* Bytes are lower-case hex without `0x`, except for tagged state evidence and the optional base64 availability sample below. 64-bit numbers are decimal strings in answers, and strings or integers in requests.
 * On a public network put `/node` in front of each path: `https://<host>/node/state`. The column **Front** says what `solana-squared front` lets through.
 * [A follower](following.md), which anybody runs, answers `/network`, `/manifest`, `/status`, `/ready`, `/health`, `/light/batch` and `/light/account` in the same way.
 * A light client's answers come with their evidence. Check them against the committee's entry in `anchor`, as the wallet does.
@@ -18,14 +18,17 @@ The wallet's `Node.state()` resolves the following forms to the original hex bef
 * Below 1 MiB of evidence, the field is lower-case hex as before. An empty string means there is no package.
 * From 1 MiB through 1,500 KiB, remove the `base64:` prefix and decode standard padded RFC 4648 base64.
 * Above 1,500 KiB, `batch:<seq>:<sha256>` identifies the package. Require the decimal sequence to equal
-  `batches - 1`. Ask the same gateway for `GET /light/batch/<seq>`. Reconstruct the package from its hand-offs,
-  header, certificate and availability sample, as the wallet does in `tape.evidence`. Check the returned sequence
+  `batches - 1`. Ask the same gateway for `GET /light/batch/<seq>?package=1`. Decode `availability_base64`
+  as standard padded RFC 4648 base64. An older gateway may return a full batch with `availability_hex`
+  instead. Require exactly one of these samples. Reconstruct the package from the hand-offs, header,
+  certificate and decoded sample as in `tape.lightPackage`. Check the returned sequence
   and the lower-case SHA-256 of the binary package against the reference. If the batch is unavailable or either
   check fails, reject this snapshot. The digest binds the two responses. The light verifier still checks the
   certificate and the sample.
 
-This keeps large evidence out of a status read. A client resolving the reference downloads the full batch,
-including its published data, and can transfer more in total. Other fields such as note history can grow independently.
+The package request omits transactions, account views and exits. To check an individual transaction, fetch
+the full batch without a query and verify its data too. A full reply from an older gateway can transfer more
+in total than an inline snapshot. Other fields such as note history can grow independently.
 For a complete snapshot with the package in hex in one request, use `GET /state?leaves=0&spent=0&records=0`.
 All three-cursor requests retain the original encoding. Update hex-only clients or switch them to this request
 before serving large snapshots. Older clients using plain `/state` cannot decode either tagged form.
@@ -43,7 +46,7 @@ before serving large snapshots. Older clients using plain `/state` cannot decode
 | `GET /health` | yes | The process runs |
 | `GET /light/notes?leaves=<n>&spent=<n>&records=<n>` | yes | The public history of the account of private notes, without that much of each list: with it an owner takes a note out of [a frozen vault](monitoring.md#the-end-of-a-vault) |
 | `GET /exit.ssq` | yes | The last settled ledger and private-note history as one binary file (`SSQEND01`, `application/octet-stream`, up to 32 MiB) from the configured follower; `503` while catching up or busy, `502` if unreachable, unexpected or too large, `404` when the front configures no `follower` |
-| `GET /light/batch/<number>` | yes | One batch with all of its published data |
+| `GET /light/batch/<number>` | yes | One batch with all of its published data. With `?package=1`, only `seq`, `handoffs_hex`, `header_hex`, `cert_hex` and `availability_base64` |
 | `GET /explore` | yes | The index of the [explorer](operating.md#an-explorer): the newest 50 batches, each with what it did and how it settled, and totals. 404 where nobody keeps one |
 | `GET /explore/batches/<number>`, `/explore/batch/<number>` | yes | The 50 batches before that one; and one batch with every transaction on Solana that wrote, checked and settled its proof, the deposits it took in and the payouts of its withdrawals |
 | `GET /explore/account/<64 hex>` | yes | The steps of batches that the account is in, the newest 100, and what the same address paid in or was paid on Solana |

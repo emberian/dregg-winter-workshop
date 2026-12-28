@@ -331,6 +331,8 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
         // request for a particular window into a request for a different key.
         "/forced-windows" if query.is_some() => numbers(&["window"]),
         "/pool/buckets" => numbers(&["from", "to"]),
+        // Do not let wallet-supplied fields ride along with this fixed projection.
+        p if p.starts_with("/light/batch/") && query == Some("package=1") => Some(format!("{p}?package=1")),
         // All of it is an answer to any question about it.
         "/state" | "/light/notes" => Some(numbers(&["leaves", "spent", "records"]).unwrap_or_else(|| path.into())),
         // A ticket is asked for under a key, which its sender made for that ticket alone, and nothing else.
@@ -1202,6 +1204,11 @@ follower = "http://127.0.0.1:18994"
         }
         for p in ["/bounties/", "/bounties/fund", "/child/", "/child/00", "/layers/", "/layers/trips/", "/layers/trips/zz", "/peer", "/rpc", "/names/", "/names/key", "/names/ask", "/names/whole", "/names/letters/0", "/studio/", "/studio/proof/", "/studio/proof/../names", "/metrics", "/ready", "/v1/prover/lease", "/ticket-keys", "/", "", "/network/", "//network", "/light/batch/", "/light/batch/-1", "/light/batch/1/../2", "/light/account/zz", &format!("/light/account/{k}/x")] {
             assert!(!looks(p), "{p}");
+        }
+        let batch = "/light/batch/12";
+        assert_eq!(asked_for(batch, Some("package=1")).as_deref(), Some("/light/batch/12?package=1"));
+        for q in [None, Some("package=0"), Some("package=1&owner=x"), Some("package=1&package=1")] {
+            assert_eq!(asked_for(batch, q).as_deref(), Some(batch));
         }
         let windows = "/forced-windows";
         assert!(looks(windows) && !takes(windows) && !looks("/forced-windows/"));

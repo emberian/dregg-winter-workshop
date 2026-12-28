@@ -50,6 +50,22 @@ fn a_wallet_reads_this_node_and_the_next_one() {
     let legacy = n.get("/state?leaves=0&spent=0&records=0");
     assert_eq!(legacy["batches"], state["batches"]);
     assert!(package == unhex(&legacy["light"]), "a full cursor read must give the same package in hex");
+    // This path is also available when the state was small enough to
+    // carry its package inline. Check it against the very same header.
+    {
+        use sha2::{Digest, Sha256};
+        let seq = num(&state["batches"]) - 1;
+        let pin = json!({"batches":state["batches"], "light":format!("batch:{seq}:{:x}", Sha256::digest(&package))});
+        let projected = solana_squared_node::net::state_light::decode(&pin, |path| {
+            assert_eq!(path, format!("/light/batch/{seq}?package=1"));
+            let reply = n.get(path);
+            assert!(reply.get("availability_base64").is_some() && reply.get("data_hex").is_none());
+            Ok(reply)
+        }).unwrap();
+        assert!(projected == package);
+        let old = solana_squared_node::net::state_light::decode(&pin, |_| Ok(n.get(&format!("/light/batch/{seq}")))).unwrap();
+        assert!(old == package);
+    }
     call("verifyLight", json!({ "anchor": network["anchor"] }), &package).unwrap();
     let of = &state["of"];
     let held = both("holdingsWithScope", of, |of| json!({ "of": of, "pins": pins }));

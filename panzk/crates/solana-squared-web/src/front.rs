@@ -166,6 +166,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(listen(listener, 8, move |from, req| site.clone().serve(from, req)));
         for at in mounts {
+            // The full page and the evidence-only response have distinct
+            // cache keys, including immediately after each other on a mount.
+            for target in ["/light/batch/12", "/light/batch/12?package=1", "/light/batch/12"] {
+                let r = http.get(format!("http://{addr}{at}/node{target}")).send().await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK, "{at} {target}");
+                assert_eq!(r.bytes().await.unwrap().as_ref(), format!("GET {target}").as_bytes(), "{at}");
+            }
             for (method, target) in [(Method::GET, "/v1/prover/lease?book=a%2Fb&wait_ms=1&book=x+y"), (Method::POST, "/v1/prover/submit")] {
                 let req = http.request(method.clone(), format!("http://{addr}{at}/node{target}")).header(header::AUTHORIZATION, "test");
                 let r = req.send().await.unwrap();

@@ -106,6 +106,7 @@ fn shield_posts_once_when_the_account_advances_between_reads() {
         let mut state = Value::Null;
         let mut later = None;
         let mut posted = None;
+        let mut package_reads = 0;
         let mut reads = vec![];
         for stream in listener.incoming() {
             let mut s = stream.unwrap();
@@ -131,6 +132,11 @@ fn shield_posts_once_when_the_account_advances_between_reads() {
                 ("GET", "/status") => json!({"batches": next}),
                 ("GET", p) if p == payer => view.payer.clone(),
                 ("GET", p) if p == format!("/light/batch/{}", view.header.seq) => view.batch.clone(),
+                // Older gateways ignore the projection and send the complete batch.
+                ("GET", p) if p == format!("/light/batch/{}?package=1", view.header.seq) => {
+                    package_reads += 1;
+                    view.batch.clone()
+                }
                 ("POST", "/submit") => {
                     assert!(posted.is_none(), "the shield was submitted again");
                     let mut body = vec![0; len];
@@ -166,6 +172,7 @@ fn shield_posts_once_when_the_account_advances_between_reads() {
             let body = json!({"ok": reply}).to_string();
             write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
+        assert_eq!(package_reads, 1, "one package read for the pinned shield scan");
         (posted, reads)
     });
     let result = j.shield_lamports(&from, &mut buyer, &pool, DEFAULT_SHIELD_LAMPORTS);

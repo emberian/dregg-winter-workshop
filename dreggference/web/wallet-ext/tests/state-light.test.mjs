@@ -68,7 +68,16 @@ test("fetch only the pinned local batch and reject any mismatch before caching",
   });
   for (reply of [null, { ...batch, seq: "11" }, { ...batch, header_hex: "ff" }]) {
     await assert.rejects(node.state());
-    assert.deepEqual(reads.splice(0), [node.url + "/state", node.url + "/light/batch/12"]);
+    assert.deepEqual(reads.splice(0), [node.url + "/state", node.url + "/light/batch/12?package=1"]);
+  }
+  const { availability_hex, data_hex, ...header } = batch;
+  const projected = { ...header, availability_base64: Buffer.from(availability_hex, "hex").toString("base64") };
+  for (reply of [header, { ...batch, ...projected }, { ...projected, seq: "11" },
+      { ...projected, availability_base64: null }, { ...projected, availability_base64: projected.availability_base64 + " " },
+      { ...projected, availability_base64: Buffer.from(availability_hex + "00", "hex").toString("base64") },
+      { ...projected, header_hex: "ff" }, { ...projected, availability_base64: "AP8=" }]) {
+    await assert.rejects(node.state());
+    assert.deepEqual(reads.splice(0), [node.url + "/state", node.url + "/light/batch/12?package=1"]);
   }
   reply = batch;
   for (state.light of ["batch:11:" + hash, "batch:../elsewhere:" + hash, "batch:12:bad"]) {
@@ -77,5 +86,12 @@ test("fetch only the pinned local batch and reject any mismatch before caching",
   }
   state.light = "batch:12:" + hash;
   assert.equal((await node.state()).light, original);
-  assert.deepEqual(reads, [node.url + "/state", node.url + "/light/batch/12"]);
+  assert.deepEqual(reads.splice(0), [node.url + "/state", node.url + "/light/batch/12?package=1"]);
+  reply = projected;
+  const second = new Node("https://projected.example/node");
+  assert.equal((await second.state()).light, original);
+  assert.deepEqual(reads.splice(0), [second.url + "/state", second.url + "/light/batch/12?package=1"]);
+  reply = batch;
+  assert.deepEqual(await node.batch(12n), batch);
+  assert.deepEqual(reads, [node.url + "/light/batch/12"]);
 });

@@ -2180,6 +2180,8 @@ impl Server {
             }
             if let Some(seq) = path.strip_prefix("/light/batch/") {
                 return match seq.parse() {
+                    Ok(seq) if q == Some("package=1") => self.ask(RpcRequest::GetBatch { seq }).await
+                        .map_or_else(|r| r, |r| answer(state_light::project(r))),
                     Ok(seq) => self.asked(RpcRequest::GetBatch { seq }).await,
                     Err(_) => bad("a batch's number".into()),
                 };
