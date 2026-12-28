@@ -123,7 +123,7 @@ That starts thirteen processes:
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
 | `--forced-fee` | `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
-| `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
+| `--gpu` | off | Provers must use a graphics card, in a build with `--features vulkan`. Such a build uses one that it finds without this too |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
 
 ## Check it

@@ -579,7 +579,10 @@ impl<E: ChallengeField> SlabProver<E> {
         }
         let start = Span::now();
         #[cfg(feature = "vulkan")]
-        let gpu_reservation = crate::gpu::reserve_proof("slab proof");
+        let gpu_reservation = match &resident {
+            Some(_) => crate::gpu::reserve_proof("slab proof"),
+            None => crate::gpu::reserve_commit("slab proof", &pcs_params),
+        };
         // Inside a GPU scope an untiled table goes to the device once, for its commitment and for
         // every coprocessor that reads a range of it ([`crate::gpu::maybe_resident_table`]).
         #[cfg(feature = "vulkan")]

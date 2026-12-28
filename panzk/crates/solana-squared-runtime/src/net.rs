@@ -2826,10 +2826,14 @@ fn open_till(open: OpenPayments, cfg: &RoleConfig, m: &NetworkManifest) -> Resul
 
 pub async fn start_daemon(
     open: OpenPayments,
-    cfg: RoleConfig, manifest: NetworkManifest,
+    mut cfg: RoleConfig, manifest: NetworkManifest,
     seat: Option<oblivious_naming::silent_preonboard::SilentPreOnboardSeat>,
 ) -> Result<Daemon, String> {
     let role = cfg.role;
+    // The last proof of a custody vault holds a device of its own and has no way back to the processor, so that is only by the config's word.
+    if role == RoleKind::Prover && !cfg.gpu && !manifest.execution.custody_room() {
+        cfg.gpu = tokio::task::spawn_blocking(crate::core::card_here).await.map_err(|e| e.to_string())?;
+    }
     // Before anybody can reach it: that this program makes the network's ledger, and the proofs that its vault takes.
     let name = crate::l1::execution_name(&manifest)?;
     // The sequencer takes proofs without their key, and has it from here.

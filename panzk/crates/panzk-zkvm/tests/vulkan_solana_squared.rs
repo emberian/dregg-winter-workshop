@@ -202,8 +202,17 @@ fn a_root_has_the_cpu_bytes() {
         cpu
     };
     let batch = timed("a batch of the room open", &|| filled(&room("open").unwrap()).1.prove_child("open", [5; 32]).unwrap().0);
-    // Its table of 2^32 bits is more than a card of 12 GB takes.
-    let closed = closing_book().prove_child(&INST, &keys, &batch, &vec![Shown::Left; batch.claims.len()], [6; 32]).unwrap();
+    // Its table of 2^32 bits is more than a card of 12 GB takes. Then the host makes it, and the scope is the device's again for the next proof.
+    let close = || closing_book().prove_child(&INST, &keys, &batch, &vec![Shown::Left; batch.claims.len()], [6; 32]).unwrap();
+    let closed = close();
+    let ((made, small), stats) = try_with_gpu(&gpu.client(), || (close(), filled(&room("small").unwrap()).1.prove_child("small", [8; 32]).unwrap().0)).expect("a GPU scope");
+    eprintln!("[a closing over it in a scope] {stats:?}");
+    assert!(made.to_bytes() == closed.to_bytes(), "a closing: the bytes differ");
+    assert!(small.to_bytes() == filled(&room("small").unwrap()).1.prove_child("small", [8; 32]).unwrap().0.to_bytes());
+    assert_eq!(stats.binpcs_commits, 2 - stats.proofs_on_the_host, "the small one is always the device's");
+    if gpu.info().device_local_bytes < 14 << 30 {
+        assert_eq!(stats.proofs_on_the_host, 1);
+    }
     for (what, child) in [("a batch", &batch), ("a closing", &closed)] {
         let prove = || {
             let t = Instant::now();

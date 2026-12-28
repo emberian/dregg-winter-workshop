@@ -71,6 +71,8 @@ pub struct GpuScopeStats {
     /// Sum-checks and zerocheck regions with a table longer than any buffer of the device ([`device_holds`]), and
     /// lookup rows that pass that or the room left on it ([`check_pointer_link_row_limits`]): the host ran them.
     pub tables_too_long: usize,
+    /// Proofs whose commitment needs more memory than the device has: the host made them from beginning to end ([`reserve_commit`]).
+    pub proofs_on_the_host: usize,
     /// Regions whose rows the device evaluated from the resident table, and segments whose lanes it folded.
     pub lane_row_regions: usize,
     pub lane_folds: usize,
@@ -968,13 +970,59 @@ thread_local! {
 
 /// Re-entrant-safe whole-card reservation guard for one slab proof on the active GPU scope.
 pub(crate) struct ProofReservation {
-    _inner: dsig_vulkan::service::Reservation,
+    /// None when the proof is the host's ([`reserve_commit`]).
+    _inner: Option<dsig_vulkan::service::Reservation>,
+    thread: std::thread::ThreadId,
+}
+
+/// What a scope has attached to its thread, while the host makes a proof that the device has no room for.
+struct Aside {
+    scope: Option<ScopeEntry>,
+    pcs: Option<std::rc::Rc<dyn dsig_binfield::pcs::BinPcsAccelerator>>,
+    keccak: Option<std::rc::Rc<dyn dsig_keccak_gkr::KeccakGkrAccelerator>>,
+}
+
+thread_local! {
+    static ASIDE: RefCell<Option<Aside>> = const { RefCell::new(None) };
 }
 
 impl Drop for ProofReservation {
     fn drop(&mut self) {
         PROOF_RESERVED.with(|r| r.set(false));
+        if self._inner.is_none() {
+            assert_eq!(std::thread::current().id(), self.thread, "a proof that the host makes ends on its scope's thread");
+            if let Some(a) = ASIDE.with(|s| s.borrow_mut().take()) {
+                ACTIVE_GPU.with(|s| *s.borrow_mut() = a.scope);
+                dsig_binfield::pcs::replace_binpcs_accelerator(a.pcs);
+                dsig_keccak_gkr::replace_keccak_gkr_accelerator(a.keccak);
+            }
+        }
     }
+}
+
+/// [`reserve_proof`] for a proof whose table is committed with `params`. Once the card is this proof's alone, its room is known: when the commitment needs
+/// more, the whole proof is the host's, and nothing of the scope is attached to this thread until the guard drops.
+pub(crate) fn reserve_commit(phase: &'static str, params: &dsig_binfield::pcs::BinPcsParams) -> Option<ProofReservation> {
+    let reserved = reserve_proof(phase)?;
+    let client = scoped_client()?;
+    let (need, room) = (dsig_vulkan::binpcs::commit_state_bytes(client.info(), params), client.available_bytes());
+    let fits = need.as_ref().is_ok_and(|(most, _)| *most <= room);
+    if fits {
+        return Some(reserved);
+    }
+    if crate::slab::trace_enabled() {
+        eprintln!("[slab] a commitment of 2^{} bits needs {need:?} device bytes of {room}: the host makes this proof", params.bit_vars);
+    }
+    record(|s| s.proofs_on_the_host += 1);
+    drop(reserved);
+    let aside = Aside {
+        scope: ACTIVE_GPU.with(|s| s.borrow_mut().take()),
+        pcs: dsig_binfield::pcs::replace_binpcs_accelerator(None),
+        keccak: dsig_keccak_gkr::replace_keccak_gkr_accelerator(None),
+    };
+    ASIDE.with(|s| *s.borrow_mut() = Some(aside));
+    PROOF_RESERVED.with(|r| r.set(true));
+    Some(ProofReservation { _inner: None, thread: std::thread::current().id() })
 }
 
 /// Reserve the device memory of one slab proof on this thread's [`try_with_gpu`] scope before its
@@ -993,7 +1041,7 @@ pub(crate) fn reserve_proof(phase: &'static str) -> Option<ProofReservation> {
         .reserve(PhaseBytes { phase, own: PhaseBytes::CARD, shared: Vec::new() })
         .unwrap_or_else(|e| panic!("Vulkan reservation failed inside try_with_gpu scope: {e}"));
     PROOF_RESERVED.with(|r| r.set(true));
-    Some(ProofReservation { _inner: inner })
+    Some(ProofReservation { _inner: Some(inner), thread: std::thread::current().id() })
 }
 
 /// Cargo can unify the Vulkan feature into ordinary CPU test runs. Only a missing

@@ -27,7 +27,7 @@ An operator can name provers in `prover_keys`. Those are waited for like the net
 |---|---|
 | `--sequencer` | The network's public address, or its sequencer's. More than once for a network of many producers, which are asked in turn |
 | `--vault` | Base58 or hex. Without it, the vault that the first address names |
-| `--gpu` | Prove on a graphics card, in a build with the `vulkan` feature |
+| `--gpu` | Prove on a graphics card, and stop when none opens. Without it, a build with the `vulkan` feature uses a card of its own (no integrated one) when it finds one, unless `SOLANA_SQUARED_GPU=0` |
 | `--threads` | How many threads to prove on. By default, as many as the machine has cores, and each keeps a core to itself while the prover runs |
 | `--idle-s` | Stop after so many seconds without a job |
 
@@ -38,7 +38,7 @@ cargo build --release --locked -p solana-squared-node --features vulkan
 target/release/solana-squared prove --gpu --sequencer … --vault … --key-file prover.key
 ```
 
-The build compiles the shaders with the `glslang` release that `dsig-v2/crates/dsig-vulkan/shaders/GLSLANG_VERSION` names, and stops when it does not find it. It looks in `$GLSLANG`, then on `PATH`. The card has to offer compute subgroups of 32. A Radeon RX 6750 XT has run it, and no NVIDIA card has yet. The proof has the same bytes whether the processor or the card made it.
+The build compiles the shaders with the `glslang` release that `dsig-v2/crates/dsig-vulkan/shaders/GLSLANG_VERSION` names, and stops when it does not find it. It looks in `$GLSLANG`, then on `PATH`. The card has to offer compute subgroups of 32. A Radeon RX 6750 XT has run it, and no NVIDIA card has yet. The proof has the same bytes whether the processor or the card made it. A proof that needs more memory than the card has is made by the processor: a closing or a fold of the largest size does not fit 12 GB, a root does.
 
 ## Measure a machine
 

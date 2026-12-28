@@ -104,6 +104,11 @@ pub fn with_keccak_gkr_accelerator<R>(accel: Rc<dyn KeccakGkrAccelerator>, f: im
     f()
 }
 
+/// Attach `accel` to this thread, or none, and return the one that was attached, which the caller puts back.
+pub fn replace_keccak_gkr_accelerator(accel: Option<Rc<dyn KeccakGkrAccelerator>>) -> Option<Rc<dyn KeccakGkrAccelerator>> {
+    ACTIVE.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), accel))
+}
+
 /// The trace of `inputs` followed by zero states up to `total` on the attached accelerator, when it takes the batch.
 pub(crate) fn device_trace(variant: Variant, inputs: &[State], total: usize) -> Option<Box<dyn DeviceTraces>> {
     let accel = active_for(variant, total)?;

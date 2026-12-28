@@ -1465,6 +1465,12 @@ pub fn with_binpcs_accelerator<R>(accel: std::rc::Rc<dyn BinPcsAccelerator>, f: 
     f()
 }
 
+/// Attach `accel` to this thread, or none, and return the one that was attached: for a caller that cannot hold a closure
+/// open, as [`with_binpcs_accelerator`] does, and puts the old one back itself.
+pub fn replace_binpcs_accelerator(accel: Option<std::rc::Rc<dyn BinPcsAccelerator>>) -> Option<std::rc::Rc<dyn BinPcsAccelerator>> {
+    ACTIVE_BINPCS_ACCEL.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), accel))
+}
+
 pub struct BinProverState {
     params: BinPcsParams,
     commitment: BinCommitment,

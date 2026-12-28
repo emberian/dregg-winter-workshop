@@ -405,6 +405,7 @@ impl Outside {
 /// Prove for `all`, asked in turn, until `idle` passes without a job (never, without one), or the process is stopped. One that does not answer does
 /// not hold up the others, and is asked again.
 pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), String> {
+    let gpu = gpu || crate::core::card_here();
     let each = MOST_WAIT.min(idle.unwrap_or(MOST_WAIT)) / all.len().max(1) as u32;
     let (mut last, mut wait) = (Instant::now(), 1);
     // A network whose vault takes no roots asks for no fold, and this does not know yet which kind it is.

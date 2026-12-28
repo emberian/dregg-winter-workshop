@@ -3293,6 +3293,26 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
     Err("a device needs a build with the vulkan feature".into())
 }
 
+/// Whether a prover that was not told to use a device uses one: a build with the device code uses a graphics card of its own that opens, unless `SOLANA_SQUARED_GPU` is `0`.
+/// What the processor shares its memory with, or imitates, is used only when asked for: it is slower than the processor. A proof too large for the card is the processor's.
+pub(crate) fn card_here() -> bool {
+    #[cfg(feature = "vulkan")]
+    if std::env::var("SOLANA_SQUARED_GPU").as_deref() != Ok("0") {
+        return match dsig_slab::gpu::GpuService::start() {
+            Ok(s) if s.info().device_type == "discrete_gpu" => {
+                eprintln!("[prover] proves on {}; SOLANA_SQUARED_GPU=0 leaves it to the processor", s.info().name);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!("[prover] proves on the processor, for no graphics card opens: {e}");
+                false
+            }
+        };
+    }
+    false
+}
+
 /// The step library shares the built-in room counts with recursive provers.
 pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
     if name == "custody" {
