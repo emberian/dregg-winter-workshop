@@ -554,18 +554,24 @@ def mul256M (zero : W .u64) (x y : DW) : SemM DW := do
   -- Limb 1: p00.2 + p01.1 + p10.1
   let (l1a, c1a) ← addC p00.2 p01.1
   let (l1, c1b) ← addC l1a p10.1
-  let k1 ← (← (← c1a +w c1b) +w p01.2) +w p10.2
+  -- Only sums of carry bits fit unconditionally. The high halves are full
+  -- words, and either addition here can contribute to limb 3.
+  let (k1a, c1c) ← addC p01.2 p10.2
+  let (k1, c1d) ← addC k1a (← c1a +w c1b)
   -- Limb 2: k1 + p02.1 + p11.1 + p20.1
   let (l2a, c2a) ← addC k1 p02.1
   let (l2b, c2b) ← addC l2a p11.1
   let (l2, c2c) ← addC l2b p20.1
-  let k2 ← (← (← (← c2a +w c2b) +w c2c) +w p02.2) +w (← p11.2 +w p20.2)
+  let bits ← (← c1c +w c1d) +w (← (← c2a +w c2b) +w c2c)
+  let (k2a, c2d) ← addC p02.2 p11.2
+  let (k2b, c2e) ← addC k2a p20.2
+  let (k2, c2f) ← addC k2b bits
   -- Limb 3: k2 + p03.1 + p12.1 + p21.1 + p30.1 (no overflow out of limb 3)
   let (l3a, c3a) ← addC k2 p03.1
   let (l3b, c3b) ← addC l3a p12.1
   let (l3c, c3c) ← addC l3b p21.1
   let (l3, c3d) ← addC l3c p30.1
-  let c3 ← orAllW c3a [c3b, c3c, c3d]
+  let c3 ← orAllW c2d [c2e, c2f, c3a, c3b, c3c, c3d]
   requireEqW c3 zero
   pure ⟨p00.1, l1, l2, l3⟩
 
@@ -782,6 +788,9 @@ def evalCodeProg : SemM (W .u64) := do
     let (pe, _) ← consReadW p1.toConsPtr
     let (vp, hp1) ← evalTm pe regsPtr hpIn
     let nr ← consAllocW vp regsPtr
+    -- Register lookup uses zero for both the empty list and a missing value.
+    requireW (← neZeroW vp)
+    requireW (← neZeroW nr)
     pure (nr.fromConsPtr, hp1))
 
   -- `Code.assert`
