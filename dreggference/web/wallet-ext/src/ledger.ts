@@ -22,7 +22,9 @@ import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, 
 import { flowPin } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { type CallAccount, callMessage, programPrice } from "./programs.ts";
-import { bookOrder, paymentDelta, type BookMovement, type BookSlip, type VenuePayment } from "./book-receipt.ts";
+import { bookOrder, paymentDelta, type BookMovement, type BookSlip } from "./book-receipt.ts";
+import { checkFields, portfolioOrder, type PortfolioIntent } from "./portfolio-order.ts";
+import { marginDelta, marginPayment, signedMargin, type Payment as VenuePayment, type PortfolioReview } from "./portfolio-payment.ts";
 import { evidence, steps, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
@@ -2265,7 +2267,8 @@ export class Ledger {
       }
       const settled = observed === head.digest;
       if (found) {
-        const paid = paymentDelta(steps(data, key => this.wallet.core.call<string>({ accountAt: { key } })), p, FEE);
+        const batch = steps(data, key => this.wallet.core.call<string>({ accountAt: { key } }));
+        const paid = p.margin ? marginDelta(batch, p, p.margin) : paymentDelta(batch, p, FEE);
         result = { status: "done", seq: head.seq, moved: String(paid), detail: p.detail, venuePayment: { ...p, header: head.digest, settled } };
       } else if (allFinal && settled) {
         from = BigInt(head.seq) + 1n;
@@ -2278,7 +2281,7 @@ export class Ledger {
   }
 
   async #postPayment(id: string, node: Node, n: Network, venue: string, cost: bigint, detail: string,
-    send: (before: BeforeOrder) => Promise<void>, movement?: BookMovement): Promise<Partial<Entry>> {
+    send: (before: BeforeOrder) => Promise<void>, movement?: BookMovement, margin?: VenuePayment["margin"]): Promise<Partial<Entry>> {
     const prior = this.#checked(n, await node.state());
     if (!prior) throw new Error("Wait for a signed batch before placing an order.");
     let payment: VenuePayment | undefined;
@@ -2288,7 +2291,7 @@ export class Ledger {
       if (!sameDeployment(n, current) || n.bridge !== current?.bridge || n.chain !== current?.chain || account !== await this.here())
         throw new Error("The wallet or network changed during the order.");
       const signed = { vault: n.vault, bridge: n.bridge, anchor: n.anchor, chain: n.chain, instance: n.instance, account, venue, tx,
-        nonce, until, cost: String(cost), fee: String(FEE), from: String(BigInt(prior.seq) + 1n), detail };
+        nonce, until, cost: String(cost), fee: margin?.fee ?? String(FEE), ...(margin ? { margin } : {}), from: String(BigInt(prior.seq) + 1n), detail };
       const p: VenuePayment = movement ? { ...signed, ...movement, key } : signed;
       await this.#note(id, { venuePayment: p });
       payment = p;
@@ -2303,6 +2306,60 @@ export class Ledger {
       // The POST was acknowledged. A lost or inconsistent read cannot justify sending it again.
     }
     return { status: "unconfirmed", detail: "Waiting for the signed transaction. Check Activity before placing another order." };
+  }
+
+  async #portfolio(intent: PortfolioIntent, prior?: PortfolioReview) {
+    const { node, n, here } = await this.#pinned();
+    if (!n.oneTime) throw new Error("Portfolio payments require a one-time wallet.");
+    const [state, m, owner] = await Promise.all([node.state(), this.#markets(node), this.#mine()]);
+    const method = await this.#actionMethod(n, node, state);
+    const r = portfolioOrder(method, state, m, n.instance, here, owner, intent, prior?.expected.until);
+    const fingerprint = JSON.stringify([n.vault, n.bridge, n.chain, n.anchor, r.fingerprint]);
+    if (prior && prior.fingerprint !== fingerprint) throw new Error("The portfolio changed. Review it again.");
+    if (intent.kind === "fund") {
+      const other = await this.#account(intent.claimant);
+      if (!other || other.plain || !other.under || other.seq !== owner.seq || other.commitment !== PLAIN_STATE)
+        throw new Error("The claimant needs an open public one-time account on this network.");
+    }
+    checkFields(await node.marketQuote({ venue: "margin", order: r.order }), r.expected);
+    if (!sameDeployment(n, await this.wallet.network()) || here !== await this.here())
+      throw new Error("The portfolio wallet or network changed.");
+    return { node, n, r, review: { intent, expected: r.expected, fingerprint } };
+  }
+
+  async previewPortfolio(request: PortfolioIntent): Promise<PortfolioReview> {
+    return (await this.#portfolio(structuredClone(request))).review;
+  }
+
+  submitPortfolio(request: PortfolioReview): Promise<Entry> {
+    const review = structuredClone(request), fund = review.intent.kind === "fund";
+    return this.#do(fund ? "Fund a portfolio" : "Receive a portfolio payment", async id => {
+      const { node, n, r } = await this.#portfolio(review.intent, review);
+      checkFields(review.expected, { ...r.expected, slot: review.expected.slot });
+      const q = r.expected, proof = marginPayment(r), cost = -BigInt(q.lamports) - BigInt(q.fee);
+      const detail = fund ? "Locked " + q.posted + " lamports for " + base58(q.claimant) + ". Fee of " + q.fee + " lamports."
+        : "Received " + q.lamports + " lamports from " + base58(q.home) + ". No fee.";
+      return this.#postPayment(id, node, n, q.home, cost, detail, async before => {
+        const signed = signedMargin(r, await this.wallet.approve(r.approval));
+        if (!sameDeployment(n, await this.wallet.network()) || q.holder !== await this.here())
+          throw new Error("The wallet or network changed during approval.");
+        if (signed.change) {
+          const c = signed.change;
+          const { seq } = await node.submit({ kind: "change_key", account: words(c.account), next: words(c.next), auth_hex: c.auth, then: null });
+          await this.#until(node, n, BigInt(seq));
+          throw new Error("The wallet rotated its key. No portfolio payment was sent. Check the new key and review again.");
+        }
+        // Approval can span several batches. Require the same exact signed
+        // request to remain admissible before recording and sending it once.
+        await this.#portfolio(review.intent, review);
+        await before(q.holder, q.home, proof.key, q.tx, q.nonce, q.until);
+        try { await node.market(signed.action); }
+        catch (e) {
+          if (e instanceof Unanswered) throw new Unconfirmed("Check Activity before retrying. This payment may still enter a batch through slot " + q.until + ".");
+          throw e;
+        }
+      }, undefined, proof);
+    });
   }
 
   #postBook(id: string, node: Node, n: Network, venue: string, asset: string, slip: BookSlip, action: Record<string, unknown>, comparison = "") {

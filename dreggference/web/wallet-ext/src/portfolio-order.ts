@@ -58,7 +58,7 @@ export function cutoff(v: PortfolioMarket) {
 }
 
 export function portfolioOrder(method: Method, state: NodeState, m: PortfolioSnapshot, instance: string,
-  holder: string, a: Owner, intent: PortfolioIntent) {
+  holder: string, a: Owner, intent: PortfolioIntent, reviewedUntil?: string) {
   const slot = BigInt(state.slot) + 1n;
   if (method !== "proof" || !state.slot || state.slot !== m.slot || !isKey(m.marginShape) ||
       !Array.isArray(m.marginPositions) || !m.venueProofs || BigInt(a.seq) + 1n !== BigInt(state.batches) ||
@@ -90,6 +90,11 @@ export function portfolioOrder(method: Method, state: NodeState, m: PortfolioSna
         throw new Error("The issuer’s funding window is closed.");
       if (until >= end) until = end - 1n;
     }
+  }
+  if (reviewedUntil !== undefined) {
+    const fixed = BigInt(reviewedUntil);
+    if (fixed < slot || fixed > until) throw new Error("The reviewed portfolio expired. Check it again.");
+    until = fixed;
   }
   const salt = intent.kind === "fund" ? intent.salt : old!.positionSalt;
   const bound = opening(plan, old?.payer ?? holder, src.claimant, salt, m.marginShape);
@@ -134,6 +139,8 @@ export function portfolioOrder(method: Method, state: NodeState, m: PortfolioSna
       system: bound.systemHex, shape: bound.shapeHex } };
   const approval = { update: { nonce: a.nonce, commitment: a.commitment, key: a.under, lamports: release ? delta : posted,
     fee, maxFee: fee, what: { margin }, until, salt: txSalt } };
-  return { order, expected, approval, fingerprint: actionJson([state.commitment, instance, termsOf(plan), order, expected]) };
+  // Batches can advance during review. Recheck admission, balances and the
+  // current slot every time, retaining the original absolute expiry.
+  return { order, expected, approval, fingerprint: actionJson([instance, termsOf(plan), order, { ...expected, slot: null }]) };
 }
 export type PortfolioOrder = ReturnType<typeof portfolioOrder>;
