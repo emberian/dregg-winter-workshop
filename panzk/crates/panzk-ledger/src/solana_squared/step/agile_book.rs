@@ -1849,7 +1849,34 @@ mod tests {
             next: tree(), trans: chain_to_tree(), mig: to_tree(), admits: admits.clone(), same: same.clone(), carries: carries.clone(),
         };
 
+        // The replay takes only synthetic test data. Use the actual VM statement
+        // and heap, including the shard headers and the pointer tables they own.
+        let replay = |which: &str, result: &AgileHeld, execution: &SemExecution| {
+            let Some(check) = std::env::var_os("SSQ_AGILE_DEFERRED_CHECK") else { return };
+            use std::io::Write;
+            let statement = execution.statement.to_bytes();
+            assert_eq!(statement.len(), 36 * 8);
+            let mut child = std::process::Command::new(check)
+                .arg(which)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("start agile-deferred-replay");
+            let sent = (|| -> std::io::Result<()> {
+                let mut out = std::io::BufWriter::new(child.stdin.take().unwrap());
+                out.write_all(&result.bounty.to_le_bytes())?;
+                out.write_all(&statement)?;
+                out.write_all(&(execution.arena_words.len() as u64).to_le_bytes())?;
+                for word in &execution.arena_words {
+                    out.write_all(&word.to_le_bytes())?;
+                }
+                out.flush()
+            })();
+            assert!(child.wait().unwrap().success(), "Lean replay of {which} deferral");
+            sent.expect("complete Agile capture");
+        };
+
         let (pending, gains, exec) = paid(&terms, &held, &offer, finder).unwrap();
+        replay("direct", &pending, &exec);
         let prize = (steps(&chain().code) - steps(&tree().code)) as u64 * 100;
         assert_eq!((gains, pending.bounty), ([-(prize as i64), 0], 1_000_000 - prize));
         assert_eq!(pending, AgileHeld { by: tree(), bounty: pending.bounty, ..held.clone() });
@@ -1888,7 +1915,9 @@ mod tests {
         let [first, between, last] = [chain(), idle.clone(), tree()].map(|i| steps(&i.code) as u64);
         assert!(first > between && between > last, "{first} {between} {last}");
         let was = AgileHeld { by: idle, bounty: held.bounty - (first - between) * 100, ..held.clone() };
-        let (pending, gains, _) = paid(&terms, &was, &offer, finder).expect("a deferral over a pending one");
+        let (pending, gains, second) = paid(&terms, &was, &offer, finder).expect("a deferral over a pending one");
+        replay("pending", &pending, &second);
+        drop(second);
         assert_eq!(gains, [-(((between - last) * 100) as i64), 0]);
         assert_eq!(pending, AgileHeld { by: tree(), bounty: held.bounty - prize, ..held.clone() }, "both together cost what one does");
 

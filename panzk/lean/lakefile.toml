@@ -137,6 +137,11 @@ roots = ["PanZk.Zkvm.SolanaSquaredPool5FlowClearParity"]
 [[lean_lib]]
 name = "NoteBoxReplay"
 
+# Read the synthetic deferral execution in the agile-account gate.
+[[lean_exe]]
+name = "agile-deferred-replay"
+root = "AgileDeferredReplay"
+
 [[lean_exe]]
 name = "panzk-transparent320-emit"
 root = "Transparent320Emit"
