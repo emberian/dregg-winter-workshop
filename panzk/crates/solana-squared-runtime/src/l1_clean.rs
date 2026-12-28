@@ -5,6 +5,8 @@
 use super::*;
 #[path = "l1_bond_approval.rs"]
 mod bond_approval;
+#[path = "l1_kept.rs"]
+mod retained;
 #[path = "l1_stake_epoch.rs"]
 pub mod stake_epoch;
 use panzk_zkvm::solana_squared::slot_encrypt::{
