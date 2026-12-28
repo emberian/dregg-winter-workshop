@@ -829,6 +829,7 @@ row("liquidity: a share of a venue's liquidity bought with the page's wallet, an
 const check = (script, ...args) => new Promise((done, failed) => {
   const out = [], p = spawn(process.execPath, [join(web, "scripts", script), ...args], { cwd: web, env, stdio: ["ignore", "pipe", "pipe"] });
   p.stdout.on("data", d => out.push(d)); p.stderr.on("data", d => out.push(d));
+  if (script === "studio-check.mjs" && env.DEMO_ONLY === "studio") p.stdout.pipe(process.stdout);
   p.on("close", code => code === 0 ? done() : failed(new Error(`${script} ${args.join(" ")}:\n` + Buffer.concat(out).toString().split("\n").filter(l => !/^\s+at /.test(l)).slice(-30).join("\n"))));
 });
 const pictures = (...before) => shots ? [...before, shots] : [], minutes = ["--minutes", String(T / 60_000)];
@@ -947,8 +948,9 @@ script("studio: a piece is minted, checked, one trait of it shown, and given awa
   if (forced) {
     assert.equal(net.settledBy, "proof", "Studio requires a proof-settled network");
     assert.ok(available, "no L1 proof for Studio and name registration");
-    const key = (await ask("/studio")).key_hex;
-    assert.equal(key, (await ask("/names")).key_hex);
+    const key = (await ask("/studio")).key_hex, names = await ask("/names");
+    assert.equal(key, names.key_hex);
+    assert.ok(names.v2, "Studio handover requires a live directory for the recipient’s paid name");
     for (const venue of ["studio", "studioMove", "directoryV2"]) {
       const policies = (await ask("/state")).venueProofs?.filter(p => p.address === key && p.venue === venue);
       assert.equal(policies?.length, 1, venue);

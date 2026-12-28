@@ -166,11 +166,20 @@ try {
   const named = await watchChange(NODE, "directoryV2", PATIENCE);
   await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name);
   const v2Reg = ana.page.getByRole("button", { name: `Register @${name}`, exact: true });
-  await until("name registration is ready", async () => await v2Reg.count() && await v2Reg.first().isEnabled());
+  const priceError = ana.page.getByText(/^Paid leases are unavailable on this connection/);
+  let reported = "";
+  await until("name registration is ready", async () => {
+    if (await v2Reg.first().isEnabled({ timeout: 1000 }).catch(() => false)) return true;
+    const why = (await priceError.allTextContents()).join(" ");
+    if (why && why !== reported) { reported = why; step("Waiting for the verified price. " + why); }
+    return false;
+  });
+  step("ana received a verified registration quote");
   await v2Reg.first().click();
   await ana.shows(ana.page.getByText("@" + name, { exact: true }), "her name");
   await ana.shot("1-has-a-name");
   await named();
+  step("paid name settled by proof");
   step(`ana is @${name}`);
 
   // --- Looking her up ---
