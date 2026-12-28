@@ -1282,7 +1282,6 @@ script("studio: a piece is minted, checked, one trait of it shown, and given awa
   return !available && "no L1 proof for minting and wallet name registration";
 }, () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
 script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await elsewhere() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
-script("visit: the overview's six steps by one visitor, from an account to a withdrawal", async () => await elsewhere() || !net.notes && "this network has no private notes", () => check("first-visit.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("payments: links, requests, withdrawals and a passkey's account, among five visitors", elsewhere, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("keys: no page takes a wallet's key away before its owner has the recovery code", async () => await elsewhere() || !await served("/play") && "the site has no second network at /play", () => check("keys-check.mjs", SITE, ...pictures()));
 

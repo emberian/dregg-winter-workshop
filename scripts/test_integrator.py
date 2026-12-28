@@ -297,6 +297,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
             journey = {"filters": "scripts/demo-journeys.test.mjs"}
             self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs(journey))
             self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs({"filters": "scripts/frozen-escape-journey.mjs"}))
+            self.assertIn("DSIG_SOLANA_SBF_SO", I.browser_programs({"filters": "scripts/visitor.mjs"}))
             sbf["DSIG_SOLANA_SBF_SO"]["status"] = "green"
             self.assertEqual(I.browser_programs(journey), "")
             frozen = {"filters": "scripts/frozen-network.mjs"}

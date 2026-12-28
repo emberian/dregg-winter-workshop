@@ -2228,7 +2228,7 @@ def network_build_error(g):
 
 def browser_programs(g):
     """A failed build may have left an older image at the same path."""
-    if g["filters"].endswith(("demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs", "frozen-network.mjs")):
+    if g["filters"].endswith(("visitor.mjs", "demo-journeys.test.mjs", "stranger-proof-trade-walk.mjs", "frozen-network.mjs")):
         needs = ("SOLANA_SQUARED_SBF_SO", "DSIG_SOLANA_SBF_SO")
     elif g["filters"].endswith("frozen-escape-journey.mjs"):
         needs = ("DSIG_SOLANA_SBF_SO",)

@@ -30,7 +30,7 @@ export async function fundVisit(site, net, address, env = process.env) {
   return true;
 }
 
-export async function visitDeposit({ page, site, net, address, lamports, until }) {
+export async function visitDeposit({ page, site, net, address, lamports, until, pressed = () => {} }) {
   const panel = name => page.getByRole("region", { name, exact: true }).locator("p.amount");
   const here = panel("On Solana²"), there = panel("On Solana");
   const balance = async el => (await el.innerText({ timeout: 1000 }).catch(() => "")).trim();
@@ -46,6 +46,7 @@ export async function visitDeposit({ page, site, net, address, lamports, until }
   await until("the page sees the Solana balance", async () => await balance(there) === sol(BigInt(had)));
   const moves = page.locator("main .moves");
   await moves.getByLabel("Amount").first().fill("0.1");
+  pressed();
   await moves.getByRole("button", { name: "Deposit to Solana²", exact: true }).click();
   await until("Solana paid it in", async () => BigInt(await lamports(address)) <= BigInt(had) - deposit);
   await until("the ledger credited exactly the deposit", async () => await balance(here) === sol(before + deposit));

@@ -1,0 +1,2 @@
+# What a visitor meets, act by act, with the seconds of each beside the mark of 5 s. A deployment runs the same against the network that it has staged.
+visitor	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/visitor.mjs	light	GATE_GB=16 DSIG_THREADS=4 DSIG_PIN=0 RAYON_NUM_THREADS=4	-

@@ -10,7 +10,7 @@
 # The bundle is a release's: bin/solana-squared, programs/, artifacts/, web/, node/, pw/ and tree/scripts/stage-helius-devnet.sh, which does the work here as it does on Devnet.
 # --web is another build of the page over the same node and modules. The site is at http://127.0.0.1:<port + 147>. To look at it from another machine, forward that port and the RPC's:
 #   ssh -N -L 4393:127.0.0.1:14947 -L 8899:127.0.0.1:8899 HOST      and open http://localhost:4393 (a passkey needs a name: localhost, and not 127.0.0.1)
-# It wants a systemd user session that stays (`loginctl enable-linger`), and solana-test-validator (Agave 4.x) on PATH or in --solana-bin. Walk it with dreggference/web/scripts/first-visit.mjs.
+# It wants a systemd user session that stays (`loginctl enable-linger`), and solana-test-validator (Agave 4.x) on PATH or in --solana-bin. dreggference/web/scripts/visitor.mjs tests it.
 set -euo pipefail
 umask 077
 
