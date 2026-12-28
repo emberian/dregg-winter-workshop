@@ -54,6 +54,7 @@ async function trader() {
     // The approval callback has a review, not the raw request.
     assert.equal(typeof side, "boolean", "collection must not prompt again");
     checkReview(q.review, side, delegated);
+    assert.match(q.review.effects.find(e => e.label === "Spend proof")?.text ?? "", /Recursive Pool5 spend/);
     approvals++;
     // While the buyer is still reading the approval, another tab can
     // refresh with the draft visible and no signing receipt yet.
@@ -164,6 +165,7 @@ function inspect(input, init) {
       fields(body, "venueId", "flowCiphertext", "until", "spend", "flowAdmit", "epochKey", "payout", "change");
       assert.equal(body.flowCiphertext.length, 88200 * 2);
       assert.ok(body.flowAdmit && body.spend);
+      assert.equal(body.spend.slice(384, 400), Buffer.from("SSQZKU1P").toString("hex"));
       assert.equal(body.spend.slice(192, 256), body.payout.commitment);
       record(body.payout, false);
       record(body.change, false);
@@ -233,6 +235,8 @@ async function run() {
   assert.equal(before.of.exit.legs, false);
   assert.equal(before.flowBuyLotFee, "5000");
   const budget = escrow + lots * BigInt(before.flowBuyLotFee);
+  const buy = (party, keeper = false) => party.ledger.swap(false, budget, goods, undefined, keeper, { recursiveSpend: true });
+  const sell = party => party.ledger.swap(true, goods, cost(46n), undefined, false, { recursiveSpend: true });
   globalThis.fetch = watched;
   assert.ok(BigInt(await a.ledger.quote(false, budget)) > 0n);
   // Lose the activity write *after* the node acknowledged the order. This
@@ -242,7 +246,7 @@ async function run() {
     if (new URL(args[0]).pathname === "/swap" && r.ok) a.interrupt();
     return r;
   };
-  await assert.rejects(a.ledger.swap(false, budget, goods), /interrupted after \/swap/);
+  await assert.rejects(buy(a), /interrupted after \/swap/);
   globalThis.fetch = watched;
   const cm = sent[0].payout.commitment;
   assert.ok((await node.state()).window.some(w => w.intent === cm));
@@ -263,16 +267,16 @@ async function run() {
     }
     return r;
   };
-  const lost = await b.ledger.swap(true, goods, cost(46n));
+  const lost = await sell(b);
   globalThis.fetch = watched;
   assert.equal(lost.status, "unconfirmed");
-  const sale = await b.ledger.swap(true, goods, cost(46n));
+  const sale = await sell(b);
   assert.equal(sale.status, "done");
   assert.equal(sale.offer.intent, lost.offer.intent);
   assert.deepEqual([approvals, openings.length, sent.length], [2, 2, 2], "the seller must not prove or post twice");
   // Two non-public Private orders must still wait (K = 3 non-public orders required).
   assert.equal((await node.state()).pendingFlowSettles?.length ?? 0, 0, "two non-public private orders must not clear");
-  const third = await c.ledger.swap(true, goods, cost(46n));
+  const third = await sell(c);
   assert.equal(third.status, "done");
   assert.equal(sent.length, 3);
   const state = await until("clearing", async () => {
@@ -326,14 +330,14 @@ async function run() {
   // Use the other faucet notes, this time with explicit collection by
   // the light client for b while back and c stay owner-collected (3 non-public orders).
   delegated = true;
-  const second = await b.ledger.swap(false, budget, goods, undefined, true);
+  const second = await buy(b, true);
   assert.equal(second.status, "done");
   assert.ok(second.offer.delegated && !delegated);
   await b.wallet.lock();
-  const other = await back.ledger.swap(true, goods, cost(46n));
+  const other = await sell(back);
   assert.equal(other.status, "done");
   await back.wallet.lock();
-  const companion = await c.ledger.swap(false, budget, goods);
+  const companion = await buy(c);
   assert.equal(companion.status, "done");
   await c.wallet.lock();
   const paid = await until("unattended payout", async () => {

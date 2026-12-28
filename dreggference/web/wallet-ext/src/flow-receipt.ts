@@ -8,7 +8,7 @@ import { base58, unhex } from "./wire.ts";
 
 export type Terms = {
   sell: boolean; amount: string; least: string; until: string; to?: string;
-  tradeNow: boolean; useKeeper: boolean; collectForMe: boolean;
+  tradeNow: boolean; useKeeper: boolean; collectForMe: boolean; recursiveSpend?: boolean;
 };
 export type SavedFlow = {
   pins: Record<string, unknown>; account: string; before: number; statement: string;

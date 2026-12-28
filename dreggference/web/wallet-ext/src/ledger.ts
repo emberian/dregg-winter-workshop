@@ -133,13 +133,13 @@ export type Entry = {
   /** Lamports in an account that this seed opens, for whoever has it. */
   link?: { tokens?: LinkTokens; seed: string; lamports: string; taken: boolean };
   /** Saved before the signing wallet can send the order. Match its local receipt after an interruption. */
-  draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean; useKeeper?: boolean; tradeNow?: boolean } | undefined;
+  draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean; useKeeper?: boolean; recursiveSpend?: boolean; tradeNow?: boolean } | undefined;
   /** A per-leg vault discloses the opening to this pinned keeper at submission. */
   keeperPin?: string;
   /** What the signing wallet established at this particular finalized root. */
   flowOutcome?: FlowOutcome;
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
-  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; useKeeper?: boolean; tradeNow?: boolean; waitUntilMs?: number; gone?: boolean };
+  offer?: { intent: string; nullifier: string; secondNullifier?: string; to?: string; sell: boolean; amount: string; least: string; until: string; delegated?: boolean; useKeeper?: boolean; recursiveSpend?: boolean; tradeNow?: boolean; waitUntilMs?: number; gone?: boolean };
   /** The name that was paid or taken, and of one that was paid the key that it went by. */
   name?: string; owner?: string;
   /** Deposits in the hall of baskets that this wallet has not taken out. */
@@ -895,7 +895,7 @@ export class Ledger {
     const r = await this.wallet.approve({ flowReceipt: { id: a.id, inspect: true } });
     const o = r.order as FlowTerms, outcome = r.outcome as FlowOutcome;
     if (!o || !outcome || !local || local.amount !== o.amount || local.sell !== o.sell || local.least !== o.least ||
-        local.to !== o.to || !!local.tradeNow !== o.tradeNow || !!local.delegated !== o.collectForMe ||
+        local.to !== o.to || !!local.recursiveSpend !== !!o.recursiveSpend || !!local.tradeNow !== o.tradeNow || !!local.delegated !== o.collectForMe ||
         a.keeperPin !== r.keeperPin || !!a.keeperPin !== o.useKeeper || typeof r.nullifier !== "string" ||
         (a.offer && (a.offer.intent !== outcome.intent || a.offer.until !== o.until ||
           a.offer.nullifier !== r.nullifier || a.offer.secondNullifier !== r.secondNullifier))) {
@@ -926,7 +926,7 @@ export class Ledger {
   }
 
   /** `to` is a payment address of somebody else, who is paid instead of this wallet. */
-  async swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false, opts?: { tradeNow?: boolean; replaceId?: string }): Promise<Entry> {
+  async swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false, opts?: { tradeNow?: boolean; replaceId?: string; recursiveSpend?: boolean }): Promise<Entry> {
     const submit = () => this.#swap(sell, amount, least, to, useKeeper, opts);
     // A click while the first submission is in flight cannot authorize a
     // retry of a timeout the user has not seen yet.
@@ -937,8 +937,8 @@ export class Ledger {
     });
   }
 
-  async #swap(sell: boolean, amount: bigint, least: bigint, to: string | undefined, useKeeper: boolean, opts?: { tradeNow?: boolean; replaceId?: string }): Promise<Entry> {
-    const tradeNow = opts?.tradeNow === true, replaceId = opts?.replaceId;
+  async #swap(sell: boolean, amount: bigint, least: bigint, to: string | undefined, useKeeper: boolean, opts?: { tradeNow?: boolean; replaceId?: string; recursiveSpend?: boolean }): Promise<Entry> {
+    const tradeNow = opts?.tradeNow === true, replaceId = opts?.replaceId, recursiveSpend = opts?.recursiveSpend === true;
     const prior = useKeeper && !replaceId ? (await this.activity()).find(a => {
       const o = a.offer ?? a.draft;
       return a.keeperPin && !a.offer?.gone && o && o.sell === sell && o.amount === String(amount) && o.least === String(least) && o.to === to && !!o.tradeNow === tradeNow;
@@ -960,6 +960,10 @@ export class Ledger {
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
       const needsKeeper = (s0.of.exit as { legs?: boolean } | null | undefined)?.legs === true;
       if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
+      if (recursiveSpend && (this.#options.allowUnprovedVenues || s0.of.proofMode !== "l1_proof" ||
+          (s0.of.exit as { legs?: boolean } | null)?.legs !== false)) {
+        throw new Error("This account does not support recursive deferred orders.");
+      }
       const keeperPin = needsKeeper ? await flowPin(n, address) : undefined;
       if (retry && retry.keeperPin !== keeperPin) throw new Unconfirmed("The original flow market changed.");
       const entries = await this.#orders();
@@ -977,7 +981,7 @@ export class Ledger {
       const starting = s0.batches;
       if (!retry) s0 = await this.#ensureCoverable(id, node, n, s0, giveAsset, amount, avoid);
       const delegated = useKeeper && !needsKeeper;
-      const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
+      const draft = { ...(recursiveSpend ? { recursiveSpend } : {}), ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       await this.#note(id, { draft, ...(keeperPin ? { keeperPin } : {}) });
       if (keeperPin && !(await this.activity()).some(a => a.id === id && a.keeperPin === keeperPin && a.draft)) {
         throw new Error("The wallet could not save the order before submission.");
@@ -990,7 +994,7 @@ export class Ledger {
         const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
         try {
           p = await this.#withNotes(of, () => this.wallet.approve({ submitFlowOrder: { receiptId: id, receiptPin: keeperPin, retryIntent: retry?.offer?.intent, of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
-            ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}) } }));
+            ...(recursiveSpend ? { recursiveSpend } : {}), ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}) } }));
           break;
         } catch (e) {
           if (retry || avoid.length === 0 || merges >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
@@ -1057,7 +1061,7 @@ export class Ledger {
       await this.#note(id, { offer: next });
       return { ...a, offer: next, detail: "Still waiting for 3 non-public orders." };
     }
-    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: false, replaceId: id });
+    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: false, replaceId: id, recursiveSpend: !!o.recursiveSpend });
   }
 
   /** Owner explicitly chose to trade now even with fewer than 3 non-public orders ("trade now though the others in the batch may work out your order"). */
@@ -1065,7 +1069,7 @@ export class Ledger {
     const entries = await this.#orders();
     const o = entries.find(e => e.id === id)?.offer;
     if (!o) throw new Error("That waiting offer is no longer recorded.");
-    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: true, replaceId: id });
+    return this.swap(o.sell, BigInt(o.amount), BigInt(o.least), o.to, o.useKeeper === true || o.delegated === true, { tradeNow: true, replaceId: id, recursiveSpend: !!o.recursiveSpend });
   }
 
   /** Ask the owner in the wallet's own window what to do when a private order's wait runs out: wait on, trade now, or take it back. Never falls back silently. */

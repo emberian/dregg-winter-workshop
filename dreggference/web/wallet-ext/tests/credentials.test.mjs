@@ -151,6 +151,10 @@ test("a lost flow receipt retries only the approved packet at the pinned keeper"
   assert(!JSON.stringify(first).includes("private-opening"));
   const entry = [...kept].find(([k]) => k.startsWith("pending-flow/"));
   assert(entry && !JSON.stringify(entry[1]).includes("private-opening"));
+  // A proof-mode change cannot hide the original pending packet.
+  await assert.rejects(wallet.approve({ submitFlowOrder: { ...request.submitFlowOrder, recursiveSpend: true } }), /spend proof/);
+  assert.equal(seen.jobs, 1);
+  assert.equal(submissions.length, 1);
   const original = kept.get("network");
   kept.set("network", { ...original, flow: { ...original.flow, epochKey: "464c4f574b45593101" } });
   await assert.rejects(wallet.approve(request), /epoch key changed/);

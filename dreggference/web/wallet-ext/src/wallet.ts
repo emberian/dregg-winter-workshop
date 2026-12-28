@@ -772,6 +772,11 @@ export class Wallet {
       const pin = flow.useKeeper === true ? await flowPin(network, account.address) : undefined;
       if (receiptPin !== undefined && receiptPin !== pin) throw new Error("The pinned flow market changed.");
       const remember = async (order: SubmittedFlow) => {
+        // Keep the old lookup key. Switching proof receivers cannot turn a
+        // pending spend into permission to sign another order. After the
+        // six 32-byte words of Spend, a recursive proof starts SSQZKU1P.
+        const recursive = order.spend.slice(384, 400) === "5353515a4b553150";
+        if (recursive !== (flow.recursiveSpend === true)) throw new Unconfirmed("Different spend proof for this order.");
         if (retryIntent !== undefined && retryIntent !== order.spend.slice(192, 256)) throw new Unconfirmed("A different order is pending.");
         if (pin) {
           const current = await this.network();
@@ -1128,7 +1133,7 @@ export class Wallet {
         const swap = request.submitFlowOrder as Terms & { of: { account: string; leaves: string[] } };
         const delegated = swap.collectForMe === true;
         if ((delegated || swap.useKeeper === true) && typeof signed.keeperCap !== "string") throw new Error("This wallet cannot delegate collection.");
-        if (swap.useKeeper === true && spend.slice(192, 256) !== (signed.payout as { commitment?: string } | undefined)?.commitment) {
+        if ((swap.useKeeper === true || swap.recursiveSpend === true) && spend.slice(192, 256) !== (signed.payout as { commitment?: string } | undefined)?.commitment) {
           throw new Error("The flow proof is for another escrow.");
         }
         const body = { venueId: signed.venueId, flowCiphertext: signed.flowCiphertext,
@@ -1140,7 +1145,7 @@ export class Wallet {
         const saved: SavedFlow = {
           pins, account: swap.of?.account, before: swap.of?.leaves?.length, statement: spend.slice(0, 384),
           order: { sell, amount, least, until, ...(to ? { to } : {}), tradeNow: swap.tradeNow === true,
-            collectForMe: delegated, useKeeper: swap.useKeeper === true },
+            collectForMe: delegated, useKeeper: swap.useKeeper === true, ...(swap.recursiveSpend === true && { recursiveSpend: true }) },
           shown, two: typeof signed.secondNullifier === "string", fee: String(signed.clearingFee), pendingKey: journal.key,
         };
         return this.#submitFlow(journal.store, journal.key, { saved, keeper: flow.keeper, delegated, clearingFee: String(signed.clearingFee ?? "0"), until: String(signed.until), spend, nullifier: String(signed.nullifier),
