@@ -50,8 +50,10 @@ fn memory_available() -> Option<u64> {
 
 /// The pool is shared by both proofs. Never add a thread or recursively
 /// speculate from the second proof. Keep one fold's allowance per proof.
-fn permitted(gpu: bool, threads: usize, free: Option<u64>) -> bool {
-    !gpu && threads >= 4 && free.is_some_and(|n| n >= 2 * FOLD_MEMORY)
+fn budget(threads: usize, free: Option<u64>) -> Result<(), &'static str> {
+    if threads < 4 { return Err("fewer than four threads"); }
+    if free.ok_or("memory limit unknown")? < 2 * FOLD_MEMORY { return Err("insufficient memory headroom"); }
+    Ok(())
 }
 
 fn consecutive(first: closing::Place, second: closing::Place) -> bool {
@@ -100,16 +102,34 @@ fn alongside<A: Send + Sync, B: Send + Sync>(
     (result.into_inner().unwrap_or_else(current), ready.into_inner())
 }
 
+fn reserve(gpu: bool) -> Result<std::sync::MutexGuard<'static, ()>, &'static str> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    if gpu { return Err("GPU"); }
+    let slot = SLOT.try_lock().map_err(|_| "overlap slot unavailable")?;
+    budget(par::threads(), memory_available())?;
+    Ok(slot)
+}
+
 pub(super) fn schedule<A: Send + Sync, B: Send + Sync>(
     gpu: bool, current: impl Fn() -> A + Sync, next: impl Fn() -> B + Sync,
 ) -> (A, Option<B>) {
-    static SLOT: Mutex<()> = Mutex::new(());
-    if !gpu && let Ok(_slot) = SLOT.try_lock()
-        && permitted(gpu, par::threads(), memory_available())
-    {
-        return alongside(current, next);
+    let _slot = match reserve(gpu) {
+        Ok(slot) => slot,
+        Err(reason) => {
+            eprintln!("[prover] adjacent directory edits serial ({reason})");
+            return (current(), None);
+        }
+    };
+    // Even with capacity, the caller may finish before a helper takes the
+    // offer. Only report a pickup from the task that actually took it.
+    let pair = alongside(current, || {
+        eprintln!("[prover] worker took the next directory edit");
+        next()
+    });
+    if pair.1.is_none() {
+        eprintln!("[prover] adjacent directory edits serial (no helper took the offer)");
     }
-    (current(), None)
+    pair
 }
 
 #[cfg(test)]
@@ -128,11 +148,14 @@ mod tests {
         }
         assert!(!consecutive(closing::Place { nonce: u64::MAX, ..a }, closing::Place { nonce: 0, ..b }));
         let enough = Some(2 * FOLD_MEMORY);
-        assert!(permitted(false, 8, enough));
-        assert!(!permitted(true, 8, enough));
-        assert!(!permitted(false, 1, enough));
-        assert!(!permitted(false, 8, None));
-        assert!(!permitted(false, 8, Some(2 * FOLD_MEMORY - 1)));
+        assert_eq!(budget(4, enough), Ok(()));
+        assert_eq!(budget(8, enough), Ok(()));
+        assert_eq!(budget(3, enough), Err("fewer than four threads"));
+        assert_eq!(budget(1, enough), Err("fewer than four threads"));
+        assert_eq!(budget(8, None), Err("memory limit unknown"));
+        assert_eq!(budget(8, Some(2 * FOLD_MEMORY - 1)), Err("insufficient memory headroom"));
+        assert_eq!(budget(4, Some(16 << 30)), Err("insufficient memory headroom"));
+        assert_eq!(reserve(true).unwrap_err(), "GPU");
         assert_eq!(schedule(true, || 17, || panic!("GPU speculated")), (17, None::<()>));
     }
 
