@@ -48,8 +48,11 @@ pub fn registry(env: &Env) -> Result<Registry, String> {
     if pool.shielded.epoch_slots == 0 {
         return Err("invalid ledger epoch".into());
     }
+    // Every action of anybody asks this, several times. `descriptor` has compared the
+    // digest once: to take it again is to hash 900 KB for each of them.
+    descriptor()?;
     Ok(Registry {
-        shape: descriptor()?.digest(),
+        shape: panzk_zkvm::solana_squared::step::closing::launchpad::WALLET_SHAPE,
         notes: pool.notes,
         epoch_slots: pool.shielded.epoch_slots,
     })
