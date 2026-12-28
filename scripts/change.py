@@ -559,6 +559,8 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 command = shlex.join(('scripts/emit-all', '--change-cargo', job.prior_inputs or '-', *job.args[1:]))
             else:
                 command = 'scripts/emit-all --guard -- ' + command
+        if job.args[0] == 'lake':                             # Lake's Git works in the packages, which are not of the candidate's index
+            command = 'env -u GIT_INDEX_FILE ' + command
         if gate_only:
             command = f'python3 {prefix}/checker {rev}'
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']

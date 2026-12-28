@@ -183,7 +183,7 @@ def build(jobs, old, logs, opts, broken):
                 # A failed project build may still have built other executables.
                 # Lake alone decides which ones are usable, never file existence.
                 for exe in sorted(names):
-                    if subprocess.run(["lake", "build", "--no-build", "-q", exe], cwd=d,
+                    if subprocess.run(["lake", "build", "--no-build", "-q", exe], cwd=d, env=lake_env(),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
                         broken.add((d, exe))
             for exe in names:
@@ -196,11 +196,17 @@ def build(jobs, old, logs, opts, broken):
     return records, checked
 
 
+def lake_env():
+    """A landing sets GIT_INDEX_FILE to the candidate's index. Lake checks out the packages of a project with Git, and with that index Git took every file
+    of trjitt for an untracked one and refused each change of its pin ("external command 'git' exited with code 1", 2026-12-27)."""
+    return {k: v for k, v in os.environ.items() if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}}
+
+
 def compile_exes(d, names, logs):
     log = logs / (d.replace("/", "_") + ".build")
     say(f"lake build {' '.join(names)} in {d}")
     with log.open("ab") as f:
-        rc = subprocess.call(["lake", "build", "--log-level=error", *names], cwd=d, stdout=f, stderr=subprocess.STDOUT)
+        rc = subprocess.call(["lake", "build", "--log-level=error", *names], cwd=d, env=lake_env(), stdout=f, stderr=subprocess.STDOUT)
     if rc:
         raise RuntimeError(f"lake build failed in {d} (log {log})\n{log.read_text(errors='replace')[-1500:]}")
 
