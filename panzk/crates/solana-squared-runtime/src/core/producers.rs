@@ -1764,8 +1764,10 @@ impl Chain {
             let Some(b) = self.begin().filter(|b| *b >= self.proved && *b > first) else { return (vec![], vec![], false) };
             first = b;
         }
-        // Of two blocks with something in them it takes the second only when it has the first one's batch and lock, and asks for the chain again then. Each has its proof with it, and what it cannot take
-        // would come with every answer: a node that was away for fifty such blocks was sent two thousand.
+        // The byte limit keeps large lottery proofs out of repeated replies. Scheduled
+        // blocks are small, but each lock below carries a quorum of signatures. The
+        // first lock can promote a block whose batch the reader already has, so send
+        // the next candidate too. Its successors must wait for its batch (Chain::add).
         let (mut blocks, mut bytes, mut full) = (vec![], 0, false);
         for s in (first..self.next_seq()).take(most) {
             let Some((b, n)) = std::fs::read(self.file(s)).ok().and_then(|x| Some((Block::from_bytes(&x)?, x.len()))).filter(|x| x.0.available()) else { break };
@@ -1773,8 +1775,12 @@ impl Chain {
             if !empty && full && bytes + n > ANSWER {
                 break;
             }
+            let stop = full && b.fast_view.is_some();
             (bytes, full) = (bytes + n, full || !empty);
             blocks.push(b);
+            if stop {
+                break;
+            }
         }
         let to = blocks.last().map_or(first, |b| b.seq + 1);
         let since = if gone { first + 1 } else { from };
@@ -2240,6 +2246,43 @@ mod tests {
         let votes: Vec<_> = members[..3].iter().map(|m| m.sign(&[ballot]).pop().unwrap()).collect();
         c.voters.insert(0, Weights { total: 4, of: roster.iter().map(|k| (*k, 1)).collect() });
         (BlindCert::gather(&com, ballot, &votes).unwrap(), com, roster)
+    }
+
+    #[test]
+    fn scheduled_recovery_sends_the_lock_and_next_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chain(dir.path(), &[(11, 11, 1), (12, 12, 1), (13, 13, 1), (14, 14, 1)]);
+        c.two_gear = true;
+        c.voters.insert(0, Weights { total: 4, of: c.keys.iter().map(|k| (*k, 1)).collect() });
+        for seq in 0..4 {
+            let (slot, signer) = (10 + seq, key(11 + seq as u8));
+            let public = PublicPart::digest(&PublicPart { slot, ..PublicPart::default() }.to_bytes());
+            let by = proposed_by(&public, &signer.verifying_key().to_bytes(), slot, Some(0));
+            let lane = Lane { instance: HERE, epoch: 0, seq, round: 0 };
+            let (prev, pair) = c.before(seq).unwrap();
+            let batch = BlindBatch::new(lane, prev, pair, vec![], vec![], by).unwrap().0;
+            let b = c.fast_block(&signer, slot, 0, &batch, public).unwrap();
+            c.consider(&b, slot).unwrap();
+            assert_eq!(c.shown(&batch), Some(b.header.root()));
+            let (lock, com, roster) = lock_of(&mut c, seq, 1, b.batch);
+            assert_eq!(c.lock_by(&lock, &com, &roster), Ok(Verdict::Taken));
+        }
+        let page = |c: &Chain, from, have: &[Root]| {
+            let (blocks, locks, begins) = c.show(from, have, KEPT);
+            let seqs: Vec<_> = blocks.iter().map(|b| b.seq).collect();
+            let votes: Vec<_> = locks.iter().map(|l| decode_blind_cert(l).unwrap().ballot.lane.seq).collect();
+            (seqs, votes, begins)
+        };
+        // All four headers fit. Do not copy the locks of the entire suffix.
+        assert_eq!(page(&c, 0, &[]), (vec![0, 1], vec![0, 1], false));
+        assert_eq!(page(&c, 2, &[c.block(1).unwrap().header.root()]), (vec![2, 3], vec![2, 3], false));
+        // A reader with the tip can still lack an earlier lock.
+        assert_eq!(page(&c, 2, &[c.tip().root()]), (vec![], vec![2, 3], false));
+        // Once the prefix is gone, a restart needs a certified anchor.
+        c.proved = 1;
+        assert_eq!(page(&c, 0, &[]), (vec![], vec![], false));
+        c.certify(1, c.signed_digest(c.block(1).unwrap())).unwrap();
+        assert_eq!(page(&c, 0, &[]), (vec![1, 2], vec![2], true));
     }
 
     #[test]
