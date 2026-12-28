@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Run from web after emitting solift/last-proof-custody and building wallet.wasm, prover.wasm and solana-squared.
 // SOLANA_SQUARED_SBF_SO=... node scripts/flow-owner-e2e.mjs /path/to/solana-squared
-// Two independent web wallets, the same WASM as the page, a real localnet and no browser UI.
+// Three independent web wallets, the same WASM as the page, a real localnet and no browser UI.
 // All HTTP writes between funding and collection are inspected before reaching the light client.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -10,10 +10,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { locks } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
-import { getJson, readyNode, localProofEnv } from "./demo-checks.mjs";
+import { getJson, readyNode, localProofEnv, waitForSettlement } from "./demo-checks.mjs";
+import { checkCredit, checkReview, custodyReceipt } from "./flow-owner-receipt.mjs";
+import { memoryBucketStore } from "../wallet-ext/src/bucket-history.ts";
 import { Core } from "../wallet-ext/src/core.ts";
 import { Ledger } from "../wallet-ext/src/ledger.ts";
-import { Node } from "../wallet-ext/src/node.ts";
+import { Node, Solana } from "../wallet-ext/src/node.ts";
 import { prover } from "../wallet-ext/src/prover.ts";
 import { backupOf, sealedIn, storeKey } from "../wallet-ext/src/vault.ts";
 import { Wallet } from "../wallet-ext/src/wallet.ts";
@@ -26,13 +28,15 @@ const shared = process.env.DEMO_NET_DIR;
 // Under 32768, from where Linux takes the ports of outgoing connections (as scripts/browser-network.mjs): a localnet of 96 ports ends below it.
 const base = Number(shared ? process.env.DEMO_BASE : process.env.FLOW_BASE_PORT ?? 22000 + (process.pid % 107) * 100);
 const url = "http://127.0.0.1:" + (base + 2), node = new Node(url);
+const rpc = new Solana("http://127.0.0.1:" + base);
 const bytes = await readFile(join(modules, "wallet.wasm"));
 const load = () => readFile(join(modules, "prover.wasm"));
 const openings = [], sent = [], times = [];
 const magic = Buffer.from("FLOWCAP1").toString("hex");
 
 async function trader() {
-  const db = new Map(), page = new Map();
+  const db = new Map(), page = new Map(), buckets = memoryBucketStore();
+  let side;
   let interrupt = false, secondTab;
   const store = { get: async k => db.get(k), set: async (k, v) => { db.set(k, v); } };
   // The signing wallet cannot write the site's activity list. Give each
@@ -47,13 +51,10 @@ async function trader() {
   const ask = async (kind, q) => {
     if (kind === "network") return true;
     assert.equal(kind, "intent");
-    assert.equal(q.review.refused, null);
-    assert.equal(q.review.title, "Submit a shielded flow order", "collection must not prompt again");
-    const terms = q.review.effects.find(e => e.label === "Who learns the terms");
-    assert.equal(terms.level, delegated ? "warn" : "info");
-    assert.match(terms.text, delegated ? /side, size and limit/ : /wallet keeps the opening/);
-    const fee = q.review.effects.find(e => e.label === "Clearing fee");
-    assert.match(fee.text, q.request?.submitFlowOrder?.sell ? /^0 lamports/ : /^35000 lamports/);
+    // The approval callback has a review, not the raw request.
+    assert.equal(typeof side, "boolean", "collection must not prompt again");
+    checkReview(q.review, side, delegated);
+    approvals++;
     // While the buyer is still reading the approval, another tab can
     // refresh with the draft visible and no signing receipt yet.
     if (!openings.length) {
@@ -64,7 +65,7 @@ async function trader() {
   };
   const make = async () => {
     const local = prover(load, load, load, true);
-    const wallet = new Wallet(await Core.load(bytes), store, ask, async job => {
+    const prove = async job => {
       const kind = Buffer.from(job.subarray(0, 8)).toString();
       if (kind === "SSQFLOW2") {
         // KeeperFillCap::admit_spend_job, after the market, five words and randomness.
@@ -76,14 +77,26 @@ async function trader() {
       const start = performance.now(), proof = await local(job);
       times.push({ kind, ms: Math.round(performance.now() - start) });
       return proof;
-    }, undefined, true);
+    };
+    prove.close = () => local.close();
+    const wallet = new Wallet(await Core.load(bytes), store, ask, prove, undefined, true, undefined, undefined, buckets);
     const pass = "owner settlement test only";
     if (db.has("vault")) await wallet.unlock(pass);
-    else await wallet.create(await backupOf(crypto.getRandomValues(new Uint8Array(32))), pass);
-    assert.ok(await wallet.connect(url));
+    else {
+      await wallet.create(await backupOf(crypto.getRandomValues(new Uint8Array(32))), pass);
+      assert.ok(await wallet.connect(url));
+      // Pin the local L1 port independently of the light client's RPC route.
+      const network = await wallet.network();
+      assert.ok(await wallet.setNetwork({ ...network, rpc: rpc.url }));
+    }
+    assert.equal((await wallet.network()).rpc, rpc.url);
     const party = {
       core: wallet.core, get account() { return wallet.account; }, lists: () => lists,
-      network: () => wallet.network(), receive: n => wallet.receive(n), approve: r => wallet.approve(r),
+      network: () => wallet.network(), receive: n => wallet.receive(n), holdings: of => wallet.holdings(of),
+      approve: async r => {
+        side = r.submitFlowOrder?.sell;
+        try { return await wallet.approve(r); } finally { side = undefined; }
+      },
       oneTimeKey: () => wallet.oneTimeKey(), claims: of => wallet.claims(of),
     };
     secondTab = new Ledger(party, {});
@@ -121,13 +134,21 @@ function record(r, sealed) {
   else assert.equal(r.sealed, null);
 }
 const fetchReal = globalThis.fetch;
-let delegated = false, failed;
+let delegated = false, failed, approvals = 0;
 function watched(...args) {
   try { return inspect(...args); }
   catch (e) { failed ??= e; throw e; } // Node.#ask turns thrown network errors into "unconfirmed".
 }
 function inspect(input, init) {
   const { origin, pathname, search } = new URL(input);
+  if (origin === rpc.url) {
+    assert.equal(pathname + search, "/");
+    const body = JSON.parse(init.body);
+    assert.ok(["getAccountInfo", "getSignaturesForAddress", "getTransaction"].includes(body.method));
+    assert.equal(body.params[1].commitment, "finalized");
+    privateBytes(init.body);
+    return fetchReal(input, init);
+  }
   assert.equal(origin, url);
   if (init?.body) {
     assert.equal(search, "");
@@ -155,7 +176,7 @@ function inspect(input, init) {
     }
     sent.push(body);
   } else {
-    assert.ok(["/status", "/credentials", "/state", "/network", "/pool/buckets"].includes(pathname)
+    assert.ok(["/status", "/credentials", "/state", "/network", "/pool/buckets", "/next", "/relays"].includes(pathname)
       || /^\/light\/batch\/\d+$/.test(pathname), "unexpected read " + pathname);
     if (pathname === "/state") assert.match(search, /^(?:[?]leaves=\d+&spent=\d+&records=\d+)?$/);
     else if (pathname === "/pool/buckets") assert.match(search, /^[?]from=\d+&to=18446744073709551615$/);
@@ -180,11 +201,28 @@ async function run() {
   console.log("Owner collection network", {
     vault: manifest.vault_address_hex, execution: manifest.execution?.mode,
     programs: custody ? "custody" : "per-leg", profile: initial.of?.profile,
-    legs: initial.of?.exit?.legs, room: manifest.execution?.room,
+    legs: initial.of?.exit?.legs, room: manifest.execution?.room, account: initial.of?.account,
+    mode: initial.of?.proofMode, flow: initial.venueProofs?.filter(r => r.venue === "flowCurve"),
   });
   assert.equal(manifest.execution?.mode, "l1-zk-proof", "owner test needs a proof localnet");
   assert.equal(initial.of?.exit?.legs, !custody, "private account and vault disagree on which legs L1 checks");
   assert.equal(custody, true, "the per-leg vault still requires keeper settlement at clearing");
+  // The collection activity records submission only. Check the saved
+  // order itself against the settled notes, then independently match the
+  // published header and the transaction that advanced this proof vault.
+  async function confirm({ ledger, wallet }, id, snapshot, order, pair) {
+    await waitForSettlement(url, snapshot.batches);
+    const credit = await ledger.checkOrder(id);
+    const state = await node.state();
+    const seq = String(BigInt(credit.certifiedNext) - 1n);
+    assert.ok(BigInt(credit.certifiedNext) >= BigInt(snapshot.batches));
+    const receipt = await custodyReceipt({ core: wallet.core, node, rpc, pins: await wallet.pins(),
+      manifest, state, seq, account: initial.of.account });
+    checkCredit(credit, order, pair, state, receipt.head, receipt.vault);
+    const { proof, outbox, signature, slot, head, shown } = receipt;
+    console.log("Finalized private swap", { seq, digest: head.digest, vault: head.instance,
+      account: initial.of.account, commitment: shown.commitment, proof, outbox, signature, slot });
+  }
   const a = await trader(), b = await trader(), c = await trader();
   const f = (await a.wallet.network()).flow;
   const lots = 7n, grains = lots * 256n, goods = grains * BigInt(f.size);
@@ -208,10 +246,14 @@ async function run() {
   globalThis.fetch = watched;
   const cm = sent[0].payout.commitment;
   assert.ok((await node.state()).window.some(w => w.intent === cm));
-  a.wallet.lock();
+  const [draft] = await a.ledger.activity();
+  assert.ok(draft.draft && !draft.offer, "the interruption must leave a draft without its order identifiers");
+  const owner = a.wallet.account.address;
+  await a.wallet.lock();
+  assert.equal(a.wallet.account, undefined);
   const waiting = performance.now();
   // Drop the seller's successful HTTP reply as a separate failure.
-  // A repeat with the same terms must discover the spent escrow, with
+  // A repeat with the same terms must discover the waiting order, with
   // no second proof and no second spend.
   globalThis.fetch = async (...args) => {
     const r = await watched(...args);
@@ -227,7 +269,7 @@ async function run() {
   const sale = await b.ledger.swap(true, goods, cost(46n));
   assert.equal(sale.status, "done");
   assert.equal(sale.offer.intent, lost.offer.intent);
-  assert.equal(sent.length, 2);
+  assert.deepEqual([approvals, openings.length, sent.length], [2, 2, 2], "the seller must not prove or post twice");
   // Two non-public Private orders must still wait (K = 3 non-public orders required).
   assert.equal((await node.state()).pendingFlowSettles?.length ?? 0, 0, "two non-public private orders must not clear");
   const third = await c.ledger.swap(true, goods, cost(46n));
@@ -246,6 +288,11 @@ async function run() {
   privateBytes(JSON.stringify(state));
   console.log("From locking buyer through seller proof and clearing", Math.round(performance.now() - waiting), "ms");
   const back = await a.reopen();
+  assert.equal(back.wallet.account.address, owner);
+  const saved = await back.wallet.approve({ flowReceipt: { id: draft.id } });
+  assert.equal(saved.intent, cm);
+  assert.equal(saved.nullifier, sent[0].spend.slice(64, 128));
+  assert.equal(saved.until, sent[0].until);
   const start = performance.now();
   const collected = await back.ledger.collectOrders();
   if (!collected) console.error("Collection result", (await back.ledger.activity()).find(e => e.title === "Collect a private swap")?.detail);
@@ -260,7 +307,7 @@ async function run() {
   const after = await node.state();
   assert.deepEqual(after.pendingFlowSettles.map(c => c.escrowCm).sort(), [sale.offer.intent, third.offer.intent].sort());
   // Read the actual published records with the reopened wallet, independent of the receipt.
-  const [mine] = back.wallet.core.call({ holdingsWithScope: { of: after.of, pins: await back.wallet.pins() } });
+  const mine = await back.wallet.holdings(after.of);
   const filled = lots * (clear.tick === 85 ? BigInt(clear.kBuy) : 256n);
   assert.ok(filled > 0n);
   const expected = [[packet.moneyRecord, "0", escrow - filled * BigInt(clear.price)], [packet.goodsRecord, after.of.asset, filled * BigInt(clear.size)]];
@@ -269,9 +316,12 @@ async function run() {
     const note = mine.find(h => h.commitment === r.commitment);
     assert.ok(note && !note.spent && note.asset === asset && BigInt(note.amount) === amount && amount > 0n);
   }
-  await until("L1 settlement", async () => BigInt((await getJson(url + "/status")).l1_seq ?? 0) > BigInt(result.seq));
+  assert.equal(await back.ledger.collectOrders(), 0);
+  assert.deepEqual([approvals, openings.length, sent.length], [3, 3, 4]);
   assert.equal(times.filter(t => t.kind === "SSQSELF1").length, 1);
-  console.log("Cleared", state.cleared.seq, "collected", result.seq, "proof times", times);
+  const [money, tokens] = expected.map(([r, , amount]) => ({ commitment: r.commitment, amount: String(amount), spent: false }));
+  await confirm(back, draft.id, after, sent[0], { budget, money, goods: tokens });
+  console.log("Cleared", state.cleared.seq, "proof times", times);
 
   // Use the other faucet notes, this time with explicit collection by
   // the light client for b while back and c stay owner-collected (3 non-public orders).
@@ -279,13 +329,13 @@ async function run() {
   const second = await b.ledger.swap(false, budget, goods, undefined, true);
   assert.equal(second.status, "done");
   assert.ok(second.offer.delegated && !delegated);
-  b.wallet.lock();
+  await b.wallet.lock();
   const other = await back.ledger.swap(true, goods, cost(46n));
   assert.equal(other.status, "done");
-  back.wallet.lock();
+  await back.wallet.lock();
   const companion = await c.ledger.swap(false, budget, goods);
   assert.equal(companion.status, "done");
-  c.wallet.lock();
+  await c.wallet.lock();
   const paid = await until("unattended payout", async () => {
     const s = await node.state();
     return s.of.spent.includes(second.offer.nullifier) && s.pendingFlowSettles.some(c => c.escrowCm === other.offer.intent)
@@ -295,14 +345,19 @@ async function run() {
   assert.equal(times.filter(t => t.kind === "SSQSELF1").length, 1);
   privateBytes(JSON.stringify(paid));
   const reopened = await b.reopen();
-  const [holdings] = reopened.wallet.core.call({ holdingsWithScope: { of: paid.of, pins: await reopened.wallet.pins() } });
+  const holdings = await reopened.wallet.holdings(paid.of);
   const pair = paid.of.records.filter(r => r.ciphertext === sent[4].payout.ciphertext && r.sealed);
   assert.equal(pair.length, 2);
   const latter = paid.pendingFlowSettles.find(c => c.escrowCm === other.offer.intent);
   const bought = lots * (latter.tick === 85 ? BigInt(latter.kBuy) : 256n);
+  const due = { budget };
   for (const [asset, amount] of [["0", escrow - bought * BigInt(latter.price)], [paid.of.asset, bought * BigInt(latter.size)]]) {
-    assert.ok(amount > 0n && holdings.some(h => h.asset === asset && BigInt(h.amount) === amount && pair.some(r => r.commitment === h.commitment)));
+    const note = holdings.find(h => h.asset === asset && BigInt(h.amount) === amount && pair.some(r => r.commitment === h.commitment));
+    assert.ok(amount > 0n && note && !note.spent);
+    due[asset === "0" ? "money" : "goods"] = { commitment: note.commitment, amount: String(amount), spent: false };
   }
+  await confirm(reopened, second.id, paid, sent[4], due);
+  assert.deepEqual([approvals, openings.length, sent.length], [6, 6, 7]);
   for (let seq = BigInt(before.batches); seq < BigInt(paid.batches); seq++) {
     const batch = await node.batch(seq);
     assert.ok(batch.header_hex && batch.data_hex && batch.cert_hex);
@@ -350,6 +405,7 @@ const name = verifier ? resolve(verifier, "../last_proof.name")
   : new URL("../../../dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name", import.meta.url);
 const batchCircuit = process.env.SOLANA_SQUARED_BATCH_CIRCUIT || (await readFile(name, "utf8")).trim();
 assert.match(batchCircuit, /^(?!0{64}$)[0-9a-f]{64}$/, "expected a nonzero custody circuit");
+if (!shared) execFileSync(process.execPath, [resolve(import.meta.dirname, "flow-owner-reopen.mjs"), modules], { stdio: "inherit" });
 const env = shared ? process.env : { ...localProofEnv(), SOLANA_SQUARED_BATCH_CIRCUIT: batchCircuit };
 await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
