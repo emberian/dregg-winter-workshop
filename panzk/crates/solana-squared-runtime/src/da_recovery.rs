@@ -1037,6 +1037,11 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
     Ok(state)
 }
 
+/// The reader that the browser has: what `escape.wasm` makes of the batches when no node is left.
+#[cfg(test)]
+#[path = "../../../../dreggference/web/wallet-ext/escape-wasm/src/note_frames.rs"]
+mod browser;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,6 +1146,79 @@ mod tests {
             }
             pre = post;
         }
+    }
+
+    /// A tape in which an account came down, where it has images, and a program was deployed, where it has programs.
+    fn tape(images: bool, programs: bool) -> Vec<u8> {
+        let mut words = vec![0u64; 20];
+        if images {
+            words.extend([13, 0, 0, 0]);
+            words.extend([5; 16]);
+        }
+        if programs {
+            words.extend([14, 0, 0, 0]);
+            words.extend(dsig_solana_wire::deployed::vk());
+            words.extend([6; 16]);
+        }
+        words.extend([3, 0, 0, 0]);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// The browser reads what this writes: old frames and then new ones, more roots than the account keeps, records with a payout's seal, escrows that come
+    /// and go and a reserve, under the names' directory, Solana images and deployed programs too. It comes to the history that this reader has.
+    /// Whoever deploys a program chooses how its file ends, and this one ends as a frame of notes does.
+    #[test]
+    fn a_browser_reads_the_frames_of_every_batch() {
+        let (pool, inst) = test_pool();
+        let (mut pre, mut rec) = begins(&pool, inst);
+        let mut there = browser::NoteFrames::new(&pre.note_root());
+        let (mut leaves, mut spent) = (NoteLog::<Hash>::default(), NoteLog::<(Hash, u64)>::default());
+        let (mut roots, mut waits) = (pre.anchors().to_vec(), BTreeMap::new());
+        let clear = FlowClear { tick: 3, price: 13, size: 2, k_buy: 19, k_sell: 256 };
+        for seq in 0..ANCHORS as u64 + 4 {
+            let had = [leaves.len(), spent.len(), 0];
+            let cm = [seq as u8 + 1; 32];
+            leaves.append(&[cm]);
+            if seq % 3 == 1 {
+                spent.append(&[([seq as u8 + 100; 32], 0)]);
+            }
+            roots.push([seq as u8 + 200; 32]);
+            roots.drain(..roots.len().saturating_sub(ANCHORS));
+            if seq % 2 == 0 { waits.insert([seq as u8 / 4 + 1; 32], clear) } else { waits.pop_first().map(|x| x.1) };
+            let all = |l: &NoteLog<Hash>| l.iter().copied().collect::<Vec<_>>();
+            let gone: Vec<(Hash, u64)> = spent.iter().copied().collect();
+            let mut post = Shielded::restore(pool.shielded, inst, pool.notes, 0, &all(&leaves), roots.clone(), &gone, 0).unwrap();
+            post.restore_reserve([seq * 7, seq]);
+            post.restore_pending(waits.clone());
+            let sealed_hex = (seq % 2 == 1).then(|| hex::encode([seq as u8; 72]));
+            let record = ShieldedRecordWire { commitment_hex: hex::encode(cm), leaf_index: seq, ciphertext_hex: "ab".repeat(1200), body_hex: "cd".repeat(40), sealed_hex };
+            let records = [record];
+            let frame = roots_to_bytes(&if seq < 3 {
+                encode_legacy_v1_trailer(seq + 1, &post, &leaves, &spent, &records, had)
+            } else {
+                encode_v2_trailer(seq, Some(&pre), Some(&post), had[0], &leaves, had[1], &spent, &records, &[], [&Below::new(); 2]).unwrap()
+            });
+            // After it a directory of names of three words, then images of three, then programs of three.
+            let part = |end: &[u8; 8]| [&[9u8; 16][..], end, &3u64.to_le_bytes()].concat();
+            let (images, programs) = (seq % 4 > 1, seq % 5 > 2);
+            let mut data = [tape(images, programs), frame].concat();
+            if seq % 3 > 0 { data.extend([&[9u8; 24][..], b"ssq-dir2", &3u64.to_le_bytes()].concat()) }
+            if images { data.extend(part(b"SSQEXIT2")) }
+            if programs { data.extend(part(b"SSQEXIT1")) }
+            rec.extend(seq, extra(without_programs(&data).unwrap().0, images).unwrap()).unwrap();
+            there.batch(seq, &data).unwrap();
+            // A batch in which nothing happened to notes, and what is no batch.
+            there.batch(seq, &tape(false, false)).unwrap();
+            assert!(there.batch(seq, &[0; 64]).is_err());
+            pre = post;
+        }
+        let told = rec.notes.clone().unwrap().with_coded_flow(rec.reserve, &rec.pending);
+        let read = there.finish().unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), told.json());
+        assert_eq!((read.anchors.len(), read.records.len()), (ANCHORS, ANCHORS + 4));
+        // As the page hands it on, it is the account's.
+        let back: Told = serde_json::from_value(serde_json::to_value(&read).unwrap()).unwrap();
+        History::of(&back).unwrap().account(&pool, inst, &pre.commitment()).unwrap();
     }
 
     #[test]

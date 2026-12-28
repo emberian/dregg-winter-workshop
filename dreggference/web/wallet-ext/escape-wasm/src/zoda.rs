@@ -5,21 +5,18 @@
 //! extracts:
 //! 1. Verified account openings, balances, nonces, and bridged-token `bridge_opening`s for
 //!    any requested addresses (user's Ed25519/OTK accounts AND un-opened payment links);
-//! 2. The shielded notes account opening AND complete `SSQEXIT1` `Told` private-note history
+//! 2. The shielded notes account opening AND the complete `Told` private-note history ([`crate::note_frames`])
 //!    (leaves, spent nullifiers, records, reserve, pending clearings) directly from the batch tapes.
 
-use std::collections::BTreeMap;
-
+use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES};
 use dsig_solana_wire::bridge_vault::Header;
 use dsig_solana_wire::claim_run::dg;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::frozen_reader::{Account, Ledger, stripes};
+use crate::note_frames::{NoteFrames, ToldWire};
 use crate::tx::{decode_hex_exact, decode_hex_vec};
-
-const EXIT_MAGIC: &[u8; 8] = b"SSQEXIT1";
-const MAX_TOLD_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,126 +88,10 @@ pub struct ReplayZodaOutput {
     pub notes: Option<ReplayedNotes>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ToldWire {
-    seq: u64,
-    epoch: u64,
-    anchors: Vec<String>,
-    leaves: Vec<String>,
-    spent: Vec<(String, u64)>,
-    records: Vec<Value>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    flow: String,
-}
-
-fn extra_tail(b: &[u8]) -> Option<&[u8]> {
-    fn end(b: &[u8]) -> Option<usize> {
-        usize::try_from(u64::from_le_bytes(*b.last_chunk::<8>()?)).ok()
-    }
-    fn strip_if_exit(slice: &[u8]) -> Option<&[u8]> {
-        let tail = slice.last_chunk::<16>()?;
-        if &tail[..8] != EXIT_MAGIC {
-            return None;
-        }
-        let len = end(slice)?;
-        let padded = len.checked_add(16)?.checked_next_multiple_of(32)?;
-        let start = slice.len().checked_sub(padded)?;
-        slice.get(start..start.checked_add(len)?)
-    }
-    if let Some(found) = strip_if_exit(b) {
-        return Some(found);
-    }
-    // Check ssq-dir2 directly
-    if b.last_chunk::<16>().is_some_and(|t| &t[..8] == b"ssq-dir2") {
-        let n = end(b)?.checked_add(2)?.checked_mul(8)?;
-        if let Some(sub) = b.get(..b.len().checked_sub(n)?) {
-            if let Some(found) = strip_if_exit(sub) {
-                return Some(found);
-            }
-        }
-    }
-    // Check after stripping Solana account-images trailer (count u64 at end)
-    if let Some(cnt) = end(b) {
-        if let Some(n) = cnt.checked_add(1).and_then(|c| c.checked_mul(8)) {
-            if let Some(mut sub) = b.get(..b.len().checked_sub(n)?) {
-                if sub.last_chunk::<16>().is_some_and(|t| &t[..8] == b"ssq-dir2") {
-                    if let Some(dn) = end(sub).and_then(|c| c.checked_add(2)).and_then(|c| c.checked_mul(8)) {
-                        if let Some(sub2) = sub.get(..sub.len().checked_sub(dn)?) {
-                            sub = sub2;
-                        }
-                    }
-                }
-                if let Some(found) = strip_if_exit(sub) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn read_u32(b: &mut &[u8]) -> Option<u32> {
-    let (a, rest) = b.split_first_chunk::<4>()?;
-    *b = rest;
-    Some(u32::from_le_bytes(*a))
-}
-
 fn read_u64(b: &mut &[u8]) -> Option<u64> {
     let (a, rest) = b.split_first_chunk::<8>()?;
     *b = rest;
     Some(u64::from_le_bytes(*a))
-}
-
-fn read_slice<'a>(b: &mut &'a [u8], max: usize) -> Option<&'a [u8]> {
-    let n = read_u32(b)? as usize;
-    if n > max {
-        return None;
-    }
-    let (a, rest) = b.split_at_checked(n)?;
-    *b = rest;
-    Some(a)
-}
-
-fn extend_told(
-    seq: u64,
-    bytes: &[u8],
-    notes: &mut Option<ToldWire>,
-    reserve: &mut [u64; 2],
-    pending: &mut BTreeMap<[u8; 32], [u8; 33]>,
-) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let mut r = bytes;
-    let (&has_notes, rest) = r.split_first().ok_or("truncated SSQEXIT1 header")?;
-    r = rest;
-    if has_notes == 1 {
-        let json_bytes = read_slice(&mut r, MAX_TOLD_BYTES).ok_or("truncated SSQEXIT1 notes JSON")?;
-        let mut next: ToldWire = serde_json::from_slice(json_bytes).map_err(|e| format!("invalid SSQEXIT1 notes: {e}"))?;
-        if next.seq != seq + 1 {
-            return Err(format!("SSQEXIT1 sequence mismatch at batch {seq}: got {}", next.seq));
-        }
-        if let Some(mut old) = notes.take() {
-            old.leaves.append(&mut next.leaves);
-            old.spent.append(&mut next.spent);
-            old.records.append(&mut next.records);
-            (next.leaves, next.spent, next.records) = (old.leaves, old.spent, old.records);
-        }
-        *notes = Some(next);
-        *reserve = [
-            read_u64(&mut r).ok_or("truncated reserve[0]")?,
-            read_u64(&mut r).ok_or("truncated reserve[1]")?,
-        ];
-        pending.clear();
-        let n_pending = read_u32(&mut r).ok_or("truncated pending count")?;
-        for _ in 0..n_pending {
-            let (cm, r1) = r.split_first_chunk::<32>().ok_or("truncated pending cm")?;
-            let (cl, r2) = r1.split_first_chunk::<33>().ok_or("truncated pending clear")?;
-            r = r2;
-            pending.insert(*cm, *cl);
-        }
-    }
-    Ok(())
 }
 
 /// The account that `data` opens, whole, under the root that the vault has settled.
@@ -249,9 +130,7 @@ pub fn replay_zoda(inp: &ReplayZodaInput, blob: &[u8]) -> Result<ReplayZodaOutpu
     let _primary_account = take::<32>(&mut b)?;
     let mut ledger = Ledger::from_snapshot_bytes(frame(&mut b)?).ok_or("invalid genesis snapshot")?;
     let mut seq = 0u64;
-    let mut notes_told: Option<ToldWire> = None;
-    let mut reserve = [0u64; 2];
-    let mut pending: BTreeMap<[u8; 32], [u8; 33]> = BTreeMap::new();
+    let mut notes = NoteFrames::new(&POOL5_QUAD_ZERO_HASHES[POOL5_QUAD_DEPTH]);
 
     while !b.is_empty() {
         let h = Header::from_bytes(take(&mut b)?);
@@ -267,23 +146,13 @@ pub fn replay_zoda(inp: &ReplayZodaInput, blob: &[u8]) -> Result<ReplayZodaOutpu
         if h.post_state != ledger.commitment() || h.inbox != ledger.inbox {
             return Err(format!("batch {seq} leaves another state"));
         }
-        if let Some(ex) = extra_tail(&data) {
-            extend_told(seq, ex, &mut notes_told, &mut reserve, &mut pending)?;
-        }
+        notes.batch(seq, &data)?;
         seq += 1;
     }
     if &ledger.commitment()[..32] != root || ledger.inbox != inbox {
         return Err("replayed ledger differs from the frozen vault".into());
     }
-    if let Some(told) = &mut notes_told && (!pending.is_empty() || reserve != [0, 0]) {
-        let mut flow = reserve.map(u64::to_le_bytes).concat();
-        for (cm, cl) in &pending {
-            flow.extend_from_slice(cm);
-            flow.extend_from_slice(cl);
-        }
-        told.flow = hex::encode(flow);
-    }
-    shown(inp, &ledger, seq, notes_told)
+    shown(inp, &ledger, seq, notes.finish())
 }
 
 /// The file that a follower leaves of a frozen network (`solana_squared_runtime::exit_file`): how many batches were settled, the ledger after them, and the notes' history where the network has one. The page

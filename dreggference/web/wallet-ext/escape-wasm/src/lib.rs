@@ -60,6 +60,7 @@ pub mod shielded_note;
 #[path = "../../../webgpu-prover/wasm/src/device.rs"]
 pub mod device;
 
+pub mod note_frames;
 pub mod notes;
 pub mod tx;
 pub mod zoda;
