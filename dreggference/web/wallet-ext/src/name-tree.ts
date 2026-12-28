@@ -19,7 +19,9 @@ export type Place = {
   solana: string | null; account: string | null; payment: string | null;
 };
 export type Ended = { at: number; why: "absent" | "lapsed" | "unreadable" | "noMount" | "notAllowed" };
-export type Walked = { step: "walked" } & ({ /** Who owns the name that the path begins with. */ root: string; place: Place; end: Slot | null; ended?: undefined } | { ended: Ended; place?: undefined });
+export type Walked = { step: "walked" } & ({ /** Who owns the name that the path begins with. */ root: string; place: Place; end: Slot | null; ended?: undefined;
+  /** Of a handle by itself: what its owner calls themselves, what the user calls them, and why not to go by what the user saved. */
+  edgeLabel?: string | null; petname?: string | null; warning?: string | null } | { ended: Ended; place?: undefined });
 
 /** What a look-up is of: a handle, or a path of an owner's own, then the children to go through, and the slot. */
 export type Asked = { root: { handle: string } | { owner: string; path: string }; path: string[]; slot: string };

@@ -213,6 +213,8 @@ pub(super) enum Call {
     /// Take the committee, the blob, and what a lease costs. `v2` is what the node says of the directory, and `bound_frame` opens the state that [`super::Call::Root`] took.
     Terms { v2: Value, bound_frame: BoundFrameInput },
     Ticket { random: String, seats: Vec<u16> },
+    /// The same as `Begin` for a handle that this committee has evaluated for this reader before: ready at once, and nobody is asked again. Any other is `unknown`.
+    Recall(BeginInput),
     Begin(BeginInput),
     Issue { random: String },
     Certified,
@@ -230,7 +232,8 @@ pub(super) enum Call {
         random: String,
     },
     Finish,
-    /// From the name that is ready, down `path` in the pinned snapshot, which has every sealed record: nothing is asked of anybody. The answer's blob is the receipt.
+    /// From the name that is ready, down `path` in the pinned snapshot, which has every sealed record: nothing is asked of anybody. The answer's blob is the receipt. Of a handle by itself it is said
+    /// as well what the user calls whoever has it.
     Walk(tree::WalkInput),
     /// Check the receipt in the blob under a batch's header, which the caller vouches for.
     Check { header: String },
@@ -274,6 +277,19 @@ enum Step {
     Asked(Ready, Asked),
 }
 
+/// What the committee's evaluation of a handle gave. Its key is the same for as long as the committee is, so a second look at a name costs its seats nothing.
+struct Known {
+    scope: [u8; 32],
+    top: [u8; 50],
+    handle: Zeroizing<String>,
+    asked: receipt::Asked,
+    name_key: [u8; 50],
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// So many handles are remembered, the last ones. Each is a megabyte, for a receipt has the seats' answers in it.
+const REMEMBERS: usize = 8;
+
 /// A handle that a look-up came to the end of.
 pub(super) struct Seen {
     pub name_key: [u8; 50],
@@ -300,6 +316,8 @@ pub(super) struct Reader {
     records: Option<Records>,
     bound: Option<BoundPin>,
     pub(super) seen: Option<Seen>,
+    /// The handles evaluated last, the newest at the end.
+    known: Vec<Known>,
     /// N1: highest certified `preimage` slot seen per directory scope on bound networks;
     /// kept across `Cancel` and new `Root` calls so a dishonest node cannot roll back to an older certified owner.
     bound_slots: std::collections::BTreeMap<[u8; 32], u64>,
@@ -326,8 +344,12 @@ impl Reader {
             bound: self.bound.clone(),
             bound_slots: self.bound_slots.clone(),
             seen: None,
+            known: std::mem::take(&mut self.known),
         };
-        let result = turn.advance(call, blob)?;
+        let result = turn.advance(call, blob);
+        // What was evaluated is true whatever became of this call.
+        self.known = std::mem::take(&mut turn.known);
+        let result = result?;
         self.bound = turn.bound;
         self.bound_slots = turn.bound_slots;
         self.seen = turn.seen;
@@ -336,6 +358,25 @@ impl Reader {
             self.records = turn.records;
         }
         Ok(result)
+    }
+
+    /// The records of the snapshot `pin`, which are of the directory that the account commits to: `Call::Terms` has opened that.
+    fn pinned(&self, blob: &[u8], pin: &str, scope: &[u8; 32]) -> Result<Records, String> {
+        let certified = self.bound.as_ref().filter(|b| b.scope == *scope).and_then(|b| b.dir_commit);
+        let records = Records::read(blob, &bytes("snapshot", pin)?, scope).ok_or(BAD)?;
+        match certified {
+            Some(c) if records.matches_account(&c) => Ok(records),
+            _ => Err(BAD.into()),
+        }
+    }
+
+    fn remember(&mut self, r: &Ready) {
+        let Some(e) = r.evaluation.as_ref().filter(|_| r.target.mode == 2) else { return };
+        self.known.retain(|k| k.scope != r.target.scope || k.handle != e.handle);
+        if self.known.len() >= REMEMBERS {
+            self.known.remove(0);
+        }
+        self.known.push(Known { scope: r.target.scope, top: e.top, handle: e.handle.clone(), asked: e.asked.clone(), name_key: r.name_key, key: r.key.clone() });
     }
 
     fn advance(&mut self, call: Call, blob: &[u8]) -> Result<Answer, String> {
@@ -373,6 +414,22 @@ impl Reader {
                 self.step = Some(Box::new(Step::Ticket(seed,seats)));
                 Ok(status("owner",owner))
             }
+            Call::Recall(BeginInput { locator, instance, route, pin, .. }) => {
+                self.step = None;
+                let (scope, loc) = (ledger::scope(&bytes("instance", &instance)?), locator.parse()?);
+                let NameLocator::GlobalHandle { handle } = &loc else { return Err(BAD.into()) };
+                let records = self.pinned(blob, &pin.ok_or(BAD)?, &scope)?;
+                let top = records.committee.as_ref().map(|c| *c.key_commit());
+                let Some(k) = self.known.iter().find(|k| k.scope == scope && Some(k.top) == top && *k.handle == *handle) else {
+                    return Ok(status("unknown", vec![]));
+                };
+                let evaluation = Evaluation { asked: k.asked.clone(), global: None, web_tag: None, top: k.top, handle: k.handle.clone() };
+                let (name_key, key) = (k.name_key, k.key.clone());
+                let target = Target { mode: loc.mode_tag(), scope, instance: bytes("instance", &instance)?, owner: None, route, epoch: records.epoch, slot: Some(records.slot()), named: Some(loc) };
+                self.records = Some(records);
+                self.step = Some(Box::new(Step::Ready(Ready { target, name_key, key, evaluation: Some(evaluation) })));
+                Ok(status("ready", vec![]))
+            }
             Call::Begin(BeginInput { locator, instance, route, pin, committee, token, grant, random }) => {
                 let holder = self.step.take();
                 self.records = None;
@@ -387,13 +444,7 @@ impl Reader {
                     if committee.is_some() {
                         return Err(BAD.into());
                     }
-                    let recs = Records::read(blob, &bytes("snapshot", &pin)?, &scope).ok_or(BAD)?;
-                    // The records are of the directory that the account commits to, which `Call::Terms` has opened.
-                    let certified = self.bound.as_ref().filter(|b| b.scope == scope).and_then(|b| b.dir_commit).ok_or(BAD)?;
-                    if !recs.matches_account(&certified) {
-                        return Err(BAD.into());
-                    }
-                    self.records = Some(recs);
+                    self.records = Some(self.pinned(blob, &pin, &scope)?);
                 } else if committee.is_none() && !blob.is_empty() {
                     return Err(BAD.into());
                 }
@@ -483,6 +534,7 @@ impl Reader {
                     global: keys.global, web_tag: keys.web_tag, top: *params.key_commit(), handle,
                 };
                 let ready = Ready { target, name_key: keys.name_key, key: keys.k_enc, evaluation: Some(evaluation) };
+                self.remember(&ready);
                 if let Some(proof) = issue {
                     self.step = Some(Box::new(Step::Issuing(ready,params)));
                     return Ok(status("certify",proof));
@@ -517,10 +569,12 @@ impl Reader {
                 let Step::Ready(ready) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
                 let records = self.records.take().ok_or(ORDER)?;
                 let frame = self.bound.as_ref().and_then(|b| b.frame.as_ref()).ok_or(BAD)?;
-                let answer = tree::walk(&input, &ready, &records, frame)?;
+                let (said, receipt, holder) = tree::walk(&input, &ready, &records, frame)?;
+                let handle = ready.evaluation.as_ref().filter(|_| ready.target.mode == 2).map(|e| e.handle.to_string());
+                self.seen = handle.zip(holder).map(|(handle, owner)| Seen { name_key: ready.name_key, handle, owner, slot: records.slot() });
                 // The name may be asked about again, of the same snapshot.
                 (self.step, self.records) = (Some(Box::new(Step::Ready(ready))), Some(records));
-                Ok(answer)
+                Ok((said, receipt))
             }
             Call::Check { header } => Ok((tree::check(&bytes("the header", &header)?, blob)?, vec![])),
             Call::Register => {

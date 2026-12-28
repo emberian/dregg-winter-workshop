@@ -18,7 +18,7 @@ const OWNER_PIN = "99".repeat(32);
 const ACCOUNT_HEX = "aa".repeat(32);
 const SOLANA_HEX = "bb".repeat(32);
 const RECEIPT = Uint8Array.of(4, 5, 6);
-const OPENED = { step: "opened", pinned: true, principal: OWNER_PIN, sequence: "1", account: ACCOUNT_HEX, solana: SOLANA_HEX, payment: null };
+const OPENED = { principal: OWNER_PIN, sequence: "1", account: ACCOUNT_HEX, solana: SOLANA_HEX, payment: null };
 /** What was found, without the record as the snapshot has it and the receipt. */
 const said = ({ place, end, receipt, root, ...found }) => found;
 // A seat's answer as it is framed: tag, seat, share, commitment and the proof's length, then a proof of that length.
@@ -28,7 +28,7 @@ function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1, lyingSeat = -1, staleFirstSnap = false, staleFirstAsk = false, opened = null, walked = null } = {}) {
+function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3, 4), failSeat = -1, lyingSeat = -1, staleFirstSnap = false, opened = null, walked = null } = {}) {
   const snapPin = sha256Hex(snapshotBytes);
   const net = { instance: INSTANCE, anchor: ANCHOR };
   const baseView = {
@@ -46,7 +46,7 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
   };
 
   const calls = [];
-  let snapCalls = 0, askCalls = 0;
+  let snapCalls = 0;
   const node = {
     async names() { calls.push("GET /names"); return baseView; },
     async nameParams() {
@@ -89,12 +89,6 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
         if (badPadding) frame[frame.length - 1] = 1;
         return frame;
       }
-      if (path === "/names/v2/ask/" + snapPin) {
-        askCalls++;
-        if (staleFirstAsk && askCalls === 1) throw new Changed("the directory has changed: ask for its snapshot again");
-        assert.deepEqual(body, Uint8Array.of(7, 8));
-        return Uint8Array.of(9, 10);
-      }
       throw new Error("unexpected path: " + path);
     },
   };
@@ -107,7 +101,7 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
     },
   };
 
-  const deskSeen = [];
+  const deskSeen = [], evaluated = new Set();
   const desk = {
     call(req, blob) {
       if (req.root) {
@@ -122,7 +116,13 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
         deskSeen.push({ ticket: req.v2.ticket.seats });
         return { ok: { step: "owner" }, blob: Uint8Array.of(42) };
       }
+      if (req.v2?.recall) {
+        deskSeen.push({ recall: req.v2.recall });
+        assert.equal(req.v2.recall.pin, snapPin);
+        return { ok: { step: evaluated.has(req.v2.recall.locator.handle) ? "ready" : "unknown" }, blob: new Uint8Array() };
+      }
       if (req.v2?.begin) {
+        evaluated.last = req.v2.begin.locator.handle;
         deskSeen.push({ begin: req.v2.begin, blob });
         assert.equal(req.v2.begin.pin, snapPin);
         assert.deepEqual(blob, snapshotBytes);
@@ -134,24 +134,14 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
         for (let off = 0; off < blob.length; off += shareWidth) {
           if (blob[off + 10] === 0xee) throw new Error("The naming data does not check.");
         }
+        if (evaluated.last) evaluated.add(evaluated.last);
         return { ok: { step: "ready" }, blob: new Uint8Array() };
       }
       if (req.v2?.walk) {
         deskSeen.push({ walk: req.v2.walk });
-        const o = opened ?? OPENED, { principal: owner, sequence, account, solana, payment } = o;
-        const ok = walked ?? (o.step === "absent" ? { ended: { at: 0, why: "absent" } } : { root: owner, place: { owner, sequence, account, solana, payment }, end: null });
+        const o = opened ?? OPENED, { principal: owner, sequence, account, solana, payment, edgeLabel, petname, warning } = o;
+        const ok = walked ?? (o.step === "absent" ? { ended: { at: 0, why: "absent" } } : { root: owner, place: { owner, sequence, account, solana, payment }, end: null, edgeLabel, petname, warning });
         return { ok: { step: "walked", ...ok }, blob: RECEIPT };
-      }
-      if (req.v2?.ask) {
-        deskSeen.push({ ask: true });
-        return { ok: { step: "query" }, blob: Uint8Array.of(7, 8) };
-      }
-      if (req.v2 === "finish") {
-        deskSeen.push({ finish: blob });
-        return {
-          ok: opened ?? OPENED,
-          blob: new Uint8Array(),
-        };
       }
       if (req.v2 === "cancel") {
         deskSeen.push({ cancel: true });
@@ -164,7 +154,7 @@ function makeFixture({ badPadding = false, snapshotBytes = Uint8Array.of(1, 2, 3
   return { net, node, core, desk, calls, deskSeen, snapPin };
 }
 
-test("Names.find resolves a v2 GlobalHandle by a certified snapshot, one blind evaluation and one private query", async () => {
+test("Names.find resolves a v2 GlobalHandle by a certified snapshot and one blind evaluation, and asks for no record", async () => {
   const f = makeFixture();
   const names = new Names(async () => f.desk);
   const found = await names.find("alice", f.core, f.node, f.net);
@@ -183,7 +173,7 @@ test("Names.find resolves a v2 GlobalHandle by a certified snapshot, one blind e
   assert.deepEqual(f.calls.slice(0, 2), ["GET /names/v2/params", "GET /names/v2/snapshot"]);
   assert.ok(!f.calls.includes("GET /names"));
   assert.ok(names.looks.some(l => l.what === "GET /names/v2/snapshot"));
-  assert.ok(names.looks.some(l => l.what === "POST /names/v2/ask/" + f.snapPin));
+  assert.ok(!f.calls.some(c => c.includes("/ask/")), String(f.calls));
   // The desk has the state that the wallet's module read, and what the node says that it opens to, before it is given the snapshot.
   assert.deepEqual(f.deskSeen[0], { root: { account: DIR_KEY, state: "ff".repeat(32), instance: INSTANCE, boundFrame: FRAME } });
   assert.deepEqual([Object.keys(f.deskSeen[1].terms), f.deskSeen[1].terms.boundFrame, f.deskSeen[1].terms.v2.snapshot, [...f.deskSeen[1].blob]], [["v2", "boundFrame"], FRAME, f.snapPin, [1, 2]]);
@@ -192,7 +182,7 @@ test("Names.find resolves a v2 GlobalHandle by a certified snapshot, one blind e
   assert.equal(f.deskSeen.at(-1).cancel, true);
 });
 
-test("Names.find fails over across offline TOPRF seat and retries on stale snapshot or HTTP 409", async () => {
+test("Names.find fails over across offline TOPRF seat and retries on a stale snapshot", async () => {
   const f1 = makeFixture({ failSeat: 0 });
   const names1 = new Names(async () => f1.desk);
   const res1 = await names1.find("alice", f1.core, f1.node, f1.net);
@@ -206,12 +196,17 @@ test("Names.find fails over across offline TOPRF seat and retries on stale snaps
   assert.equal(f2.calls.filter(c => c === "GET /names/v2/snapshot").length, 2);
   assert.equal(f2.calls.filter(c => c === "GET /names/v2/params").length, 2);
   assert.equal(f2.deskSeen.filter(x => x.root).length, 2);
+});
 
-  const f3 = makeFixture({ staleFirstAsk: true });
-  const names3 = new Names(async () => f3.desk);
-  const res3 = await names3.find("alice", f3.core, f3.node, f3.net);
-  assert.equal(res3.owner, OWNER_PIN);
-  assert.equal(f3.calls.filter(c => c === "POST /names/v2/ask/" + f3.snapPin).length, 2);
+test("the committee is asked once for a name, and the snapshot is fetched once for a directory", async () => {
+  const f = makeFixture(), names = new Names(async () => f.desk);
+  const first = await names.find("alice", f.core, f.node, f.net), asked = f.calls.length;
+  assert.deepEqual(await names.find("alice", f.core, f.node, f.net), first);
+  // The account is read and checked anew, and nothing else is.
+  assert.deepEqual(f.calls.slice(asked), ["GET /names/v2/params"]);
+  assert.equal(f.deskSeen.at(-1).cancel, true);
+  await names.find("bob", f.core, f.node, f.net);
+  assert.equal(f.calls.filter(c => c === "POST /names/v2/ticket").length, 2);
 });
 
 test("a single lying seat returning well-framed garbage (seat 0, 1, or 2) cannot block lookup", async () => {
@@ -267,12 +262,9 @@ test("a node that says the directory is empty is asked all the same", async () =
 });
 
 test("what the desk says of a record reaches whoever looked: the payment address, the edge label, the petname and the warning", async () => {
-  const opened = { step: "opened", pinned: true, principal: OWNER_PIN, sequence: "4", account: null, solana: null, payment: "0a".repeat(1584), edgeLabel: "Al", petname: null, warning: "This name has another owner than when you saved it as “Mum”." };
+  const opened = { principal: OWNER_PIN, sequence: "4", account: null, solana: null, payment: "0a".repeat(1584), edgeLabel: "Al", petname: null, warning: "This name has another owner than when you saved it as “Mum”." };
   const f = makeFixture({ opened }), found = await new Names(async () => f.desk).find("alice", f.core, f.node, f.net);
   assert.deepEqual(said(found), { name: "alice", account: null, solana: null, payment: opened.payment, owner: OWNER_PIN, changes: "4", petname: null, warning: opened.warning, edge_label: "Al" });
-  // A record that the desk opened outside of the directory is no answer.
-  const loose = makeFixture({ opened: { ...opened, pinned: false } });
-  await assert.rejects(new Names(async () => loose.desk).find("alice", loose.core, loose.node, loose.net), /did not verify/);
 });
 
 test("a path is walked in the snapshot: the node hears of no record, and the answer has only what the slot is of", async () => {
@@ -283,13 +275,6 @@ test("a path is walked in the snapshot: the node hears of no record, and the ans
   assert.ok(!f.calls.some(c => c.includes("/ask/")), String(f.calls));
   const gone = makeFixture({ walked: { ended: { at: 1, why: "noMount" } } });
   await assert.rejects(new Names(async () => gone.desk).find("org/team", gone.core, gone.node, gone.net), /@org has nobody at “team”/);
-});
-
-test("the reply for one name has to be the record that the snapshot has", async () => {
-  for (const other of [{ owner: "77".repeat(32) }, { sequence: "2" }]) {
-    const place = { owner: OWNER_PIN, sequence: "1", account: null, solana: null, payment: null, ...other }, f = makeFixture({ walked: { root: OWNER_PIN, place, end: null } });
-    await assert.rejects(new Names(async () => f.desk).find("alice", f.core, f.node, f.net), /did not verify/);
-  }
 });
 
 // The same against the module itself, where it is built.

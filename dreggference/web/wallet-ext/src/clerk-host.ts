@@ -16,7 +16,7 @@ export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string
 
 /** Serve a private port in a dedicated worker. Only the page can show WebAuthn and approval dialogs. */
 export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>,
-    naming?: (wallet: Wallet, request: unknown) => Promise<unknown>, noteReader?: () => Promise<Desk>): void {
+    naming?: (wallet: Wallet, request: unknown) => Promise<unknown>, noteReader?: (proves?: boolean) => Promise<Desk>): void {
   const attempts = new Map<number, Attempt>();
   let serial = 0;
   const load = (url?: string) => async () => {

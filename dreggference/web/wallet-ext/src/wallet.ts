@@ -260,6 +260,8 @@ const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
 const DECLINED = "The request was declined.";
 
+/** A names reader, and when it has what the committee makes of the name that is being registered. */
+type Evaluated = { desk: Desk; ready: Promise<void> };
 type SubmittedFlow = { saved?: SavedFlow; keeper: string; pin?: string; delegated?: boolean; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
 
 /** Bind local recovery to the wallet and market that can read this opening.
@@ -282,7 +284,8 @@ export type BlindEvaluation = { automatic: true; committee: string; origin?: str
 
 export class Wallet {
   readonly core: Core;
-  readonly #noteReader: (() => Promise<Desk>) | undefined;
+  /** The module that reads names and notes. One that `proves` has threads, and is closed after it. */
+  readonly #noteReader: ((proves?: boolean) => Promise<Desk>) | undefined;
   readonly #evaluating = new WeakSet<Desk>();
   readonly store: Store;
   readonly ask: Ask;
@@ -301,7 +304,7 @@ export class Wallet {
   readonly #usedTickets = new Set<string>();
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: () => Promise<Desk>, bucketStore?: BucketStore) {
+  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: (proves?: boolean) => Promise<Desk>, bucketStore?: BucketStore) {
     this.#bucketStore = bucketStore;
     this.#noteReader = noteReader;
     this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used; this.own = own; this.#assert = sign;
@@ -625,17 +628,26 @@ export class Wallet {
     if (exchange.origin && reqOrigin === undefined) (req.name as Record<string, unknown>).origin = exchange.origin;
     const net = await this.network();
     if (!net) throw new Error("No network is pinned.");
-    const reader = await this.#noteReader();
+    const reader = await this.#noteReader(true);
     if (this.#evaluating.has(reader)) throw new Error("This reader is already evaluating another name.");
     const locator = exchange.origin ? { kind: "WebAttested", handle, origin: exchange.origin } : { kind: "GlobalHandle", handle };
     this.#evaluating.add(reader);
+    const unchanged = async () => {
+      const current = await this.network();
+      if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
+    };
     try {
       if ("automatic" in exchange) {
         const info = await directoryTerms(this.core, reader, net);
         if (info.quote.committee !== exchange.committee || (exchange.origin ? !info.quote.web : info.quote.lamports === "0"))
           throw new Error("This registration is unavailable under the current directory terms.");
-        await evaluateName(reader, net, info, locator);
-      } else {
+        // The committee takes seconds, in which the user reads what they are to approve. It is told no name, and what it answers is used only once they have.
+        const ready = evaluateName(reader, net, info, locator).then(unchanged);
+        ready.catch(() => {});
+        try { return await this.#approved(OWN, req, undefined, { desk: reader, ready }); }
+        // Its next answer would find the reader closed.
+        finally { await ready.catch(() => {}); }
+      }
       const blind = reader.call<{ step: string }>({ v2: { begin: {
         instance: net.instance, locator, random: hex(crypto.getRandomValues(new Uint8Array(32))), committee: exchange.committee, token: exchange.ticket,
       } } }, exchange.params);
@@ -643,13 +655,12 @@ export class Wallet {
       const shares = await exchange.evaluate(blind.blob);
       if (reader.call<{ step: string }>({ v2: "unblind" }, shares).ok.step !== "ready")
         throw new Error("Incomplete directory evaluation.");
-      }
-      const current = await this.network();
-      if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
-      return await this.#approved(OWN, req, undefined, reader);
+      await unchanged();
+      return await this.#approved(OWN, req, undefined, { desk: reader, ready: Promise.resolve() });
     } finally {
       this.#evaluating.delete(reader);
       reader.call({ v2: "cancel" });
+      reader.close();
     }
   }
 
@@ -706,7 +717,7 @@ export class Wallet {
     });
   }
 
-  async #approved(origin: string, request: Record<string, unknown>, chain?: string, reader?: Desk): Promise<Record<string, unknown>> {
+  async #approved(origin: string, request: Record<string, unknown>, chain?: string, reader?: Evaluated): Promise<Record<string, unknown>> {
     // Offline zero-round-trip Lattice TIBE sealing via `prover-wasm` (`SSQTIBE1`, 0 B in `wallet.wasm`).
     if ("sealTibe" in request) {
       if (Object.keys(request).length !== 1) throw new Error("Not a request this wallet knows.");
@@ -919,7 +930,7 @@ export class Wallet {
     }
   }
 
-  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }, reader?: Desk): Promise<Record<string, unknown>> {
+  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }, reader?: Evaluated): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     if ("portExit" in request) {
       if (Object.keys(request).length !== 1 || !navigator.locks) throw new Error("A port withdrawal requires exclusive access to its signing history.");
@@ -1133,7 +1144,8 @@ export class Wallet {
         wrapped.set(job, 12 + metaBytes.length);
         job.fill(0);
         try {
-          proved = reader ? reader.call({ v2: "register" }, wrapped).blob : await this.prove(wrapped);
+          await reader?.ready;
+          proved = reader ? reader.desk.call({ v2: "register" }, wrapped).blob : await this.prove(wrapped);
         } finally {
           // A worker prover can take ownership of the ArrayBuffer and
           // wipe it there. Only clear a buffer still attached here.

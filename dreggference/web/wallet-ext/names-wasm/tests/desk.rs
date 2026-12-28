@@ -12,13 +12,30 @@ fn book(d: &mut Desk, what: &str, petname: &str) -> Result<Value, String> {
 /// A handle that was found can be pinned; then the desk says who it is, and when it is somebody else's, and when it is gone.
 #[test]
 fn a_saved_name_that_is_not_what_it_was_is_said() {
+    a_saved_name(|n, d, s, name| n.finds(d, s, name));
+    // From the snapshot alone, as the page looks: the same is said, with nothing asked of the node.
+    a_saved_name(|n, d, s, name| {
+        let mut v = n.walks(d, s, name)?;
+        if v["ended"]["why"] == "absent" {
+            return Ok(json!({ "step": "absent" }));
+        }
+        let place = v["place"].take();
+        for (to, from) in [("principal", "owner"), ("payment", "payment"), ("account", "account"), ("solana", "solana")] {
+            v[to] = place[from].clone();
+        }
+        (v["step"], v["pinned"]) = (json!("opened"), json!(true));
+        Ok(v)
+    });
+}
+
+fn a_saved_name(finds: impl Fn(&Network, &mut Desk, &shown::Shown, &str) -> Result<Value, String>) {
     let n = Network::new();
     let (alice, bob) = (n.record("alice", 1, 1, 3), n.record("bob", 2, 2, 1));
     let d = &mut Desk::default();
     let s = n.shows(&[alice, bob.clone()], 1);
     n.takes(d, &s);
     assert!(book(d, "pin", "Mum").unwrap_err().contains("Look the name up first"));
-    let found = n.finds(d, &s, "alice").unwrap();
+    let found = finds(&n, d, &s, "alice").unwrap();
     assert_eq!((&found["step"], &found["pinned"], &found["petname"], &found["warning"]), (&json!("opened"), &json!(true), &Value::Null, &Value::Null));
     // The whole address that a private payment is made to, and nobody's label of themselves.
     assert_eq!((&found["payment"], &found["account"], &found["solana"], &found["edgeLabel"]), (&json!("01".repeat(1584)), &json!("01".repeat(32)), &json!("65".repeat(32)), &Value::Null));
@@ -28,13 +45,13 @@ fn a_saved_name_that_is_not_what_it_was_is_said() {
     let pins = book(d, "pin", "Mum").unwrap();
     assert_eq!(pins["pins"], json!([{ "petname": "Mum", "name": "alice", "owner": found["principal"] }]));
     assert!(book(d, "pin", "Mother").unwrap_err().contains("“Mum”"), "the same person twice");
-    assert_eq!(n.finds(d, &s, "bob").unwrap()["petname"], Value::Null);
+    assert_eq!(finds(&n, d, &s, "bob").unwrap()["petname"], Value::Null);
     // With a Cyrillic letter for the M.
     assert!(book(d, "pin", "\u{41c}um").unwrap_err().contains("“Mum”"), "a name that looks like one there is");
-    let mum = n.finds(d, &s, "alice").unwrap();
+    let mum = finds(&n, d, &s, "alice").unwrap();
     assert_eq!((&mum["petname"], &mum["warning"]), (&json!("Mum"), &Value::Null));
     // A name that nobody has is nobody, and is not pinned.
-    assert_eq!(n.finds(d, &s, "carol").unwrap()["step"], "absent");
+    assert_eq!(finds(&n, d, &s, "carol").unwrap()["step"], "absent");
     assert!(book(d, "pin", "Carol").unwrap_err().contains("Look the name up first"));
 
     // The book is the same after it was put away, and is none with another digest.
@@ -46,29 +63,29 @@ fn a_saved_name_that_is_not_what_it_was_is_said() {
     // Her record of before: whoever shows it is behind what the user has seen.
     let s = n.shows(&[n.record("alice", 1, 1, 2), bob.clone()], 2);
     n.takes(d, &s);
-    let older = n.finds(d, &s, "alice").unwrap();
+    let older = finds(&n, d, &s, "alice").unwrap();
     assert!(older["petname"].is_null() && older["warning"].as_str().unwrap().contains("older state of “Mum”"), "{older}");
 
     // Her lease ran out, and somebody else registered the name, whose first record is number one. Whoever pays "Mum" is told, and she is Mum again only when the user says so.
     let s = n.shows(&[n.record("alice", 1, 5, 1), bob.clone()], 3);
     n.takes(d, &s);
-    let changed = n.finds(d, &s, "alice").unwrap();
+    let changed = finds(&n, d, &s, "alice").unwrap();
     assert_eq!((&changed["petname"], &changed["account"]), (&Value::Null, &json!("05".repeat(32))));
     assert!(changed["warning"].as_str().unwrap().contains("another owner"), "{changed}");
-    n.finds(d, &s, "bob").unwrap();
+    finds(&n, d, &s, "bob").unwrap();
     assert!(book(d, "repin", "Mum").unwrap_err().contains("another name"), "bob is not who was saved");
-    n.finds(d, &s, "alice").unwrap();
+    finds(&n, d, &s, "alice").unwrap();
     book(d, "repin", "Mum").unwrap();
-    let again = n.finds(d, &s, "alice").unwrap();
+    let again = finds(&n, d, &s, "alice").unwrap();
     assert_eq!((&again["petname"], &again["warning"]), (&json!("Mum"), &Value::Null));
 
     // A directory without a saved name is said to be one, not a name that nobody has.
     let s = n.shows(&[bob], 4);
     n.takes(d, &s);
-    assert!(n.finds(d, &s, "alice").unwrap_err().contains("“Mum”"));
+    assert!(finds(&n, d, &s, "alice").unwrap_err().contains("“Mum”"));
     assert!(book(d, "repin", "Mum").unwrap_err().contains("Look the name up first"), "nothing is left of whoever was found before");
     book(d, "unpin", "Mum").unwrap();
-    assert_eq!(n.finds(d, &s, "alice").unwrap()["step"], "absent");
+    assert_eq!(finds(&n, d, &s, "alice").unwrap()["step"], "absent");
 }
 
 #[test]

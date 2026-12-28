@@ -6,7 +6,7 @@ import { serveClerk, type StartClerk } from "../wallet-ext/src/clerk-host";
 import { answered, type Exports, moduleOf, type Prove, withProvingInput } from "../wallet-ext/src/prover";
 import type { Proving, Ran } from "../webgpu-prover/plan";
 import { Desk } from "../wallet-ext/src/module";
-import { alone, closeWarmSessions, compiled, prewarm, run, timed } from "../webgpu-prover/run";
+import { alone, closeWarmSessions, compiled, prewarm, run, timed, together } from "../webgpu-prover/run";
 import passkeyModule from "../../../panzk/docs/panzk_passkey.wasm?url";
 import { moveWords, provers } from "./provers";
 
@@ -57,5 +57,10 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
     const answer = await directory.call({ ...asked, ...(floor === undefined ? {} : { seen: floor }) });
     if (answer.witness !== undefined) seen.set(scope, answer.witness);
     return answer;
-  }, () => compiled(provers.names).then(alone).then(Desk.of));
+  }, async proves => {
+    const module = await compiled(provers.names);
+    if (!proves) return Desk.of(await alone(module));
+    const { exports, close } = await together(module, data.stopped);
+    return Desk.of(exports, close);
+  });
 };

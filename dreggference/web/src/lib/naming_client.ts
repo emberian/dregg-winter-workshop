@@ -11,18 +11,22 @@ import type { Exchange } from "./naming_v2.ts";
 import { type CheckedReceipt, why } from "../../wallet-ext/src/name-tree.ts";
 
 type Directory = { network: Network; custody?: Custody | { scope: string } };
-export type StartNaming = { port: MessagePort } & (Directory | { stopped: string });
+/** `threads` names the channel that is told when a thread of the directory's module stops. */
+export type StartNaming = { port: MessagePort } & ((Directory & { threads: string }) | { stopped: string });
 export type Registration = { made: Uint8Array; ran: Ran };
 export type WalletRequest = { scope: string; request: Request | null };
 
 function spawn(options: Directory | { stopped: string }) {
-  const worker = new Worker(new URL("./naming_worker.ts", import.meta.url), { type: "module" });
+  const worker = new Worker(new URL("./naming_worker.ts", import.meta.url), { type: "module" }), threads = "dregg-names-" + crypto.randomUUID();
   const { port1, port2 } = new MessageChannel();
   const rpc = new ClerkRpc(port1, async () => { throw new Error("Unexpected naming callback."); });
   let closed = false;
-  const close = () => { closed = true; worker.terminate(); rpc.close(); };
+  // The worker waits for a thread that stopped, and would for good. Whoever asked is told, and the next question starts another.
+  const ended = new BroadcastChannel(threads);
+  const close = () => { closed = true; ended.close(); worker.terminate(); rpc.close(); };
+  ended.onmessage = close;
   worker.onerror = worker.onmessageerror = close;
-  try { worker.postMessage({ ...options, port: port2 } satisfies StartNaming, [port2]); }
+  try { worker.postMessage({ ...options, ...("stopped" in options ? {} : { threads }), port: port2 } as StartNaming, [port2]); }
   catch (error) { close(); throw error; }
   return { rpc, close, closed: () => closed };
 }
@@ -59,6 +63,7 @@ export class NamingClient {
   private readonly session: Session | undefined;
   private directory: ReturnType<typeof openDirectory> | undefined;
   private closed = false;
+  private prepared = false;
   constructor(network: Network, session?: Session) {
     this.network = network;
     this.session = session;
@@ -84,7 +89,7 @@ export class NamingClient {
 
   private async call(op: Operation) {
     const session = this.session;
-    if (!session || op.kind === "check") return (await this.send({ op })).result;
+    if (!session || op.kind === "check" || op.kind === "prepare") return (await this.send({ op })).result;
     const turn = () => storedTurn(localStorage, session.prefix, () => !this.closed && session.still(), storage => this.send({ op, storage }));
     if (!navigator.locks) throw new Error("This browser cannot safely coordinate contact updates across tabs.");
     return navigator.locks.request("solana2/naming", turn);
@@ -93,6 +98,13 @@ export class NamingClient {
   async migrate() {
     if (this.session && (localStorage.getItem(this.session.prefix + "people") !== null || localStorage.getItem(this.session.prefix + "naming.v2") !== null))
       await this.contacts({ kind: "contacts" });
+  }
+
+  /** Somebody is writing a name: what every look-up begins with is fetched meanwhile, once. */
+  prepare() {
+    if (this.prepared) return;
+    this.prepared = true;
+    this.call({ kind: "prepare" }).catch(() => { this.prepared = false; });
   }
 
   async contacts(op: Extract<Operation, { kind: "contacts" | "save" | "remove" }>) {

@@ -412,7 +412,7 @@ export function addressed(session: Session, want: "payment" | "solana") {
         throw new Error("Check the recipient. Use ~ to look up a saved contact.");
       return base58(direct.hex);
     },
-    write: (v: string) => { write(v); setFound(undefined); look.clear(); },
+    write: (v: string) => { write(v); setFound(undefined); look.clear(); if (named()) session.writesName(); },
     /** The address in hex, once a name was looked up and nothing is wrong with it. */
     at: (): string | undefined => { const f = found(); return named() && f && !f.warning ? f[want] ?? undefined : undefined; },
   };
@@ -433,7 +433,7 @@ export function To(p: { session: Session; of: Addressed; name: string; placehold
 /** What the node was asked for the last look-up. Nothing in it is of the name. */
 function Seen(p: { of: Extract<Lookup, { kind: "Lookup" }> }) {
   return <div class="answer"><h3>Lookup requests</h3>
-    <p class="fine">{p.of.looks.some(l => l.what.startsWith("POST /names/v2/ask/")) ? "Your browser sent encrypted queries of the same size for every name."
+    <p class="fine">{p.of.looks.some(l => l.what === "GET /names/v2/snapshot") ? "Your browser fetched the whole directory and looked the name up itself. What it sent is of one size for every name."
       : "The node reported an empty directory."} <a href="#/docs/privacy">What the node can see</a></p>
     <details><summary>Request sizes</summary><table class="stacks"><thead><tr><th scope="col">Request</th><th scope="col">Sent</th><th scope="col">Received</th></tr></thead>
       <tbody><For each={p.of.looks}>{l => <tr><td class="mono" data-name="Request">{l.what}</td><td class="n" data-name="Sent">{size(l.up)}</td><td class="n" data-name="Received">{size(l.down)}</td></tr>}</For></tbody></table></details>
@@ -761,7 +761,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
   const [turn, changeTurn] = createSignal(1);
   let revision = 0;
   onCleanup(() => { ++revision; });
-  const edit = (v: string) => { ++revision; changeTurn(n => n + 1); setText(v); setFound(undefined); go.clear(); };
+  const edit = (v: string) => { ++revision; changeTurn(n => n + 1); setText(v); setFound(undefined); go.clear(); if (v && mode() !== "secret") session.writesName(); };
   const go: Doing = doing(async () => {
     const query = text(), current = revision;
     setFound(undefined);

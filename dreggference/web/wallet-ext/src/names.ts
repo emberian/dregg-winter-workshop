@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Names on a ledger, for whoever looks one up (`names-wasm`). The module gets the state of the directory's account, which the wallet's module has checked under a certified header, and every
-// answer of the node is checked against it. What the node learns is that somebody looked, and not for whom: the committee evaluates a blinded name, and the query is of one size for all.
+// answer of the node is checked against it. What the node learns is that somebody looked, and not for whom: the committee evaluates a blinded name, and the record is read here, from all of them.
 import type { Core } from "./core.ts";
 import type { Answer } from "./module.ts";
 export interface NamesDesk {
@@ -46,10 +46,6 @@ function lookupAnswer(frame: Uint8Array): Uint8Array {
 }
 
 type V2Terms = { committee: string; total: number; threshold: number };
-type V2Opened =
-  | { step: "absent" }
-  | { step: "opened"; pinned: boolean; principal: string; sequence: string; account?: string | null; solana?: string | null; payment?: string | null; edgeLabel?: string | null; petname?: string | null; warning?: string | null };
-
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)));
 }
@@ -82,6 +78,8 @@ export class Names {
   /** All that the node was asked for the last look-up, and how many names the directory has. */
   looks: Look[] = [];
   names = 0;
+  /** The snapshot that was read last. Its pin is its digest. */
+  #snapshot: { pin: string; bytes: Uint8Array } | undefined;
   constructor(load: () => Promise<NamesDesk>) { this.#load = load; }
 
   #names(): Promise<NamesDesk> { return this.#module ??= this.#load().catch(e => { this.#module = undefined; throw e; }); }
@@ -102,6 +100,19 @@ export class Names {
     const state = shown.commitment?.slice(0, 64) ?? "";
     await m.call({ root: { account: at.key_hex, state, instance: n.instance, boundFrame: at.boundFrame } });
     return true;
+  }
+
+  /** Fetch what every look-up begins with, whatever the name: the module and the directory as it is now. For a page where a name is being written. */
+  prepare(node: Node): Promise<void> {
+    const run = this.#turn.then(async () => {
+      const [view] = await Promise.all([node.nameParams(), this.#names()]), pin = view.v2?.snapshot;
+      if (!pin || this.#snapshot?.pin === pin) return;
+      const bytes = await node.octets("/names/v2/snapshot");
+      // One of another moment is no use, and the look-up fetches its own.
+      if (await sha256Hex(bytes) === pin) this.#snapshot = { pin, bytes };
+    });
+    this.#turn = run.catch(() => {});
+    return run;
   }
 
   /** Look `name` up. `null`: nobody has it, as the gap between its neighbours shows. `undefined`: the node says that no name was registered yet. One look-up at a time. */
@@ -154,8 +165,8 @@ export class Names {
 
   /** Authenticate `/names/v2/params` against the certified account opening,
    *  verify `/names/v2/snapshot` (`DRGACT05`) against the pinned SHA-256 and certified account commitment,
-   *  run a 1-round blind TOPRF evaluation across `threshold` seats, and execute a stateless 3-table vPIR
-   *  query at `POST /names/v2/ask/<snapshot>`. */
+   *  run a 1-round blind TOPRF evaluation across `threshold` seats, and read the record in the snapshot, which has every
+   *  one of them sealed. A private query for it (`POST /names/v2/ask/<snapshot>`) told nothing more and took 16 of 27 s. */
   async #ask(m: NamesDesk, core: Core, node: Node, n: Network, what: Asked | string): Promise<Found | Nobody | undefined> {
     // The params endpoint includes the full GetNames opening. Read it anew
     // for every attempt, including after a snapshot change.
@@ -186,8 +197,12 @@ export class Names {
     const snapPin = view.v2.snapshot;
     if (!/^[0-9a-f]{64}$/.test(snapPin)) throw new Error("Invalid directory snapshot pin.");
     this.names = Number(view.v2.count ?? 0);
-    const snapshot = await this.#octets(node, "/names/v2/snapshot");
-    if (await sha256Hex(snapshot) !== snapPin) throw new Changed("The directory snapshot changed.");
+    if (this.#snapshot?.pin !== snapPin) {
+      const bytes = await this.#octets(node, "/names/v2/snapshot");
+      if (await sha256Hex(bytes) !== snapPin) throw new Changed("The directory snapshot changed.");
+      this.#snapshot = { pin: snapPin, bytes };
+    }
+    const snapshot = this.#snapshot.bytes;
 
     const { root, path, slot } = typeof what === "string" ? { root: { handle: what }, path: [] as string[], slot: "" } : what, full = typeof what === "string" ? what : nameOf(what);
     const a = view.account, opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
@@ -196,13 +211,18 @@ export class Names {
       const { ok, blob } = await m.call<Walked>({ v2: { walk: { path, slot, batch: String(a.seq), opening: opening!.slice(2) } } }), receipt: Shown = { batch: String(a.seq), bytes: blob };
       if (ok.ended) return { ended: ok.ended, receipt };
       const { place, end } = ok, is = (name: string) => !slot || slot === name;
-      return { name: full, account: is("account") ? place.account : null, solana: is("sol") ? place.solana : null, payment: is("pay") ? place.payment : null, owner: place.owner, changes: place.sequence, petname: null, warning: null, place, end, receipt, root: ok.root };
+      return { name: full, account: is("account") ? place.account : null, solana: is("sol") ? place.solana : null, payment: is("pay") ? place.payment : null, owner: place.owner, changes: place.sequence, petname: ok.petname ?? null, warning: ok.warning ?? null, ...(ok.edgeLabel != null ? { edge_label: ok.edgeLabel } : {}), place, end, receipt, root: ok.root };
     };
     if ("owner" in root) {
       try {
         await m.call({ v2: { begin: { instance: n.instance, locator: { kind: "ScopedPublic", owner: root.owner, path: root.path }, random: random(), pin: snapPin } } }, snapshot);
         return await down();
       } finally { try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ } }
+    }
+    // The key of a handle is what the committee made of it before, for as long as that is the committee.
+    const named = { instance: n.instance, locator: { kind: "GlobalHandle", handle: root.handle }, pin: snapPin };
+    if ((await m.call<{ step: string }>({ v2: { recall: { ...named, random: random() } } }, snapshot)).ok.step === "ready") {
+      try { return await down(); } finally { try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ } }
     }
     const committeePin = unhex(quote.committee), excluded = new Set<number>();
     const quorums = quorumsOf(quote.total, quote.threshold);
@@ -215,7 +235,7 @@ export class Names {
         const owner = (await m.call({ v2: { ticket: { random: random(), seats } } })).blob;
         const grant = await this.#octets(node, "/names/v2/ticket", concat([committeePin, Uint8Array.of(mask & 0xff, (mask >> 8) & 0xff), owner]));
         const request = (await m.call(
-          { v2: { begin: { instance: n.instance, locator: { kind: "GlobalHandle", handle: root.handle }, random: random(), pin: snapPin, grant: hex(grant) } } },
+          { v2: { begin: { ...named, random: random(), grant: hex(grant) } } },
           snapshot,
         )).blob;
         const responses = await Promise.all(seats.map(async id => {
@@ -242,15 +262,7 @@ export class Names {
       }
       if (!unblinded) throw new Error("Directory seats were busy or unavailable.");
 
-      const got = await down();
-      if (path.length) return got;
-      // The one record is asked for as well: the answer has its edge label, and is held against the snapshot's. It is asked for where there is none too, or the node would know that there is none.
-      const query = (await m.call({ v2: { ask: { random: random() } } })).blob;
-      const reply = await this.#octets(node, "/names/v2/ask/" + snapPin, query);
-      if ("ended" in got) return got;
-      const opened = (await m.call<V2Opened>({ v2: "finish" }, reply)).ok;
-      if (opened.step !== "opened" || !opened.pinned || opened.principal !== got.owner || opened.sequence !== got.changes) throw new Error("The directory reply did not verify.");
-      return { ...got, petname: opened.petname ?? null, warning: opened.warning ?? null, ...(opened.edgeLabel != null ? { edge_label: opened.edgeLabel } : {}) };
+      return await down();
     } finally {
       try { await m.call({ v2: "cancel" }); } catch { /* ignore cleanup failure */ }
     }

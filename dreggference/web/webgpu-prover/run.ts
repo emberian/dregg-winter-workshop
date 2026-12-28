@@ -80,6 +80,10 @@ function wipeExportsMemory(exports: WebAssembly.Exports): void {
 export const alone = async ({ module, shared }: Compiled): Promise<WebAssembly.Exports> =>
   shared ? (await withThreads(module, 1, () => NO_GPU, "")).exports : single(module, () => NO_GPU);
 
+/** An instance that its caller keeps, on all cores and without the GPU. A thread that stops leaves it waiting for good, so whoever can end this worker listens on `stopped`. */
+export const together = async ({ module, shared }: Compiled, stopped: string): Promise<{ exports: WebAssembly.Exports; close: () => void }> =>
+  shared ? withThreads(module, cores(), () => NO_GPU, stopped) : { exports: await single(module, () => NO_GPU), close: () => {} };
+
 class SessionNotStartedError extends Error {
   constructor() { super("The warm prover session closed before starting."); }
 }

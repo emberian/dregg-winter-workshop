@@ -193,8 +193,8 @@ try {
     const rows = await ask(eve, who);
     const posts = eve.sent.slice(at).filter(r =>
       r.method === "POST" && r.path.includes("/names/v2/"));
-    assert.ok(posts.some(r => r.path.includes("/names/v2/ask/")), "missing v2 private lookup");
-    return { rows, sizes: posts.map(r => [r.path.replace(/\/ask\/[^/]+$/, "/ask"), r.body.length]) };
+    assert.ok(posts.some(r => r.path.endsWith("/names/v2/blind-eval")), "missing v2 private lookup");
+    return { rows, sizes: posts.map(r => [r.path, r.body.length]) };
   };
   const there = await trace(name), gone = await trace(other);
   await eve.shows(eve.page.getByText(`Nobody has @${other}`), "that nobody has it"); await eve.shot("2-finds-nobody");

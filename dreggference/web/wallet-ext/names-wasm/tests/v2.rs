@@ -466,6 +466,7 @@ fn a_snapshot_is_of_the_directory_that_the_account_commits_to() {
     let (_, blind) = call(&mut d, n.begin("alice", &s.pin), snapshot).unwrap();
     call(&mut d, json!("unblind"), &n.evaluates(&blind)).unwrap();
     let (got, receipt) = call(&mut d, walk(json!([]), "pay"), &[]).unwrap();
+    let first = receipt.clone();
     assert_eq!((&got["place"]["sequence"], &got["end"]["slot"]), (&json!("1"), &json!("pay")));
     assert_eq!(got["end"]["address"], got["place"]["payment"]);
     assert_eq!(call(&mut d, walk(json!(["shop"]), ""), &[]).unwrap().0["ended"], json!({ "at": 1, "why": "noMount" }));
@@ -480,6 +481,20 @@ fn a_snapshot_is_of_the_directory_that_the_account_commits_to() {
     assert_eq!(none["ended"]["why"], "absent");
     assert!(!receipt.windows(7).any(|w| w == b"private"));
     call(&mut d, json!("cancel"), &[]).unwrap();
+
+    // The committee is asked once for a handle. The next look is ready at once, in a later directory too, and shows the same with a receipt that checks as the first did.
+    let recall = |name: &str, pin: &[u8; 32]| { let b = n.begin(name, pin); json!({ "recall": b["begin"] }) };
+    assert_eq!(call(&mut d, recall("bob", &s.pin), snapshot).unwrap().0["step"], "unknown");
+    assert!(call(&mut d, walk(json!([]), ""), &[]).is_err(), "nothing is ready after that");
+    assert_eq!(call(&mut d, recall("alice", &s.pin), snapshot).unwrap().0["step"], "ready");
+    let (again, shown) = call(&mut d, walk(json!([]), "pay"), &[]).unwrap();
+    assert_eq!((&again["place"], &again["end"], &shown), (&got["place"], &got["end"], &first));
+    assert!(call(&mut d, recall("alice", &[7; 32]), snapshot).is_err(), "another snapshot than the pinned one");
+    call(&mut d, json!("cancel"), &[]).unwrap();
+    let edited = n.shows(&[alice.clone()], 1);
+    let mut e = Desk::default();
+    n.takes(&mut e, &edited);
+    assert_eq!(call(&mut e, recall("alice", &edited.pin), &edited.server.descriptor).unwrap().0["step"], "unknown", "another reader's look is not this one's");
 
     // An answer that was altered opens nothing, and spends the question.
     let (_, blind) = call(&mut d, n.begin("alice", &s.pin), snapshot).unwrap();

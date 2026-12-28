@@ -387,7 +387,7 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
       return { blob: encode({ record: "global" }) };
     }
     assert.equal(v2, "cancel");
-  } };
+  }, close() { seen.push("closed"); } };
   const prove = async job => {
     const copy = structuredClone(job, { transfer: [job.buffer] });
     assert.equal(copy.at(-1), 42);
@@ -406,7 +406,7 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
     await assert.rejects(wallet.approveEvaluatedName(request, exchange), /already evaluating/);
     return exchange.evaluate(b);
   } });
-  assert.deepEqual(seen, ["begin", "unblind", "register", "cancel"]);
+  assert.deepEqual(seen, ["begin", "unblind", "register", "cancel", "closed"]);
   assert.equal(signed.v2.record, "global");
   assert.ok(consumed.every(x => !x));
   const scoped = await wallet.approve({ name: { name: "org/pay", v2: { mode: "scoped_public" } } });

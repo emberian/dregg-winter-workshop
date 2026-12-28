@@ -521,6 +521,8 @@ export function createSession(chain: Chain) {
   return {
     pieces, mint, handOn,
     find: (text: string) => directory().person(text),
+    /** Somebody writes a name. Nothing of it goes anywhere. */
+    writesName: () => { try { directory().prepare(); } catch { /* no wallet or network yet: the look-up says so */ } },
     resolve: (text: LookupTarget) => directory().resolve(text),
     checkReceipt: (header: string, receipt: Uint8Array) => directory().check(header, receipt),
     nameExchange: (input: Parameters<NamingClient["exchange"]>[0]) => directory().exchange(input),

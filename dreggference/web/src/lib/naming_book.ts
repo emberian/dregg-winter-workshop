@@ -43,7 +43,9 @@ export type Operation =
   /** A guest repeats a public receipt's exact query. Keep the owner's own path
    * apart from mounts, and keep a checked absence even for a bare handle. */
   | { kind: "walk"; what: Asked }
-  | { kind: "check"; header: string; receipt: Uint8Array };
+  | { kind: "check"; header: string; receipt: Uint8Array }
+  /** Fetch what a look-up begins with. The answer is an empty list of contacts, whatever there is. */
+  | { kind: "prepare" };
 /** `seen` is the witness that the Cipherclerk worker holds in memory. It outlives a naming worker. */
 export type Request = { op: Operation; storage?: StorageInput; seen?: string };
 export type Response = { result: Lookup | ExchangeResult | { kind: "contacts"; contacts: Contact[] } | { kind: "receipt"; checked: CheckedReceipt }; migrated?: boolean; witness?: string };
@@ -146,9 +148,11 @@ export class NamingBook {
   private readonly roots: ContactRoots;
   private readonly living: LivingReader | undefined;
   private readonly walk: Walk | undefined;
+  private readonly prepare: (() => Promise<void>) | undefined;
 
-  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader, roots: ContactRoots = contactRoots, walk?: Walk) {
+  constructor(desk: Desk, read: Read, custody?: Custody, living?: LivingReader, roots: ContactRoots = contactRoots, walk?: Walk, prepare?: () => Promise<void>) {
     this.walk = walk;
+    this.prepare = prepare;
     this.roots = roots;
     this.living = living;
     this.desk = desk;
@@ -159,6 +163,7 @@ export class NamingBook {
   async handle({ op, storage, seen }: Request): Promise<Response> {
     const { desk, custody } = this;
     if (op.kind === "check") return { result: { kind: "receipt", checked: await desk.check(op.header, op.receipt) } };
+    if (op.kind === "prepare") { await this.prepare?.(); return { result: { kind: "contacts", contacts: [] } }; }
     if (op.kind === "walk" && custody) throw new Error("Use a separate directory reader.");
     if (Boolean(custody) !== Boolean(storage) || (!custody && op.kind !== "lookup" && op.kind !== "walk" && op.kind !== "v2")) throw new Error("Open your wallet first.");
     let saved: Saved | undefined, pins: Pin[], prior: string | undefined, root: Root | undefined;

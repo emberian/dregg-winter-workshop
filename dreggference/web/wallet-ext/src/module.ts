@@ -6,7 +6,9 @@ export type Answer<T> = { ok: T; blob: Uint8Array };
 
 export class Desk {
   readonly #x: Exports;
-  private constructor(x: Exports) { this.#x = x; }
+  /** End the module's threads, where it has any. No call comes after it. */
+  readonly close: () => void;
+  private constructor(x: Exports, close = () => {}) { this.#x = x; this.close = close; }
   /** `imports` is what the module may call, of its own memory; nothing, for most. */
   static async load(module: BufferSource | WebAssembly.Module, imports: (memory: () => WebAssembly.Memory) => WebAssembly.Imports = () => ({})): Promise<Desk> {
     let x: Exports | undefined;
@@ -15,7 +17,7 @@ export class Desk {
     return new Desk(x);
   }
   /** Of an instance that is made already. */
-  static of(exports: WebAssembly.Exports): Desk { return new Desk(exports as unknown as Exports); }
+  static of(exports: WebAssembly.Exports, close?: () => void): Desk { return new Desk(exports as unknown as Exports, close); }
   #put(b: Uint8Array): number {
     const p = this.#x.ssq_alloc(b.length);
     new Uint8Array(this.#x.memory.buffer, p, b.length).set(b);

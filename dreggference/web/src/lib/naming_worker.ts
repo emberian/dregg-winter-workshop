@@ -6,7 +6,7 @@ import { Names } from "../../wallet-ext/src/names";
 import { Node, privateNodeUrl } from "../../wallet-ext/src/node";
 import { answered, type Exports, fetched } from "../../wallet-ext/src/prover";
 import { browserKey } from "../../wallet-ext/src/vault";
-import { alone, compiled, run, timed } from "../../webgpu-prover/run";
+import { compiled, run, timed, together } from "../../webgpu-prover/run";
 import { provers } from "../provers";
 import walletModule from "../wasm/wallet.wasm?url";
 import { LivingReader } from "./naming_v2";
@@ -30,10 +30,10 @@ const externalRoots: ContactRoots = {
   commit: (scope, prior, next) => contactRoots.commit("beside/" + scope, prior, next),
 };
 
-async function directory({ network, custody }: Extract<StartNaming, { network: unknown }>) {
+async function directory({ network, custody, threads }: Extract<StartNaming, { network: unknown }>) {
   const node = new Node(await privateNodeUrl(network));
   let desk: Promise<Desk> | undefined;
-  const load = () => desk ??= compiled(provers.names).then(alone).then(Desk.of).catch(e => { desk = undefined; throw e; });
+  const load = () => desk ??= compiled(provers.names).then(c => together(c, threads)).then(x => Desk.of(x.exports, x.close)).catch(e => { desk = undefined; throw e; });
   const names = new Names(load);
   let core: Promise<Core> | undefined;
   // A browser list beside an external wallet and an embedded wallet can
@@ -45,7 +45,7 @@ async function directory({ network, custody }: Extract<StartNaming, { network: u
     // The private query, its keys and the retries stay here.
     return names.find(name, await checked(), node, network);
   }, custody && ("key" in custody ? custody : { scope: custody.scope, key: await browserKey() }), new LivingReader(load, network.instance),
-    external ? externalRoots : contactRoots, async what => names.walk(what, await checked(), node, network));
+    external ? externalRoots : contactRoots, async what => names.walk(what, await checked(), node, network), () => names.prepare(node));
 }
 
 self.onmessage = ({ data }: MessageEvent<StartNaming>) => {

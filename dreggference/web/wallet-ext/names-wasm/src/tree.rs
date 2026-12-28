@@ -104,7 +104,10 @@ fn stopped(s: &Stopped) -> Value {
     json!({ "at": s.at, "why": why })
 }
 
-pub(super) fn walk(input: &WalkInput, from: &Ready, records: &Records, frame: &Frame) -> Result<(Value, Vec<u8>), String> {
+/// Of a name without a path: whose record the directory has and its number, or that it has none. Nothing where the record is over or does not read.
+pub(super) type Holder = Option<Option<([u8; 32], u64)>>;
+
+pub(super) fn walk(input: &WalkInput, from: &Ready, records: &Records, frame: &Frame) -> Result<(Value, Vec<u8>, Holder), String> {
     let (t, mut places) = (&from.target, vec![]);
     let mut row = |key: &[u8; 50]| {
         let p = records.place(key)?;
@@ -136,15 +139,17 @@ pub(super) fn walk(input: &WalkInput, from: &Ready, records: &Records, frame: &F
         slot: if alone { String::new() } else { input.slot.clone() },
         places,
     };
-    let shown = match &got {
+    let (shown, holder) = match &got {
         Ok(l) => {
             let p = l.last().expect("the first one");
             let end = (!input.slot.is_empty()).then(|| p.slot(&input.slot).map(|(s, _)| slot(p, s)));
-            json!({ "step": "walked", "root": hex::encode(l[0].owner), "place": place(p), "end": end })
+            // What somebody calls themselves is theirs to say of the name that was asked for, and of no other on the way.
+            let label = p.record.edge_label.as_ref().filter(|_| l.len() == 1);
+            (json!({ "step": "walked", "root": hex::encode(l[0].owner), "place": place(p), "end": end, "edgeLabel": label }), Some(Some((p.owner, p.seq))))
         }
-        Err(s) => json!({ "step": "walked", "ended": stopped(s) }),
+        Err(s) => (json!({ "step": "walked", "ended": stopped(s) }), matches!(s.why, End::Absent).then_some(None)),
     };
-    Ok((shown, receipt.to_bytes()))
+    Ok((shown, receipt.to_bytes(), holder.filter(|_| input.path.is_empty())))
 }
 
 /// What the receipt `b` shows under `header`.

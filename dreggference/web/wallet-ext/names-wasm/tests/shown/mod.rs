@@ -184,7 +184,16 @@ impl Network {
         json!({ "begin": { "instance": hex::encode(INSTANCE), "locator": { "kind": "GlobalHandle", "handle": name }, "pin": hex::encode(pin), "token": self.ticket(), "random": "33".repeat(32) } })
     }
 
-    /// Look `name` up in `s`, which the desk has taken.
+    /// Look `name` up in the snapshot of `s`, which the desk has taken: the page's way, which asks nobody for the record.
+    pub fn walks(&self, d: &mut Desk, s: &Shown, name: &str) -> Result<Value, String> {
+        let (_, blind) = v2(d, self.begin(name, &s.pin), &s.server.descriptor)?;
+        v2(d, json!("unblind"), &self.evaluates(&blind))?;
+        let said = v2(d, json!({ "walk": { "path": [], "slot": "", "batch": "9", "opening": "" } }), &[]).map(|w| w.0);
+        v2(d, json!("cancel"), &[])?;
+        said
+    }
+
+    /// Look `name` up in `s`, which the desk has taken, by a private query for its record.
     pub fn finds(&self, d: &mut Desk, s: &Shown, name: &str) -> Result<Value, String> {
         let (_, blind) = v2(d, self.begin(name, &s.pin), &s.server.descriptor)?;
         v2(d, json!("unblind"), &self.evaluates(&blind))?;
