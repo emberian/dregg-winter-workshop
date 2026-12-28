@@ -22,7 +22,7 @@ private theorem quorum_0 :
 
 private theorem quorum_1 :
     checks ridQuorum 18 (spongeSrc) (region ridQuorum (spongeSrc)) = true := by
-  dsimp only [spongeSrc, SemM.regionC]
+  dsimp only [spongeSrc, spongeSrcAt, SemM.regionC]
   exact check_raw ridQuorum 18 _ _ _ _ _ (by kernel_decide)
 
 private theorem quorum_2 :
