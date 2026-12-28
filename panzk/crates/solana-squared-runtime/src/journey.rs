@@ -74,6 +74,45 @@ const GONE: Duration = Duration::from_secs(30);
 const ALONE: Duration = Duration::from_secs(120);
 /// An order that went out: its change and its nullifier, what opens it, and the record of what it is paid.
 type Offered = ([u8; 32], [u8; 32], KeeperFillCap, Value);
+
+/// One proof, one replacement note. Take the original POST bytes before
+/// I/O. Only a direct admission refusal can put them back. A missing
+/// response cannot tell us whether the old input has already been spent.
+struct Renewal {
+    side: usize,
+    note: Returned,
+    last: bool,
+    unsent: Option<String>,
+    next: Instant,
+}
+
+impl Renewal {
+    fn new(side: usize, note: Returned, last: bool, body: Value) -> Self {
+        Self { side, note, last, unsent: Some(body.to_string()), next: Instant::now() }
+    }
+
+    fn send(&mut self, journey: &Journey) -> Result<(), String> {
+        if Instant::now() < self.next { return Ok(()); }
+        let Some(body) = self.unsent.take() else { return Ok(()) };
+        let (status, v) = journey.request("/renew", Some(&body))?;
+        // Only the front's explicit refusal before dispatch can restore
+        // these bytes. A forwarded status or a familiar error alone cannot.
+        if status == 429 && v.as_object().is_some_and(|o| o.len() == 3)
+            && v["renewal"] == "notForwarded"
+            && v["error"].as_str().is_some_and(|why| !why.is_empty() && !why.starts_with(crate::core::MAY_HAVE_RUN))
+            && let Some(seconds @ 1..=3600) = v["retryAfter"].as_u64()
+        {
+            self.unsent = Some(body);
+            self.next = Instant::now() + Duration::from_secs(seconds);
+            return Err("renewal refused before admission, waiting to send the same proof".into());
+        }
+        if !(200..300).contains(&status) || v.get("error").is_some() {
+            return Err(v["error"].as_str().unwrap_or("unconfirmed renewal").to_owned());
+        }
+        journey.answer("/renew", true, v).map(|_| ())
+    }
+}
+
 /// The exact last offer of one input. An HTTP reply can help identify a
 /// result, but the wallet must still find its change and verify both outputs.
 struct FollowSwap {
@@ -242,28 +281,42 @@ impl Journey {
     }
 
     fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let encoded = body.map(Value::to_string);
+        let (_, v) = self.request(path, encoded.as_deref())?;
+        self.answer(path, body.is_some(), v)
+    }
+
+    fn request(&self, path: &str, body: Option<&str>) -> Result<(u16, Value), String> {
         let url = format!("{}{path}", self.m.light_client_url.trim_end_matches('/'));
         let once = || {
             let r = ureq::request(if body.is_some() { "POST" } else { "GET" }, &url).timeout(Duration::from_secs(300));
             let sent = match body {
-                Some(b) => r.set("Content-Type", "application/json").send_string(&b.to_string()),
+                Some(b) => r.set("Content-Type", "application/json").send_string(b),
                 None => r.call(),
             };
             match sent {
                 // What a front says when the node behind it does not answer.
                 Err(ureq::Error::Status(s @ (502 | 504), _)) => Err(format!("{url}: status code {s}")),
-                Ok(r) | Err(ureq::Error::Status(_, r)) => match r.into_json::<Value>().map_err(|e| format!("{url}: {e}"))? {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => {
+                    let status = r.status();
+                    let v = r.into_json::<Value>().map_err(|e| format!("{url}: {e}"))?;
                     // One that began with nothing says so until it has the ledger.
-                    v if v["error"].as_str().is_some_and(|e| e.starts_with(crate::health::LACKS)) => Err(format!("{url}: {}", v["error"])),
-                    v => Ok(v),
-                },
+                    if v["error"].as_str().is_some_and(|e| e.starts_with(crate::health::LACKS)) {
+                        return Err(format!("{url}: {}", v["error"]));
+                    }
+                    Ok((status, v))
+                }
                 Err(e) => Err(e.to_string()),
             }
         };
         // A question that moves nothing is asked again. Of any other its asker has to look first whether it was heard.
-        let mut v = if body.is_none() { patiently(once) } else { once() }?;
+        if body.is_none() { patiently(once) } else { once() }
+    }
+
+    fn answer(&self, path: &str, posted: bool, mut v: Value) -> Result<Value, String> {
+        let url = format!("{}{path}", self.m.light_client_url.trim_end_matches('/'));
         let ok = v.get_mut("ok").map(Value::take).ok_or_else(|| v["error"].as_str().map_or_else(|| format!("{url}: no answer"), str::to_owned))?;
-        if body.is_some() && ok["waits"] != true {
+        if posted && ok["waits"] != true {
             // It is in the batch that was the next one, or in a later one that the answer names.
             let of = num(&ok["seq"]).unwrap_or(0).max(self.next.load(Ordering::Relaxed));
             self.least.fetch_max(of + 1, Ordering::Relaxed);
@@ -931,7 +984,7 @@ impl Journey {
         let mut following: [Option<FollowSwap>; 2] = [None, None];
         // A renewal also spends a note. Remember its exact output before
         // I/O, so loss of its answer cannot trigger another proof.
-        let mut renewing: Option<(usize, Returned, bool)> = None;
+        let mut renewing: Option<Renewal> = None;
         let vault = self.m.vault_address()?;
         let url = self.m.light_client_url.as_str();
         // Since when one of the two is met and the other is not, and the note that its owner took back then.
@@ -959,11 +1012,12 @@ impl Journey {
                 }
             }
             if bought.is_some() && sold.is_some() { return Ok(Some(Ok(()))); }
-            if let Some((i, note, last)) = renewing.take() {
-                if !leaves.iter().any(|l| l.as_str() == Some(&hex::encode(note.cm))) {
-                    renewing = Some((i, note, last));
+            if let Some(pending) = &mut renewing {
+                if !leaves.iter().any(|l| l.as_str() == Some(&hex::encode(pending.note.cm))) {
+                    pending.send(self)?;
                     return Ok(None);
                 }
+                let Renewal { side: i, note, last, .. } = renewing.take().unwrap();
                 following[i] = None;
                 if last {
                     back = Some(note);
@@ -1021,8 +1075,8 @@ impl Journey {
                     let (spending, [record, rest]) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
                     let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
                     let note = Returned { cm: record.cm, nf: spend.nullifiers[0], amount: owned.note.amount };
-                    renewing = Some((i, note, gives_up));
-                    self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record), "rest": wallet_record_json(&rest) })))?;
+                    let body = json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record), "rest": wallet_record_json(&rest) });
+                    renewing.insert(Renewal::new(i, note, gives_up, body)).send(self)?;
                     return Ok(None);
                 }
             }
@@ -1261,6 +1315,7 @@ fn lots_for(ladder: &FlowLadder, side: FlowSide, limit_tick: u8, has: u64, give:
 
 #[cfg(test)]
 mod tests {
+    mod renewal;
     use super::*;
 
     use dsig_solana_wire::bridge_vault::{BATCH_LEN, BATCH_SEED, VAULT_SEED, VAULT_SPACE, members_root};

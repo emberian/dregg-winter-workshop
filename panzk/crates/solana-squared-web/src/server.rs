@@ -445,7 +445,7 @@ impl Front {
                 }
                 let _body = match Body::reserve(&self.known, who, bytes) {
                     Ok(body) => body,
-                    Err(why) => return busy(why),
+                    Err(why) => return post_busy(path, why),
                 };
                 let body = match tokio::time::timeout(PATIENCE, Limited::new(req.into_body(), most).collect()).await {
                     Ok(Ok(b)) => b.to_bytes(),
@@ -456,14 +456,14 @@ impl Front {
                     Ok(p) => p,
                     Err(r) => return r,
                 };
-                if let Err(r) = self.admit(who, what) {
-                    return r;
+                if let Err(why) = self.known().admit(&self.limits, who, what, Instant::now()) {
+                    return post_busy(path, why);
                 }
                 let (status, b) = self.ask(Method::POST, path, body, if matches!(what, What::Look | What::Solana) { LOOK } else { ACT }).await;
                 if what == What::Faucet && nobody_paid(&b) {
                     self.known().unpaid(who);
                 }
-                passed(status, b)
+                post_answer(path, status, b)
             }
             _ => refuse(StatusCode::NOT_FOUND, "no such thing here"),
         }
@@ -589,6 +589,29 @@ impl Site {
             self.file(&path, req.headers())
         }
     }
+}
+
+/// Mark a renewal only on the two local admission paths, before
+/// dispatch. A proxy may retain the body but omit Retry-After.
+pub(crate) fn post_busy(path: &str, why: &str) -> Reply {
+    let mut r = busy(why);
+    if path == "/renew"
+        && let Some(seconds) = r.headers().get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok())
+    {
+        let body = serde_json::json!({"error":why, "renewal":"notForwarded", "retryAfter":seconds});
+        *r.body_mut() = Full::new(Bytes::from(body.to_string()));
+    }
+    r
+}
+
+/// Once sent upstream, even an identical refusal body cannot speak
+/// for admission at this front.
+pub(crate) fn post_answer(path: &str, status: StatusCode, body: Bytes) -> Reply {
+    if path == "/renew" && status == StatusCode::TOO_MANY_REQUESTS {
+        return refuse(status, "it may have run: the renewal was forwarded before a node reported a limit");
+    }
+    passed(status, body)
 }
 
 fn passed(status: StatusCode, b: Bytes) -> Reply {
