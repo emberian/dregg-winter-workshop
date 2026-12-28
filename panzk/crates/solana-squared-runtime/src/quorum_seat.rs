@@ -522,6 +522,9 @@ impl SeatKeys {
 }
 
 #[cfg(test)]
+pub(crate) mod joint;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use panzk_zkvm::solana_squared::step::sig_ok;
