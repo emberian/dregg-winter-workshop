@@ -54,6 +54,7 @@
 mod leaving;
 pub use leaving::Leaving;
 
+pub mod flow_clear;
 pub mod hiding;
 pub use hiding::{HidingKey, HidingLeg, HidingShielded};
 

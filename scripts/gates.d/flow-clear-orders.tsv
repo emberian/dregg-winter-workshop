@@ -1,0 +1,1 @@
+flow-clear-orders	panzk-ledger	lib	-	solana_squared::shielded_amm::flow_clear::tests::orders_clear_and_collect	heavy	GATE_GB=36 DSIG_THREADS=4 RAYON_NUM_THREADS=4 RUST_MIN_STACK=33554432	--exact --nocapture --test-threads=1
