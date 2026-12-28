@@ -14,7 +14,7 @@ import { observeClaim } from "./credential-credit.mjs";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
 import { agentProof } from "../src/lib/agent_proof.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { watchChange } from "./kept-settlement.mjs";
+import { waitForProof, watchChange } from "./kept-settlement.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { preview } from "vite";
@@ -144,9 +144,9 @@ const airdrop = async (address, lamports) => {
   await until("Solana has the airdrop", async () => await lamportsOnSolana(address) >= had + lamports, 60_000);
 };
 /** One visitor: a browser with nothing in it, or with the Solana wallet of `key`. `end` is what the row ends with: nothing was refused that the wallet does not do again, and the page said nothing on the console. */
-async function visitor(t, who, all, { key, profile } = {}) {
+async function visitor(t, who, all, { key, profile, engine = browser } = {}) {
   const options = { viewport: { width: 1280, height: 900 } };
-  const context = profile ? await chromium.launchPersistentContext(profile, options) : await browser.newContext(options);
+  const context = profile ? await chromium.launchPersistentContext(profile, options) : await engine.newContext(options);
   // Each visitor has a share of the faucet's limits. A front on this machine that has it in `behind` takes this for the visitor's address.
   const from = `10.${[0, 0, 0].map(() => Math.floor(Math.random() * 250) + 1).join(".")}`;
   if (/^http:\/\/127\./.test(SITE)) await context.route(SITE + "/**", r => r.continue({ headers: { ...r.request().headers(), "x-forwarded-for": from } }));
@@ -560,19 +560,74 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   await a.end(); await c.end();
 });
 
-row("tree: a handle's owner gives somebody a name below, who is paid by it, and is not once it is taken out; the receipt of the look-up checks with the header alone", async (t, visitor) => {
-  if (!net.names || !await supports("directoryV2")) return t.skip("this network has no proved directory");
+row("tree: a delegated name pays Alice once and a fresh browser checks its receipt after revocation", async (t, visitor) => {
+  const proved = net.names && await supports("directoryV2");
+  if (!proved && !only?.includes("tree")) return t.skip("this network has no proved directory");
+  assert.ok(proved, "tree requires directoryV2 with an L1 proof");
+  const { execution } = await ask("/manifest");
   const org = await visitor("org"), team = await visitor("team"), alice = await visitor("alice"), payer = await visitor("payer"), all = [org, team, alice, payer];
   await Promise.all(all.map(v => v.account()));
-  const handle = "org" + Date.now().toString(36), field = (at, label) => at.getByLabel(label, { exact: true }).first();
+  const handle = "org" + Date.now().toString(36);
+  // A certified write can be visible while its proof is still pending. Do not
+  // start the next edit against a directory waiting to settle. Bound the L1
+  // proof separately from the form (one edit can outlast the whole UI wait).
+  let lastProof;
+  const settleEdit = async (before, action, pressed, added = 0) => {
+    const accepted = Date.now();
+    const after = await until(action + " in the certified directory", async () => {
+      const now = await ask("/names");
+      return now.v2.dirStateCommit !== before.v2.dirStateCommit && BigInt(now.account.seq) > BigInt(before.account.seq) && now;
+    });
+    assert.equal(Number(after.v2.count), Number(before.v2.count) + added);
+    assert.match(after.account.commitment_hex, /^(?!0{64}$)[0-9a-f]{64}$/);
+    assert.equal(after.key_hex, before.key_hex);
+    assert.equal(after.account.key_hex, after.key_hex);
+    assert.notEqual(after.account.commitment_hex, before.account.commitment_hex);
+    assert.ok(after.v2.dirStateCommit);
+    assert.ok(directoryProof(await ask("/state"), after.key_hex, "directoryV2"));
+    const seq = BigInt(after.account.seq);
+    await waitForProof(NODE, seq, execution, Number(env.DEMO_PATIENCE_MS ?? 600_000));
+    const settled = Date.now();
+    t.diagnostic(`${action}, batch ${seq}: click to UI ${accepted - pressed} ms, UI to proof ${settled - accepted} ms`
+      + (lastProof ? `, prior proof to UI ${accepted - lastProof} ms` : ""));
+    lastProof = settled;
+    return seq;
+  };
   /** Register `name`, and what the page then calls it. */
   const register = async (v, name, shown) => {
     await v.go("apps/names");
     const own = v.panel("Take a name");
-    await field(own, "Name").fill(name);
+    await handleField(own).fill(name);
+    const before = await ask("/names"), pressed = Date.now();
     await own.getByRole("button", { name: /^Register / }).click();
     const line = v.panel("Your name").locator(".rows strong").filter({ hasText: shown }).first();
-    await line.waitFor(batch);
+    const check = own.getByRole("button", { name: "Check registration for @" + name, exact: true });
+    const pending = await until(v.who + " registered " + name, async () => {
+      await v.noFailure();
+      if (await line.isVisible()) return "registered";
+      if (v === org && await check.isVisible()) return "unconfirmed";
+    });
+    // A pending lease can already be paid. Check the original only, after
+    // its proof, and require the same visible name as in the direct case.
+    const writes = [];
+    const submitted = r => {
+      if (r.method() === "POST" && new URL(r.url()).pathname.endsWith("/submit")) writes.push(r.url());
+    };
+    v.context.on("request", submitted);
+    try {
+      const seq = await settleEdit(before, v.who + " " + pending + " " + name, pressed, 1);
+      if (pending === "unconfirmed" && !await line.isVisible()) {
+        await check.click();
+        t.diagnostic("checked the original lease after settlement");
+      }
+      await line.waitFor(batch);
+      assert.deepEqual(writes, [], "checking a registration submitted another request");
+      if (v === org) {
+        const bill = v.panel("Your name").getByText(/Lease payment of .* in batch [0-9]+\./);
+        await bill.waitFor();
+        t.diagnostic((await bill.innerText()) + " Directory checked at batch " + seq);
+      }
+    } finally { v.context.off("request", submitted); }
     return (await line.innerText()).slice(1);
   };
   const [teamAt, aliceAt] = [await register(team, "team/hq", /^@[0-9a-f]{64}\/team\/hq$/), await register(alice, "me/alice", /^@[0-9a-f]{64}\/me\/alice$/)];
@@ -584,15 +639,25 @@ row("tree: a handle's owner gives somebody a name below, who is paid by it, and 
     return v.panel("Names under @" + at);
   };
   /** `v`, who has `at`, gives the name `below` to the owner path `to`. */
-  const give = async (v, at, below, to) => {
+  const give = async (v, at, below, to, delegate) => {
     const names = await manage(v, at);
-    await field(names, "Name below").fill(below);
-    await field(names, "Owner path").fill("@" + to);
-    await v.said(names, "Add the name", /is there once the batch settles/);
+    await names.getByLabel("Name below", { exact: true }).fill(below);
+    await names.getByLabel(/^Owner path/).fill("@" + to);
+    // Reaching Alice through the team requires permission for a second hop.
+    await names.getByRole("checkbox", { name: "Names below" }).setChecked(delegate);
+    // Refreshing the record re-creates its form. Check the visible outcome on the new form.
+    const before = await ask("/names"), pressed = Date.now();
+    await names.getByRole("button", { name: "Add the name", exact: true }).click();
+    const outcome = names.locator('.outcome[data-is="done"]').filter({ hasText: "is there once the batch settles" });
+    await until(v.who + " added " + below, async () => { await v.noFailure(); return outcome.isVisible(); });
+    assert.equal(await outcome.innerText(), `@${at}/${below} is there once the batch settles.`);
     await names.locator(".rows strong").filter({ hasText: "/" + below }).waitFor(batch);
+    await settleEdit(before, v.who + " delegated " + below, pressed);
   };
-  await give(org, handle, "team", teamAt);
-  await give(team, teamAt, "alice", aliceAt);
+  await give(org, handle, "team", teamAt, true);
+  // The team has waited through several proofs. Reopen its saved wallet.
+  await team.page.reload();
+  await give(team, teamAt, "alice", aliceAt, false);
 
   const { solana } = await alice.addresses(), path = `@${handle}/team/alice`, amount = 10_000_000n;
   const pay = async () => {
@@ -611,31 +676,95 @@ row("tree: a handle's owner gives somebody a name below, who is paid by it, and 
   await payer.page.locator("main .go button", { hasText: "Withdraw" }).first().click();
   await until("alice has what was sent to " + path, async () => { await payer.noFailure(); return BigInt(await lamportsOnSolana(solana) - had) === amount; });
 
-  // The receipt that was kept with the payment, in the explorer, and by a program that has two files.
+  t.diagnostic(`${path} paid ${amount} lamports to ${solana} on Solana`);
+
+  // Keep the exact download. Its batch is the lookup's, before the withdrawal.
   await payer.go("network/receipts");
   await payer.panel("Your receipts").getByRole("button", { name: "Check", exact: true }).first().click();
   await payer.page.locator(".receipt").getByText(path, { exact: true }).waitFor(batch);
   await payer.page.locator('.receipt[data-settled="solana"], .receipt[data-settled="vault"]').waitFor(batch);
   const [file] = await Promise.all([payer.page.waitForEvent("download"), payer.panel("Your receipts").getByRole("button", { name: "Save file", exact: true }).first().click()]);
   const bytes = readFileSync(await file.path()), seq = bytes.readBigUInt64LE(40), { header_hex } = await ask("/light/batch/" + seq);
+  assert.match(file.suggestedFilename(), /\.receipt$/);
+  await waitForProof(NODE, seq, execution, T);
+
+  const compare = async (v, result) => {
+    const checked = v.panel("Check a receipt");
+    await checked.getByRole("button", { name: "Look up now", exact: true }).click();
+    const answer = checked.locator(`[data-comparison="${result}"]`);
+    await until(v.who + " compares the directory with the receipt", async () => { await v.noFailure(); return answer.isVisible(); });
+    return answer;
+  };
+  const same = await compare(payer, "same");
+  await same.locator(`button[title="${solana}"]`).waitFor();
+  assert.equal(await same.getAttribute("data-mounts"), "checked");
+  t.diagnostic("before removal the destination and both delegations match");
+
+  // The organization takes the team out, and Alice is gone from under it too.
+  // The organization's clerk can lock while the other visitors act. A hash
+  // change alone would leave that same clerk and editor on the page.
+  await org.page.reload();
+  const names = await manage(org, handle), before = await ask("/names"), pressed = Date.now();
+  await names.getByRole("button", { name: "Remove", exact: true }).click();
+  await until("team removed from the organization", async () => {
+    await org.noFailure();
+    return names.getByText("Nobody has a name under this one.").isVisible();
+  });
+  const revoked = await settleEdit(before, "org removed team", pressed);
+  assert.ok(revoked > seq);
+  const absent = `@${handle} has nobody at “team”.`;
+  await pay();
+  await payer.page.getByText(absent, { exact: true }).waitFor();
+  assert.equal(await lamportsOnSolana(solana) - had, Number(amount), "nothing more was sent");
+  t.diagnostic(`lookup batch ${seq} and later directory batch ${revoked} settled by proof, ${absent}`);
+
+  // No payer profile, wallet, or saved lookups. Only the exported bytes cross over.
+  const engine = await chromium.launch();
+  t.after(() => engine.close());
+  const reader = await visitor("reader", { engine });
+  const queries = [];
+  reader.context.on("request", r => { if (r.url().includes("/names/v2/")) queries.push(new URL(r.url()).pathname); });
+  await reader.go("network/receipts");
+  await reader.panel("Your receipts").getByText("Pay somebody by name to have one.").waitFor();
+  assert.equal(await reader.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null);
+  const verify = reader.panel("Check a receipt");
+  await verify.getByLabel("Receipt file").setInputFiles({ name: file.suggestedFilename(), mimeType: "application/octet-stream", buffer: bytes });
+  const historical = verify.locator('.receipt[data-settled="solana"], .receipt[data-settled="vault"]');
+  await historical.getByText(path, { exact: true }).waitFor(batch);
+  await historical.locator(`a[href="#/network/batch/${seq}"]`).waitFor();
+  const owner = aliceAt.split("/")[0];
+  await historical.locator(`button[title="${owner}"]`).waitFor();
+  await historical.locator(`button[title="${solana}"]`).waitFor();
+  t.diagnostic(`fresh browser verified ${bytes.length} bytes from batch ${seq}, owner ${owner}, settlement ${await historical.getAttribute("data-settled")}`);
+  await historical.getByText("Checked delegations", { exact: true }).click();
+  for (const child of [teamAt, aliceAt]) await historical.locator(`button[title="@${child}"]`).waitFor();
+  assert.deepEqual(queries, [], "checking the historical file queried the current directory");
+  const lost = await compare(reader, "lost");
+  await lost.getByText(absent, { exact: true }).waitFor();
+  const current = BigInt((await lost.locator('a[href^="#/network/batch/"]').getAttribute("href")).split("/").at(-1));
+  assert.ok(current >= revoked && current > seq);
+  assert.ok(queries.some(p => p.endsWith("/names/v2/snapshot")), "the reader must fetch a new snapshot");
+  await historical.locator(`button[title="${solana}"]`).waitFor();
+  assert.equal(await lost.locator(`button[title="${solana}"]`).count(), 0);
+  t.diagnostic(`fresh lookup after batch ${current} showed no team, while the receipt still shows Alice`);
+  await reader.end();
+
   if (env.CHECK_NAME_RECEIPT) {
     const at = mkdtempSync(join(tmpdir(), "receipt-")), header = join(at, "header"), receipt = join(at, "receipt"), check = () => execFileSync(env.CHECK_NAME_RECEIPT, [header, receipt], { encoding: "utf8", env: {}, stdio: "pipe" });
     try {
       writeFileSync(header, header_hex); writeFileSync(receipt, bytes);
-      assert.match(check(), new RegExp(`^name +${path}$`, "m"));
+      const checked = check();
+      assert.match(checked, new RegExp(`^name +${path}$`, "m"));
+      assert.match(checked, new RegExp(`^owner +${owner}$`, "m"));
+      assert.match(checked, new RegExp(`^batch +${seq}$`, "m"));
       writeFileSync(header, (await ask("/light/batch/" + (seq - 1n))).header_hex);
       assert.throws(check, /another batch/);
+      writeFileSync(header, (await ask("/light/batch/" + revoked)).header_hex);
+      assert.throws(check, /another batch/);
+      t.diagnostic("check-name-receipt verified the same path, owner and batch and refused both earlier and later headers");
     } finally { rmSync(at, { recursive: true, force: true }); }
   } else t.diagnostic("CHECK_NAME_RECEIPT names no program: the page alone checked the receipt");
 
-  // The organization takes the team out, and alice, whom it never named, is gone from under it too.
-  await org.go("apps/names");
-  const names = await manage(org, handle);
-  await names.getByRole("button", { name: "Remove", exact: true }).click();
-  await names.getByText("Nobody has a name under this one.").waitFor(batch);
-  await pay();
-  await payer.page.getByText(`@${handle} has nobody at “team”.`).waitFor();
-  assert.equal(await lamportsOnSolana(solana) - had, Number(amount), "nothing more was sent");
   for (const v of all) await v.end();
 });
 
