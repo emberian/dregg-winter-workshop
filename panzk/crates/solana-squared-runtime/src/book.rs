@@ -3999,8 +3999,14 @@ impl Work {
                                 return Err("credential door updates must go through /credentials".into());
                             }
                             let proof = l.proof()?;
+                            // A proof of more than half a closing closes directly over its batch, and a batch has one of those: a credential's, or an account's under a verifier that can be replaced.
                             if let Proof::Proven(call) = &proof && call.requires_first() {
-                                return Err("credential action proofs must go through /credentials".into());
+                                if panzk_zkvm::solana_squared::step::closing::ProgramCall::credential_registry(&call.shapes()?).is_ok() {
+                                    return Err("credential action proofs must go through /credentials".into());
+                                }
+                                if self.first_programs != 0 || proofs.iter().flatten().any(|p| matches!(p, Proof::Proven(c) if c.requires_first())) {
+                                    return Err(format!("{NO_ROOM} for more than one large program proof in a batch: send it for the next batch"));
+                                }
                             }
                             if l.lamports != 0 || l.amount != 0 || *fee != 0 {
                                 let v = vk_account(self.batch.ledger(), &l.account)?;

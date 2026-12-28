@@ -1111,6 +1111,116 @@ fn settle_contract(dir: tempfile::TempDir, keys_dir: std::path::PathBuf, m: crat
     crate::l1::tests::settle_batches(dir, keys_dir, m, settled, true);
 }
 
+/// **What is paid into an account whose verifier can be replaced comes out again** on a network that settles by proof: the account is made, begins under an admitted
+/// verifier, takes money in, pays a part of it and then the rest, each move by its proof, and each batch settles on the vault. Until 28 December every move was refused as a
+/// credential's.
+#[test]
+#[ignore = "a certificate, four program proofs, recursive closings and the proof-checking vault; see app-account-money.tsv"]
+fn an_app_account_pays_out_what_was_paid_in() {
+    use panzk_zkvm::solana_squared::agile::{chain, wallet};
+    use panzk_zkvm::solana_squared::step::agile_book::{
+        AgileHeld, AgileLeg, AgileMove, AgileTerms, OneTimeWitness, STEP_SHAPE, UPGRADE_SHAPE, ZOLEAN_SHARD_SHAPE, ZoleanShardDag, compile_agile_shard_witnesses, eval_pure_tm, step_context,
+        step_dig, zolean_shard_room,
+    };
+    use panzk_zkvm::solana_squared::step::closing::{Place, descriptor};
+    use panzk_zkvm::solana_squared::step::contract::{Statement, port_salt};
+    use panzk_zkvm::solana_squared::step::{account, tx_of};
+    const NONE: Root = [0; 4];
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let mut m = generated.manifest;
+    let (holder, payer) = (Keys::new([0x61; 32]), Keys::new([0x62; 32]));
+    let mine = home_of(&payer.vk(), None, &PLAIN, 0);
+    let mut accounts = every_ledger(&m);
+    accounts.extend([(mine, account(&payer.vk(), &PLAIN))]);
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    let (inst, slot0) = (t.member.inst, t.state.ledger.slot + 1);
+
+    let artifacts = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts"));
+    let of = |name| descriptor(&artifacts.join("sem_vm/verifier"), name).unwrap();
+    let (shapes, certificates) = ([of(STEP_SHAPE), of(UPGRADE_SHAPE)], of(ZOLEAN_SHARD_SHAPE));
+    let (certified, shards) = compile_agile_shard_witnesses(artifacts, "direct", &[0; 32]).unwrap();
+    let (room, opening) = zolean_shard_room();
+    let admits = ZoleanShardDag::prove(&certified, &shards, &room, opening, [1; 32]).unwrap();
+    let terms = AgileTerms {
+        identity: wallet(), asset1: 1, committed: false, reward: 1_000_000, number: 0, statement: Statement::of(&certified), zolean_shard_shape: certificates.digest(),
+    };
+    let vk = terms.key([shapes[0].digest(), shapes[1].digest()]).unwrap().bound_vk();
+    let (at, create) = make(vk, NONE);
+
+    // A move by its proof, with the payer's one-time signature for what it gives or gets. `make` is given the transaction, which the holder signs for.
+    let act = |before: Option<&AgileHeld>, after: &AgileHeld, gain: i64, nonce: u64, key: u64, slot: u64, make: &dyn Fn(Root) -> AgileMove| {
+        let moves = Moves { lamports: gain, asset: terms.asset1, amount: 0 };
+        let salt = port_salt(at, vk, before.map_or(NONE, |b| b.commitment().unwrap()), after.commitment().unwrap(), nonce, moves);
+        let with: &[Root] = if gain == 0 { &[at] } else { &[at, mine] };
+        let place = Place { tx: tx_of(&salt, &[], with.iter().copied()), nonce, slot, key: at, inst };
+        let action = make(place.tx);
+        let leg = AgileLeg { terms: &terms, before, action: &action, place: &place, vk, with: None, zolean_desc: Some(&certificates) };
+        let (held, gains, shown) = leg.show(&shapes, [nonce as u8 + 7; 32]).unwrap();
+        assert_eq!((&held, gains), (after, [gain, 0]));
+        let mut legs = vec![AcrossLeg {
+            account: at, commitment: after.commitment().unwrap(), lamports: gain, asset: terms.asset1, amount: 0, shown: AcrossProof::Proven(hex::encode(shown.node_bytes().unwrap())),
+        }];
+        if gain != 0 {
+            let pay = Claim::Leg { tx: place.tx, key: mine, commitment: PLAIN, moves: Moves::lamports(-gain), before: PLAIN, vk: payer.vk(), nonce: key, slot };
+            let signed = AcrossProof::OneTime(hex::encode(payer.sign(key, &pay.digest(&inst).unwrap()).unwrap().to_bytes()));
+            legs.push(AcrossLeg { account: mine, commitment: PLAIN, lamports: -gain, asset: NATIVE, amount: 0, shown: signed });
+        }
+        MempoolAction::AcrossInstances { salt, legs, fee: 0 }
+    };
+    let state = |lamports: u64| vec![[lamports, 0, 0, 0], NONE, holder.vk()];
+    let root = |lamports: u64| eval_pure_tm(&state(lamports), &chain().com).unwrap();
+    // The holder's step from `has` to `has + swept - out`, with its key number `key`.
+    let steps = |before: &AgileHeld, after: &AgileHeld, has: u64, out: u64, nonce: u64, key: u64, slot: u64, tx: Root| {
+        let (swept, left) = (before.inbox, has + before.inbox[0] - out);
+        let ctx = step_context(inst, tx, at, nonce, slot, -(out as i64), 0, before.commitment().unwrap(), after.commitment().unwrap());
+        let dig = step_dig(ctx, before.root, after.root, swept, [out, 0]);
+        AgileMove::Step {
+            inn: swept, out: [out, 0], swept, new_root: after.root, new_steward: holder.vk(),
+            proof: vec![vec![[has, 0, 0, 0], NONE, holder.vk(), [left, 0, 0, 0], NONE, holder.vk(), [key, 0, 0, 0], NONE]],
+            vm_sigs: vec![(holder.vk(), dig, OneTimeWitness { nonce: key, sig: holder.sign(key, &dig).unwrap() })],
+            steward_sig: None,
+        }
+    };
+    let begun = AgileHeld { by: chain(), written: chain(), root: root(0), bounty: 0, inbox: [0; 2], steward: holder.vk() };
+    let paid = AgileHeld { inbox: [50_000, 0], ..begun.clone() };
+    let part = AgileHeld { root: root(30_000), inbox: [0; 2], ..begun.clone() };
+    let init = act(None, &begun, 0, 0, 0, slot0, &|_| AgileMove::Init { first: chain(), state: state(0), steward: holder.vk(), admits: admits.clone() });
+    let pay_in = |before: &AgileHeld, after: &AgileHeld, nonce, key, slot| act(Some(before), after, 50_000, nonce, key, slot, &|_| AgileMove::Deposit { amounts: [50_000, 0] });
+    let deposit = pay_in(&begun, &paid, 1, 0, slot0 + 1);
+    let some = act(Some(&paid), &part, -20_000, 2, 1, slot0 + 2, &|tx| steps(&paid, &part, 0, 20_000, 2, 0, slot0 + 2, tx));
+    let rest = act(Some(&part), &begun, -30_000, 3, 2, slot0 + 3, &|tx| steps(&part, &begun, 30_000, 30_000, 3, 1, slot0 + 3, tx));
+
+    let funds = [(address_of(&mine), 100_000)];
+    let a1 = t.batch(&funds, vec![create.clone(), init.clone()], &[]);
+    assert_eq!(ok(&a1), [true, true], "made and begun: {:?}", a1.results);
+    // Two in one batch: the second is told to come again, and the batch is made with the first.
+    {
+        let mut other = Two::new(env(4), env(5), DeskState::genesis(&env(6), &m).unwrap());
+        assert_eq!(ok(&other.batch(&funds, vec![create, init], &[])), [true, true]);
+        let twice = AgileHeld { inbox: [100_000, 0], ..begun.clone() };
+        let a = other.batch(&[], vec![deposit.clone(), pay_in(&paid, &twice, 2, 1, slot0 + 1)], &[]);
+        assert_eq!(ok(&a), [true, false], "{:?}", a.results);
+        assert!(wants_the_next(a.results[1].as_ref().unwrap_err()), "{:?}", a.results[1]);
+    }
+    let holds = |t: &Two, k: &Root| net(&t.state.ledger.get(k).unwrap().holds(), NATIVE);
+    let mut batches = vec![a1];
+    for (what, action, there) in [("paid in", deposit, 50_000), ("a part paid out", some, 30_000), ("the rest paid out", rest, 0)] {
+        let a = t.batch(&[], vec![action], &[]);
+        assert_eq!(ok(&a), [true], "{what}: {:?}", a.results);
+        assert_eq!((holds(&t, &at), holds(&t, &mine)), (there, 100_000 - there), "{what}");
+        batches.push(a);
+    }
+    assert_eq!(t.commitment(&at), wide(&begun.commitment().unwrap()));
+    settle_contract(dir, generated.keys_dir, m, &t, &batches.iter().collect::<Vec<_>>());
+}
+
 /// No contract in genesis. A new multi-pass floor, a paid independent
 /// optimizer and two uses of the same account across a holder restart.
 #[test]

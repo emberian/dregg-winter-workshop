@@ -1,0 +1,1 @@
+app-account-money	solana-squared-runtime	lib	-	book::tests::across_tests::an_app_account_pays_out_what_was_paid_in	heavy	GATE_GB=30	--ignored --exact --nocapture
