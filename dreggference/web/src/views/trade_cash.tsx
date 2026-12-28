@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Actions for one resolved object. A changed identity always starts a new draft.
-import { For, type JSX, Show, batch, createMemo, createResource, createSignal } from "solid-js";
+import { For, type JSX, Show, batch, createEffect, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
@@ -77,18 +77,23 @@ function Actions(p: ObjectActions) {
       return kind === "notes" && current() && privateOrders(chain) && w && s
         ? [chain.url(), net.vault, s.batches, w.first, w.endExclusive, w.required].join("/") : undefined;
     };
-    const [decision] = createResource(scope, async () => {
+    const [decision, { refetch }] = createResource(scope, async key => {
       const w = chain.network()!.flow!.proofWindow!, batches = chain.state()!.batches;
-      try { return { stop: orderStop(w, await chain.node().next(), batches) }; }
-      catch { return { stop: cannotCheck }; }
+      try { return { key, stop: orderStop(w, await chain.node().next(), batches) }; }
+      catch { return { key, stop: cannotCheck }; }
+    });
+    // The producer can advance even when the last certified head stalls.
+    // Refresh without re-creating either editor or replaying an order.
+    createEffect(() => {
+      if (!scope() || decision.loading) return;
+      const timer = setTimeout(() => void refetch(), 12_000);
+      onCleanup(() => clearTimeout(timer));
     });
     const stop = () => {
       const key = scope();
       if (!key) return;
       const d = decision.latest;
-      // Keep a user's draft mounted while the next batch is being read.
-      // The wallet always checks the live proposal again on submission.
-      return d ? d.stop : "Checking the next private order batch…";
+      return !decision.loading && d?.key === key ? d.stop : "Checking the next private order batch…";
     };
     const reserves = createMemo(() => chain.link().is === "up" ? usableReserves(chain.state()?.pool) : undefined);
     return <>
@@ -99,15 +104,16 @@ function Actions(p: ObjectActions) {
       <Show when={kind === "balance" || reserves()} fallback={<p class="empty" role="status">
         {chain.link().is === "up" ? "No active pool on this network" : "Pool offline"}. <a href="#/network/node">Check node</a>
       </p>}>
-        <Cash chain={chain} session={session} kind={kind} at={at ?? ""} stop={stop()} />
+        <Cash chain={chain} session={session} kind={kind} at={at ?? ""} stop={stop()}
+          check={decision.loading ? undefined : () => void refetch()} />
       </Show>
       <Show when={kind === "notes"}><nav class="actions">
         <a href="#/network/sealed">Private order window</a>
         <Show when={chain.runs().credentials}><a href="#/apps/credentials">Credential requirements</a></Show>
       </nav></Show>
-      <Show when={kind === "notes" && privateOrders(chain) && !stop() && reserves()}>{pool =>
+      <Show when={kind === "notes" && privateOrders(chain) && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
-          <FlowCurveInstrument chain={chain} session={session} pool={pool()} />
+          <FlowCurveInstrument chain={chain} session={session} pool={pool()} stop={stop()} />
         </Tool>
       }</Show>
       </Show>
@@ -142,7 +148,7 @@ type FlowTranche = {
   unit: bigint;
 };
 
-function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigint } }) {
+function FlowCurveInstrument(p: Desk & { stop?: string | undefined; pool: { lamports: bigint; tokens: bigint } }) {
   const [amount, setAmount] = createSignal("1");
   const [sellTokens, setSellTokens] = createSignal(false);
   const [curveMode, setCurveMode] = createSignal<"single" | "ladder">("single");
@@ -229,6 +235,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
     const useKeeper = keeper();
     const network = p.chain.network(), tranches = flowTranches(), sell = sellTokens();
     if (!hasLiveFlow()) throw new Error("This network cannot take private orders.");
+    if (p.stop) throw new Error(p.stop);
     if (!tranches.length || paused()) throw new Error(amountError() ?? "Review the order breakdown before submitting.");
     if (!p.session.me()) await p.session.start("new");
     const ledger = p.session.ledger(), asset = p.session.asset();
@@ -236,6 +243,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
     for (const t of tranches) {
       try {
         if (network !== p.chain.network() || ledger !== p.session.ledger()) throw new Error("Wallet or network changed.");
+        if (p.stop) throw new Error(p.stop);
         const entry = await p.session.actEntry(l => l.swap(sell, t.amountAtoms, t.leastAtoms, undefined, useKeeper));
         const terms = `Give ${sell ? token(t.amountAtoms) : sol(t.amountAtoms)}, minimum ${sell ? sol(t.leastAtoms) : token(t.leastAtoms)}`;
         setReceipts(prev => [...prev, `${terms} · ${entry.status === "unconfirmed" ? "Unconfirmed. " : ""}${plainly(entry.detail, asset)}`]);
@@ -409,8 +417,9 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
               <WayOut session={p.session} into="trade" />
               <p class="fine">Each order goes separately and may fill independently.</p>
+              <Show when={p.stop}><p class="fine" role="status">{p.stop}</p></Show>
               <Go of={submitFlow} name={flowTranches().length > 1 ? `Submit ${flowTranches().length} orders` : "Submit private order"}
-                busy="Sending orders…" disabled={!flowTranches().length || paused()} />
+                busy="Sending orders…" disabled={!!p.stop || !flowTranches().length || paused()} />
               <Show when={receipts().length}><ol aria-label="Order receipts" aria-live="polite">
                 <For each={receipts()}>{receipt => <li>{receipt}</li>}</For>
               </ol></Show>

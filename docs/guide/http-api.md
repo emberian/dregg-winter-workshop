@@ -17,7 +17,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /networks` | the front itself, without `/node` | The networks of the site: `[{at, network}]`, where `network` is the answer of `GET /network` there |
 | `GET /state` | yes | The last batch's header with its certificate and a sample of its data. With a pool also the notes' account, the pool, the offers that wait (`window`: `{intent, until}`, and `shut` with the reason where no batch pays that offer any more) and the last clearing |
 | `GET /status` | yes | How the node stands: [fields](#status). When the front configures `follower`, it adds `X-Solana2-Exit: 1` (exposed via `Access-Control-Expose-Headers`) |
-| `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An Ed25519 key or a program signs for that slot alone, so ask right before. A one-time key signs for the last slot that its signature is good in, some slots after this one ([`auth_hex`](#one-time-signatures)) |
+| `GET /next` | yes | `{seq, slot}` of the batch that an action sent now goes into. An Ed25519 key or a program signs for that slot alone, so ask right before. A one-time key signs for the last slot that its signature is good in, some slots after this one ([`auth_hex`](#one-time-signatures)) For private swaps see [proposal coverage](#private-order-coverage). |
 | `GET /health` | yes | The process runs |
 | `GET /light/notes?leaves=<n>&spent=<n>&records=<n>` | yes | The public history of the account of private notes, without that much of each list: with it an owner takes a note out of [a frozen vault](monitoring.md#the-end-of-a-vault) |
 | `GET /exit.ssq` | yes | The last settled ledger and private-note history as one binary file (`SSQEND01`, `application/octet-stream`, up to 32 MiB) from the configured follower; `503` while catching up or busy, `502` if unreachable, unexpected or too large, `404` when the front configures no `follower` |
@@ -83,6 +83,14 @@ Ask the producer for `GET /fees/quote`. With no query parameters it returns the 
 | `owner_hex`, `data_hex`, `number` | Of a Solana account that came down |
 | `escape.self`, `.signer`, `.one_time`, `.owner`, `.runs`, `.treasury` | What `ESCAPE` takes for it, by how its holder is known. `null` where that way is not open. Also the path for [`READ`](solana-programs.md#read-an-account) |
 
+### Private order coverage
+
+A producer can run out of the keys used to open private order batches while the rest of the network continues working. Read `flow.proofWindow` from `GET /network`. When `required` is true, new private orders need a proposal in the half-open interval from `first` through `endExclusive - 1`. The bounds and `GET /next` counters are decimal strings. Compare the proposal’s **seq** with the bounds. The order’s separate expiry, `until`, is a **slot**.
+
+Ask `GET /next` before funding and again when the user approves. If supplied, `flow_window.next_seq` must equal `seq`, its `first` and `end_exclusive` must match the pinned interval, and `covered` must agree with that comparison. A producer’s `refused` message stops the order even inside the interval. Smaller equal-seat configurations can keep accepting orders after their share-proof interval when coverage is optional. A missing field on an older producer carries no new promise of availability. An explicit null gives no usable decision.
+
+An already submitted order can still have an answer. Check its existing receipt before attempting any new spend. In particular, the end of coverage does not establish whether a prior order filled or expired.
+
 ### Status
 
 | Field | |
@@ -98,6 +106,7 @@ Ask the producer for `GET /fees/quote`. With no query parameters it returns the 
 | `chain`, `final_blocks` | With many producers: length, slot, epoch, density, tip, and how many blocks are final |
 | `l1` | When Solana last answered, actions taken and refused, the last refusal, what it is doing |
 | `next_seq`, `next_slot`, `waiting`, `unsettled` | The sequencer's queue |
+| `flow_window` | The producer’s decision about opening private orders for `next_seq`. Also returned by `GET /next` through a light client when the producer reports it. |
 | `proving` | The jobs that provers have in hand: `what` (`committee`, `alone`, `child`, `fold` or `root`), the batches `first` to `last`, the numbers of the `provers`, and `for_ms` |
 | `together` | Batches that settle [many at once](provers.md#when-more-batches-come-than-solana-takes-one-by-one), or `null`: how many are `joined`, how many of those are `proved` and in how many `proofs`, the last `root` with its batches and whether it is `made`, and `takes_ms`: how long a `settlement`, a `fold` and a `root` take here |
 | `slot_orders` | The current lane, previous root, global `pair`, `window` (pair divided by 256, rounded down), `roots` and `pairs` (exclusive end of the window), or `null` when unavailable |

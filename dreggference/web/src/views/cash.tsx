@@ -30,7 +30,7 @@ export function privateOrders(chain: Chain) {
   return chain.state()?.of?.asset !== "0" && !!chain.network()?.flow && actionMethod(chain) === "proof" && flowProof(chain.state());
 }
 
-export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string; stop?: string | undefined }) {
+export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balance"; at: string; stop?: string | undefined; check?: (() => void) | undefined }) {
   const { chain, session, kind } = p;
   const ways: readonly (readonly [Way, string])[] = kind === "notes" ? PRIVATE : BALANCE;
   const [requested, setWay] = createSignal<Way>(ways.find(([id]) => id === p.at)?.[0] ?? ways[0]![0]);
@@ -73,7 +73,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
       else location.hash = "#/you/notes";
     },
   };
-  const trade = () => privateOrders(chain) && !p.stop;
+  const trade = () => privateOrders(chain);
   const notesURL = () => "#/markets/notes/" + base58(chain.state()!.of!.account);
   return <div class="stage">
     <div class="stage-head">
@@ -91,6 +91,13 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
       <Show when={kind === "balance" || trade()} fallback={<h2>Private orders</h2>}>
         <Tabs name={kind === "notes" ? "Order type" : "Private notes"} of={available()} value={way()} set={setWay} />
       </Show>
+      <Show when={kind === "notes" && trade() && p.stop}>
+        <p role="status">{p.stop}</p>
+        <nav class="actions">
+          <Show when={p.check}>{check => <button class="text" type="button" onClick={() => check()()}>Check again</button>}</Show>
+          <a href="#/you/notes">Manage your notes</a>
+        </nav>
+      </Show>
       <Show when={price() || kind === "balance" || asset() === "0"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">View markets</a></p>}>
         <Switch>
           <Match when={kind === "notes" && asset() === "0"}>
@@ -99,16 +106,12 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
               <PrivatePayment assets={assets()} session={session} pool={asset()} />
             </Show>
           </Match>
-          <Match when={kind === "notes" && p.stop}>
-            <p class="empty" role="status">{p.stop}</p>
-            <a href="#/you/notes">Manage your notes</a>
-          </Match>
           <Match when={kind === "notes" && !trade()}>
             <p class="empty">Private orders are unavailable on {chain.network()?.name}. <Show when={chain.network()?.flow}>This account needs an L1 proof for private swaps.</Show></p>
             <a href="#/network/node">Choose another node</a>
           </Match>
-          <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
-          <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
+          <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} stop={p.stop} is="swap" /></Match>
+          <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} stop={p.stop} is="limit" /></Match>
           <Match when={way() === "pay"}>
             <Show when={shown()} fallback={<Go of={show} name="Show my notes" />}>
               <PrivatePayment assets={assets()} session={session} pool={asset()} />
@@ -270,7 +273,7 @@ export function Activity(p: { session: Session }) {
 }
 
 /** A trade with the pool: by a shielded note at its price now, or by one that waits for a price. */
-function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "limit" }) {
+function Trade(p: { stop?: string | undefined; chain: Chain; session: Session; hand: Hand; is: "swap" | "limit" }) {
   const [sell, setSell] = createSignal(false), [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("1"), [limit, setLimit] = createSignal(""), [setting, setSetting] = createSignal(false), [else_, setElse] = createSignal(false);
   const [keeper, setKeeper] = createSignal(false), [typed, setTyped] = createSignal(false);
   /** Where Solana follows every leg of the notes, no order goes without its terms told to the producers. */
@@ -311,7 +314,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   };
   const go = doing(async () => {
     const n = give(), l = least(), other = to.named() ? to.at() : to.text().trim().toLowerCase();
-    const error = orderError();
+    const error = p.stop || orderError();
     if (error || !n || !l) throw new Error(error ?? "Check the order.");
     if (to.named() && !other) throw new Error("Look the name up first.");
     if (other && !/^(?:[0-9a-f]{2})+$/.test(other)) throw new Error("The other wallet's address is bytes in hex.");
@@ -340,7 +343,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
     <Show when={setting() && p.is !== "limit"}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric /></div></Show>
     <Show when={else_()} fallback={<p class="fine"><button type="button" class="text" onClick={() => setElse(true)}>Send proceeds to another wallet</button></p>}>
       <To session={p.session} of={to} name="Pay the result to" placeholder="@name, or their shielded address" /></Show>
-    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : mustTell() ? "Allow the keeper to go on" : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Approve it in the wallet. This device then proves it…" disabled={short() || mustTell() || !!orderError()} /></Do>
+    <Do session={p.session} hand={p.hand}><Go of={go} name={short() ? `Not enough ${gives()}` : mustTell() ? "Allow the keeper to go on" : p.is === "limit" ? "Leave the offer" : "Swap"} busy="Approve it in the wallet. This device then proves it…" disabled={!!p.stop || short() || mustTell() || !!orderError()} /></Do>
   </div></>;
 }
 
