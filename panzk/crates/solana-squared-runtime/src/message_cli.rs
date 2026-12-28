@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::Subcommand;
-use panzk_zkvm::solana_squared::evidence::{Instruction, message};
+use dsig_solana_wire::bridge_vault::Header;
+use panzk_zkvm::solana_squared::evidence::{Exit, Instruction, message};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
 use solana_signer::Signer as _;
@@ -114,7 +115,6 @@ fn batch_of(entry: u64, last: u64, mut through: impl FnMut(u64) -> Result<u64, S
 /// the native payment and its position, and records whether it is still due.
 /// A closed outbox has no payment left to show.
 fn open_refund(m: &NetworkManifest, node: &str, desk: &Desk, entry: u64) -> Result<Option<Value>, String> {
-    use dsig_solana_wire::ledger_run::BACK;
     if !m.execution.custody_span() {
         return Err("refund lookup needs a proof custody span".into());
     }
@@ -130,6 +130,13 @@ fn open_refund(m: &NetworkManifest, node: &str, desk: &Desk, entry: u64) -> Resu
         Ok((header, exits))
     };
     let last = num(&desk.ask("/status", None)?, "certified_seq")?;
+    refund_from_batches(&l1, entry, last, read)
+}
+
+fn refund_from_batches<R: L1Rpc>(
+    l1: &VaultClient<R>, entry: u64, last: u64, read: impl Fn(u64) -> Result<(Header, Vec<Exit>), String>,
+) -> Result<Option<Value>, String> {
+    use dsig_solana_wire::ledger_run::BACK;
     let seq = batch_of(entry, last, |n| Ok(read(n)?.0.inbox))?;
     let Some(payout) = l1.settled_with(seq, read)? else { return Ok(None) };
     let mut matches = payout.own.clone().filter(|&i| {
@@ -156,6 +163,88 @@ fn refund_batch_uses_the_first_strictly_larger_cursor() {
     assert!(find(7).is_err());
     assert_eq!(batch_of(0, 0, |_| Ok(2)), Ok(0));
     assert!(batch_of(0, 7, |_| Err("missing history".into())).is_err());
+}
+
+#[cfg(feature = "litesvm-backend")]
+#[test]
+fn refund_uses_its_batch_range_and_the_settlement_claim_bit() {
+    use crate::cli::{KeygenOptions, bootstrap_l1_with_verifier, generate_cluster_configs};
+    use crate::config::{KeygenRoom, L1ExecutionKind};
+    use crate::l1::{L1Adapter as _, clean};
+    use crate::vault_program::LEAN;
+    use dsig_solana_wire::{bridge_vault::HEADER_BYTES, claim_run::dg, ledger_run::Crossing};
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        custody: true, pool: false, relays: Some(0), tickets: 0, ticket_bits: 0, max_seqs: 4, max_rounds: 1,
+        execution: KeygenRoom::Pinned(L1ExecutionKind::custody_span_of(&hex::encode([1; 32])).unwrap()),
+        batch_circuit: Some([1; 32]), escape_circuit: Some([2; 32]),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = &made.manifest;
+    let l1 = bootstrap_l1_with_verifier(m, LEAN, &made.keys_dir, Some(LEAN)).unwrap();
+    let reader = VaultClient::new(l1.rpc.clone(), m, None, None).unwrap();
+    let (other, to) = (m.operator_pubkey().unwrap(), m.finder_pubkey().unwrap());
+    for (who, amount) in [(other, 800), (other, 731), (to, 5007)] {
+        l1.enqueue(Kind::Deposit, who, amount, Some(who), &[], None).unwrap();
+    }
+
+    // One fixture receipt, no prover. The vault writes the actual outbox
+    // for seven exits from batch 0 and three from batch 1.
+    let back = |who: Address, amount, entry| Exit::of(&Crossing::given_back(dg(&who), amount, entry));
+    let mut exits = [Exit::pay(other, 100); 10];
+    exits[7] = back(other, 731, 1);
+    exits[8] = back(to, 5007, 2);
+    let leaves = clean::leaves(&exits).unwrap();
+    let frame = l1.settlement_frame([0x72; 32], &leaves, 3, None).unwrap();
+    let p = m.custody.as_ref().unwrap();
+    let payer = l1.payer_keypair().unwrap().pubkey().to_bytes();
+    let receipt = frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer);
+    l1.rpc.put(&[0x81; 32], &p.decider, receipt.to_vec()).unwrap();
+    l1.settle_receipt([0x81; 32], &frame).unwrap();
+
+    let roots = [frame.statement.pre_root, [0x71; 32], frame.statement.post_root];
+    let lookup = |entry, shown: &[Exit]| refund_from_batches(&reader, entry, 1, |seq| {
+        let mut h = Header::from_bytes(&[0; HEADER_BYTES]);
+        h.instance = l1.vault_address;
+        h.seq = seq;
+        h.prev_state[..32].copy_from_slice(&roots[seq as usize]);
+        h.post_state[..32].copy_from_slice(&roots[seq as usize + 1]);
+        h.inbox = if seq == 0 { 1 } else { 3 };
+        let own = if seq == 0 { &shown[..7] } else { &shown[7..] };
+        Ok((h, own.to_vec()))
+    });
+
+    // Entry 2 is local exit 1 but global exit 8, in a different bitmap byte.
+    l1.claim_exit(0, &leaves, 1, None).unwrap();
+    let snapshot = || (l1.balance(&to).unwrap(), l1.balance(&other).unwrap(), l1.rpc.spent(&l1.program_id).len());
+    let before = snapshot();
+    let expected = Some(json!({
+        "batch": 1, "outbox": 0, "index": 8, "lamports": 5007, "recipient": Pubkey::new_from_array(to).to_string(),
+    }));
+    assert_eq!(lookup(0, &exits).unwrap(), None, "ordinary payments also have zero data");
+    assert_eq!(lookup(2, &exits).unwrap(), expected);
+
+    // Only the node associates a BACK with an entry. Even a matching
+    // label in the other batch must neither conflict nor suffice.
+    let mut shown = exits;
+    shown[0] = back(other, 100, 2);
+    assert_eq!(lookup(2, &shown).unwrap(), expected);
+    shown[8] = Exit::pay(to, 5007);
+    assert_eq!(lookup(2, &shown).unwrap(), None);
+    shown = exits;
+    shown[7] = back(other, 731, 2);
+    assert!(lookup(2, &shown).is_err(), "two matches inside the batch are ambiguous");
+    shown = exits;
+    shown[8].amount += 1;
+    assert!(lookup(2, &shown).is_err(), "the outbox binds the payment");
+    assert_eq!(snapshot(), before);
+    assert_eq!(l1.unclaimed(0, exits.len()).unwrap(), [0, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    l1.claim_exit(0, &leaves, 8, None).unwrap();
+    assert_eq!(lookup(2, &exits).unwrap(), None);
+    assert_eq!(l1.balance(&to).unwrap(), before.0 + 5007);
+    assert_eq!(l1.unclaimed(0, exits.len()).unwrap(), [0, 2, 3, 4, 5, 6, 7, 9]);
 }
 
 pub fn run(what: Operation) -> Result<(), String> {
