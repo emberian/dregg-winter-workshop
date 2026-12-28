@@ -1115,10 +1115,10 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
     let m = generate_cluster_configs(&options).unwrap().manifest;
     // Key generation pins the evidence tree. A bare room still cannot admit
     // this program. Keep the local message transition exercise below.
-    let code = crate::config::ledger_code(&m.execution, &m.profile, &programs, false).unwrap();
-    assert_ne!(code, crate::config::ledger_code(&m.execution, &m.profile, &[], false).unwrap());
+    let code = crate::config::ledger_code(&m.execution, &m.profile, &programs).unwrap();
+    assert_ne!(code, crate::config::ledger_code(&m.execution, &m.profile, &[]).unwrap());
     let bare = L1ExecutionKind::in_room(crate::cli::ROOM);
-    assert_eq!(crate::config::ledger_code(&bare, &m.profile, &programs, false).unwrap_err(),
+    assert_eq!(crate::config::ledger_code(&bare, &m.profile, &programs).unwrap_err(),
         "deployed programs require a pinned execution tree");
     let env = |n: u8| {
         let mut e = Env::local_steps(&m, &dir.path().join(n.to_string()));
