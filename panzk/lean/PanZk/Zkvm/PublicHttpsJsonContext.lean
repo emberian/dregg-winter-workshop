@@ -51,6 +51,20 @@ def isArray : FrameTag → Prop
   | .object => False
   | .emptyArray | .array => True
 
+theorem isArray_iff_ne_object {t : FrameTag} : isArray t ↔ t ≠ .object := by
+  cases t <;> simp [isArray]
+
+/-- For either array tag, recover the exact context preceding this
+element. A relative root cannot supply a parent outside its scope. -/
+theorem Slot.arrayHole {base next : Shape} {t : FrameTag} {q : Bytes}
+    (slot : Slot base (t :: next) q) (array : isArray t) (inside : t :: next ≠ base) :
+    ∃ p put, Slot base next p ∧ ArrayHole p q put := by
+  cases slot with
+  | root => contradiction
+  | member => exact (isArray_iff_ne_object.mp array rfl).elim
+  | first parent => exact ⟨_, id, parent, ArrayHole.begin _⟩
+  | later parent earlier => exact ⟨_, _, parent, earlier⟩
+
 /-- The shape effect and the checks that authorize it. The comma in
 an array changes the top tag to indicate a nonzero element index. -/
 def StackMove (top : Word) (ks next : Shape) : Action → Prop
@@ -69,6 +83,16 @@ theorem StackMove.stationary {top : Word} {ks next : Shape} {a : Action}
     (pop : a.pop = false) (comma : a ≠ .comma) : next = ks := by
   cases a <;> first | contradiction | exact h
 
+-- After an array comma the bumped frame cannot authorize an empty close.
+example {top head : Word} {ks next tail : Shape}
+    (comma : StackMove top ks next .comma) : ¬ StackMove head next tail .emptyArr := by
+  intro close
+  change next = .emptyArray :: tail at close
+  rcases comma with ⟨_, rfl, _, rfl⟩ | ⟨_, _, _, _, _, rfl⟩ <;> cases close
+
+#assert_std_axioms isArray_iff_ne_object Slot.arrayHole
+#print axioms isArray_iff_ne_object
+#print axioms Slot.arrayHole
 #assert_std_axioms Slot.extendsBase Slot.atBase StackMove.stationary
 #print axioms Slot.extendsBase
 #print axioms Slot.atBase

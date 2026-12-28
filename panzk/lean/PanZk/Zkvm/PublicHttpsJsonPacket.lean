@@ -64,6 +64,20 @@ theorem Parsed.start (st : cur x 1 = 0#64) : Parsed base base x [] := by
   unfold Parsed; rw [st]
   exact ⟨[], .root, Outside.start⟩
 
+/-- The first digit, minus sign or literal byte starts a scalar at the
+current slot, after exactly the prefix already read by the outer lexer. -/
+theorem ReadingScalar.start (mv : Move m x y V .scalar) (h : Packet base ks x l 0) :
+    ReadingScalar base ks y (l ++ consumed m x) := by
+  obtain ⟨p, slot, lex⟩ := h
+  exact ⟨l, _, p, slot, lex, rfl, mv.beginScalar⟩
+
+/-- A continuation preserves the outer slot and extends only the
+lexeme, using the DFA output of the same checked transition. -/
+theorem ReadingScalar.step (w : Wiring cell m sp x y V) (mv : Move m x y V .continueScalar)
+    (h : ReadingScalar base ks x l) : ReadingScalar base ks y (l ++ consumed m x) := by
+  obtain ⟨raw, seen, p, slot, lex, rfl, pref⟩ := h
+  exact ⟨raw, _, p, slot, lex, List.append_assoc _ _ _, mv.moreScalar w pref⟩
+
 theorem ReadingScalar.finish (h : ReadingScalar base ks x l)
     (ok : accepts (cur x 21).toNat = true) : CompleteValue base ks l := by
   obtain ⟨raw,seen,p,slot,lex,eq,pref⟩ := h
@@ -89,6 +103,9 @@ theorem Packet.whiteSpace {s : Word} {b : Nat} (h : Packet base ks x l s.toNat)
   · obtain ⟨q,k,obj,lex⟩ := h; exact ⟨q,k,obj,lex.space ws⟩
   · obtain ⟨q,obj,lex⟩ := h; exact ⟨q,obj,lex.space ws⟩
 
+#assert_std_axioms ReadingScalar.start ReadingScalar.step
+#print axioms ReadingScalar.start
+#print axioms ReadingScalar.step
 #assert_std_axioms Parsed.start ReadingScalar.finish CompleteValue.atBase Packet.whiteSpace
 #print axioms Parsed.start
 #print axioms ReadingScalar.finish

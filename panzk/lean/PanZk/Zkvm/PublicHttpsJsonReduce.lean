@@ -35,18 +35,11 @@ theorem CompleteValue.endObject (h : CompleteValue base (.object :: next) l)
 theorem CompleteValue.endArray {t : FrameTag} (h : CompleteValue base (t :: next) l)
     (array : isArray t) (inside : t :: next ≠ base) : CompleteValue base next (l ++ [93]) := by
   obtain ⟨q,v,word,slot,lex,num⟩ := h
+  obtain ⟨p, put, parent, earlier⟩ := slot.arrayHole array inside
+  obtain ⟨ok, eq⟩ := earlier.close num
   have out := lex.punct (b := 93) (by decide)
-  cases slot with
-  | root => contradiction
-  | member => exact False.elim array
-  | @first _ p parent =>
-    obtain ⟨ok,eq⟩ := (ArrayHole.begin p).close num
-    rw [eq] at out
-    exact ⟨p, .arr (.cons v .nil), false, parent, out, ok⟩
-  | @later _ p q put parent earlier =>
-    obtain ⟨ok,eq⟩ := earlier.close num
-    rw [eq] at out
-    exact ⟨p, .arr (put (.cons v .nil)), false, parent, out, ok⟩
+  rw [eq] at out
+  exact ⟨p, .arr (put (.cons v .nil)), false, parent, out, ok⟩
 
 theorem CompleteValue.nextMember (h : CompleteValue base (.object :: next) l)
     (inside : .object :: next ≠ base) :
@@ -61,14 +54,8 @@ theorem CompleteValue.nextElement {t : FrameTag} (h : CompleteValue base (t :: n
     (array : isArray t) (inside : t :: next ≠ base) :
     Packet base (.array :: next) y (l ++ [44]) 2 := by
   obtain ⟨q,v,word,slot,lex,num⟩ := h
-  have out := lex.punct (b := 44) (by decide)
-  cases slot with
-  | root => contradiction
-  | member => exact False.elim array
-  | @first _ p parent =>
-    exact ⟨_, Or.inr ⟨_,_,_,rfl,parent,(ArrayHole.begin p).comma num⟩, out⟩
-  | later parent earlier =>
-    exact ⟨_, Or.inr ⟨_,_,_,rfl,parent,earlier.comma num⟩, out⟩
+  obtain ⟨_, _, parent, earlier⟩ := slot.arrayHole array inside
+  exact ⟨_, Or.inr ⟨_, _, _, rfl, parent, earlier.comma num⟩, lex.punct (b := 44) (by decide)⟩
 
 theorem CompleteValue.comma (h : CompleteValue base ks l) (st : StackMove (V 283) ks next .comma)
     (inside : ks ≠ base) : Packet base next y (l ++ [44]) (Action.comma.pc (cur x 1) (V 283)).toNat := by

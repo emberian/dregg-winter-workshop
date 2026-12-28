@@ -91,13 +91,11 @@ theorem Parsed.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     obtain ⟨p,parent,lex⟩ := h
     change next = ks at step; subst next
     rw [mv.bytes,b]
-    have mode : cur y 9 = 0#64 := by simp [mv.mode]
-    exact Or.inr ⟨l, [], [], p, parent, lex, rfl, by rw [ValueString,mode]; exact ⟨rfl,rfl⟩⟩
+    exact Or.inr ⟨l, [], [], p, parent, lex, rfl, ValueString.start mv⟩
   | scalar state _ =>
     rw [state] at h
-    obtain ⟨p,parent,lex⟩ := h
     change next = ks at step; subst next
-    exact ⟨l, _, p, parent, lex, rfl, mv.beginScalar⟩
+    exact ReadingScalar.start mv h
   | emptyObj state b =>
     change ks = .object :: next at step; subst ks
     rw [state] at h
@@ -139,17 +137,16 @@ theorem Parsed.advance (hb : HasPublicHttps big cell) (hs : IsComp H Q sp)
     rw [state] at h
     rw [mv.bytes]
     exact Packet.char hb hs e w mv state open' h
-  | finishScalar state delim =>
+  | finishScalar state _ =>
     change next = ks at step; subst next
     rw [state] at h
-    simp only [mv.bytes, Action.retry, decide_true, Bool.or_true, ite_true, List.append_nil]
-    have check := byte_of_run hb hs e.parent e.reg e.ok w.nonend
-    exact ReadingScalar.finish h (check.endScalar state delim)
+    obtain ⟨replay, ok⟩ := mv.scalarBoundary hb hs e w
+    rw [replay, List.append_nil]
+    exact ReadingScalar.finish h ok
   | continueScalar state _ =>
     change next = ks at step; subst next
     rw [state] at h
-    obtain ⟨raw,seen,p,slot,lex,rfl,pref⟩ := h
-    exact ⟨raw,_,p,slot,lex,List.append_assoc _ _ _,mv.moreScalar w pref⟩
+    exact ReadingScalar.step w mv h
   | comma state b =>
     rw [state] at h
     rw [mv.bytes,b]

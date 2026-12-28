@@ -25,6 +25,14 @@ variable {a : Json.Action} {l : Bytes}
 
 variable {ks : Shape}
 
+/-- Kind two is checked at the actual top frame. Its cursor distinguishes
+the first slot from the slots following a comma. -/
+theorem frameTag_isArray {kind : Word} (array : kind = 2#64) (index : Nat) :
+    isArray (frameTag kind index) := by
+  apply isArray_iff_ne_object.mpr
+  simp [frameTag, array]
+  split <;> simp
+
 private theorem popShape (mv : Move m x y V a) (w : Wiring cell m sp x y V)
     (pop : a.pop = true) (t : Shape) :
     StackMove (V 283) (frameTag (V 283) (V 287).toNat :: t) t a := by
@@ -40,8 +48,7 @@ private theorem popShape (mv : Move m x y V a) (w : Wiring cell m sp x y V)
   · have hit : bit V 583 = true := congrArg (fun bs => bs.getD 15 false) eq
     simp [StackMove, frameTag, w.guards.endObj hit]
   · have hit : bit V 584 = true := congrArg (fun bs => bs.getD 16 false) eq
-    rw [w.guards.endArr hit]
-    exact ⟨_,rfl, by unfold frameTag; simp; split <;> trivial⟩
+    exact ⟨_, rfl, frameTag_isArray (w.guards.endArr hit) _⟩
 
 theorem Safe.advance (w : Wiring cell m sp x y V) (mv : Move m x y V a)
     (s : Safe m x ks) (seg : SegAt m (cur x 5) (.key key)) (len : cur x 6 = 1#64)
@@ -103,11 +110,12 @@ theorem Safe.advance (w : Wiring cell m sp x y V) (mv : Move m x y V a)
             simp [frameTag, idx]] at stored
           refine ⟨.array :: tail, ⟨by rw [ptr]; exact stored, by rw [depth,d,shape]; rfl,
             by simpa [shape] using Nat.le_trans b inc, match'⟩, Or.inr ⟨k,_,tail,shape,?_,rfl⟩⟩
-          simp [frameTag,k]; split <;> trivial
+          exact frameTag_isArray k _
       · have ptr : cur y 2 = cur x 2 := by simpa [comma] using out
         refine ⟨ks, ⟨by rw [ptr]; exact s.stack.mono inc, by rw [depth,d], by omega, match'⟩, ?_⟩
         cases a <;> first | contradiction | rfl
 
-#assert_std_axioms Safe.advance
+#assert_std_axioms frameTag_isArray Safe.advance
+#print axioms frameTag_isArray
 #print axioms Safe.advance
 end PanZk.Zkvm.SolanaSquared.DirectoryWebChild
