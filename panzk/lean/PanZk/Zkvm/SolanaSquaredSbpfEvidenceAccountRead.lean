@@ -83,12 +83,16 @@ theorem openAccount_bwp (program : Provides CallOk 34 4 Program)
   unfold openAccountW k atCell
   mstep iW vi
   mstep pW vp
+  mstep moreW moreEq
   mstep cnt vc
   mstep invokedPtr vptr
   replace ei := vi.trans ei
   replace ep := vp.trans ep
   refine (readD_bwp (by wlt)).step ?_
   intro inv _ _ _ ⟨_,bi,invEq⟩
+  mstep hereW ehw
+  bstep isHere ehere
+  rw [ehw,hv 11 (by decide)] at ehere
   bstep z ez
   bstep one eo
   bstep mp emp
@@ -111,6 +115,8 @@ theorem openAccount_bwp (program : Provides CallOk 34 4 Program)
   accRead mark cameW hmark
   bstep np enp
   accRead node root hnode
+  bstep laterPtr ep3
+  accRead later discard hlater
   bstep came ecame
   refine (headerLoop_bwp (by wlt) (by wlt)).step ?_
   intro ⟨b,a,diff⟩ _ _ _ ⟨_,bb,ba,bd,eb,ea,ed⟩
@@ -144,7 +150,7 @@ theorem openAccount_bwp (program : Provides CallOk 34 4 Program)
   refine (SemBWP.of_semWP (wp_requireEqW (idx_lt (bb.mono (by omega)) (by omega) 0) (by wlt))).step ?_
   intro _ j _ _ ⟨_,_,eq⟩
   let v : AccountView := ⟨i,V num.id,V ro.id,key.v V,inv.v V,V cells.id,V mark.id,
-    (V cameW.id).getLsbD 0,V root.id,V name.id,vs V b,vs V a⟩
+    (V cameW.id).getLsbD 0,V root.id,V name.id,vs V b,vs V a,decide (cs.getD 11 0#64 ≠ 0#64)⟩
   have eprog' : V isProgram.id = maskOf v.program := by
     rw [eprog,ef,esp,esys,zeroDV ez,ebr',ebr,maskOf_or_maskOf,maskOf_or_maskOf]; rfl
   have epay' : V payer.id = maskOf v.payer := by rw [epay,ei]; rfl
@@ -165,16 +171,16 @@ theorem openAccount_bwp (program : Provides CallOk 34 4 Program)
      by wlt,by wlt,by wlt,bbr.mono (by omega),by wlt,by wlt,by wlt,
      headD_lt' (drop_lt (bb.mono (by omega)) _) hlb,headD_lt' (drop_lt (ba.mono (by omega)) _) hla,
      idx_lt (bb.mono (by omega)) (by omega) _,idx_lt (ba.mono (by omega)) (by omega) _,
-     idx_lt (bb.mono (by omega)) (by omega) _,idx_lt (ba.mono (by omega)) (by omega) _,by wlt⟩,
-    v, ⟨rfl,?_,?_,?_,eiv,?_,eb,ea,?_,?_⟩,
+     idx_lt (bb.mono (by omega)) (by omega) _,idx_lt (ba.mono (by omega)) (by omega) _,by wlt,by wlt,by wlt⟩,
+    v, ⟨rfl,?_,?_,?_,eiv,?_,eb,ea,?_,?_,rfl⟩,
     ⟨ei,ep,rfl,rfl,rfl,rfl,rfl,ecame,rfl,ez,eo,ebr,eprog',epay',ew',?_,?_,
-      idx_v (V := V) (i := 9) b (by omega),idx_v (V := V) (i := 9) a (by omega),idx_v (V := V) (i := 10) b (by omega),idx_v (V := V) (i := 10) a (by omega),ed⟩⟩
+      idx_v (V := V) (i := 9) b (by omega),idx_v (V := V) (i := 9) a (by omega),idx_v (V := V) (i := 10) b (by omega),idx_v (V := V) (i := 10) a (by omega),ed,ehere,moreEq.trans (hv 8 (by decide))⟩⟩
   · dsimp only [v]; rw [en,er24,ec2,hh.2,hmsg]; rfl
   · dsimp only [v]; rw [ero,er16,ec1,hh.2,hmsg]; rfl
   · dsimp only [v]; rw [ek,hmsg,ei]
   · dsimp only [v]
     dsimp only at lookup
-    rw [hnode.1,enp,hptr,ez] at lookup
+    rw [hnode.1,enp,hlater.1,ep3,hptr] at lookup
     rw [← hptr]
     exact ⟨hcells.1,by rw [hmark.1,ecp],by rw [hmark.2,ecp],by rw [hnode.2,enp],
       by rw [hptr]; exact lookup⟩

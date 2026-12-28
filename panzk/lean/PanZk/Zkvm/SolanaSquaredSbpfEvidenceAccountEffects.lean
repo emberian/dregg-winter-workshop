@@ -65,7 +65,7 @@ theorem checkImages_bwp (hs : IsComp H Q sponge)
     SemBWP mem sponge CallOk V g true n es (checkImagesW w a)
       (fun x m _ => n ≤ m ∧ x.Bound m ∧ AccountDataOk H Q mem v (x.val V) ∧
         V x.counted.id = cs.getD 9 0#64 + w64 (differentCells mem v.cells v.span)) := by
-  obtain ⟨_,_,_,bk,_,bc,bm,_,_,bz,_,_,_,_,_,_,_,_,_,_,_,_⟩ := bw
+  obtain ⟨_,_,_,bk,_,bc,bm,_,_,bz,_,_,_,_,_,_,_,_,_,_,_,_,_,_⟩ := bw
   obtain ⟨_,_,_,_⟩ := ba
   obtain ⟨same,own,gone,ours⟩ := ha
   unfold checkImagesW k

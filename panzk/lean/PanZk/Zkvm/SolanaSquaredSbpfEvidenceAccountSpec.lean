@@ -102,6 +102,7 @@ structure AccountView where
   name : Word
   b : List Word
   a : List Word
+  here : Bool
 
 namespace AccountView
 
@@ -144,11 +145,12 @@ structure AccountRead (mem : Heap) (Program : RegionPost) (i p : Word) (cs : Lis
     let ptr := (mem (p + 3#64)).1 + (i <<< 2)
     v.cells = (mem ptr).1 ∧ v.mark = (mem (ptr + 1#64)).1 ∧
       v.came = (mem (ptr + 1#64)).2.getLsbD 0 ∧ v.root = (mem (ptr + 2#64)).2 ∧
-      Program (mem (ptr + 2#64)).1 0#64 v.key.words v.name
+      Program (mem (ptr + 2#64)).1 (mem (ptr + 3#64)).1 v.key.words v.name
   b : v.b = accountHeader mem v.cells false
   a : v.a = accountHeader mem v.cells true
   address : headDgOf (v.b.drop 1) = v.key
   flags : v.b.getD 0 0#64 = headerFlags v.payer v.writable v.program
+  here : v.here = decide (cs.getD 11 0#64 ≠ 0#64)
 
 structure AccountAccess (Curve : RegionPost) (v : AccountView) : Prop where
   balance : v.lam.toNat < 2^57
@@ -159,16 +161,22 @@ structure AccountAccess (Curve : RegionPost) (v : AccountView) : Prop where
   loader : v.program = true → v.owner = programOwner ∧ v.lam = 1#64 ∧ v.len = 0#64
   executable : v.program = true → v.same = true ∧ v.lam = v.lam'
   walletPayer : v.payer = true → v.empty = true
-  wallet : ((!v.program && v.empty) && !v.came) = true →
+  wallet : (((!v.program && v.empty) && !v.came) && !v.here) = true →
     ∃ ret, Curve v.root 0#64 v.key.words ret
   readOnly : v.writable = false → v.lam = v.lam'
   nonOwner : v.own = false → v.same = true ∧ v.lam.toNat ≤ v.lam'.toNat
   owner : (v.same || v.empty') = true
   keepsToken : ((v.came && (v.isToken || v.is2022)) && !v.same) = false
   closing : v.gone = true → v.len'.toNat ≤ v.len.toNat
-  rent : v.came = true → (v.empty' || v.gone) = true ∨
+  rentFor : (v.came || (v.own && v.here)) = true → (v.empty' || v.gone) = true ∨
     (rentWord (v.len' + 128#64)).toNat ≤ v.lam'.toNat ∨ (v.len = v.len' ∧ v.lam.toNat ≤ v.lam'.toNat)
   token2022 : (v.is2022 && !v.came) = false
+
+/-- In particular, every marked account is subject to the rent check. -/
+theorem AccountAccess.rent {Curve : RegionPost} {v : AccountView} (a : AccountAccess Curve v)
+    (hc : v.came = true) : (v.empty' || v.gone) = true ∨
+    (rentWord (v.len' + 128#64)).toNat ≤ v.lam'.toNat ∨ (v.len = v.len' ∧ v.lam.toNat ≤ v.lam'.toNat) :=
+  a.rentFor (by simp [hc])
 
 structure AccountImages where
   h : Holding
@@ -202,7 +210,7 @@ structure AccountAccum where
   counted : Word
 
 def AccountAccum.carry (r : AccountAccum) (cs : List Word) :=
-  r.tx.words ++ r.claim.words ++ [r.lost,r.counted,cs.getD 10 0#64,0#64]
+  r.tx.words ++ r.claim.words ++ [r.lost,r.counted,cs.getD 10 0#64,cs.getD 11 0#64]
 
 def AccountAccum.output (r : AccountAccum) (mem : Heap) (ret : Word) :=
   let did := mem (mem ret).1

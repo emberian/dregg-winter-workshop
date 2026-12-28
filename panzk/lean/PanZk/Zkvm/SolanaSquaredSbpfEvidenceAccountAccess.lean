@@ -50,7 +50,7 @@ theorem checkAccess_bwp (wallet : Provides CallOk 39 4 Curve) {w : AccountW}
     {p : Word} {cs : List Word} {v : AccountView} (bound : w.Bound n) (h : w.Reads mem V p cs v) :
     SemBWP mem sponge CallOk V g true n es (checkAccessW w)
       (fun a m _ => n ≤ m ∧ a.Bound m ∧ a.Reads V v ∧ AccountAccess Curve v) := by
-  obtain ⟨_,_,_,bk,bi,_,_,_,_,bz,_,bb,_,_,_,bo,bo',_,_,_,_,_⟩ := bound
+  obtain ⟨_,_,_,bk,bi,_,_,_,_,bz,_,bb,_,_,_,bo,bo',_,_,_,_,_,_,_⟩ := bound
   unfold checkAccessW k atCell
   dsimp only
   bstep b57 e57
@@ -86,6 +86,8 @@ theorem checkAccess_bwp (wallet : Provides CallOk 39 4 Curve) {w : AccountW}
   accImp payer
   bstep bare0 eb0
   bstep notCame enc
+  bstep local0 eLocal
+  bstep away eAway
   bstep bare eb
   have evs : V same.id = maskOf v.same := by rw [esame,h.owner,h.owner']; rfl
   have evo : V own.id = maskOf v.own := by
@@ -95,13 +97,14 @@ theorem checkAccess_bwp (wallet : Provides CallOk 39 4 Curve) {w : AccountW}
   have ev0' : V empty'.id = maskOf v.empty' := by
     rw [eempty',eu',zeroDV h.z,h.owner',el0',h.len',maskOf_and]; rfl
   have evord : V ordinary.id = maskOf (!v.program) := by rw [eord,h.program,maskOf_not_eq]
-  have evb : (V bare.id).getLsbD 0 = ((!v.program && v.empty) && !v.came) := by
-    rw [eb,eb0,evord,ev0,enc,h.came,maskOf_not_eq,maskOf_and,maskOf_and,maskOf_getLsbD_zero]
+  have evb : (V bare.id).getLsbD 0 = (((!v.program && v.empty) && !v.came) && !v.here) := by
+    rw [eb,eLocal,eb0,evord,ev0,enc,h.came,eAway,h.here,maskOf_not_eq,maskOf_not_eq,
+      maskOf_and,maskOf_and,maskOf_and,maskOf_getLsbD_zero]
   refine bwp_withGuard_bind (by wlt) fun g' _ _ _ _ => ?_
   bstep rid erid
   refine (bwp_callW (by wlt) (by wlt) (by wlt) (keyBelow (bk.mono (by omega)))).weaken ?_
   intro answer _ _ _ ⟨_,_,call,_⟩
-  have walletOK : ((!v.program && v.empty) && !v.came) = true →
+  have walletOK : (((!v.program && v.empty) && !v.came) && !v.here) = true →
       ∃ ret, Curve v.root 0#64 v.key.words ret := by
     intro hg
     have r := wallet _ (call (by rw [evb,hg]; rfl)) rfl erid rfl
@@ -150,6 +153,8 @@ theorem checkAccess_bwp (wallet : Provides CallOk 39 4 Curve) {w : AccountW}
   bone (wp_leW (by wlt) (by wlt)) with nopay enop
   bstep unchanged eunch
   bstep keepsRent ekr
+  bstep ownHere eoh
+  bstep rentDue erd
   bstep exempt eex
   bstep rentOK eok
   accImp rentCheck
@@ -195,7 +200,7 @@ theorem checkAccess_bwp (wallet : Provides CallOk 39 4 Curve) {w : AccountW}
   · simpa only [ebad,ecT,h.came,evT',era,evs,maskOf_not_eq,maskOf_and,
       maskOf_getLsbD_zero] using keepsToken
   · simpa only [evG,eshrink,h.len',h.len,maskOf_getLsbD_zero,decide_eq_true_eq] using closing
-  · simp only [h.came,eok,eex,ev0',evG,ekr,ecovers,erent,ebytes,eunch,esl,enop,h.len,
+  · simp only [erd,eoh,evo,h.here,h.came,eok,eex,ev0',evG,ekr,ecovers,erent,ebytes,eunch,esl,enop,h.len,
       h.len',h.lam,h.lam',maskOf_and,maskOf_or_maskOf,maskOf_getLsbD_zero] at rentCheck
     intro hc
     simpa only [Bool.or_eq_true,Bool.and_eq_true,decide_eq_true_eq] using rentCheck hc

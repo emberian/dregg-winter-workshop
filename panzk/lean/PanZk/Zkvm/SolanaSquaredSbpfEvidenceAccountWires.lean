@@ -41,6 +41,8 @@ structure AccountW where
   len : Wire
   len' : Wire
   differ : Wire
+  here : W .mask
+  delta : Wire
 
 structure AccountW.Bound (w : AccountW) (n : Nat) : Prop where
   i : w.i.id < n
@@ -65,6 +67,8 @@ structure AccountW.Bound (w : AccountW) (n : Nat) : Prop where
   len : w.len.id < n
   len' : w.len'.id < n
   differ : w.differ.id < n
+  here : w.here.id < n
+  delta : w.delta.id < n
 
 structure AccountW.Reads (w : AccountW) (mem : Heap) (V : Nat → Word)
     (p : Word) (cs : List Word) (v : AccountView) : Prop where
@@ -90,6 +94,8 @@ structure AccountW.Reads (w : AccountW) (mem : Heap) (V : Nat → Word)
   len : V w.len.id = v.len
   len' : V w.len'.id = v.len'
   differ : V w.differ.id = cs.getD 9 0#64 + w64 (differentCells mem v.cells 11)
+  here : V w.here.id = maskOf v.here
+  delta : V w.delta.id = cs.getD 8 0#64
 
 
 /-- A proof cut just after the header reads and their checks. The final
@@ -97,8 +103,10 @@ composition proves the cuts reassemble to the emitted definition. -/
 def openAccountW : SemM AccountW := do
   let i ← arg0W
   let p ← arg1W
+  let more_ ← carryInW 8
   let cnt ← carryInW 9
   let invoked ← readD (← carryInW 10)
+  let here ← neZeroW (← carryInW 11)
   let z ← k 0
   let one ← k 1
   let zero := zeroD z
@@ -112,6 +120,7 @@ def openAccountW : SemM AccountW := do
   let (cells, _) ← consReadW rec_.toConsPtr
   let (mark, cameW) ← consReadW (← atCell rec_ 1).toConsPtr
   let (node, root) ← consReadW (← atCell rec_ 2).toConsPtr
+  let (later, _) ← consReadW (← atCell rec_ 3).toConsPtr
   let came ← bit0W cameW
   let mut b : Words := []
   let mut a : Words := []
@@ -124,7 +133,7 @@ def openAccountW : SemM AccountW := do
   sameD (headD (b.drop 1)) key
   -- What it is, and what the message lets happen to it.
   let bridge ← bridgeId
-  let name ← callW (← k 34) node z key.wires
+  let name ← callW (← k 34) node later key.wires
   let isProgram ← (← neZeroW name) ||w (← (← sameDW key zero) ||w (← sameDW key bridge))
   let payer ← isZeroW i
   let writable ← payer ||w (← (← i +w ro) <w n)
@@ -138,7 +147,7 @@ def openAccountW : SemM AccountW := do
   let len := idx b 10
   let len' := idx a 10
   return ⟨i,p,n,key,invoked,cells,mark,came,root,z,one,bridge,isProgram,payer,writable,
-    owner,owner',lam,lam',len,len',differ⟩
+    owner,owner',lam,lam',len,len',differ,here,more_⟩
 
 
 macro "accRead " x:ident y:ident h:ident : tactic => `(tactic| (
@@ -196,7 +205,7 @@ def checkAccessW (w : AccountW) : SemM AccessW := do
   impliesM isProgram (← sameOwner &&w (← lam === lam'))
   impliesM payer none_
   -- An address with nothing that did not come down may be a program's account that lives above, unless it is a wallet's.
-  let bare ← (← ordinary &&w none_) &&w (← notW came)
+  let bare ← (← (← ordinary &&w none_) &&w (← notW came)) &&w (← notW w.here)
   let _ ← withGuard bare (do callW (← k 39) root z key.wires)
   impliesM (← notW writable) (← lam === lam')
   impliesM (← notW own) (← sameOwner &&w (← lam <=w lam'))
@@ -210,10 +219,10 @@ def checkAccessW (w : AccountW) : SemM AccessW := do
   let stays ← (← isToken' &&w sameOwner) ||w (← (← sameDW owner' bridge) ||w (← sameDW owner' below))
   let gone ← (← (← isZeroW lam') &&w (← notW stays)) &&w ordinary
   impliesM gone (← len' <=w len)
-  -- An account that came down keeps the rent of its bytes, or what it had for as many.
+  -- Includes writable accounts owned by a program deployed at this root.
   let rent ← timesRent (← atCell len' 128)
   let keeps ← (← rent <=w lam') ||w (← (← len === len') &&w (← lam <=w lam'))
-  impliesM came (← (← none' ||w gone) ||w keeps)
+  impliesM (← came ||w (← own &&w w.here)) (← (← none' ||w gone) ||w keeps)
   -- The amounts of tokens, which the leaves have and the digests leave out.
   let ours ← (← isToken &&w (← notW came)) &&w ordinary
   trapWhenW (← (← sameDW owner (← token2022Id)) &&w (← notW came))
@@ -295,7 +304,7 @@ def finishAccountW (w : AccountW) (x : ImagesW) : SemM Wire := do
   let n := w.n
   let tx := dwAt 2
   let claim := dwAt 6
-  let more_ ← carryInW 8
+  let more_ := w.delta
   let zero := zeroD z
   let h := x.h
   let h' := x.h'
@@ -310,14 +319,14 @@ def finishAccountW (w : AccountW) (x : ImagesW) : SemM Wire := do
   let more' ← (← more_ +w lam) -w lam'
   let i' ← atCell i 1
   sem_if (← i' <w n) then
-    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10, z])
+    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10, ← carryInW 11])
   else do
     let c1 ← consAllocW (← allocD tx').fromHashPtr (← allocD claim').fromHashPtr
     return (← consAllocW c1.fromConsPtr (← consAllocW more' counted).fromConsPtr).fromConsPtr
 
 theorem AccountW.Bound.mono {w : AccountW} {m : Nat} (b : w.Bound n) (le : n ≤ m) :
     w.Bound m := by
-  obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_⟩ := b
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_⟩ := b
   constructor <;> first | exact DW.Lt.mono (by assumption) le | omega
 
 end PanZk.Zkvm.SolanaSquared.SbpfEvidence
