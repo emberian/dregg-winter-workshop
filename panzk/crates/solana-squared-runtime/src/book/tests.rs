@@ -12,6 +12,7 @@ mod plan;
 mod port_tests;
 mod doors_tests;
 mod doors_vault;
+mod flow_collect;
 mod flow_orders_tests;
 mod locked_generated;
 mod locked_tests;

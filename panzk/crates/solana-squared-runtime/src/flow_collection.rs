@@ -92,7 +92,7 @@ impl Collection {
                 let collector = self.clone();
                 let Ok(Ok(body)) = aside(move || flow_claim::settlement(&collector.pool, &collector.scope, &cap, &job.payout, &clear, collector.profile)).await else { continue };
                 let Ok(bytes) = serde_json::to_vec(&body) else { continue };
-                let r = server.act("/flow-settle", bytes, |b| parse(b).map(flow_self_settle_action)).await;
+                let r = server.act("/flow-settle", bytes, flow_self_settle_action).await;
                 if r.status().is_success() { self.forget(&cm); }
             }
         }

@@ -6,9 +6,9 @@
 
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, KeeperFillCap};
-use panzk_zkvm::solana_squared::flow_settle::SelfTerms;
+use panzk_zkvm::solana_squared::flow_settle::prove_self_job;
 use panzk_zkvm::solana_squared::shielded_amm as amm;
-use panzk_zkvm::solana_squared::shielded_note::{Spending, flow_self_settle_binding, renew_binding, renew_notes};
+use panzk_zkvm::solana_squared::shielded_note::{PROFILES, Spending, renew_binding, renew_notes};
 use dreggference_wire::pool5::{SparsePool5Tree, pool5_nullifier};
 use dsig_realcrypto::mlkem_diversified::Address as Payee;
 use dsig_binfield::BinZkProfile;
@@ -36,8 +36,16 @@ pub fn escrow_of(pool: &PoolEnv, cap: &KeeperFillCap) -> [u8; 32] {
 
 /// The body of `POST /flow-settle` for the order that `cap` opens, which cleared at `clear`, of the account with the scope `scope`. `payout` is the record that went with the order, by which its owner finds both notes.
 pub fn settlement(pool: &PoolEnv, scope: &[u8; 32], cap: &KeeperFillCap, payout: &Value, clear: &FlowClear, profile: BinZkProfile) -> Result<Value, String> {
-    let terms = SelfTerms { venue: amm::flow_venue(&pool.shielded), money: amm::note_asset(NATIVE), goods: amm::note_asset(pool.shielded.asset), clear: *clear };
-    let (made, amounts, proof) = terms.prove_for(cap, &flow_self_settle_binding(scope), profile, fresh_secret()?, pool.shielded.on_l1())?;
+    if cap.venue_id != amm::flow_venue(&pool.shielded) || cap.funded(&pool.ladder).is_err()
+        || payout["commitment"] != hex::encode(escrow_of(pool, cap)) || !payout["sealed"].is_null()
+        || FlowClear::new(&pool.ladder, clear.tick, clear.k_buy, clear.k_sell) != Some(*clear)
+    {
+        return Err("the clearing or payout is for another order".into());
+    }
+    let index = PROFILES.iter().position(|p| *p == profile).ok_or("unknown owner proof profile")? as u8;
+    let job = cap.self_settle_job(index | (u8::from(pool.shielded.on_l1()) << 7), &fresh_secret()?, scope,
+        &amm::note_asset(NATIVE), &amm::note_asset(pool.shielded.asset), clear);
+    let (made, amounts, proof) = prove_self_job(&job)?;
     let record = |i: usize| {
         let mut r = payout.clone();
         r["commitment"] = json!(hex::encode(made[i + 1]));

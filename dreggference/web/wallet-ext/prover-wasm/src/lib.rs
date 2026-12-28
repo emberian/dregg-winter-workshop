@@ -216,7 +216,7 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "spends")]
         Some(flow_keeper::FLOW_ADMIT_SPEND_JOB) => prove_flow_admit(&job[8..]),
         #[cfg(feature = "spends")]
-        Some(flow_keeper::FLOW_SELF_SETTLE_JOB) => prove_flow_self_settle(&job[8..]),
+        Some(flow_keeper::FLOW_SELF_SETTLE_JOB) => prove_flow_self_settle(job),
         #[cfg(feature = "spends")]
         Some(lattice_tibe::PROVER_SEAL_JOB_TAG) => lattice_tibe::TibeSealJob::from_payload(&job[8..])?.execute(),
         #[cfg(feature = "spends")]
@@ -431,28 +431,8 @@ fn seal_l1_window_ticket_job(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(feature = "spends")]
-fn prove_flow_self_settle(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    use flow_keeper::{FlowClear, KeeperFillCap};
-    use flow_settle::SelfTerms;
-    let mut r = wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
-    let [prof_idx] = r.arr::<1>().map_err(|e| e.to_string())?;
-    let on_l1 = prof_idx & 0x80 != 0;
-    let profile = *shielded_note::PROFILES.get((prof_idx & 0x7f) as usize).ok_or("Unknown proof profile.")?;
-    let seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
-    if *seed == [0; 32] { return Err("Missing self-settlement randomness.".into()); }
-    let scope: Hash = r.arr().map_err(|e| e.to_string())?;
-    let money: Hash = r.arr().map_err(|e| e.to_string())?;
-    let goods: Hash = r.arr().map_err(|e| e.to_string())?;
-    let clear_bytes: [u8; 33] = r.arr().map_err(|e| e.to_string())?;
-    let clear = FlowClear::from_bytes(&clear_bytes).ok_or("Invalid clearing parameters.")?;
-    let cap = KeeperFillCap::from_bytes(r.take(KeeperFillCap::WIRE_BYTES).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("Invalid self-settlement capability: {e:?}"))?;
-    r.end().map_err(|e| e.to_string())?;
-
-    let terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
-    let binding = shielded_note::flow_self_settle_binding(&scope);
-    let (settled, amounts, proof) = terms.prove_for(&cap, &binding, profile, *seed, on_l1)?;
-    terms.check_for(&settled, &binding, profile, &proof, on_l1)?;
+fn prove_flow_self_settle(job: &[u8]) -> Result<Vec<u8>, String> {
+    let (settled, amounts, proof) = flow_settle::prove_self_job(job)?;
     Ok(framed(&[
         settled[0].to_vec(),
         settled[1].to_vec(),

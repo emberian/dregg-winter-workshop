@@ -114,6 +114,34 @@ fn self_key() -> &'static Key {
 /// The commitments of an order: its escrow note, its money note and its goods note.
 pub type Settled = [Hash; 3];
 
+/// Run the exact private SSQSELF1 job emitted by the wallet. Only the
+/// commitments, sealed amounts and proof leave the device. Bit 7 selects
+/// the per-leg Solana verifier. The receiver chooses independently from
+/// the account key and supplies the clearing from its own pending table.
+pub fn prove_self_job(job: &[u8]) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+    let bytes = job.strip_prefix(super::flow_keeper::FLOW_SELF_SETTLE_JOB).ok_or("Expected SSQSELF1.")?;
+    let mut r = crate::wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
+    let [prof_idx] = r.arr::<1>().map_err(|e| e.to_string())?;
+    let on_l1 = prof_idx & 0x80 != 0;
+    let profile = *super::shielded_note::PROFILES.get((prof_idx & 0x7f) as usize).ok_or("Unknown proof profile.")?;
+    let seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
+    if *seed == [0; 32] { return Err("Missing self-settlement randomness.".into()); }
+    let scope: Hash = r.arr().map_err(|e| e.to_string())?;
+    let money: Hash = r.arr().map_err(|e| e.to_string())?;
+    let goods: Hash = r.arr().map_err(|e| e.to_string())?;
+    let clear_bytes: [u8; 33] = r.arr().map_err(|e| e.to_string())?;
+    let clear = FlowClear::from_bytes(&clear_bytes).ok_or("Invalid clearing parameters.")?;
+    let cap = KeeperFillCap::from_bytes(r.take(KeeperFillCap::WIRE_BYTES).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Invalid self-settlement capability: {e:?}"))?;
+    r.end().map_err(|e| e.to_string())?;
+
+    let terms = SelfTerms { venue: cap.venue_id, money, goods, clear };
+    let binding = super::shielded_note::flow_self_settle_binding(&scope);
+    let (settled, amounts, proof) = terms.prove_for(&cap, &binding, profile, *seed, on_l1)?;
+    terms.check_for(&settled, &binding, profile, &proof, on_l1)?;
+    Ok((settled, amounts, proof))
+}
+
 /// What a keeperless owner self-settlement is of (Lean `PanZk.Pool.FlowSelfSettle.selfPublics`):
 /// the venue, the two assets, and what the batch cleared at — zero order grains in public IO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

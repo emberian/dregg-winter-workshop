@@ -3981,36 +3981,17 @@ impl Work {
                 self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([Proof::Shielded(Box::new(m.leg))]).collect())?;
                 Ok(json!({ "commitments": cms.iter().map(hex::encode).collect::<Vec<_>>() }))
             }
-            MempoolAction::FlowSelfSettle { escrow_cm_hex, money_record, goods_record, proof_hex } => {
+            MempoolAction::FlowSelfSettle { money_record, goods_record, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
-                let notes = self.state.notes.clone().ok_or("no shielded account")?;
-                let escrow_cm = decode_hex_exact::<32>("escrow_cm_hex", escrow_cm_hex)?;
-                let money_cm = decode_hex_exact::<32>("money_record.commitment_hex", &money_record.commitment_hex)?;
-                let goods_cm = decode_hex_exact::<32>("goods_record.commitment_hex", &goods_record.commitment_hex)?;
-                let decode_memo = |what: &str, r: &ShieldedRecordWire| -> Result<[u8; 24], String> {
-                    let h = r.sealed_hex.as_deref().ok_or_else(|| format!("{what}: missing sealed amount memo"))?;
-                    decode_hex_exact::<24>(what, h)
-                };
-                let amounts = [
-                    decode_memo("money_record.sealed_hex", money_record)?,
-                    decode_memo("goods_record.sealed_hex", goods_record)?,
-                ];
-                let proof = amm::Proven::from_bytes(&unhex("proof_hex", proof_hex)?)
-                    .ok_or("malformed flow self-settlement proof")?;
-                let clear = notes
-                    .pending()
-                    .get(&escrow_cm)
-                    .copied()
-                    .ok_or("no pending cleared flow escrow with this commitment")?;
-                let terms = SelfTerms {
-                    venue: amm::flow_venue(&p.shielded),
-                    money: amm::note_asset(NATIVE),
-                    goods: amm::note_asset(p.shielded.asset),
-                    clear,
-                };
-                env.checked(|| terms.check_for(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof, p.shielded.on_l1()))?;
-                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, SELF_SETTLE_SALT, 0, 0];
-                let m = notes.self_settled(FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], amounts, proof, salt }, self.slot())?;
+                let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
+                // Only this exact predecessor can spend the pending entry.
+                let account = vk_account(self.batch.ledger(), &p.notes)?;
+                if account.vk != wide(&vk_of(&VkDesc::Shielded(p.shielded))) || account.commitment != wide(&notes.commitment()) {
+                    return Err("the pending escrow is not under this ledger's notes account".into());
+                }
+                let payment = checked_payment(env, notes, action, account.nonce)?;
+                let FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], salt, .. } = payment;
+                let m = notes.self_settled(payment, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
                 self.notes_made(m.after, [money_cm, goods_cm], vec![money_record.clone(), goods_record.clone()]);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
@@ -5295,6 +5276,54 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
             .collect(),
         _ => vec![],
     }
+}
+
+/// Check the owner's public request against this account's pending table.
+/// The Solana slab binds the market and the three commitments. The scope
+/// and verification key come from the network. A prepared order can use
+/// this check before publication. Admission still needs the matching
+/// ledger predecessor, nonce, transaction and claim proof in the draft.
+pub(crate) fn checked_payment(env: &Env, notes: &Shielded, action: &MempoolAction, nonce: u64) -> Result<FlowSelfSettle, String> {
+    let MempoolAction::FlowSelfSettle { escrow_cm_hex, money_record, goods_record, proof_hex } = action else {
+        return Err("expected an owner collection".into());
+    };
+    let p = env.pool.as_ref().ok_or("no shielded account")?;
+    if notes.key != p.shielded || notes.scope() != amm::scope(&env.inst, &p.notes) {
+        return Err("the pending escrow is not under this ledger's notes account".into());
+    }
+    if !money_record.sized() || !goods_record.sized() {
+        return Err("malformed owner payout record".into());
+    }
+    let escrow_cm = decode_hex_exact::<32>("escrow_cm_hex", escrow_cm_hex)?;
+    let money_cm = decode_hex_exact::<32>("money_record.commitment_hex", &money_record.commitment_hex)?;
+    let goods_cm = decode_hex_exact::<32>("goods_record.commitment_hex", &goods_record.commitment_hex)?;
+    let decode_memo = |what: &str, r: &ShieldedRecordWire| -> Result<[u8; 24], String> {
+        let h = r.sealed_hex.as_deref().ok_or_else(|| format!("{what}: missing sealed amount memo"))?;
+        decode_hex_exact::<24>(what, h)
+    };
+    let amounts = [
+        decode_memo("money_record.sealed_hex", money_record)?,
+        decode_memo("goods_record.sealed_hex", goods_record)?,
+    ];
+    let proof = amm::Proven::from_bytes(&unhex("proof_hex", proof_hex)?)
+        .ok_or("malformed flow self-settlement proof")?;
+    let clear = notes
+        .pending()
+        .get(&escrow_cm)
+        .copied()
+        .ok_or("no pending cleared flow escrow with this commitment")?;
+    if FlowClear::new(&p.ladder, clear.tick, clear.k_buy, clear.k_sell) != Some(clear) {
+        return Err("the pending clearing differs from the account ladder".into());
+    }
+    let terms = SelfTerms {
+        venue: amm::flow_venue(&p.shielded),
+        money: amm::note_asset(NATIVE),
+        goods: amm::note_asset(p.shielded.asset),
+        clear,
+    };
+    env.checked(|| terms.check_for(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof, p.shielded.on_l1()))?;
+    let salt = [nonce, SELF_SETTLE_SALT, 0, 0];
+    Ok(FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], amounts, proof, salt })
 }
 
 /// Verify a `KeeperFillCap` opens the order's escrow commitment (`spend.made[0]`), belongs to `venue_id`, and is funded on the pool's ladder.

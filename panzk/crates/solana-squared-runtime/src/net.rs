@@ -1179,13 +1179,14 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
     }
 }
 
-fn flow_self_settle_action(r: FlowSelfSettleRequest) -> MempoolAction {
-    MempoolAction::FlowSelfSettle {
+pub(crate) fn flow_self_settle_action(bytes: &[u8]) -> Result<MempoolAction, String> {
+    let r: FlowSelfSettleRequest = parse(bytes)?;
+    Ok(MempoolAction::FlowSelfSettle {
         escrow_cm_hex: r.escrow_cm,
         money_record: r.money_record.into(),
         goods_record: r.goods_record.into(),
         proof_hex: r.proof,
-    }
+    })
 }
 
 fn payword_open_action(r: PayWordOpenRequest) -> MempoolAction {
@@ -2271,7 +2272,7 @@ impl Server {
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap/keeper" => self.delegate_flow(body).await.unwrap_or_else(|r| r),
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
-            "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
+            "/flow-settle" | "/swap/settle" => self.act(path, body, flow_self_settle_action).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
             "/payword-open" => self.act(path, body, |b| parse(b).map(payword_open_action)).await,
             "/payword-settle" => self.act(path, body, |b| parse(b).map(payword_settle_action)).await,
