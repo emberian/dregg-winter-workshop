@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A private funding proof for the two raw genesis keys. This is an isolated
-//! step and its receiver. Neither proof is a V3 settlement or a replacement
-//! for the installed custody book. There is no submission or state-install API.
+//! Private two-note funding. Funding checks the raw genesis pair in isolation.
+//! BoundFunding requires separate registrations for a Step signer and a
+//! place-bound receiver. Neither builder submits or installs a settlement.
 
 use crate::book::*;
 use crate::wire::{decode_claim_proof, encode_claim_proof};
@@ -13,7 +13,10 @@ use panzk_zkvm::sem_vm::{
 };
 use panzk_zkvm::solana_squared::{
     shielded_note::{pending_leaf, pending_root},
-    step::{BatchZk, claims::{self, ClaimBundle}, closing::Place as LegPlace},
+    step::{
+        BatchZk, Keys, claims::{self, ClaimBundle}, fold,
+        closing::{Place as LegPlace, ProvenLeg, Shown as ClosingShown, pool5_shield::{ShieldBook, WrappedShieldBook}},
+    },
 };
 
 /// The receiver constructs this independently from the last state and the
@@ -79,7 +82,7 @@ impl Funding {
             return Err("missing payer leg".into());
         };
         let Claim::Leg { tx: other, key: account, commitment: post, moves: gain, before: prior,
-            vk: notes_vk, nonce: notes_nonce, slot: at } = receive else {
+            vk: notes_vk, nonce: _, slot: at } = receive else {
             return Err("missing notes leg".into());
         };
         let [Proof::Signed { desc: VkDesc::Signer(pk), signature }, Proof::Shielded(shield)] = &bundle.proofs[..] else {
@@ -114,58 +117,12 @@ impl Funding {
         outs[..3].copy_from_slice(&[3, a, b]);
         outs[3..].copy_from_slice(&LegPlace::of(&env.inst, receive).ok_or("not a leg")?.outs());
 
-        // Pool5Shield reads two words per cell. The payer and the receiver
-        // share this heap, including the two distinct account nonces.
-        let view = &shield.before;
-        let mut heap = vec![0; 2 * 841];
-        let next = frontier(&mut heap, 40, view)?;
-        if frontier(&mut heap, 166, after)? != next + 2 || next + 2 >= 1 << 24 {
-            return Err("outside the depth-12 funding frontier".into());
-        }
         let records: [ShieldedRecordWire; 2] = w.state.records.pool.try_into().map_err(|_| "missing funding records")?;
-        for (i, (record, note)) in records.iter().zip(notes).enumerate() {
-            if record.leaf_index != next + i as u64 || record.commitment_hex != hex::encode(note.commitment())
-                || record.sealed_hex.is_some()
-            {
-                return Err("another funding record".into());
-            }
-        }
-        let anchors = &view.anchors;
-        if anchors.len() > amm::ANCHORS { return Err("too many anchors".into()); }
-        for (i, cm) in anchors.iter().chain(std::iter::once(&after.notes.root())).enumerate() {
-            put(&mut heap, 292 + 2 * i, &amm::words(cm));
-        }
-        put(&mut heap, 0, tx);
-        put(&mut heap, 2, account);
-        put(&mut heap, 4, &env.inst);
-        put(&mut heap, 6, &[*notes_nonce, *slot, *nonce, asset]);
-        put(&mut heap, 8, notes_vk);
-        put(&mut heap, 10, key);
+        let mut heap = shield_heap(&env.inst, receive, shield, after, &records)?;
+        // Only the raw pair has the separate Ed25519 payer witness.
         put(&mut heap, 12, vk);
         put(&mut heap, 14, before);
-        put(&mut heap, 16, post);
-        put(&mut heap, 18, &[next, anchors.len() as u64, view.nullifiers.depth() as u64, view.nullifiers.next()]);
-        put(&mut heap, 20, &digest50_to_words(view.nullifiers.root()));
-        put(&mut heap, 24, &view.reserve);
-        let pending = view.pending.iter().map(|(cm, c)| pending_leaf(cm, &c.to_bytes())).collect::<Vec<_>>();
-        if let Some(root) = pending_root(&pending) {
-            put(&mut heap, 25, &[1]);
-            put(&mut heap, 26, &digest50_to_words(&root));
-        }
         put_bytes(&mut heap, 30, signature);
-        put(&mut heap, 34, prior);
-        put_bytes(&mut heap, 806, &sol.body_bytes());
-        put_bytes(&mut heap, 814, &tokens.body_bytes());
-        let k = &shield.key;
-        let way = k.out.ok_or("missing registered way out")?;
-        for (at, d) in [(822, &amm::CIRCUITS[0]), (826, &amm::CIRCUITS[1]), (830, &k.pool)] {
-            put(&mut heap, at, &digest50_to_words(d));
-        }
-        put(&mut heap, 834, &k.slack);
-        put(&mut heap, 835, &[k.floor, k.epoch_slots]);
-        put_bytes(&mut heap, 836, &way.verifier);
-        put_bytes(&mut heap, 838, &way.key);
-        put(&mut heap, 840, &[way.tier.into(), 1]);
         Ok(Self {
             heap, records, before: *prior, after: *post, vk: *notes_vk, outs, batch: w.batch, bundle,
             #[cfg(test)]
@@ -263,6 +220,73 @@ impl Funding {
     }
 }
 
+// Pool5Shield reads two words per cell. The program opens the raw v5
+// terms in both cases. The claim itself carries the actual registered key.
+fn shield_heap(
+    inst: &Root, receive: &Claim, shield: &amm::ShieldedLeg,
+    after: &amm::View, records: &[ShieldedRecordWire; 2],
+) -> Result<Vec<u64>, String> {
+    let Claim::Leg { tx, key: account, commitment: post, before: prior, nonce: notes_nonce, slot, .. } = receive else {
+        return Err("missing notes leg".into());
+    };
+    let amm::Op::Shield { notes, nonce, opening } = &shield.op else { return Err("expected a shield".into()) };
+    let [sol, tokens] = &notes[..] else { return Err("expected two notes".into()) };
+    let [key, to] = &opening.keys[..] else { return Err("expected the payer and the notes account".into()) };
+    if to != account || key == to || !opening.exits.is_empty() || !shield.routed.is_empty()
+        || *tx != tx_of(&amm::shield_salt(notes, *nonce), &[], opening.keys.iter().copied())
+        || *prior != shield.before.commitment() || *post != after.commitment()
+    {
+        return Err("another funding opening".into());
+    }
+    let view = &shield.before;
+    let mut heap = vec![0; 2 * 841];
+    let next = frontier(&mut heap, 40, view)?;
+    if frontier(&mut heap, 166, after)? != next + 2 || next + 2 >= 1 << 24 {
+        return Err("outside the depth-12 funding frontier".into());
+    }
+    for (i, (record, note)) in records.iter().zip(notes).enumerate() {
+        if record.leaf_index != next + i as u64 || record.commitment_hex != hex::encode(note.commitment())
+            || record.sealed_hex.is_some()
+        {
+            return Err("another funding record".into());
+        }
+    }
+    let anchors = &view.anchors;
+    if anchors.len() > amm::ANCHORS { return Err("too many anchors".into()); }
+    for (i, cm) in anchors.iter().chain(std::iter::once(&after.notes.root())).enumerate() {
+        put(&mut heap, 292 + 2 * i, &amm::words(cm));
+    }
+    put(&mut heap, 0, tx);
+    put(&mut heap, 2, account);
+    put(&mut heap, 4, inst);
+    put(&mut heap, 6, &[*notes_nonce, *slot, *nonce, shield.key.asset]);
+    put(&mut heap, 8, &short(&shield.key.digest()));
+    put(&mut heap, 10, key);
+    put(&mut heap, 16, post);
+    put(&mut heap, 18, &[next, anchors.len() as u64, view.nullifiers.depth() as u64, view.nullifiers.next()]);
+    put(&mut heap, 20, &digest50_to_words(view.nullifiers.root()));
+    put(&mut heap, 24, &view.reserve);
+    let pending = view.pending.iter().map(|(cm, c)| pending_leaf(cm, &c.to_bytes())).collect::<Vec<_>>();
+    if let Some(root) = pending_root(&pending) {
+        put(&mut heap, 25, &[1]);
+        put(&mut heap, 26, &digest50_to_words(&root));
+    }
+    put(&mut heap, 34, prior);
+    put_bytes(&mut heap, 806, &sol.body_bytes());
+    put_bytes(&mut heap, 814, &tokens.body_bytes());
+    let k = &shield.key;
+    let way = k.out.ok_or("missing registered way out")?;
+    for (at, d) in [(822, &amm::CIRCUITS[0]), (826, &amm::CIRCUITS[1]), (830, &k.pool)] {
+        put(&mut heap, at, &digest50_to_words(d));
+    }
+    put(&mut heap, 834, &k.slack);
+    put(&mut heap, 835, &[k.floor, k.epoch_slots]);
+    put_bytes(&mut heap, 836, &way.verifier);
+    put_bytes(&mut heap, 838, &way.key);
+    put(&mut heap, 840, &[way.tier.into(), 1]);
+    Ok(heap)
+}
+
 fn put(heap: &mut [u64], cell: usize, words: &[u64]) {
     heap[2 * cell..2 * cell + words.len()].copy_from_slice(words);
 }
@@ -287,3 +311,160 @@ fn frontier(heap: &mut [u64], cell: usize, view: &amm::View) -> Result<u64, Stri
 #[cfg(test)]
 #[path = "shield_funding_tests.rs"]
 mod tests;
+
+/// One tick and a transfer from an existing Step account to an existing
+/// Bound account. The payer signature is part of the Step tape. Only the
+/// receiver needs a closing proof. Keep the transparent witness local.
+pub struct BoundFunding {
+    pub batch: Batch,
+    pub after: Shielded,
+    pub records: [ShieldedRecordWire; 2],
+    heap: Vec<u64>,
+    #[cfg(test)]
+    transaction: Transaction,
+}
+
+enum Receiver<'a> {
+    Direct(&'a ShieldBook),
+    Wrapped(&'a WrappedShieldBook),
+}
+
+impl BoundFunding {
+    /// The caller must reserve this payer nonce for this transaction only.
+    /// No raw key can opt in implicitly. Both account records come from pre.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        book: &ShieldBook, inst: Root, pre: &Ledger, payer: Root, signer: &Keys,
+        account: Root, before: &Shielded, pays: [u64; 2], address_hex: &str, seed: [u8; 32],
+    ) -> Result<Self, String> {
+        Self::build(Receiver::Direct(book), inst, pre, payer, signer, account, before, pays, address_hex, seed)
+    }
+
+    /// Require the distinct outer key from genesis. Its terms commit to
+    /// the exact entry-0 child descriptor and the raw v5 key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_wrapped(
+        book: &WrappedShieldBook, inst: Root, pre: &Ledger, payer: Root, signer: &Keys,
+        account: Root, before: &Shielded, pays: [u64; 2], address_hex: &str, seed: [u8; 32],
+    ) -> Result<Self, String> {
+        Self::build(Receiver::Wrapped(book), inst, pre, payer, signer, account, before, pays, address_hex, seed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        book: Receiver<'_>, inst: Root, pre: &Ledger, payer: Root, signer: &Keys,
+        account: Root, before: &Shielded, pays: [u64; 2], address_hex: &str, seed: [u8; 32],
+    ) -> Result<Self, String> {
+        let (pay, receive) = (vk_account(pre, &payer)?, vk_account(pre, &account)?);
+        let k = &before.key;
+        let bound = match book {
+            Receiver::Direct(b) => b.key(k),
+            Receiver::Wrapped(b) => b.key(k),
+        }.map_err(why)?.bound_vk();
+        if payer == account || pay.vk != wide(&signer.vk()) || receive.vk != wide(&bound)
+            || receive.commitment != wide(&before.commitment()) || before.scope() != amm::scope(&inst, &account)
+        {
+            return Err("another Step payer or Bound receiver".into());
+        }
+        let [cash, tokens] = pays;
+        let (a, b) = (signed(cash)?, signed(tokens)?);
+        if k.asset == NATIVE || a == 0 || b == 0 || net(&pay.port, NATIVE) < i128::from(a)
+            || net(&pay.port, k.asset) < i128::from(b)
+        {
+            return Err("expected a funded two-asset payment".into());
+        }
+        has_room_for(receive, k.asset)?;
+        let com = narrow(&pay.commitment).ok_or("a payer commitment")?;
+        let slot = pre.slot.checked_add(1).ok_or("no next slot")?;
+        let mut batch = Batch::new(inst, pre);
+        batch.tick();
+
+        // Same derivation and record format as Work::faucet_pays. The
+        // signature here is over the actual Step leg at the ticked slot.
+        let to = Payee(decode_hex_exact("a payment address", address_hex)?);
+        let mut notes = Vec::new();
+        let mut records = Vec::new();
+        for (i, (asset, n)) in [NATIVE, k.asset].into_iter().zip(pays).enumerate() {
+            let m = digest50_framed(b"solana-squared.faucet-note/v1", &[&seed, &[i as u8]]);
+            let (note, r) = amm::pay_to(&to, asset, n, m[..32].try_into().expect("32 bytes"))?;
+            records.push(ShieldedRecordWire {
+                commitment_hex: hex::encode(r.cm),
+                leaf_index: u64::from(before.notes()) + i as u64,
+                ciphertext_hex: hex::encode(&r.kem[..]),
+                body_hex: hex::encode(r.body),
+                sealed_hex: None,
+            });
+            notes.push(note);
+        }
+        let records = records.try_into().map_err(|_| "expected two payment records")?;
+        let salt = amm::shield_salt(&notes, pay.nonce);
+        let keys = vec![payer, account];
+        let tx = tx_of(&salt, &[], keys.iter().copied());
+        let made = before.shield(notes, pay.nonce, Opening { exits: vec![], keys }, slot)?;
+        if made.moved != [a, b] {
+            return Err("different Shield amounts".into());
+        }
+        let credit = leg(account, made.after.commitment(), a, (k.asset, b), Auth::Claimed);
+        let claim = Claim::Leg {
+            tx, key: account, commitment: credit.commitment, moves: credit.moves,
+            before: before.commitment(), vk: bound, nonce: receive.nonce, slot,
+        };
+        let heap = shield_heap(&inst, &claim, &made.leg, made.after.view(), &records)?;
+        match book {
+            Receiver::Direct(b) => b.execute(k, inst, &claim, heap.clone()),
+            Receiver::Wrapped(b) => b.execute(k, inst, &claim, heap.clone()),
+        }.map_err(why)?;
+
+        let moves = Moves { lamports: -a, asset: k.asset, amount: -b };
+        let message = batch.leg_digest(&tx, &payer, &com, &moves).ok_or("missing Step payer")?;
+        let signature = signer.sign(pay.nonce, &message).ok_or("cannot sign at the payer nonce")?;
+        let debit = StepLeg { key: payer, commitment: com, moves, auth: Auth::Signed(signature) };
+        let transaction = Transaction { salt, legs: vec![debit, credit], ..Transaction::default() };
+        batch.transaction(&transaction).map_err(why)?;
+        if batch.claims() != [claim] {
+            return Err("expected only the exact Bound receiver claim".into());
+        }
+        let room = fold::room("open").ok_or("missing open room")?.counts().map_err(why)?;
+        if !batch.tile_counts().map_err(why)?.fits(&room) {
+            return Err("signed funding exceeds the open Step room".into());
+        }
+        Ok(Self {
+            batch, after: made.after, records, heap,
+            #[cfg(test)]
+            transaction,
+        })
+    }
+
+    fn claim(&self) -> Result<&Claim, String> {
+        let [c] = self.batch.claims() else { return Err("expected only the receiver claim".into()) };
+        Ok(c)
+    }
+
+    /// The registered LastWire child for the one outstanding Step claim.
+    pub fn prove(&self, book: &ShieldBook, entropy: [u8; 32]) -> Result<ProvenLeg, String> {
+        book.prove(&self.after.key, *self.batch.instance(), self.claim()?, self.heap.clone(), entropy).map_err(why)
+    }
+
+    /// Check the child against this transfer before presenting it in order.
+    pub fn shown<'a>(&'a self, book: &ShieldBook, leg: &'a ProvenLeg) -> Result<ClosingShown<'a>, String> {
+        let claim = self.claim()?;
+        book.verify(&self.after.key, *self.batch.instance(), claim, leg).map_err(why)?;
+        Ok(ClosingShown::Bound(claim, leg))
+    }
+
+    /// The wrapper over the pinned Shield child for the one outstanding Step claim.
+    pub fn prove_wrapped(&self, book: &WrappedShieldBook, entropy: [u8; 32]) -> Result<ProvenLeg, String> {
+        book.prove(&self.after.key, *self.batch.instance(), self.claim()?, self.heap.clone(), entropy).map_err(why)
+    }
+
+    /// Check the child against this transfer before presenting it in order.
+    pub fn shown_wrapped<'a>(&'a self, book: &WrappedShieldBook, leg: &'a ProvenLeg) -> Result<ClosingShown<'a>, String> {
+        let claim = self.claim()?;
+        book.verify(&self.after.key, *self.batch.instance(), claim, leg).map_err(why)?;
+        Ok(ClosingShown::Bound(claim, leg))
+    }
+}
+
+#[cfg(test)]
+#[path = "shield_bound_tests.rs"]
+mod bound_tests;

@@ -1,0 +1,1 @@
+bound-shield-funding	solana-squared-runtime	lib	-	book::private_notes::funding::bound_tests::signed_step_and_bound_two_note_receiver	heavy	GATE_GB=12 DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact --nocapture
