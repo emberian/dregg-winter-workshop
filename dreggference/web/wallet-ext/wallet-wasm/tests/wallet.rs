@@ -3,6 +3,8 @@
 
 #[path = "wallet/custody.rs"]
 mod custody;
+#[path = "wallet/margin.rs"]
+mod margin;
 
 use dsig_binfield::zoda::{commit_zoda, open_zoda_mle};
 use dsig_binfield::{BinTranscript, GF2_64, TensorZodaPlan, ZodaSecurityTarget};

@@ -31,6 +31,8 @@ use crate::notes::{NoteKeys, Record};
 use crate::solana::{account, sol};
 use dsig_solana_wire::ledger_run::{Crossing, compress, owed, token_kind};
 
+mod margin;
+
 type H32 = Hex<32>;
 
 record! {
@@ -101,6 +103,7 @@ choice! {
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
         /// Direct Solana² L2 lease payment for a directory v2 registration or renewal (`leasePaidTx`).
         DirectoryLease { directory: H32, treasury: H32, statement: Hex<50> },
+        Margin(margin::Margin),
         /// A proof-settled venue order (`MarketAct::VenueOrder`): AutopoieticVenue pair moves (`rights` empty) or bound bearer rights (`RightsTx`).
         Venue { venue: H32, number: Num, cash: Int, asset: Num, tokens: Int, rights: Vec<(Num, Int)> },
     }
@@ -369,6 +372,7 @@ impl Update {
                 12,
                 [&directory.0[..], &treasury.0[..], &statement.0[..]].concat(),
             ),
+            What::Margin(m) => (17, m.shown(self.salt)),
             What::Venue { venue, number, cash, asset, tokens, rights } => {
                 let mut data = [&venue.0[..], &number.0.to_le_bytes(), &cash.0.to_le_bytes(), &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat();
                 for (k, d) in rights {
@@ -440,6 +444,7 @@ impl Update {
                     return Err("invalid directory lease account".into());
                 }
             }
+            What::Margin(m) => m.check(self)?,
             What::Venue { cash, tokens, rights, .. } => {
                 const LIM: u64 = 1 << 62;
                 if self.lamports.0 != 0 || self.fee.0 >= LIM || cash.0.unsigned_abs() >= LIM || tokens.0.unsigned_abs() >= LIM
@@ -465,7 +470,7 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Venue { .. }));
+        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Venue { .. } | What::Margin(_)));
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -489,7 +494,9 @@ impl Update {
         let choice = (from + choice) % step::CHOICES;
         let change = plan(now, None, choice, 0).ok_or(end)?.change;
         let (first, before) = ((of + 1) * GENERATION, last(of + 1));
-        let leg = if order { (known && before.is_none()).then_some(first) } else { Some(before.map_or(first + drawn, |n| n + 1)) };
+        // A margin quote names the current key and nonce. A rotation
+        // goes alone, then a fresh quote must name the new key.
+        let leg = if matches!(self.what, What::Margin(_)) { None } else if order { (known && before.is_none()).then_some(first) } else { Some(before.map_or(first + drawn, |n| n + 1)) };
         if leg.is_some_and(|n| n / GENERATION != of + 1 || chose(n).is_some()) {
             return Err(end.into());
         }
@@ -646,6 +653,7 @@ impl Update {
                     warn("Public account link", "Paying from your public Solana² account permanently links this account to the handle in the batch."),
                 ],
             ),
+            What::Margin(m) => m.read(me, n, fee),
             What::Venue { venue, cash, asset, tokens, rights, .. } => {
                 let mut e = vec![info("Venue", account(&solana_key(&venue.0), &me.public_key.0))];
                 if cash.0 != 0 {
@@ -726,9 +734,17 @@ impl Update {
         } else {
             None
         };
-        if matches!(&self.what, What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Order { .. } | What::Venue { .. }) {
+        if matches!(&self.what, What::Listing { .. } | What::Dealer { .. } | What::HallBid { .. } | What::SharedListing { .. } | What::Order { .. } | What::Venue { .. } | What::Margin(_)) {
             let mine = next.as_ref().unwrap_or(now);
             let (market, tx) = match &self.what {
+                What::Margin(m) => (m.escrow(), if let Some(nonce) = plan_leg {
+                    let (keys, cash) = m.leg(here, all)?;
+                    let tx = step::tx_of(&short(&self.salt.0), &[], &keys);
+                    let state = short(&self.commitment.0);
+                    let digest = chain(&[tx, short(&here), state, [cash as u64, 0, 0, 0], state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
+                    push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
+                    tx
+                } else { [0; 4] }),
                 What::Venue { venue, number, cash, asset, tokens, rights } => (*venue, if let Some(nonce) = plan_leg {
                     let (home, at) = (short(&venue.0), short(&here));
                     let tx = if rights.is_empty() {
@@ -835,7 +851,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Deploy { .. } | What::TokensOut { .. } | What::Dealer { .. } | What::HallBid { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } => None,
+            What::Deploy { .. } | What::TokensOut { .. } | What::Dealer { .. } | What::HallBid { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } | What::Margin(_) => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -854,7 +870,7 @@ impl Update {
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
             What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
             What::DirectoryLease { treasury, .. } => (vec![own(-all)], vec![(short(&treasury.0), self.lamports.0)]),
-            What::Dealer { .. } | What::HallBid { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Venue { .. } => unreachable!(),
+            What::Dealer { .. } | What::HallBid { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Venue { .. } | What::Margin(_) => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
