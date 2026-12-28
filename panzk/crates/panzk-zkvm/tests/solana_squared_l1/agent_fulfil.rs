@@ -167,7 +167,7 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
 
     let mut b = c.batch();
     b.deposit(me, 2_050_000).unwrap();
-    b.deposit(keeper, 5_000_000).unwrap();
+    // The keeper can withdraw only what the agent pays in this batch.
 
     // Transaction 1: agent fulfils the Ask (claimed leg under `agent_key.bound_vk()`), keeper signs for +45_000 payout.
     let tx = tx_of(&salt, &[], [me, keeper].into_iter());
@@ -229,6 +229,10 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     );
     assert!(matches!(refused, Err(reason) if reason.contains("post-state and payout")));
 
+    let batch_counts = panzk_zkvm::sem_vm::SemTileCounts::of(&b.run().unwrap());
+    let batch_room = fold::room("small").unwrap().counts().unwrap();
+    assert!(batch_counts.fits(&batch_room), "batch {batch_counts:?} exceeds {batch_room:?}");
+
     // Prove the `AgentFulfilBook` leg under `shapes[1]`.
     let t0 = Instant::now();
     let proved = fulfil_leg
@@ -237,8 +241,8 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     let fulfil_t = t0.elapsed();
     proved.proof.verify().unwrap();
 
-    // The claim, two deposits and withdrawal need the open batch room.
-    let (child, after_ledger) = b.prove_child("open", [42; 32]).unwrap();
+    // One deposit, two transactions and one exit fit the small batch room.
+    let (child, after_ledger) = b.prove_child("small", [42; 32]).unwrap();
     assert_eq!(child.claims.len(), 1);
 
     // Negative control A: mutating a claim field (tx / slot) must fail ClosingBook lane 18.
@@ -296,7 +300,6 @@ fn agent_fulfil_lane18_settles_on_litesvm_l1_proof_vault() {
     let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
     l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
     l.deposit(2_050_000, AGENT);
-    l.deposit(5_000_000, A);
     let key = l.seal(&proof, &programs);
     assert_eq!(key.digest, digest);
     let above = [Exit::pay(bob, 45_000)];

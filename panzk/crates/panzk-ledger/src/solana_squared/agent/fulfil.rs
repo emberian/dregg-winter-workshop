@@ -645,7 +645,12 @@ impl AgentFulfilLeg {
 }
 
 /// Opening shape used for `AgentFulfilBook` proofs inside `ClosingBook` lane 18.
-pub const OPENING: LastOpening = LastOpening::ROOM;
+/// Keep the batch opening rate and use the closing proof's 24-bit grinding
+/// budget. The Common128 policy then fits the agent beside a small batch.
+pub const OPENING: LastOpening = LastOpening::paths(crate::sem_vm::TableOpening {
+    grinding: 24,
+    ..LastOpening::ROOM.shape
+});
 
 /// Dues and path lengths exercised by the reference proof.
 pub const ROOM_DUES: usize = 8;
