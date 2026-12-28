@@ -67,14 +67,7 @@ theorem registerPair_sound {D : Room → List Word} {src : Room → Source} {ds 
 /-- Check a trace against the exact statement read from the caller’s heap.
 No second copy of the proof streams is supplied. -/
 def checkStatement (b : SemBook) (entry : Nat) (st : Nat → Word) (t : Trace) : Bool :=
-  let T := state entry t
-  ((List.range 36).all fun i => T.entry (entryWord 4 i) == st i) &&
-    (T.entry entryWEn == BitVec.allOnes 64) &&
-    decide ((stateEntryCircuit abi false).Sat T.entry) &&
-    decide (T.RootCopy (stateEntryRecord abi false)) &&
-    ((tableLanes T.tabs).all fun l => decide (l.1 ∈ b.srcs) &&
-      decide ((SemReg.compile l.1).circuit.Sat l.2) && checkProducts192 (SemReg.compile l.1) l.2) &&
-    links b T && hashes T
+  checkSelected b entry st t
 
 variable {S : Streams} {t : Trace} {mem : Heap}
 
@@ -83,22 +76,8 @@ particular changing either local word 8 or 9 invalidates this comparison. -/
 theorem replay_of_check {b : SemBook} {entry : Nat} {d : Registered b entry} {st : Nat → Word}
     (proof : IsProof d.child S)
     (same : ∀ i < 36, childStatement d.child S i = st i)
-    (check : checkStatement b entry st t = true) : replay d S t = true := by
-  simp only [checkStatement, replay, Bool.and_eq_true] at check ⊢
-  obtain ⟨⟨⟨⟨⟨⟨words, en⟩, sat⟩, copy⟩, rows⟩, good⟩, hash⟩ := check
-  refine ⟨⟨⟨⟨⟨⟨?_, en⟩, sat⟩, copy⟩, rows⟩, good⟩, hash⟩
-  have atHeader (i : Nat) (hi : i < 36) :
-      (state entry t).entry (entryWord 4 i) = S 0 (d.src.shape.places.header + i) :=
-    (eq_of_beq (List.all_eq_true.mp words i (List.mem_range.mpr hi))).trans
-      ((same i hi).symm.trans (d.selected S i hi))
-  simp only [matchesEntry, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.or_eq_true, beq_iff_eq]
-  refine ⟨fun i hi => .inr (atHeader i hi), ?_⟩
-  rintro ⟨i, w⟩ hw
-  have hv : i ∈ varying 36 := by
-    rw [← d.covers]
-    exact List.mem_map.mpr ⟨(i,w), hw, rfl⟩
-  have hi := List.mem_range.mp (List.mem_filter.mp hv).1
-  exact (atHeader i hi).trans ((d.whole proof).wiring i w hw)
+    (check : checkStatement b entry st t = true) : replay d S t = true :=
+  replay_of_selected proof same check
 
 /-- Compression as an eight-word block. The trace remains the source of
 the query set, including the records read by nested calls. -/
@@ -177,7 +156,7 @@ theorem checked_move {outer : Outer} {parent : Trace} (ds : Room → Inner) (arg
     have real := realize inner_compatible hU matched
     have raw := trace_run inner_compatible matched
     have good : hashes (state Agile.entryId t) = true := by
-      simp only [replay, Bool.and_eq_true] at matched
+      simp only [replay, checkRows, Bool.and_eq_true] at matched
       exact matched.2
     have move := took good raw real.region real.ok
     have inputs := real.args.trans f.inputs
@@ -311,7 +290,7 @@ return and fuel, even if all published outputs match. -/
 #tooth reject_statement : ∀ (b : SemBook) (entry : Nat) (i : Nat), i < 36 →
     t.entry (entryWord 4 i) ≠ st i → checkStatement b entry st t ≠ true := by
   intro b entry i hi bad check
-  simp only [checkStatement, Bool.and_eq_true] at check
+  simp only [checkStatement, checkSelected, checkRows, Bool.and_eq_true] at check
   exact bad (eq_of_beq (List.all_eq_true.mp check.1.1.1.1.1.1 i (List.mem_range.mpr hi)))
 
 /-- The trace itself supplies each 50-word query, including permutations
@@ -321,7 +300,7 @@ in nested verifier calls. -/
     checkStatement b entry st t ≠ true := by
   intro b entry io asked len bad check
   have ok : hashes (state entry t) = true := by
-    simp only [checkStatement, Bool.and_eq_true] at check
+    simp only [checkStatement, checkSelected, checkRows, Bool.and_eq_true] at check
     exact check.2
   exact bad (permReal_of_length (hashes_ok ok io asked) (by rw [len]; decide))
 
