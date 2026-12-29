@@ -4,6 +4,7 @@ import PanZk.ZkLean.ConvCert
 import PanZk.ZkLean.CertScaffolding
 import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.HolographicEnv
+import PanZk.ZkLean.NatOpSound
 import PanZk.ZkLean.ZkLeanEntryBoundary
 import PanZk.ZkLean.ZkLeanTraceReceiver
 import PanZk.ZkLean.KernelSound

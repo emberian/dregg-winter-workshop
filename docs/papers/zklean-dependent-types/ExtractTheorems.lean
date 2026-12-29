@@ -14,6 +14,8 @@ def targets : Array (String × Name × Name) := #[
   ("Receiver", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.receiver_sound),
   ("Table", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.envTable_opens_iff),
   ("TagSeparation", `PanZk.ZkLean.ZkLeanEnv, `PanZk.ZkLean.SemVmBookSound.instBody_separate),
+  ("NatEntry", `PanZk.ZkLean.NatOpSound, `PanZk.ZkLean.NatOpSound.natOpOk_of_standardNatEntry),
+  ("NatExamples", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.entriesOk_nat_examples),
   ("Core", `PanZk.ZkLean.ZkLeanEntryBoundary, `PanZk.ZkLean.EntryBoundary.entry_run_core),
   ("CoreRegion", `PanZk.ZkLean.ZkLeanEntryBoundary, `PanZk.ZkLean.EntryBoundary.coreBook_region),
   ("Trace", `PanZk.ZkLean.ZkLeanTraceReceiver, `PanZk.ZkLean.TraceReceiver.trace_receiver_sound),

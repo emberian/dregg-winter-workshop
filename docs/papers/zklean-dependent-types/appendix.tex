@@ -1,7 +1,7 @@
 \section{Machine-checked statements}\label{app:statements}
 
 This appendix reproduces the Lean~4 statements behind Results~\ref{res:cert} to~\ref{res:error}. A Lean program imports the
-compiled modules, checks for each of the 34 theorems that it is defined in the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
+compiled modules, checks for each of the 36 theorems that it is defined in the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer; the text between two rules is that output. Hypotheses are printed with their names, and proofs are omitted. The
 generated file records the Git blob identifier of each imported Dsig and PanZk source. The toolchain pins Lean's own modules.
 
@@ -17,7 +17,7 @@ generated file records the Git blob identifier of each imported Dsig and PanZk s
   record of a run of the program \lean{b} over the memory \lean{mem} with the hash relation \lean{h}; its \lean{region} is the procedure entered and \lean{status}
   zero means accepted.
 \item \lean{settledRoot}, \lean{holographicEnvRoot}, \lean{holographicGoalHash}: the statement digest $\rho$, and the digests of environment and goal. \lean{entriesOk} is
-  the receiver's check of its entries and table depth, which refuses entries for numerals. \lean{NatOpOk E op f}: over \lean{E}, the constant \lean{op} computes \lean{f} on literals.
+  the receiver's check of its entries and table depth; it accepts an entry for numerals only by \lean{checkStandardNatEntry}. \lean{NatOpOk E op f}: over \lean{E}, the constant \lean{op} computes \lean{f} on literals.
 \item \lean{instBodyBlock p}: the second block of an instantiated body, over the digest \lean{p} of the first. \lean{domExprNode}: the first word of the
   block of an expression node.
 \item \lean{HashEvent H Q}: events (a) and (b) of Section~\ref{sec:receiver} among the blocks \lean{Q}. \lean{TraceQueriedSponge}: a block that the run hashed.
@@ -47,6 +47,8 @@ generated file records the Git blob identifier of each imported Dsig and PanZk s
 \LeanReceiver
 \LeanTable
 \LeanTagSeparation
+\LeanNatEntry
+\LeanNatExamples
 \subsection{Procedures that run (Result~\ref{res:core})}
 \LeanCore
 \LeanCoreRegion

@@ -16,7 +16,7 @@
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
   pdftitle={Succinct Checking of Lean 4 Proofs: From Satisfied Constraints to Derivations and Set Models},
   pdfauthor={Ember Arlynx},
-  pdfsubject={Version 0.2.0 (2026-12-27)}]{hyperref}
+  pdfsubject={Version 0.3.0 (2026-12-29)}]{hyperref}
 \input{figures/preamble}
 
 \titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
@@ -70,7 +70,7 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small Version 0.2.0, 27 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+{\small Version 0.3.0, 29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
@@ -343,7 +343,7 @@ theorem procedure that ends without a trap.
 & Statement & Lean theorem & Status \\
 \midrule
 \ref{res:cert} & A judgment is derivable iff it has a certificate; compiling a certificate does not raise its cost & \lean{hasType\_iff\_exists\_tyCert}, \lean{compileTyCertWith\_cost\_le} & Lean \\
-\ref{res:receiver} & An accepted run with the receiver's digest gives a derivation or a hash event & \lean{receiver\_sound}, \lean{envTable\_opens\_iff}, \lean{instBody\_separate} & Lean \\
+\ref{res:receiver} & An accepted run with the receiver's digest gives a derivation or a hash event & \lean{receiver\_sound}, \lean{envTable\_opens\_iff}, \lean{instBody\_separate}, \lean{natOpOk\_of\_standardNatEntry} & Lean \\
 \ref{res:core} & Such a run never executes the procedures for inductive declarations & \lean{entry\_run\_core}, \lean{coreBook\_region} & Lean \\
 \ref{res:trace} & Satisfied constraints give a derivation, a hash event, or a link check that passes at few challenges & \lean{trace\_receiver\_sound} & Lean \\
 \ref{res:sound} & Every rule is true in a set model; denotations are unique & \lean{eqIn\_sound}, \lean{den\_unique}, \lean{ty\_unique} & Lean \\
@@ -372,9 +372,10 @@ Let the receiver's entries pass its check against $E$, and let the output of an 
 Then there is a term $t$ with $E \vdash t : G$, derived with $\Prp$, $\Ty$ and $\Ty_1$ the only sorts that are typed; or a hash
 event occurs among the blocks that the run and the receiver hashed. Let the entries' Merkle tree, of depth $d$ with at most $2^d$ entries, have all its blocks and those of the environment digest in $Q$. In the absence of events on $Q$, a block in $Q$ opens under the root of that tree along a path hashed within $Q$ iff it is the canonical leaf block of a listed entry.
 The outer block of an instantiated body is never a block of an expression node.
+An entry for numerals, by which the checker reads literals of $\cs{Nat}$ and accelerates addition and multiplication on them, passes the entry check only if each of the two operations that it names either does not occur in $E$ or satisfies over $E$ the two equations of its recursion, by certificates that the check verifies. The operations then compute on literals.
 \rpart{Assumes.} The entry check includes table depth below 30. In $G$, variable indices, identifiers of constants and structures, projection indices, natural literals and universe parameter identifiers are below $2^{64}$.
 The two hashes flag which constants are constructors; the statement holds whichever environments the flags are read from.
-\rpart{Does not cover.} Environment entries for numerals, by which the checker reads literals of $\cs{Nat}$ and accelerates addition and multiplication on them. The entry check refuses them, because that the two operations compute over $E$ takes a semantic proof (\lean{NatOpOk}) and not a syntactic check. The measured runs of Sections~\ref{sec:coverage} and~\ref{sec:cost} have such an entry whenever their environment declares $\cs{Nat}$ with its constructors. Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by Lean: the declarations are the receiver's.
+\rpart{Does not cover.} An entry for numerals for which the check finds no such certificates; it is refused. Certificates that import hypotheses from other certificates; the digest refuses them. That $E$ itself was admitted by Lean: the declarations are the receiver's.
 \end{res}
 
 \begin{res}[procedures that run]\label{res:core}
@@ -389,7 +390,7 @@ Let every row come from a checker procedure and satisfy its circuit and field co
 Let the enabled entry row, copied as prescribed, have procedure and status zero and output the receiver's $\rho(E,G)$.
 Then $G$ has a derivation over $E$ as in Result~\ref{res:receiver}, a hash event occurs among the blocks of the run and statement for the circuit's hash, or a link check passes on at most a fraction $k/|S|$ of its $|S|^k$ challenge tuples. This last alternative bounds the number of passing tuples without asserting that a particular tuple was sampled or passed.
 \rpart{Assumes.} The entry and goal checks of Result~\ref{res:receiver}. The finite, nonempty challenge set $S$ is listed without duplicates in an integral domain with decidable equality.
-\rpart{Does not cover.} Environment entries for numerals, as in Result~\ref{res:receiver}. The commitment, the sum-check reductions and the Fiat--Shamir transformation, which connect the bytes of $\pi$ to a satisfied
+\rpart{Does not cover.} The commitment, the sum-check reductions and the Fiat--Shamir transformation, which connect the bytes of $\pi$ to a satisfied
 committed table.
 \end{res}
 
@@ -450,6 +451,8 @@ the modules of \texttt{Init}: the names are sorted, cut into \InitSample{} equal
 theorems.
 
 The runs of the checker in this section and the next precede the second hash of Section~\ref{sec:receiver}, which changes no rule and adds one hash to each opened entry with levels.
+They also precede a correction of the procedure for arithmetic on literals, which now requires the rewritten term to have the type $\cs{Nat}$ and did not check that type before; the certificates accepted here have not been checked again under it.
+These runs have an entry for numerals whenever their environment declares $\cs{Nat}$ with its constructors, and those entries were not put to the check of Result~\ref{res:receiver}, which is later than the runs.
 
 Each declaration goes through four stages, and Table~\ref{tab:coverage} counts each separately. The declaration is \emph{exported} from Lean's environment as its kernel accepted it.
 A typed \emph{certificate} is found, for its value at its stated type, over the environment of the declarations it uses. The \emph{checker} is run on the certificate and must accept, with the
@@ -540,6 +543,7 @@ minimal checker of implications, and is no rate for a Lean kernel.
 
 The complete checker is nanoda~\cite{nanoda}, a Lean~4 checker in Rust. We compiled it to RV64GC and counted the instructions it executes in an emulator, for the \RvN{} declarations of the first sample that we drew at a fixed stride and that exist in Lean~4.37.1. The input
 was reduced to what the check looks up, with earlier theorems given as axioms of their type, so that both routes take the same things on trust. The proving time in Table~\ref{tab:rv} is a projection from published rates.
+Ix reports measurements of this route with another checker: a Rust checker of its own format in two RISC-V proving machines takes 14.0 to 17.6\,s for \lean{Nat.add\_comm}~\cite[footnote~5]{burnham2026ix}. Those are measured times of other provers, on another checker and another input; ours are projections, and we have not reconciled the two.
 
 \begin{table}[t]
 \caption{A Lean checker on RV64 against the direct route. Instructions are measured in an emulator. The machine's time is \emph{projected} from the proving times that Magnetar reports for the \texttt{erc20-mixed-block} workload on 12 cores
@@ -561,14 +565,16 @@ forget the intermediate terms of a reduction; the certificate names each of them
 
 \para{Comparison.} On short derivations the two routes cost about the same, on hardware that favours the projection. On long ones the projected machine is faster, by up to a factor of nineteen. The routes differ in what they rest on.
 In the direct route a satisfied committed table is proved to give a derivation in a
-declarative calculus, within the scope of Result~\ref{res:trace} and up to its two exceptions; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none.
+declarative calculus, within the scope of Result~\ref{res:trace} and up to its two exceptions; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none. Ix~\cite{burnham2026ix} takes this route with a kernel and a compiler of its own that carry Lean proofs (Section~\ref{sec:related}).
 The direct arguments are made in a mode designed to hide the term, whose zero-knowledge property is assumed (Table~\ref{tab:results}); Binary Jolt's arguments are not zero-knowledge~\cite[\S12]{dao2026binaryjolt}.
 
 \section{Related work}\label{sec:related}
 
-\emph{Proofs about proofs in zero knowledge.} zkPi~\cite{laufer2024zkpi} is the closest work. It checks Lean~3 and Lean~4 terms from first principles with the Mirage argument~\cite{kosba2020mirage}, whose proofs are a few group elements after a trusted setup for each size, supports
+\emph{Proofs about proofs in zero knowledge.} zkPi~\cite{laufer2024zkpi} is the closest work in design. It checks Lean~3 and Lean~4 terms from first principles with the Mirage argument~\cite{kosba2020mirage}, whose proofs are a few group elements after a trusted setup for each size, supports
 projections in its circuit, and argues soundness on paper by containment in Carneiro's ideal equality. We differ in the direction and typing of conversion (Section~\ref{sec:cert}), in citing earlier theorems by a committed environment, in having no setup, and in
 a machine-checked path from constraints to derivations; its proofs are far shorter. ZKSMT~\cite{luick2024zksmt} does the corresponding thing for refutations of SMT formulas with a virtual machine whose instructions are proof rules, which is also our architecture.
+
+\emph{Ix.} Ix~0.5~\cite{burnham2026ix} was released in December 2026, and we read it after version 0.2.0 of this paper. It takes the general route of Section~\ref{sec:cost} at the scale of libraries. A kernel written in Lean is compiled to circuits by a compiler that carries a Lean proof, one argument covers a whole environment, and a single theorem is then shown by a Merkle path into the table of that environment. Its report states that the 783,115 declarations of a Mathlib snapshot are proved in 26 minutes on four graphics processors as an argument of 401 to 474\,KiB, with quotients and literals of numbers and strings supported, and that an accepted argument implies that the environment has a model in ZFC with inaccessible cardinals, at 123 to 124 bits against classical and 61.5 bits against quantum adversaries; the links of its recursive composition carry premises that are open in that release. The two systems differ in their unit and in their conclusion. Ours argues about one theorem over an environment that the receiver hashes, on a processor and in under a second at the median, and concludes a derivation; a model follows for the environments of Section~\ref{sec:model} only. Ix argues about an environment as a whole and concludes a model, and it covers far more of Lean. Its report holds that typing rules written directly as constraints are brittle and costly to verify; Results~\ref{res:receiver} and~\ref{res:trace} are such a verification, for the fragment of Section~\ref{sec:cert}.
 
 \emph{Verified kernels.} Lean4Lean~\cite{carneiro2025lean4lean} implements Lean's kernel in Lean and relates it to a typed judgment of the kind that we use; MetaCoq proves a checker for Coq correct~\cite{sozeau2020coqcoq}. They verify an algorithm that searches. We
 verify a checker of its result, which is a smaller claim and the one a constraint system needs.
@@ -580,7 +586,7 @@ formal connection to a constraint system and the uniform construction for a synt
 
 \emph{An application.} The same checker decides, in a companion paper~\cite{arlynx2026praod}, whether a contract may replace its verifier. The questions there, which conditions such a proof must state and who can compute the next witness, are independent of the ones treated here.
 
-In summary, the machine-checked path from satisfied constraints to a derivation and the grammar of environments are new; the collapse of symmetric untyped conversion is, as far as we know, new in this setting; typed conversion, certificates and set models are known and are used as such.
+In summary, the machine-checked path from the satisfied constraints of a checker of typing rules to a derivation, and the grammar of environments, are new; the collapse of symmetric untyped conversion is, as far as we know, new in this setting; typed conversion, certificates and set models are known and are used as such.
 
 \section{Reproducibility and disclosure}\label{sec:repro}
 

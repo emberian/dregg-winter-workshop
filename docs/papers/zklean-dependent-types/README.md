@@ -6,7 +6,7 @@ paper's last section has the disclosure.
 | File | What it is |
 |---|---|
 | `main.tex`, `appendix.tex`, `refs.bib`, `figures/`, `abbrvunsrt.bst` | the paper |
-| `generated_theorems.tex` | the 34 statements of Appendix A, printed from the compiled modules by `ExtractTheorems.lean` through `PaperImports.lean` |
+| `generated_theorems.tex` | the 36 statements of Appendix A, printed from the compiled modules by `ExtractTheorems.lean` through `PaperImports.lean` |
 | `numbers.tex` | the coverage and cost summaries, written by `summarise.py` from `data/` |
 | `data/` | the samples, the outcome of every declaration, every argument, and the instruction counts; `summarise.py` says what each file is |
 | `verify_paper_claims.py` | compares the statements and the numbers with their sources |
