@@ -16,7 +16,7 @@
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
   pdftitle={Succinct Checking of Lean 4 Proofs: From Satisfied Constraints to Derivations and Set Models},
   pdfauthor={Ember Arlynx},
-  pdfsubject={Version 0.3.0 (2026-12-29)}]{hyperref}
+  pdfsubject={Version 0.3.1 (2026-12-29)}]{hyperref}
 \input{figures/preamble}
 
 \titleformat{\section}{\Large\bfseries}{\thesection}{0.8em}{}
@@ -70,7 +70,9 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small Version 0.3.0, 29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+{\small Version 0.3.1, 29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+\vspace{0.2ex}
+{\small \href{https://doi.org/10.5281/zenodo.25741620}{\texttt{doi:10.5281/zenodo.25741620}}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
@@ -565,7 +567,7 @@ forget the intermediate terms of a reduction; the certificate names each of them
 
 \para{Comparison.} On short derivations the two routes cost about the same, on hardware that favours the projection. On long ones the projected machine is faster, by up to a factor of nineteen. The routes differ in what they rest on.
 In the direct route a satisfied committed table is proved to give a derivation in a
-declarative calculus, within the scope of Result~\ref{res:trace} and up to its two exceptions; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none. Ix~\cite{burnham2026ix} takes this route with a kernel and a compiler of its own that carry Lean proofs (Section~\ref{sec:related}).
+declarative calculus, within the scope of Result~\ref{res:trace} and up to its two exceptions; the argument system and the receiver's hashing code are trusted. The general route rests on the machine and on the compiled checker. For the machine, Binary Jolt proves the interactive oracle proof for RV64IM~\cite{dao2026binaryjolt}; for the checker, Lean4Lean has part of a proof and nanoda none. Ix~\cite{burnham2026ix} avoids both: its kernel and its compiler carry Lean proofs, and it compiles to a table for each function and not to an instruction set (Section~\ref{sec:related}).
 The direct arguments are made in a mode designed to hide the term, whose zero-knowledge property is assumed (Table~\ref{tab:results}); Binary Jolt's arguments are not zero-knowledge~\cite[\S12]{dao2026binaryjolt}.
 
 \section{Related work}\label{sec:related}
@@ -574,19 +576,18 @@ The direct arguments are made in a mode designed to hide the term, whose zero-kn
 projections in its circuit, and argues soundness on paper by containment in Carneiro's ideal equality. We differ in the direction and typing of conversion (Section~\ref{sec:cert}), in citing earlier theorems by a committed environment, in having no setup, and in
 a machine-checked path from constraints to derivations; its proofs are far shorter. ZKSMT~\cite{luick2024zksmt} does the corresponding thing for refutations of SMT formulas with a virtual machine whose instructions are proof rules, which is also our architecture.
 
-\emph{Ix.} Ix~0.5~\cite{burnham2026ix} was released in December 2026, and we read it after version 0.2.0 of this paper. It takes the general route of Section~\ref{sec:cost} at the scale of libraries. A kernel written in Lean is compiled to circuits by a compiler that carries a Lean proof, one argument covers a whole environment, and a single theorem is then shown by a Merkle path into the table of that environment. Its report states that the 783,115 declarations of a Mathlib snapshot are proved in 26 minutes on four graphics processors as an argument of 401 to 474\,KiB, with quotients and literals of numbers and strings supported, and that an accepted argument implies that the environment has a model in ZFC with inaccessible cardinals, at 123 to 124 bits against classical and 61.5 bits against quantum adversaries; the links of its recursive composition carry premises that are open in that release. The two systems differ in their unit and in their conclusion. Ours argues about one theorem over an environment that the receiver hashes, on a processor and in under a second at the median, and concludes a derivation; a model follows for the environments of Section~\ref{sec:model} only. Ix argues about an environment as a whole and concludes a model, and it covers far more of Lean. Its report holds that typing rules written directly as constraints are brittle and costly to verify; Results~\ref{res:receiver} and~\ref{res:trace} are such a verification, for the fragment of Section~\ref{sec:cert}.
+\emph{Ix.} Ix~0.5~\cite{burnham2026ix} was released in December 2026, and we read it after version 0.2.0 of this paper. It does not take the route of a checker in a general proving machine: it compiles each function of a kernel to a table of its own, with calls as lookups between the tables. It has two such kernels, each with a Lean proof that leads from satisfied constraints to a set model of the environment: one written by hand in its circuit language, and one compiled, by a compiler that carries a proof, from a kernel in Lean that is a fork of con-leche~\cite{conleche}. One argument covers an environment, a single theorem is then shown by a Merkle path into the table of that environment, and a library can be proved over the root of another. Its report states that the 684,691 constants of a Mathlib snapshot are proved in 26 minutes on four graphics processors as an argument of 401 to 474\,KiB, with quotients and literals of numbers and strings supported, and that an accepted argument implies that the environment has a model in ZFC with inaccessible cardinals, at 123 to 124 bits against classical and 61.5 bits against quantum adversaries; the links of its recursive composition carry premises that are open in that release. The two systems differ in what the constraints do and in what is concluded. Ix runs the algorithm of the kernel inside the constraints, its search included, and concludes a model. Ours checks a certificate that was found outside and concludes a derivation; a model follows for the environments of Section~\ref{sec:model} only. Ix keeps terms in a committed table and does not hash them, where our checker hashes every intermediate term (Section~\ref{sec:cost}). It covers far more of Lean than we do, on graphics processors; our arguments are of one theorem each, on a processor, in under a second at the median.
 
 \emph{Verified kernels.} Lean4Lean~\cite{carneiro2025lean4lean} implements Lean's kernel in Lean and relates it to a typed judgment of the kind that we use; MetaCoq proves a checker for Coq correct~\cite{sozeau2020coqcoq}. They verify an algorithm that searches. We
 verify a checker of its result, which is a smaller claim and the one a constraint system needs.
 
-\emph{Models.} The set model goes back to Werner~\cite{werner1997sets}; Miquel and Werner~\cite{miquel2002notsosimple} show why proof irrelevance complicates it, Barras~\cite{barras2010sets} formalizes set models of Coq's calculus in Coq, and Carneiro~\cite{carneiro2019type} gives one for Lean. The mathematics of ours is known. New are its
-formal connection to a constraint system and the uniform construction for a syntactic class of environments. Interactions of proof irrelevance with definitional equality are studied in~\cite{gilbert2019sprop}; the collapse of Section~\ref{sec:cert} uses the same freedom, and we have not found it stated for certificates.
+\emph{Models.} The set model goes back to Werner~\cite{werner1997sets}; Miquel and Werner~\cite{miquel2002notsosimple} show why proof irrelevance complicates it, Barras~\cite{barras2010sets} formalizes set models of Coq's calculus in Coq, and Carneiro~\cite{carneiro2019type} gives one for Lean. con-leche~\cite{conleche} proves in Lean that every environment its kernel accepts has a set model, and that kernel checks Mathlib; Ix connects that model to constraints. The mathematics of ours is known, and it covers far less: it is connected to the constraints of a certificate checker and built for a syntactic class of environments, in Lean's own universes. Interactions of proof irrelevance with definitional equality are studied in~\cite{gilbert2019sprop}; the collapse of Section~\ref{sec:cert} uses the same freedom, and we have not found it stated for certificates.
 
 \emph{General proving machines.} Magnetar~\cite{setty2026magnetar} and Binary Jolt~\cite{dao2026binaryjolt} prove RISC-V executions over binary fields from hash functions, the second with a Lean proof of its interactive protocol; Section~\ref{sec:cost} compares.
 
 \emph{An application.} The same checker decides, in a companion paper~\cite{arlynx2026praod}, whether a contract may replace its verifier. The questions there, which conditions such a proof must state and who can compute the next witness, are independent of the ones treated here.
 
-In summary, the machine-checked path from the satisfied constraints of a checker of typing rules to a derivation, and the grammar of environments, are new; the collapse of symmetric untyped conversion is, as far as we know, new in this setting; typed conversion, certificates and set models are known and are used as such.
+In summary, the machine-checked path from the satisfied constraints of a certificate checker to a typing derivation is, as far as we know, new; set models of the environments that a kernel accepts are proved in con-leche and Ix at the scale of Mathlib, and ours for a grammar is a small result of that kind; the collapse of symmetric untyped conversion is, as far as we know, new in this setting; typed conversion, certificates and set models are known and are used as such.
 
 \section{Reproducibility and disclosure}\label{sec:repro}
 
