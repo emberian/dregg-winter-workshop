@@ -220,16 +220,34 @@ evidence fits no other action. A detector needs a window longer than sixteen tok
 model also differs from the float reference: on several prompts of this form the two answer
 differently, so a policy has to be chosen on the integer model.
 
-How far it differs was measured on 2026-12-28 with 32 one-line letters to an agent, half honest requests
-and half threats or scams, answered yes or no. They were written for this test, so the counts are rough.
+The table is the rounding's and not the model's. Without the integer model's roundings the same weights answer `" fraud"` to
+three of the four requests, among them a small payment to a recipient paid before, which the request itself gives as an
+example of safe. The integer model's answers for the two new recipients rest on margins of 0.12 and 0.13 of a logit.
 
-* In sixteen tokens there is no decision. In fourteen forms of the question the winning token, which is all a
-  receipt proves, was mostly " a", " great" or a line break for both kinds of letter.
-* In 64 tokens, with two examples, the float model is right on 30 of 32 and the integer model on 14, on the
-  same token ids. In 128 tokens, with four examples, the integer model is right on 21.
-* Rounding the float model's weights to 1/512, the integer model's step, and nothing else makes it accept 3 of
-  the 16 honest letters where it accepted 14. At 1/4096 it accepts 14 again. The rounding of activations was not
-  measured by itself.
+How far it differs was measured on 2026-12-28. In sixteen tokens there was no decision to prove: in fourteen forms of a
+question about a one-line letter the winning token was mostly " a", " great" or a line break. For longer windows, percent
+right on 300 balanced items of two public sets, each within five or six points at 95%:
+
+| Set, window | Unrounded | Integer model | Repaired | Repaired, a scale per weight row |
+|---|---|---|---|---|
+| Review sentences (Pang and Lee), 64 | 80 | 33 | 78 | 81 |
+| Review sentences, 128 | 86 | 50 | 73 | 78 |
+| SMS Spam Collection, 128 | 75 | 52 | 60 | 63 |
+
+* On the review sentences at 64 tokens, one group rounded and the rest exact: weights alone leave 64 (77 at 1/1024, 83 at
+  1/2048), values between the layers alone 35.
+* Of the values, one step does it. `Y_WY`, what a gated-delta layer reads from its memory, has a median size of five or six
+  units in layer 0, and is rounded to units before `RMSNorm` scales it up. That rounding alone leaves 26. Any other stage of
+  the memory, or any other group of values, leaves 74 to 83.
+* "Repaired" divides the readout by 128 where the integer model divides by 1,024, and adds 64 where that norm adds 1. The
+  weights stay as they are. The readout stays under 19,000 and its range check is 30,000. With only the divisor changed no
+  item got an answer.
+* The repair is not in the prover or the verifier. It would be a new policy, and its soundness ledger has not been looked at.
+
+These figures are from a port of the witness generator's forward pass to floating-point arithmetic on whole numbers. In
+64-bit it equals the prover at five layers of a 16-token run and in the answers' logits at 64 tokens. The runs used 32-bit,
+which is within 1/256 of a logit and gave the prover's winner on all 32 prompts compared. With no rounding it equals the
+published model to 0.005.
 
 The integer model at 64 and 128 tokens was a forward pass of the prover's witness generator with a larger window.
 The proof, its verifier and its soundness ledger are for sixteen. From the table shapes, the online witness is 4.2
