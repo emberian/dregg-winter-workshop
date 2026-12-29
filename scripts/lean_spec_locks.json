@@ -2978,6 +2978,54 @@
           "meaning": "When bit 2 of statement word 8 is set, the caller checks the first opening. From the current token t it reads nq sorted indices at word offset qb, the fold challenges at handle offset cb and beta in hiding mode. World.round0 models this closure. A live return requires exactly nq results and room for every push. CallbackAuth relates the folds to the opened word. CallerBinds is proved for built-in checks and merkleCaller. Other callbacks, including combined-party checks, need their own binding proof. The Rust arena and foreign operations must implement the model."
         }
       ]
+    },
+    "dsig-v2/lean/Dsig/Sheetpan/OpeningSchedC.lean": {
+      "namespace": "Dsig.Sheetpan.OpeningSchedC",
+      "linked_by": "dsig-v2/crates/dsig-sheetpan/build.rs",
+      "model_files": [
+        "panzk/lean/PanZk/Zkvm/CycleOpeningSched.lean"
+      ],
+      "models": "One instance, `PanZk.Zkvm.CycleOpeningSched.model`: the token is the list of steps so far. `calls_run`, `calls_run_chain` and `calls_run_tree` prove that the words `run` absorbs and draws, in order, are those of the opening verifier's event list `PanZk.Zkvm.TransparentOpening.coinsO`, at the two rows a cycle key opens under.",
+      "leaves_to_rust": [
+        {
+          "source": "panzk/lean/PanZk/Zkvm/CycleOpeningSched.lean",
+          "text": "What this does not say: which word each step names (the layout is the programs' own, and the rows that read the words are the pieces `transition/wrap` installs there), that Rust passes the programs the sizes of the opening's parameters, and that the recorder's calls are the transcript's (the tape: `PanZk.Zkvm.CycleTapeReplay`, `PanZk.Zkvm.CycleTranscriptCheck`)."
+        }
+      ],
+      "ops": [
+        {
+          "lean": "cStep",
+          "symbol": "os_step",
+          "rust": "dsig-v2/crates/dsig-sheetpan/src/transition/wrap/transcript.rs::os_step",
+          "member": "Dsig.Sheetpan.OpeningSchedC.Ops.step",
+          "model": "PanZk.Zkvm.CycleOpeningSched.model",
+          "meaning": "one step of the opening's transcript replay on the token t: by kind, it writes the next values or words of a proof field into a data segment and absorbs them, absorbs a count, restarts or aligns the duplex, or draws an extension value or a word into the segment; returns the next token (the model: append the step to the list)"
+        }
+      ]
+    },
+    "dsig-v2/lean/Dsig/Sheetpan/UnifiedSchedC.lean": {
+      "namespace": "Dsig.Sheetpan.UnifiedSchedC",
+      "linked_by": "dsig-v2/crates/dsig-sheetpan/build.rs",
+      "model_files": [
+        "dsig-v2/lean/Dsig/Sheetpan/UnifiedSched.lean"
+      ],
+      "models": "One instance, `Dsig.Sheetpan.UnifiedSched.model`: the token is the list of steps so far. `kinds_run` proves that the values received and challenges drawn by `run`, in order, are those of the compiled verifier `Dsig.Verifier.UnifiedC.dynK`.",
+      "leaves_to_rust": [
+        {
+          "source": "dsig-v2/lean/Dsig/Sheetpan/UnifiedSched.lean",
+          "text": "What this does not say: which slot each step names (the layout is `run`'s own, and the rows that read the slots are the pieces `standard_unified.rs` installs at the same lanes), and that Rust passes `run` the sizes of the child's spec."
+        }
+      ],
+      "ops": [
+        {
+          "lean": "cStep",
+          "symbol": "us_step",
+          "rust": "dsig-v2/crates/dsig-sheetpan/src/transition/prefix/standard_unified.rs::us_step",
+          "member": "Dsig.Sheetpan.UnifiedSchedC.Ops.step",
+          "model": "Dsig.Sheetpan.UnifiedSched.model",
+          "meaning": "one step of the child's transcript replay on the token t: by kind, it absorbs the next n values in the slots from slot, draws a challenge into slot, or keeps slot for a value outside the transcript; returns the next token (the model: append the step to the list)"
+        }
+      ]
     }
   }
 }
